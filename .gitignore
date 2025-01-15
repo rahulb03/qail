@@ -1,0 +1,117 @@
+**/target/
+.DS_Store
+.cargo/
+
+# SDK build caches
+sdk/kotlin/.gradle/
+sdk/kotlin/.kotlin/
+sdk/kotlin/bin/
+sdk/kotlin/build/
+sdk/swift/.build/
+sdk/swift/.swiftpm/xcode/xcuserdata/
+zig-cache/
+zig-out/
+.zig-cache/
+
+# Rust
+**/*.rs.bk
+Cargo.lock
+codegen/target/
+
+# Python
+__pycache__/
+*.pyc
+.venv*/
+.env
+.pytest_cache/
+py/python/qail/*.so
+
+# Node
+node_modules/
+sdk/typescript/dist/
+
+# VS Code extension release artifacts
+vscode/qail-lsp-extension/*.vsix
+vscode/qail-lsp-extension/*.zip
+
+# PHP build artifacts
+vendor/
+php/ext/qail/autom4te.cache/
+php/ext/qail/.libs/
+php/ext/qail/modules/
+php/ext/qail/build/
+php/ext/qail/configure
+php/ext/qail/libtool
+php/ext/qail/Makefile*
+php/ext/qail/config.*
+php/ext/qail/run-tests.php
+php/ext/qail/*.la
+php/ext/qail/*.lo
+php/ext/qail/*.dep
+php/php/bench*.php
+
+# Go
+go/bin/
+go/pkg/
+
+# Benchmarking outputs
+*.txt
+*.prof
+*.test
+docs/book/
+flamegraph*.svg
+
+# Build artifacts
+*.so
+*.la
+*.lo
+*.o
+*.dSYM/
+
+# Editor swap/backup files (prevent accidental commits)
+*.swp
+*.swo
+*.swx
+*.swn
+*~
+.#*
+
+# Compiled binaries
+bench/benchmarks/fifty_million_consume
+# Go bench
+go/go/bench/
+pg/examples/*.go
+!pg/examples/pgx_benchmark.go
+pg/examples/pgx_benchmark
+
+# Security: Internal config (not for distribution)
+qail.toml
+multi_ops_agent_plan.md
+GAP.md
+docs/internal/audit_flow_map.md
+schema.qail
+policies.yaml
+events.yaml
+
+# Sensitive files
+soak/traefik/certs/*.pem
+*.key
+*.secret
+log
+
+
+
+# Local migration/retest sandboxes
+tmp/matrix_*/
+tmp/retest_*/
+tmp/pg18_*/
+tmp/*/deltas/
+tmp/*/migrations/
+
+# VS Code extension build output
+vscode/qail-lsp-extension/dist/
+
+# wasm-bindgen output for the MCP worker (built in CI, never committed)
+mcp-worker/src/wasm/
+mcp-worker/node_modules/
+mcp-worker/.wrangler/
