@@ -137,3 +137,143 @@ mod suite {
         });
         let function = RpcFunctionName::parse("api.search_orders").unwrap();
         let sql = build_rpc_probe_sql(&function, Some(&args)).unwrap();
+        assert!(sql.starts_with("SELECT \"api\".\"search_orders\"("));
+        assert!(!sql.contains("SELECT * FROM"));
+    }
+
+    #[test]
+    fn build_rpc_bound_sql_uses_typed_placeholders_for_named_args() {
+        let args = serde_json::json!({
+            "tenant_id": "550e8400-e29b-41d4-a716-446655440000",
+            "limit": 10
+        });
+        let signature = sig(
+            2,
+            0,
+            false,
+            &[Some("tenant_id"), Some("limit")],
+            &["uuid", "integer"],
+            "tenant_id uuid, limit integer",
+        );
+        let function = RpcFunctionName::parse("api.search_orders").unwrap();
+        let query = build_rpc_bound_sql(&function, Some(&args), Some(&signature), false).unwrap();
+
+        assert_eq!(
+            query.sql,
+            "SELECT * FROM \"api\".\"search_orders\"(\"limit\" => $1, \"tenant_id\" => $2)"
+        );
+        assert_eq!(query.params[0].as_deref(), Some(b"10".as_slice()));
+        assert_eq!(
+            query.params[1].as_deref(),
+            Some(b"550e8400-e29b-41d4-a716-446655440000".as_slice())
+        );
+        assert_eq!(query.param_type_oids, vec![23, 2950]);
+    }
+
+    #[test]
+    fn build_rpc_bound_sql_encodes_json_arguments_as_json_text() {
+        let args = serde_json::json!({
+            "payload": "abc"
+        });
+        let signature = sig(1, 0, false, &[Some("payload")], &["jsonb"], "payload jsonb");
+        let function = RpcFunctionName::parse("api.echo_json").unwrap();
+        let query = build_rpc_bound_sql(&function, Some(&args), Some(&signature), true).unwrap();
+
+        assert_eq!(query.sql, "SELECT \"api\".\"echo_json\"(\"payload\" => $1)");
+        assert_eq!(query.params[0].as_deref(), Some(br#""abc""#.as_slice()));
+        assert_eq!(query.param_type_oids, vec![3802]);
+    }
+
+    #[test]
+    fn build_rpc_bound_sql_encodes_native_pg_array_arguments() {
+        let args = serde_json::json!([[1, 2, 3]]);
+        let signature = sig(1, 0, false, &[Some("ids")], &["integer[]"], "ids integer[]");
+        let function = RpcFunctionName::parse("api.lookup_many").unwrap();
+        let query = build_rpc_bound_sql(&function, Some(&args), Some(&signature), false).unwrap();
+
+        assert_eq!(query.sql, "SELECT * FROM \"api\".\"lookup_many\"($1)");
+        assert_eq!(query.params[0].as_deref(), Some(b"{1,2,3}".as_slice()));
+        assert_eq!(query.param_type_oids, vec![1007]);
+    }
+
+    #[test]
+    fn build_rpc_bound_sql_rejects_signature_with_missing_type_oid() {
+        let args = serde_json::json!(["prefix", 1, 2]);
+        let mut signature = sig(
+            2,
+            0,
+            true,
+            &[Some("prefix"), Some("ids")],
+            &["text", "integer[]"],
+            "prefix text, variadic ids integer[]",
+        );
+        signature.variadic_element_oid = Some(0);
+        let function = RpcFunctionName::parse("api.lookup_many").unwrap();
+
+        let err = build_rpc_bound_sql(&function, Some(&args), Some(&signature), false).unwrap_err();
+
+        assert_eq!(
+            err.status_code(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[test]
+    fn build_rpc_sql_escapes_backslashes_in_string_args() {
+        let args = serde_json::json!({
+            "path": "C:\\temp\\logs\\today.txt"
+        });
+        let function = RpcFunctionName::parse("api.read_file").unwrap();
+        let sql = build_rpc_sql(&function, Some(&args)).unwrap();
+        assert!(
+            sql.contains("\"path\" => 'C:\\\\temp\\\\logs\\\\today.txt'"),
+            "RPC SQL must escape backslashes in string literals: {}",
+            sql
+        );
+    }
+
+    #[test]
+    fn build_rpc_sql_strips_nul_from_string_args() {
+        let args = serde_json::json!({
+            "payload": "ab\u{0000}cd"
+        });
+        let function = RpcFunctionName::parse("api.process_payload").unwrap();
+        let sql = build_rpc_sql(&function, Some(&args)).unwrap();
+        assert!(!sql.contains('\0'), "RPC SQL must not contain NUL bytes");
+        assert!(
+            sql.contains("'abcd'"),
+            "NUL bytes must be stripped: {}",
+            sql
+        );
+    }
+
+    #[test]
+    fn build_rpc_sql_rejects_unsafe_function_name() {
+        let err = RpcFunctionName::parse("search_orders;DROP TABLE users").unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn rpc_name_contract_requires_schema_when_enabled() {
+        let function = RpcFunctionName::parse("search_orders").unwrap();
+        let err = enforce_rpc_name_contract(true, None, &function).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn rpc_name_contract_enforces_allow_list() {
+        let function = RpcFunctionName::parse("api.search_orders").unwrap();
+        let mut allow = HashSet::new();
+        allow.insert("api.other_fn".to_string());
+
+        let err = enforce_rpc_name_contract(false, Some(&allow), &function).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn rpc_signature_named_requires_required_args() {
+        let signature = sig(
+            2,
+            1,
+            false,
+            &[Some("tenant_id"), Some("limit")],
