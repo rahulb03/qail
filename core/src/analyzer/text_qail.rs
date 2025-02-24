@@ -101,3 +101,106 @@ pub fn literal_offset_to_line_col(literal: &TextLiteral, offset: usize) -> (usiz
 /// Extract quoted literals from a source file while ignoring line comments.
 ///
 /// Supports:
+/// - Single-quoted strings (`'...'`)
+/// - Double-quoted strings (`"..."`)
+/// - Backtick strings (`` `...` ``)
+/// - Triple-quoted strings (`'''...'''`, `"""..."""`)
+pub fn extract_text_literals(content: &str) -> Vec<TextLiteral> {
+    let bytes = content.as_bytes();
+    let mut out = Vec::new();
+
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+
+    while i < bytes.len() {
+        if starts_with_bytes(bytes, i, b"/*") {
+            advance_byte(bytes[i], &mut line, &mut col);
+            i += 1;
+            advance_byte(bytes[i], &mut line, &mut col);
+            i += 1;
+
+            while i < bytes.len() {
+                if starts_with_bytes(bytes, i, b"*/") {
+                    advance_byte(bytes[i], &mut line, &mut col);
+                    i += 1;
+                    advance_byte(bytes[i], &mut line, &mut col);
+                    i += 1;
+                    break;
+                }
+
+                advance_byte(bytes[i], &mut line, &mut col);
+                i += 1;
+            }
+            continue;
+        }
+
+        if is_hash_comment_marker(bytes, i)
+            || starts_with_bytes(bytes, i, b"//")
+            || is_dash_comment_marker(bytes, i)
+        {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                advance_byte(bytes[i], &mut line, &mut col);
+                i += 1;
+            }
+            continue;
+        }
+
+        let quote = bytes[i];
+        if !matches!(quote, b'\'' | b'"' | b'`') {
+            advance_byte(quote, &mut line, &mut col);
+            i += 1;
+            continue;
+        }
+
+        let is_triple =
+            quote != b'`' && i + 2 < bytes.len() && bytes[i + 1] == quote && bytes[i + 2] == quote;
+
+        if is_triple {
+            for _ in 0..3 {
+                advance_byte(bytes[i], &mut line, &mut col);
+                i += 1;
+            }
+
+            let start_line = line;
+            let start_column = col;
+            let start_idx = i;
+            let mut closed = false;
+
+            while i < bytes.len() {
+                if i + 2 < bytes.len()
+                    && bytes[i] == quote
+                    && bytes[i + 1] == quote
+                    && bytes[i + 2] == quote
+                {
+                    let end_line = line;
+                    let end_column = col;
+                    if let Some(text) = content.get(start_idx..i) {
+                        out.push(TextLiteral {
+                            text: text.to_string(),
+                            start_line,
+                            start_column,
+                            end_line,
+                            end_column,
+                        });
+                    }
+
+                    for _ in 0..3 {
+                        advance_byte(bytes[i], &mut line, &mut col);
+                        i += 1;
+                    }
+                    closed = true;
+                    break;
+                }
+
+                advance_byte(bytes[i], &mut line, &mut col);
+                i += 1;
+            }
+
+            if !closed {
+                break;
+            }
+
+            continue;
+        }
+
