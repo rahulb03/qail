@@ -121,3 +121,126 @@ struct TrackedSession {
 // SAFETY: LinuxKrb5Session contains *mut c_void (GSSAPI context handle),
 // which is only accessed under a Mutex lock in `linux_krb5_token_provider`.
 // The GSS context is never shared across threads without synchronisation.
+unsafe impl Send for TrackedSession {}
+// SAFETY: Access to the wrapped session is synchronized by the provider Mutex,
+// so sharing the tracked session wrapper does not permit unsynchronized GSS use.
+unsafe impl Sync for TrackedSession {}
+
+/// Sessions older than this are pruned on every callback entry.
+const GSS_SESSION_TTL: Duration = Duration::from_secs(120);
+
+/// Hard cap on concurrent in-flight GSS handshakes.
+const GSS_MAX_SESSIONS: usize = 256;
+
+/// Prune sessions older than `GSS_SESSION_TTL`.
+fn prune_stale_sessions(sessions: &mut HashMap<u64, TrackedSession>) {
+    let now = Instant::now();
+    let cutoff = now.checked_sub(GSS_SESSION_TTL).unwrap_or(now);
+    sessions.retain(|_, ts| ts.last_seen > cutoff);
+}
+
+/// Create a built-in Linux Kerberos provider for PostgreSQL GSS auth flow.
+///
+/// Requirements:
+/// - process has valid Kerberos credentials (ticket cache / keytab)
+/// - PostgreSQL server is configured for GSS/Kerberos auth
+/// - crate built with `enterprise-gssapi` feature on Linux
+pub fn linux_krb5_token_provider(
+    config: LinuxKrb5ProviderConfig,
+) -> Result<GssTokenProvider, String> {
+    let target_name = linux_krb5_preflight(&config)?.target_name;
+    let sessions: Arc<Mutex<HashMap<u64, TrackedSession>>> = Arc::new(Mutex::new(HashMap::new()));
+
+    Ok(Arc::new(
+        move |request: GssTokenRequest<'_>| -> Result<Vec<u8>, String> {
+            match request.mechanism {
+                EnterpriseAuthMechanism::KerberosV5 | EnterpriseAuthMechanism::GssApi => {}
+                EnterpriseAuthMechanism::Sspi => {
+                    return Err(
+                    "SSPI is Windows-specific; linux_krb5_token_provider supports Kerberos/GSSAPI only"
+                        .to_string(),
+                );
+                }
+            }
+
+            let mut sessions = sessions
+                .lock()
+                .map_err(|_| "linux_krb5_token_provider session lock poisoned".to_string())?;
+
+            // Prune stale sessions on every entry to bound memory.
+            prune_stale_sessions(&mut sessions);
+
+            if request.server_token.is_none() {
+                // Fresh handshake start. Drop stale session if it exists.
+                sessions.remove(&request.session_id);
+
+                // Enforce max sessions cap after pruning.
+                if sessions.len() >= GSS_MAX_SESSIONS {
+                    return Err(format!(
+                        "GSS session limit reached ({} active); cannot start new handshake",
+                        GSS_MAX_SESSIONS
+                    ));
+                }
+
+                let mut inner = LinuxKrb5Session::new(&target_name, request.mechanism)?;
+                let (token, complete) = inner.step(None)?;
+                if !complete {
+                    sessions.insert(
+                        request.session_id,
+                        TrackedSession {
+                            session: inner,
+                            last_seen: Instant::now(),
+                        },
+                    );
+                }
+                return Ok(token);
+            }
+
+            let mut tracked = sessions.remove(&request.session_id).ok_or_else(|| {
+                format!(
+                "No active Kerberos session for session_id={} (received GSSContinue before init)",
+                request.session_id
+            )
+            })?;
+
+            if tracked.session.mechanism != request.mechanism {
+                return Err(format!(
+                    "Kerberos mechanism mismatch for session_id={} (expected {:?}, got {:?})",
+                    request.session_id, tracked.session.mechanism, request.mechanism
+                ));
+            }
+
+            let (token, complete) = tracked.session.step(request.server_token)?;
+            if !complete {
+                tracked.last_seen = Instant::now();
+                sessions.insert(request.session_id, tracked);
+            }
+            Ok(token)
+        },
+    ))
+}
+
+fn validate_cache_env(env_name: &str, raw: &str, warnings: &mut Vec<String>) -> Result<(), String> {
+    if let Some(path) = raw.strip_prefix("FILE:") {
+        if path.is_empty() {
+            return Err(format!(
+                "Kerberos preflight failed: {} uses FILE: but path is empty",
+                env_name
+            ));
+        }
+        if !Path::new(path).exists() {
+            return Err(format!(
+                "Kerberos preflight failed: {} points to missing credential cache file: {}",
+                env_name, path
+            ));
+        }
+        return Ok(());
+    }
+
+    if let Some(path) = raw.strip_prefix("DIR:") {
+        if path.is_empty() {
+            return Err(format!(
+                "Kerberos preflight failed: {} uses DIR: but path is empty",
+                env_name
+            ));
+        }
