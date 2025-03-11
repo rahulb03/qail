@@ -204,3 +204,106 @@ pub fn extract_text_literals(content: &str) -> Vec<TextLiteral> {
             continue;
         }
 
+        advance_byte(bytes[i], &mut line, &mut col);
+        i += 1;
+
+        let start_line = line;
+        let start_column = col;
+        let start_idx = i;
+        let mut closed = false;
+        let mut escaped = false;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+                advance_byte(b, &mut line, &mut col);
+                i += 1;
+                continue;
+            }
+
+            if b == b'\\' {
+                escaped = true;
+                advance_byte(b, &mut line, &mut col);
+                i += 1;
+                continue;
+            }
+
+            if b == quote {
+                let end_line = line;
+                let end_column = col;
+                if let Some(text) = content.get(start_idx..i) {
+                    out.push(TextLiteral {
+                        text: text.to_string(),
+                        start_line,
+                        start_column,
+                        end_line,
+                        end_column,
+                    });
+                }
+
+                advance_byte(b, &mut line, &mut col);
+                i += 1;
+                closed = true;
+                break;
+            }
+
+            advance_byte(b, &mut line, &mut col);
+            i += 1;
+        }
+
+        if !closed {
+            break;
+        }
+    }
+
+    out
+}
+
+/// Extract a probable QAIL candidate from a single source line.
+///
+/// Returns the start column and extracted query text.
+pub fn extract_qail_candidate_from_line(line: &str) -> Option<(usize, String)> {
+    let start = find_qail_start(line)?;
+    let rest = line.get(start..)?;
+
+    if start > 0
+        && let Some(prev) = line[..start].chars().next_back()
+        && matches!(prev, '"' | '\'' | '`')
+        && let Some(end) = find_quote_terminator(rest, prev)
+    {
+        return Some((start, rest[..end].trim().to_string()));
+    }
+
+    Some((start, rest.trim().trim_end_matches(';').to_string()))
+}
+
+fn first_non_ws_idx(text: &str) -> Option<usize> {
+    text.char_indices()
+        .find_map(|(idx, ch)| (!ch.is_whitespace()).then_some(idx))
+}
+
+fn trim_end_ws_idx(text: &str, mut end: usize) -> usize {
+    while end > 0 {
+        let ch = text[..end].chars().next_back().unwrap_or('\0');
+        if !ch.is_whitespace() {
+            break;
+        }
+        end -= ch.len_utf8();
+    }
+    end
+}
+
+fn advance_byte(b: u8, line: &mut usize, col: &mut usize) {
+    if b == b'\n' {
+        *line += 1;
+        *col = 1;
+    } else {
+        *col += 1;
+    }
+}
+
+fn find_qail_start(line: &str) -> Option<usize> {
+    for (idx, _) in line.char_indices() {
+        let before_ok = if idx == 0 {
+            true
