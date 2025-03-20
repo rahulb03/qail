@@ -1,0 +1,136 @@
+use crate::ast::*;
+use crate::parser::parse;
+
+#[test]
+fn test_v2_simple_get() {
+    let cmd = parse("get users").unwrap();
+    assert_eq!(cmd.action, Action::Get);
+    assert_eq!(cmd.table, "users");
+    // Default is Star when no fields specified
+    assert_eq!(cmd.columns, vec![Expr::Star]);
+}
+
+#[test]
+fn test_v2_get_with_star() {
+    let cmd = parse("get users fields *").unwrap();
+    assert_eq!(cmd.action, Action::Get);
+    assert_eq!(cmd.table, "users");
+    assert_eq!(cmd.columns, vec![Expr::Star]);
+}
+
+#[test]
+fn test_v2_get_with_columns() {
+    let cmd = parse("get users fields id, email").unwrap();
+    assert_eq!(cmd.action, Action::Get);
+    assert_eq!(cmd.table, "users");
+    assert_eq!(
+        cmd.columns,
+        vec![
+            Expr::Named("id".to_string()),
+            Expr::Named("email".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn test_v2_get_expression_literals_stay_structured() {
+    let cmd = parse(
+        "get users fields COALESCE(name, 'fallback'), CASE WHEN active = true THEN 1 ELSE 0 END",
+    )
+    .unwrap();
+
+    match &cmd.columns[0] {
+        Expr::FunctionCall { args, .. } => {
+            assert_eq!(
+                args[1],
+                Expr::Literal(Value::String("fallback".to_string()))
+            );
+        }
+        other => panic!("expected function call, got {other:?}"),
+    }
+
+    match &cmd.columns[1] {
+        Expr::Case {
+            when_clauses,
+            else_value,
+            ..
+        } => {
+            assert_eq!(*when_clauses[0].1, Expr::Literal(Value::Int(1)));
+            assert_eq!(else_value.as_deref(), Some(&Expr::Literal(Value::Int(0))));
+        }
+        other => panic!("expected case expression, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_v2_get_with_filter() {
+    let cmd = parse("get users fields * where active = true").unwrap();
+    assert_eq!(cmd.cages.len(), 1);
+    assert_eq!(cmd.cages[0].kind, CageKind::Filter);
+    assert_eq!(cmd.cages[0].conditions.len(), 1);
+    assert_eq!(
+        cmd.cages[0].conditions[0].left,
+        Expr::Named("active".to_string())
+    );
+    assert_eq!(cmd.cages[0].conditions[0].op, Operator::Eq);
+    assert_eq!(cmd.cages[0].conditions[0].value, Value::Bool(true));
+}
+
+#[test]
+fn test_v2_get_with_limit() {
+    let cmd = parse("get users fields * limit 10").unwrap();
+    let limit_cage = cmd
+        .cages
+        .iter()
+        .find(|c| matches!(c.kind, CageKind::Limit(_)));
+    assert!(limit_cage.is_some());
+    assert_eq!(limit_cage.unwrap().kind, CageKind::Limit(10));
+}
+
+#[test]
+fn test_v2_get_with_offset() {
+    let cmd = parse("get users fields * offset 20").unwrap();
+    let offset_cage = cmd
+        .cages
+        .iter()
+        .find(|c| matches!(c.kind, CageKind::Offset(_)));
+    assert!(offset_cage.is_some());
+    assert_eq!(offset_cage.unwrap().kind, CageKind::Offset(20));
+}
+
+#[test]
+fn test_v2_get_with_limit_offset() {
+    let cmd = parse("get users fields * limit 10 offset 20").unwrap();
+    let limit_cage = cmd
+        .cages
+        .iter()
+        .find(|c| matches!(c.kind, CageKind::Limit(_)));
+    let offset_cage = cmd
+        .cages
+        .iter()
+        .find(|c| matches!(c.kind, CageKind::Offset(_)));
+    assert_eq!(limit_cage.unwrap().kind, CageKind::Limit(10));
+    assert_eq!(offset_cage.unwrap().kind, CageKind::Offset(20));
+}
+
+#[test]
+fn test_v2_get_with_sort_desc() {
+    let cmd = parse("get users fields * order by created_at desc").unwrap();
+    let sort_cage = cmd
+        .cages
+        .iter()
+        .find(|c| matches!(c.kind, CageKind::Sort(_)));
+    assert!(sort_cage.is_some());
+    assert_eq!(sort_cage.unwrap().kind, CageKind::Sort(SortOrder::Desc));
+    assert_eq!(
+        sort_cage.unwrap().conditions[0].left,
+        Expr::Named("created_at".to_string())
+    );
+}
+
+#[test]
+fn test_v2_get_with_sort_asc() {
+    let cmd = parse("get users fields * order by id asc").unwrap();
+    let sort_cage = cmd
+        .cages
+        .iter()
