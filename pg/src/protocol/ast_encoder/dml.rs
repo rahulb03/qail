@@ -208,3 +208,213 @@ fn contains_unquoted_statement_delimiter(value: &str) -> bool {
     }
 
     false
+}
+
+fn validate_sql_expr_fragment(
+    field: &str,
+    value: &str,
+) -> Result<(), crate::protocol::EncodeError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || contains_unquoted_statement_delimiter(trimmed) {
+        return Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "invalid SQL expression fragment in {field}: {trimmed:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_comment_fragment(field: &str, value: &str) -> Result<(), crate::protocol::EncodeError> {
+    if value.as_bytes().contains(&0)
+        || value.contains('"')
+        || value.contains(';')
+        || value.contains("--")
+        || value.contains("/*")
+        || value.contains("*/")
+    {
+        return Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "invalid column comment fragment in {field}: {value:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_def_constraint(
+    field: &str,
+    constraint: &Constraint,
+) -> Result<(), crate::protocol::EncodeError> {
+    match constraint {
+        Constraint::PrimaryKey | Constraint::Unique | Constraint::Nullable => Ok(()),
+        Constraint::Default(value) => {
+            validate_sql_expr_fragment(&format!("{field}.default"), value)
+        }
+        Constraint::Check(values) => {
+            validate_sql_expr_fragment(&format!("{field}.check"), &values.join(", "))
+        }
+        Constraint::References(target) => {
+            validate_sql_expr_fragment(&format!("{field}.references"), target)
+        }
+        Constraint::Generated(ColumnGeneration::Stored(expr))
+            if expr == "identity" || expr == "identity_by_default" =>
+        {
+            Ok(())
+        }
+        Constraint::Generated(ColumnGeneration::Stored(expr))
+        | Constraint::Generated(ColumnGeneration::Virtual(expr)) => {
+            validate_sql_expr_fragment(&format!("{field}.generated"), expr)
+        }
+        Constraint::Generated(ColumnGeneration::Identity { .. }) => Ok(()),
+        Constraint::Collate(name) => qail_core::transpiler::ddl::collate_clause_sql(name)
+            .map(|_| ())
+            .map_err(crate::protocol::EncodeError::InvalidAst),
+        Constraint::Comment(value) => validate_comment_fragment(&format!("{field}.comment"), value),
+    }
+}
+
+fn validate_write_column_expr(
+    field: &str,
+    expr: &Expr,
+) -> Result<String, crate::protocol::EncodeError> {
+    let Expr::Named(name) = expr else {
+        return Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "{field} must be a simple column identifier"
+        )));
+    };
+    validate_ident_atom(field, name)?;
+    Ok(name.to_ascii_lowercase())
+}
+
+/// UPDATE SET target: a column, optionally followed by `[index]` subscripts
+/// and `.field` selections. PostgreSQL forbids a table qualifier and
+/// parentheses here, so the read-side expression encoding does not apply.
+/// Returns the uniqueness key (the lowercased target text).
+fn validate_update_target(
+    field: &str,
+    expr: &Expr,
+) -> Result<String, crate::protocol::EncodeError> {
+    let target_error = || {
+        crate::protocol::EncodeError::InvalidAst(format!(
+            "{field} must be a column with optional [integer or column] subscripts \
+             and .field selections"
+        ))
+    };
+    match expr {
+        Expr::Named(name) => {
+            validate_ident_atom(field, name)?;
+            Ok(name.to_ascii_lowercase())
+        }
+        Expr::Subscript {
+            expr,
+            index,
+            alias: None,
+        } => {
+            let base = validate_update_target(field, expr)?;
+            let index = match index.as_ref() {
+                Expr::Literal(Value::Int(n)) => n.to_string(),
+                Expr::Named(column) => {
+                    validate_qualified_ident(&format!("{field}.index"), column, false)?;
+                    column.to_ascii_lowercase()
+                }
+                _ => return Err(target_error()),
+            };
+            Ok(format!("{base}[{index}]"))
+        }
+        Expr::FieldAccess {
+            expr,
+            field: name,
+            alias: None,
+        } => {
+            let base = validate_update_target(field, expr)?;
+            validate_ident_atom(&format!("{field}.field"), name)?;
+            Ok(format!("{base}.{}", name.to_ascii_lowercase()))
+        }
+        _ => Err(target_error()),
+    }
+}
+
+fn encode_update_target(expr: &Expr, buf: &mut BytesMut) {
+    match expr {
+        Expr::Subscript { expr, index, .. } => {
+            encode_update_target(expr, buf);
+            buf.extend_from_slice(b"[");
+            match index.as_ref() {
+                Expr::Literal(Value::Int(n)) => buf.extend_from_slice(n.to_string().as_bytes()),
+                Expr::Named(column) => push_identifier_ref(buf, column, false),
+                _ => {}
+            }
+            buf.extend_from_slice(b"]");
+        }
+        Expr::FieldAccess { expr, field, .. } => {
+            encode_update_target(expr, buf);
+            buf.extend_from_slice(b".");
+            push_identifier_ref(buf, field, false);
+        }
+        Expr::Named(name) => push_identifier_ref(buf, name, false),
+        _ => {}
+    }
+}
+
+fn validate_insert_shape(cmd: &Qail) -> Result<(), crate::protocol::EncodeError> {
+    check_insert_shape(
+        cmd,
+        validate_write_column_expr,
+        crate::protocol::EncodeError::InvalidAst,
+    )?;
+    validate_on_conflict_shape(cmd)?;
+    Ok(())
+}
+
+fn validate_update_shape(cmd: &Qail) -> Result<(), crate::protocol::EncodeError> {
+    // Targets may carry `[index]` / `.field` selections (`validate_update_target`);
+    // a plain column folds exactly as `validate_write_column_expr` does.
+    check_update_shape(
+        cmd,
+        validate_update_target,
+        crate::protocol::EncodeError::InvalidAst,
+    )
+}
+
+fn validate_select_shape(cmd: &Qail) -> Result<(), crate::protocol::EncodeError> {
+    for cage in &cmd.cages {
+        match cage.kind {
+            CageKind::Payload if !cage.conditions.is_empty() => {
+                return Err(crate::protocol::EncodeError::InvalidAst(
+                    "SELECT cannot contain payload assignments".to_string(),
+                ));
+            }
+            CageKind::Qualify if !cage.conditions.is_empty() => {
+                return Err(crate::protocol::EncodeError::InvalidAst(
+                    "QUALIFY is not supported by PostgreSQL".to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_on_conflict_shape(cmd: &Qail) -> Result<(), crate::protocol::EncodeError> {
+    let Some(on_conflict) = &cmd.on_conflict else {
+        return Ok(());
+    };
+
+    let mut conflict_targets = HashSet::new();
+    for column in &on_conflict.columns {
+        validate_ident_atom("on_conflict.column", column)?;
+        if !conflict_targets.insert(column.to_ascii_lowercase()) {
+            return Err(crate::protocol::EncodeError::InvalidAst(format!(
+                "ON CONFLICT target column appears more than once: {column}"
+            )));
+        }
+    }
+    if let Some(constraint) = &on_conflict.constraint {
+        validate_ident_atom("on_conflict.constraint", constraint)?;
+        if !on_conflict.columns.is_empty() {
+            return Err(crate::protocol::EncodeError::InvalidAst(
+                "ON CONFLICT target cannot combine columns with ON CONSTRAINT".to_string(),
+            ));
+        }
+    }
+
+    if let ConflictAction::DoUpdate { assignments } = &on_conflict.action {
+        cmd.validate_conflict_update_scope()
