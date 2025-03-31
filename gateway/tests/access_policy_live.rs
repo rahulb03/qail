@@ -1,0 +1,119 @@
+//! Live PostgreSQL validation for gateway native access-policy enforcement.
+//!
+//! Run:
+//!   QAIL_GATEWAY_ACCESS_DATABASE_URL="postgres://postgres@127.0.0.1:55433/postgres" \
+//!     cargo test -p qail-gateway --test access_policy_live -- --ignored --nocapture
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use qail_core::ast::{Expr, Operator, Qail, SortOrder, Value as QailValue};
+use qail_gateway::{GatewayConfig, GatewayState, create_router};
+use qail_pg::{PgDriver, PgPool, PoolConfig};
+use serde_json::Value;
+use tower::util::ServiceExt;
+use url::Url;
+use uuid::Uuid;
+
+fn database_url() -> String {
+    std::env::var("QAIL_GATEWAY_ACCESS_DATABASE_URL")
+        .or_else(|_| std::env::var("QAIL_ACCESS_DATABASE_URL"))
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://postgres@127.0.0.1:55433/postgres".to_string())
+}
+
+fn pool_config_from_database_url(database_url: &str) -> PoolConfig {
+    let parsed = Url::parse(database_url).expect("valid database URL");
+    let host = parsed.host_str().expect("database host");
+    let port = parsed.port().unwrap_or(5432);
+    let user = if parsed.username().is_empty() {
+        "postgres"
+    } else {
+        parsed.username()
+    };
+    let database = parsed.path().trim_start_matches('/');
+    assert!(
+        !database.is_empty(),
+        "database name required in live access-policy URL"
+    );
+
+    let mut config = PoolConfig::new_dev(host, port, user, database)
+        .min_connections(0)
+        .max_connections(4)
+        .connect_timeout(Duration::from_secs(5))
+        .acquire_timeout(Duration::from_secs(5));
+
+    if let Some(password) = parsed.password() {
+        config = config.password(password);
+    }
+
+    config
+}
+
+fn test_table() -> String {
+    format!("qail_access_policy_live_{}", Uuid::new_v4().simple())
+}
+
+fn write_access_policy(table: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "qail_gateway_access_policy_{}_{}.toml",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+default_decision = "deny"
+
+[tables.{table}]
+operations = ["read", "update"]
+read_columns = {{ only = ["id", "name"] }}
+write_columns = {{ only = ["name"] }}
+require_any_role = ["operator"]
+"#
+        ),
+    )
+    .expect("write access policy");
+    path
+}
+
+struct EnvGuard {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var(key).ok();
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => unsafe {
+                std::env::set_var(self.key, value);
+            },
+            None => unsafe {
+                std::env::remove_var(self.key);
+            },
+        }
+    }
+}
+
+async fn create_table(driver: &mut PgDriver, table: &str) {
+    driver
+        .execute_simple(&format!("DROP TABLE IF EXISTS {table}"))
+        .await
+        .expect("drop stale live table");
+    driver
+        .execute_simple(&format!(
+            "CREATE TABLE {table} (
+                id integer PRIMARY KEY,

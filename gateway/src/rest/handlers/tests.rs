@@ -277,3 +277,143 @@ mod suite {
             1,
             false,
             &[Some("tenant_id"), Some("limit")],
+            &["uuid", "integer"],
+            "tenant_id uuid, limit integer",
+        );
+        let args = json!({ "limit": 10 });
+        assert!(!signature_matches(&signature, Some(&args)));
+    }
+
+    #[test]
+    fn rpc_signature_positional_allows_defaults() {
+        let signature = sig(
+            2,
+            1,
+            false,
+            &[Some("tenant_id"), Some("limit")],
+            &["uuid", "integer"],
+            "tenant_id uuid, limit integer",
+        );
+        let args = json!(["550e8400-e29b-41d4-a716-446655440000"]);
+        assert!(signature_matches(&signature, Some(&args)));
+    }
+
+    #[test]
+    fn rpc_signature_variadic_accepts_many_positional() {
+        let signature = sig(
+            2,
+            0,
+            true,
+            &[Some("prefix"), Some("ids")],
+            &["text", "integer[]"],
+            "prefix text, variadic ids integer[]",
+        );
+        let args = vec![json!("pre"), json!(1), json!(2), json!(3)];
+        assert!(matches_positional_signature(&signature, &args));
+    }
+
+    #[test]
+    fn rpc_signature_named_allows_omitting_variadic_tail() {
+        let signature = sig(
+            2,
+            0,
+            true,
+            &[Some("prefix"), Some("ids")],
+            &["text", "integer[]"],
+            "prefix text, variadic ids integer[]",
+        );
+        let args = json!({ "prefix": "pre" });
+        assert!(signature_matches(&signature, Some(&args)));
+    }
+
+    #[test]
+    fn rpc_signature_select_rejects_ambiguous_overloads() {
+        let signatures = vec![
+            sig(1, 0, false, &[Some("id")], &["integer"], "id integer"),
+            sig(1, 0, false, &[Some("id")], &["bigint"], "id bigint"),
+        ];
+        let args = json!([1]);
+        let err =
+            select_matching_rpc_signature("api.lookup", &signatures, Some(&args)).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn rpc_signature_select_rejects_type_mismatch() {
+        let signatures = vec![sig(
+            1,
+            0,
+            false,
+            &[Some("enabled")],
+            &["boolean"],
+            "enabled boolean",
+        )];
+        let args = json!(["not_bool"]);
+        let err =
+            select_matching_rpc_signature("api.toggle", &signatures, Some(&args)).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // Phase 4: Prefer header parsing
+    // ══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn prefer_merge_duplicates() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("prefer", "resolution=merge-duplicates".parse().unwrap());
+        let prefer = parse_prefer_header(&headers);
+        assert!(prefer.wants_upsert());
+        assert!(!prefer.wants_ignore_duplicates());
+        assert!(!prefer.wants_minimal());
+    }
+
+    #[test]
+    fn prefer_ignore_duplicates() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("prefer", "resolution=ignore-duplicates".parse().unwrap());
+        let prefer = parse_prefer_header(&headers);
+        assert!(!prefer.wants_upsert());
+        assert!(prefer.wants_ignore_duplicates());
+    }
+
+    #[test]
+    fn prefer_return_minimal() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("prefer", "return=minimal".parse().unwrap());
+        let prefer = parse_prefer_header(&headers);
+        assert!(prefer.wants_minimal());
+    }
+
+    #[test]
+    fn prefer_return_headers_only() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("prefer", "return=headers-only".parse().unwrap());
+        let prefer = parse_prefer_header(&headers);
+        assert!(prefer.wants_minimal());
+    }
+
+    #[test]
+    fn prefer_combined_directives() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "prefer",
+            "resolution=merge-duplicates,return=representation"
+                .parse()
+                .unwrap(),
+        );
+        let prefer = parse_prefer_header(&headers);
+        assert!(prefer.wants_upsert());
+        assert!(!prefer.wants_minimal());
+        assert_eq!(prefer.return_mode.as_deref(), Some("representation"));
+    }
+
+    #[test]
+    fn prefer_empty_header_is_noop() {
+        let headers = axum::http::HeaderMap::new();
+        let prefer = parse_prefer_header(&headers);
+        assert!(!prefer.wants_upsert());
+        assert!(!prefer.wants_ignore_duplicates());
+        assert!(!prefer.wants_minimal());
+    }
+}
