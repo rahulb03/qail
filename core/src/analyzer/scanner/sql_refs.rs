@@ -410,3 +410,415 @@ fn parse_sql_select_table_sources(
             cursor = skip_sql_ws(sql.as_bytes(), cursor + "LATERAL".len());
         }
         if starts_with_keyword_at(sql, cursor, "ONLY") {
+            cursor = skip_sql_ws(sql.as_bytes(), cursor + "ONLY".len());
+        }
+
+        let source_end = if let Some(rows_from_end) = skip_sql_rows_from_source(sql, cursor) {
+            rows_from_end
+        } else if sql.as_bytes().get(cursor).copied() == Some(b'(') {
+            balanced_paren_segment(sql, cursor)
+                .map(|(_, end)| end)
+                .unwrap_or(cursor)
+        } else if let Some((table, table_end)) = parse_sql_object_name_with_end(sql, cursor) {
+            let table_ref_end = skip_sql_table_inheritance_star(sql, table_end);
+            let after_table = skip_sql_ws(sql.as_bytes(), table_ref_end);
+            if sql.as_bytes().get(after_table).copied() == Some(b'(') {
+                let function_end = balanced_paren_segment(sql, after_table)
+                    .map(|(_, end)| end)
+                    .unwrap_or(after_table);
+                let (_, alias_end) = parse_sql_optional_table_alias(sql, function_end);
+                alias_end
+            } else {
+                let tablesample_end = skip_sql_tablesample_clause(sql, table_ref_end);
+                let (alias, alias_end) = parse_sql_optional_table_alias(sql, tablesample_end);
+                let source_end = skip_sql_tablesample_clause(sql, alias_end.max(tablesample_end));
+                if !is_sql_cte_alias(&table, inherited_cte_aliases, local_cte_aliases) {
+                    sources.push(SqlTableSource {
+                        alias: alias.unwrap_or_else(|| table.clone()),
+                        table,
+                    });
+                }
+                source_end.max(alias_end).max(tablesample_end)
+            }
+        } else {
+            break;
+        };
+
+        let Some(next_start) = next_sql_table_source_start(sql, source_end, from_end) else {
+            break;
+        };
+        cursor = next_start;
+    }
+
+    sources
+}
+
+fn parse_sql_optional_table_alias(sql: &str, start: usize) -> (Option<String>, usize) {
+    let bytes = sql.as_bytes();
+    let mut cursor = skip_sql_ws(bytes, start);
+    if starts_with_keyword_at(sql, cursor, "AS") {
+        cursor = skip_sql_ws(bytes, cursor + "AS".len());
+    }
+
+    let Some((alias, end)) = parse_sql_identifier_segment(sql, cursor) else {
+        return (None, start);
+    };
+    if is_sql_table_source_boundary(&alias) {
+        return (None, start);
+    }
+
+    (Some(alias), end)
+}
+
+fn skip_sql_rows_from_source(sql: &str, start: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut cursor = skip_sql_ws(bytes, start);
+    if !starts_with_keyword_at(sql, cursor, "ROWS") {
+        return None;
+    }
+    cursor = skip_sql_ws(bytes, cursor + "ROWS".len());
+    if !starts_with_keyword_at(sql, cursor, "FROM") {
+        return None;
+    }
+    cursor = skip_sql_ws(bytes, cursor + "FROM".len());
+    if bytes.get(cursor).copied() != Some(b'(') {
+        return None;
+    }
+
+    let (_, rows_end) = balanced_paren_segment(sql, cursor)?;
+    let (_, alias_end) = parse_sql_optional_table_alias(sql, rows_end);
+    Some(alias_end.max(rows_end))
+}
+
+fn skip_sql_table_inheritance_star(sql: &str, start: usize) -> usize {
+    let bytes = sql.as_bytes();
+    let cursor = skip_sql_ws(bytes, start);
+    if bytes.get(cursor).copied() == Some(b'*') {
+        skip_sql_ws(bytes, cursor + 1)
+    } else {
+        start
+    }
+}
+
+fn skip_sql_tablesample_clause(sql: &str, start: usize) -> usize {
+    let bytes = sql.as_bytes();
+    let mut cursor = skip_sql_ws(bytes, start);
+    if !starts_with_keyword_at(sql, cursor, "TABLESAMPLE") {
+        return start;
+    }
+
+    cursor = skip_sql_ws(bytes, cursor + "TABLESAMPLE".len());
+    let Some((_, method_end, _)) = parse_sql_identifier_path(sql, cursor) else {
+        return cursor;
+    };
+
+    cursor = skip_sql_ws(bytes, method_end);
+    if bytes.get(cursor).copied() == Some(b'(') {
+        cursor = balanced_paren_segment(sql, cursor)
+            .map(|(_, end)| end)
+            .unwrap_or(cursor);
+    }
+
+    cursor = skip_sql_ws(bytes, cursor);
+    if starts_with_keyword_at(sql, cursor, "REPEATABLE") {
+        cursor = skip_sql_ws(bytes, cursor + "REPEATABLE".len());
+        if bytes.get(cursor).copied() == Some(b'(') {
+            cursor = balanced_paren_segment(sql, cursor)
+                .map(|(_, end)| end)
+                .unwrap_or(cursor);
+        }
+    }
+
+    cursor
+}
+
+fn next_sql_table_source_start(sql: &str, start: usize, end: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut i = start;
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+
+    while i < end {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if let Some(next) = advance_sql_quoted_index(bytes, i, q) {
+                i = next;
+                continue;
+            }
+            in_quote = None;
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' | b'"' | b'`' => in_quote = Some(b),
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b',' if depth == 0 => return Some(i + 1),
+            _ => {
+                if depth == 0 && starts_with_keyword_at(sql, i, "JOIN") {
+                    return Some(i + "JOIN".len());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    None
+}
+
+fn is_sql_cte_alias(
+    table: &str,
+    inherited_cte_aliases: &[String],
+    local_cte_aliases: &[String],
+) -> bool {
+    inherited_cte_aliases
+        .iter()
+        .chain(local_cte_aliases.iter())
+        .any(|alias| sql_ident_eq(alias, table))
+}
+
+fn is_sql_table_source_boundary(ident: &str) -> bool {
+    matches!(
+        ident.to_ascii_uppercase().as_str(),
+        "CROSS"
+            | "DEFAULT"
+            | "FULL"
+            | "GROUP"
+            | "HAVING"
+            | "INNER"
+            | "INTERSECT"
+            | "JOIN"
+            | "LEFT"
+            | "LIMIT"
+            | "NATURAL"
+            | "OFFSET"
+            | "ON"
+            | "ORDER"
+            | "ORDINALITY"
+            | "OUTER"
+            | "OVERRIDING"
+            | "RIGHT"
+            | "RETURNING"
+            | "SET"
+            | "TABLESAMPLE"
+            | "UNION"
+            | "USING"
+            | "VALUES"
+            | "WHERE"
+            | "WITH"
+    )
+}
+
+#[derive(Debug, Default)]
+struct SqlCteParts {
+    aliases: Vec<String>,
+    references: Vec<(SqlStmtKind, String, Vec<String>)>,
+}
+
+fn parse_sql_cte_parts(sql: &str, inherited_cte_aliases: &[String]) -> Option<SqlCteParts> {
+    let bytes = sql.as_bytes();
+    let mut cursor = skip_sql_ws(bytes, 0);
+    if !starts_with_keyword_at(sql, cursor, "WITH") {
+        return None;
+    }
+    cursor += "WITH".len();
+    cursor = skip_sql_ws(bytes, cursor);
+    if starts_with_keyword_at(sql, cursor, "RECURSIVE") {
+        cursor += "RECURSIVE".len();
+    }
+
+    let mut parts = SqlCteParts::default();
+    let mut known_aliases = inherited_cte_aliases.to_vec();
+
+    loop {
+        cursor = skip_sql_ws(bytes, cursor);
+        let (alias, alias_end) = parse_sql_identifier_segment(sql, cursor)?;
+        parts.aliases.push(alias.clone());
+        known_aliases.push(alias);
+        cursor = skip_sql_ws(bytes, alias_end);
+
+        if bytes.get(cursor).copied() == Some(b'(') {
+            let (_, end) = balanced_paren_segment(sql, cursor)?;
+            cursor = skip_sql_ws(bytes, end);
+        }
+
+        if !starts_with_keyword_at(sql, cursor, "AS") {
+            return None;
+        }
+        cursor += "AS".len();
+        cursor = skip_sql_ws(bytes, cursor);
+        cursor = skip_sql_cte_materialization_modifier(sql, cursor);
+
+        if bytes.get(cursor).copied() != Some(b'(') {
+            return None;
+        }
+        let (body, end) = balanced_paren_segment(sql, cursor)?;
+        parts
+            .references
+            .extend(parse_sql_references_with_cte_aliases(body, &known_aliases));
+        cursor = skip_sql_ws(bytes, end);
+
+        if bytes.get(cursor).copied() == Some(b',') {
+            cursor += 1;
+            continue;
+        }
+        break;
+    }
+
+    if parts.aliases.is_empty() {
+        None
+    } else {
+        Some(parts)
+    }
+}
+
+fn skip_sql_cte_materialization_modifier(sql: &str, start: usize) -> usize {
+    let bytes = sql.as_bytes();
+    let cursor = skip_sql_ws(bytes, start);
+    if starts_with_keyword_at(sql, cursor, "MATERIALIZED") {
+        return skip_sql_ws(bytes, cursor + "MATERIALIZED".len());
+    }
+    if starts_with_keyword_at(sql, cursor, "NOT") {
+        let after_not = skip_sql_ws(bytes, cursor + "NOT".len());
+        if starts_with_keyword_at(sql, after_not, "MATERIALIZED") {
+            return skip_sql_ws(bytes, after_not + "MATERIALIZED".len());
+        }
+    }
+    cursor
+}
+
+fn sql_ident_eq(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
+fn parse_sql_auxiliary_write_references(
+    sql: &str,
+    kind: SqlStmtKind,
+    inherited_cte_aliases: &[String],
+    local_cte_aliases: &[String],
+) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    match kind {
+        SqlStmtKind::Update => {
+            parse_sql_update_from_references(sql, inherited_cte_aliases, local_cte_aliases)
+        }
+        SqlStmtKind::Delete => {
+            parse_sql_delete_using_references(sql, inherited_cte_aliases, local_cte_aliases)
+        }
+        SqlStmtKind::Merge => {
+            parse_sql_merge_source_references(sql, inherited_cte_aliases, local_cte_aliases)
+        }
+        SqlStmtKind::Truncate => parse_sql_truncate_references(sql),
+        SqlStmtKind::Lock => parse_sql_lock_references(sql),
+        SqlStmtKind::Select
+        | SqlStmtKind::Insert
+        | SqlStmtKind::Copy
+        | SqlStmtKind::Create
+        | SqlStmtKind::Alter
+        | SqlStmtKind::Comment
+        | SqlStmtKind::Grant
+        | SqlStmtKind::Revoke
+        | SqlStmtKind::Analyze
+        | SqlStmtKind::Vacuum
+        | SqlStmtKind::Reindex
+        | SqlStmtKind::Cluster
+        | SqlStmtKind::Refresh
+        | SqlStmtKind::Drop => Vec::new(),
+    }
+}
+
+fn parse_sql_truncate_references(sql: &str) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(truncate_idx) = find_keyword_top_level_from(sql, "TRUNCATE", 0) else {
+        return Vec::new();
+    };
+    let list_start = skip_optional_sql_keyword(sql, truncate_idx + "TRUNCATE".len(), "TABLE");
+    let list_end = top_level_sql_clause_start(
+        sql,
+        list_start,
+        &[
+            "RESTART IDENTITY",
+            "CONTINUE IDENTITY",
+            "CASCADE",
+            "RESTRICT",
+        ],
+    )
+    .unwrap_or(sql.len());
+    let Some(list) = sql.get(list_start..list_end) else {
+        return Vec::new();
+    };
+
+    split_sql_top_level(list, ',')
+        .into_iter()
+        .filter_map(|item| parse_sql_write_object_name_with_end(item, 0).map(|(table, _)| table))
+        .map(|table| (SqlStmtKind::Truncate, table, Vec::new()))
+        .collect()
+}
+
+fn parse_sql_lock_references(sql: &str) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(lock_idx) = find_keyword_top_level_from(sql, "LOCK", 0) else {
+        return Vec::new();
+    };
+    let Some(table_idx) = find_keyword_top_level_from(sql, "TABLE", lock_idx + "LOCK".len()) else {
+        return Vec::new();
+    };
+    let list_start = table_idx + "TABLE".len();
+    let list_end =
+        top_level_sql_clause_start(sql, list_start, &["IN", "NOWAIT"]).unwrap_or(sql.len());
+    parse_sql_table_list(sql, list_start, list_end)
+        .into_iter()
+        .map(|table| (SqlStmtKind::Lock, table, Vec::new()))
+        .collect()
+}
+
+fn parse_sql_table_list(sql: &str, start: usize, end: usize) -> Vec<String> {
+    let Some(list) = sql.get(start..end) else {
+        return Vec::new();
+    };
+    split_sql_top_level(list, ',')
+        .into_iter()
+        .filter_map(|item| parse_sql_write_object_name_with_end(item, 0).map(|(table, _)| table))
+        .collect()
+}
+
+fn parse_sql_utility_references(
+    sql: &str,
+    kind: SqlStmtKind,
+    inherited_cte_aliases: &[String],
+    local_cte_aliases: &[String],
+) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    match kind {
+        SqlStmtKind::Create => {
+            parse_sql_create_references(sql, inherited_cte_aliases, local_cte_aliases)
+        }
+        SqlStmtKind::Alter => parse_sql_alter_references(sql),
+        SqlStmtKind::Comment => parse_sql_comment_references(sql),
+        SqlStmtKind::Grant => parse_sql_privilege_references(sql, SqlStmtKind::Grant),
+        SqlStmtKind::Revoke => parse_sql_privilege_references(sql, SqlStmtKind::Revoke),
+        SqlStmtKind::Analyze => parse_sql_table_maintenance_reference(
+            sql,
+            SqlStmtKind::Analyze,
+            "ANALYZE",
+            &["VERBOSE"],
+        ),
+        SqlStmtKind::Vacuum => parse_sql_table_maintenance_reference(
+            sql,
+            SqlStmtKind::Vacuum,
+            "VACUUM",
+            &[
+                "FULL",
+                "FREEZE",
+                "VERBOSE",
+                "ANALYZE",
+                "DISABLE_PAGE_SKIPPING",
+                "SKIP_LOCKED",
+                "PROCESS_TOAST",
+                "INDEX_CLEANUP",
+                "TRUNCATE",
+                "PARALLEL",
+                "BUFFER_USAGE_LIMIT",
+            ],
+        ),
+        SqlStmtKind::Reindex => parse_sql_reindex_references(sql),
+        SqlStmtKind::Cluster => parse_sql_table_maintenance_reference(
+            sql,
+            SqlStmtKind::Cluster,
