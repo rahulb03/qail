@@ -128,3 +128,134 @@ async fn test_with_session_rejects_auth_scope_mismatch() {
     let mgr = TransactionSessionManager::new(10, 30, 900, 1000);
     insert_test_session(
         &mgr,
+        "s_auth_scope_mismatch",
+        "tenant_scope",
+        Duration::from_secs(0),
+        Duration::from_secs(0),
+        0,
+    )
+    .await;
+
+    let result = mgr
+        .with_session(
+            "s_auth_scope_mismatch",
+            "tenant_scope",
+            Some("test-user"),
+            "different-auth-scope",
+            |_session| Box::pin(async move { Ok(()) }),
+        )
+        .await;
+
+    assert!(matches!(result, Err(TransactionError::AuthScopeMismatch)));
+}
+
+#[tokio::test]
+async fn test_with_session_enforces_lifetime_limit_and_records_metrics() {
+    let _serial = crate::metrics::txn_test_serial_guard().await;
+    reset_txn_test_metrics();
+    let mgr = TransactionSessionManager::new(10, 30, 1, 1000);
+    insert_test_session(
+        &mgr,
+        "s_lifetime",
+        "tenant_a",
+        Duration::from_secs(5),
+        Duration::from_secs(0),
+        0,
+    )
+    .await;
+
+    let result = mgr
+        .with_session(
+            "s_lifetime",
+            "tenant_a",
+            Some("test-user"),
+            TEST_AUTH_FINGERPRINT,
+            |_session| Box::pin(async move { Ok(()) }),
+        )
+        .await;
+
+    assert!(matches!(
+        result,
+        Err(TransactionError::SessionLifetimeExceeded(1))
+    ));
+    assert_eq!(mgr.active_count().await, 0);
+
+    let snapshot = txn_test_metrics_snapshot();
+    assert_eq!(snapshot.expired, 1);
+    assert_eq!(snapshot.forced_lifetime, 1);
+}
+
+#[tokio::test]
+async fn test_close_session_rejects_commit_after_lifetime_limit_and_records_metrics() {
+    let _serial = crate::metrics::txn_test_serial_guard().await;
+    reset_txn_test_metrics();
+    let mgr = TransactionSessionManager::new(10, 30, 1, 1000);
+    insert_test_session(
+        &mgr,
+        "s_commit_lifetime",
+        "tenant_commit",
+        Duration::from_secs(5),
+        Duration::from_secs(0),
+        0,
+    )
+    .await;
+
+    let result = mgr
+        .close_session(
+            "s_commit_lifetime",
+            "tenant_commit",
+            Some("test-user"),
+            TEST_AUTH_FINGERPRINT,
+            true,
+        )
+        .await;
+
+    assert!(matches!(
+        result,
+        Err(TransactionError::SessionLifetimeExceeded(1))
+    ));
+    assert_eq!(mgr.active_count().await, 0);
+
+    let snapshot = txn_test_metrics_snapshot();
+    assert_eq!(snapshot.expired, 1);
+    assert_eq!(snapshot.forced_lifetime, 1);
+}
+
+#[tokio::test]
+async fn test_with_session_enforces_statement_limit_and_records_metrics() {
+    let _serial = crate::metrics::txn_test_serial_guard().await;
+    reset_txn_test_metrics();
+    let mgr = TransactionSessionManager::new(10, 30, 900, 1);
+    insert_test_session(
+        &mgr,
+        "s_stmt",
+        "tenant_b",
+        Duration::from_secs(0),
+        Duration::from_secs(0),
+        1,
+    )
+    .await;
+
+    let result = mgr
+        .with_session(
+            "s_stmt",
+            "tenant_b",
+            Some("test-user"),
+            TEST_AUTH_FINGERPRINT,
+            |_session| Box::pin(async move { Ok(()) }),
+        )
+        .await;
+
+    assert!(matches!(
+        result,
+        Err(TransactionError::StatementLimitReached(1))
+    ));
+    assert_eq!(mgr.active_count().await, 0);
+
+    let snapshot = txn_test_metrics_snapshot();
+    assert_eq!(snapshot.statement_limit_hit, 1);
+    assert_eq!(snapshot.forced_statement, 1);
+}
+
+#[tokio::test]
+async fn test_reap_expired_records_idle_timeout_metrics() {
