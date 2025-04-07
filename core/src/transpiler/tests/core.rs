@@ -112,3 +112,117 @@ fn test_session_builder_escapes_malformed_setting_names() {
 }
 
 #[test]
+fn test_select_complex() {
+    let cmd =
+        parse("get users fields id, email where active = true order by created_at desc limit 10")
+            .unwrap();
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT id, email FROM users WHERE active = true ORDER BY created_at DESC LIMIT 10"
+    );
+}
+
+#[test]
+fn test_update() {
+    let cmd = parse("set users values verified = true where id = $1").unwrap();
+    assert_eq!(
+        cmd.to_sql(),
+        "UPDATE users SET verified = true WHERE id = $1"
+    );
+}
+
+#[test]
+fn test_update_returning_all() {
+    use crate::ast::Qail;
+
+    let cmd = Qail::set("users")
+        .set_value("verified", true)
+        .eq("id", 1)
+        .returning_all();
+    assert_eq!(
+        cmd.to_sql(),
+        "UPDATE users SET verified = true WHERE id = 1 RETURNING *"
+    );
+}
+
+#[test]
+fn test_update_with_where_or() {
+    let cmd = parse("set users values verified = true where id = $1 or email = :email").unwrap();
+    assert_eq!(
+        cmd.to_sql(),
+        "UPDATE users SET verified = true WHERE (id = $1 OR email = :email)"
+    );
+}
+
+#[test]
+fn test_delete() {
+    let cmd = parse("del users where id = $1").unwrap();
+    assert_eq!(cmd.to_sql(), "DELETE FROM users WHERE id = $1");
+}
+
+#[test]
+fn test_delete_with_where_or() {
+    let cmd = parse("del users where id = $1 or email = :email").unwrap();
+    assert_eq!(
+        cmd.to_sql(),
+        "DELETE FROM users WHERE (id = $1 OR email = :email)"
+    );
+}
+
+#[test]
+fn test_fuzzy_match() {
+    let cmd = parse("get users fields * where name ~ $1").unwrap();
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT * FROM users WHERE name ILIKE '%' || $1 || '%'"
+    );
+}
+
+#[test]
+fn test_parameterized_fuzzy_match_wraps_placeholder() {
+    use crate::transpiler::ToSqlParameterized;
+
+    let cmd = parse("get users fields * where name ~ :term").unwrap();
+    let result = cmd.to_sql_parameterized();
+
+    assert_eq!(
+        result.sql,
+        "SELECT * FROM users WHERE name ILIKE '%' || $1 || '%'"
+    );
+    assert_eq!(result.named_params, vec!["term"]);
+}
+
+#[test]
+fn test_text_search_multiple_columns_to_sql() {
+    use crate::ast::{Operator, Qail};
+
+    let cmd = Qail::get("products").filter("name,description", Operator::TextSearch, "fast ferry");
+
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT * FROM products WHERE to_tsvector('english', coalesce(name, '') || ' ' || coalesce(description, '')) @@ websearch_to_tsquery('english', 'fast ferry')"
+    );
+}
+
+#[test]
+fn test_timestamp_literal_escapes_quotes() {
+    use crate::ast::{Operator, Qail, Value};
+
+    let cmd = Qail::get("events").filter(
+        "created_at",
+        Operator::Eq,
+        Value::Timestamp("2026-01-01'; DROP TABLE events; --".to_string()),
+    );
+
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT * FROM events WHERE created_at = '2026-01-01''; DROP TABLE events; --'"
+    );
+}
+
+#[test]
+fn test_string_literal_preserves_nul_for_downstream_rejection() {
+    use crate::ast::{Operator, Qail};
+
+    let cmd = Qail::get("users").filter("name", Operator::Eq, "Ana\0 O'Reilly");
+    let sql = cmd.to_sql();
