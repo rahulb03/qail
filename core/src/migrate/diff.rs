@@ -320,3 +320,325 @@ fn existing_table_temporal_key_diffs(old: &Schema, new: &Schema) -> Vec<String> 
         .tables
         .iter()
         .filter_map(|(name, new_table)| {
+            let old_table = old.tables.get(name)?;
+            (old_table.temporal_keys != new_table.temporal_keys).then(|| name.clone())
+        })
+        .collect();
+    changes.sort();
+    changes
+}
+
+fn existing_column_primary_key_diffs(old: &Schema, new: &Schema) -> Vec<String> {
+    let mut changes = Vec::new();
+
+    for (table_name, new_table) in &new.tables {
+        let Some(old_table) = old.tables.get(table_name) else {
+            continue;
+        };
+
+        for new_col in &new_table.columns {
+            let Some(old_col) = old_table
+                .columns
+                .iter()
+                .find(|old_col| old_col.name == new_col.name)
+            else {
+                continue;
+            };
+
+            if old_col.primary_key != new_col.primary_key {
+                changes.push(format!("{}.{}", table_name, new_col.name));
+            }
+        }
+    }
+
+    changes.sort();
+    changes
+}
+
+fn existing_column_set_not_null_diffs(old: &Schema, new: &Schema) -> Vec<String> {
+    let mut changes = Vec::new();
+
+    for (table_name, new_table) in &new.tables {
+        let Some(old_table) = old.tables.get(table_name) else {
+            continue;
+        };
+
+        for new_col in &new_table.columns {
+            let Some(old_col) = old_table
+                .columns
+                .iter()
+                .find(|old_col| old_col.name == new_col.name)
+            else {
+                continue;
+            };
+
+            if old_col.nullable && !new_col.nullable && !new_col.primary_key {
+                changes.push(format!("{}.{}", table_name, new_col.name));
+            }
+        }
+    }
+
+    changes.sort();
+    changes
+}
+
+fn existing_column_generated_diffs(old: &Schema, new: &Schema) -> Vec<String> {
+    let mut changes = Vec::new();
+
+    for (table_name, new_table) in &new.tables {
+        let Some(old_table) = old.tables.get(table_name) else {
+            continue;
+        };
+
+        for new_col in &new_table.columns {
+            let Some(old_col) = old_table
+                .columns
+                .iter()
+                .find(|old_col| old_col.name == new_col.name)
+            else {
+                continue;
+            };
+
+            if generated_signature(old_col) != generated_signature(new_col) {
+                changes.push(format!("{}.{}", table_name, new_col.name));
+            }
+        }
+    }
+
+    changes.sort();
+    changes
+}
+
+fn unsupported_existing_column_type_diffs(old: &Schema, new: &Schema) -> Vec<String> {
+    let mut changes = Vec::new();
+
+    for (table_name, new_table) in &new.tables {
+        let Some(old_table) = old.tables.get(table_name) else {
+            continue;
+        };
+
+        for new_col in &new_table.columns {
+            let Some(old_col) = old_table
+                .columns
+                .iter()
+                .find(|old_col| old_col.name == new_col.name)
+            else {
+                continue;
+            };
+
+            if !column_types_equivalent_for_diff(&old_col.data_type, &new_col.data_type)
+                && !is_safe_existing_column_type_change(&old_col.data_type, &new_col.data_type)
+            {
+                changes.push(format!(
+                    "{}.{} ({} -> {})",
+                    table_name,
+                    new_col.name,
+                    old_col.data_type.to_pg_type(),
+                    new_col.data_type.to_pg_type()
+                ));
+            }
+        }
+    }
+
+    changes.sort();
+    changes
+}
+
+fn is_safe_existing_column_type_change(old: &ColumnType, new: &ColumnType) -> bool {
+    if column_types_equivalent_for_diff(old, new) {
+        return true;
+    }
+
+    if is_serial_pseudo_type(old) || is_serial_pseudo_type(new) {
+        return false;
+    }
+
+    match (old, new) {
+        (ColumnType::Int, ColumnType::BigInt) => true,
+        (old, ColumnType::Text) if is_unbounded_character_type(old) => true,
+        (ColumnType::Text, ColumnType::Varchar(None)) => true,
+        (ColumnType::Varchar(None), ColumnType::Text) => true,
+        (ColumnType::Varchar(Some(old_len)), ColumnType::Varchar(Some(new_len))) => {
+            new_len >= old_len
+        }
+        (ColumnType::Varchar(Some(_)), ColumnType::Varchar(None)) => true,
+        (ColumnType::Decimal(Some(_)), ColumnType::Decimal(None)) => true,
+        (
+            ColumnType::Decimal(Some((old_precision, old_scale))),
+            ColumnType::Decimal(Some((new_precision, new_scale))),
+        ) => {
+            let old_integer_digits = old_precision.saturating_sub(*old_scale);
+            let new_integer_digits = new_precision.saturating_sub(*new_scale);
+            new_integer_digits >= old_integer_digits && new_scale >= old_scale
+        }
+        (old, ColumnType::Int | ColumnType::BigInt) if is_smallint_type(old) => true,
+        _ => false,
+    }
+}
+
+fn column_types_equivalent_for_diff(old: &ColumnType, new: &ColumnType) -> bool {
+    if old == new {
+        return true;
+    }
+
+    match (old, new) {
+        (ColumnType::Array(old_inner), ColumnType::Array(new_inner)) => {
+            column_types_equivalent_for_diff(old_inner, new_inner)
+        }
+        (ColumnType::Enum { name: old_name, .. }, ColumnType::Enum { name: new_name, .. })
+        | (ColumnType::Enum { name: old_name, .. }, ColumnType::Range(new_name))
+        | (ColumnType::Range(old_name), ColumnType::Enum { name: new_name, .. })
+        | (ColumnType::Range(old_name), ColumnType::Range(new_name)) => {
+            old_name.eq_ignore_ascii_case(new_name)
+        }
+        _ => false,
+    }
+}
+
+fn is_serial_pseudo_type(ty: &ColumnType) -> bool {
+    matches!(ty, ColumnType::Serial | ColumnType::BigSerial)
+}
+
+fn is_unbounded_character_type(ty: &ColumnType) -> bool {
+    matches!(ty, ColumnType::Varchar(_) | ColumnType::Text)
+}
+
+fn is_smallint_type(ty: &ColumnType) -> bool {
+    matches!(ty, ColumnType::Range(name) if name.eq_ignore_ascii_case("SMALLINT"))
+}
+
+fn new_column_primary_key_additions(old: &Schema, new: &Schema) -> Vec<String> {
+    let mut changes = Vec::new();
+
+    for (table_name, new_table) in &new.tables {
+        let Some(old_table) = old.tables.get(table_name) else {
+            continue;
+        };
+
+        for new_col in &new_table.columns {
+            if new_col.primary_key
+                && !old_table
+                    .columns
+                    .iter()
+                    .any(|old_col| old_col.name == new_col.name)
+            {
+                changes.push(format!("{}.{}", table_name, new_col.name));
+            }
+        }
+    }
+
+    changes.sort();
+    changes
+}
+
+fn new_serial_pseudo_type_column_additions(old: &Schema, new: &Schema) -> Vec<String> {
+    let mut changes = Vec::new();
+
+    for (table_name, new_table) in &new.tables {
+        let Some(old_table) = old.tables.get(table_name) else {
+            continue;
+        };
+
+        for new_col in &new_table.columns {
+            if is_serial_pseudo_type(&new_col.data_type)
+                && !old_table
+                    .columns
+                    .iter()
+                    .any(|old_col| old_col.name == new_col.name)
+            {
+                changes.push(format!("{}.{}", table_name, new_col.name));
+            }
+        }
+    }
+
+    changes.sort();
+    changes
+}
+
+fn new_required_column_additions_without_value(old: &Schema, new: &Schema) -> Vec<String> {
+    let mut changes = Vec::new();
+
+    for (table_name, new_table) in &new.tables {
+        let Some(old_table) = old.tables.get(table_name) else {
+            continue;
+        };
+
+        for new_col in &new_table.columns {
+            if !new_col.nullable
+                && !new_col.primary_key
+                && !column_has_value_source(new_col)
+                && !old_table
+                    .columns
+                    .iter()
+                    .any(|old_col| old_col.name == new_col.name)
+            {
+                changes.push(format!("{}.{}", table_name, new_col.name));
+            }
+        }
+    }
+
+    changes.sort();
+    changes
+}
+
+fn new_unique_column_additions_with_value(old: &Schema, new: &Schema) -> Vec<String> {
+    let mut changes = Vec::new();
+
+    for (table_name, new_table) in &new.tables {
+        let Some(old_table) = old.tables.get(table_name) else {
+            continue;
+        };
+
+        for new_col in new_columns(old_table, new_table) {
+            if new_col.unique && column_has_value_source(new_col) {
+                changes.push(format!("{}.{}", table_name, new_col.name));
+            }
+        }
+    }
+
+    changes.sort();
+    changes
+}
+
+fn new_foreign_key_column_additions_with_value(old: &Schema, new: &Schema) -> Vec<String> {
+    let mut changes = Vec::new();
+
+    for (table_name, new_table) in &new.tables {
+        let Some(old_table) = old.tables.get(table_name) else {
+            continue;
+        };
+
+        for new_col in new_columns(old_table, new_table) {
+            if new_col.foreign_key.is_some() && column_has_value_source(new_col) {
+                changes.push(format!("{}.{}", table_name, new_col.name));
+            }
+        }
+    }
+
+    changes.sort();
+    changes
+}
+
+fn new_check_column_additions_requiring_validation(old: &Schema, new: &Schema) -> Vec<String> {
+    let mut changes = Vec::new();
+
+    for (table_name, new_table) in &new.tables {
+        let Some(old_table) = old.tables.get(table_name) else {
+            continue;
+        };
+
+        for new_col in new_columns(old_table, new_table) {
+            let checks = new_col.checks().collect::<Vec<_>>();
+            if checks.is_empty() {
+                continue;
+            }
+
+            if column_has_value_source(new_col)
+                || checks
+                    .iter()
+                    .any(|check| check_expr_requires_existing_row_validation(&check.expr))
+            {
+                changes.push(format!("{}.{}", table_name, new_col.name));
+            }
+        }
+    }
