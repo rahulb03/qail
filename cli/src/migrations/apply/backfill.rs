@@ -112,3 +112,117 @@ pub(crate) fn parse_backfill_spec(
         default_chunk_size.max(1)
     };
 
+    if !entries.is_empty() {
+        let unknown = entries.keys().cloned().collect::<Vec<_>>().join(", ");
+        bail!("Unknown backfill directive(s): {}", unknown);
+    }
+
+    if !is_valid_ident(&table) {
+        bail!("Invalid -- @backfill.table identifier '{}'", table);
+    }
+    if !is_valid_ident(&pk_column) {
+        bail!("Invalid -- @backfill.pk identifier '{}'", pk_column);
+    }
+    if !is_valid_ident(&set_column) {
+        bail!("Invalid backfill set target column '{}'", set_column);
+    }
+    if !is_valid_ident(&source_column) {
+        bail!("Invalid backfill set source column '{}'", source_column);
+    }
+    if let Some(where_col) = &where_null_column
+        && !is_valid_ident(where_col)
+    {
+        bail!("Invalid backfill where_null column '{}'", where_col);
+    }
+
+    Ok(Some(BackfillSpec {
+        table,
+        pk_column,
+        set_column,
+        source_column,
+        transform,
+        where_null_column,
+        chunk_size: chunk_size.max(1),
+    }))
+}
+
+fn parse_set_clause(raw: &str) -> Result<(String, String, BackfillTransform)> {
+    let (lhs, rhs) = raw
+        .split_once('=')
+        .ok_or_else(|| anyhow!("Invalid -- @backfill.set format. Expected '<col> = <expr>'"))?;
+    let target = lhs.trim().to_string();
+    let expr = rhs.trim();
+
+    if expr.is_empty() {
+        bail!("Invalid -- @backfill.set: expression cannot be empty");
+    }
+
+    let (source, transform) = parse_set_expr(expr)?;
+    Ok((target, source, transform))
+}
+
+fn parse_set_expr(expr: &str) -> Result<(String, BackfillTransform)> {
+    let mut current = expr.trim().to_string();
+    let mut pipeline = Vec::<BackfillTransformOp>::new();
+
+    loop {
+        if is_valid_ident(&current) {
+            pipeline.reverse();
+            return Ok((current, collapse_pipeline_to_transform(pipeline)));
+        }
+
+        let (func, arg) = parse_unary_call(&current)
+            .ok_or_else(|| anyhow!("Unsupported -- @backfill.set expression '{}'", expr))?;
+        let op = parse_transform_op(func)?;
+        pipeline.push(op);
+        current = arg;
+    }
+}
+
+fn parse_unary_call(expr: &str) -> Option<(&str, String)> {
+    let open = expr.find('(')?;
+    if !expr.ends_with(')') {
+        return None;
+    }
+
+    let func = expr[..open].trim();
+    if !is_valid_ident(func) {
+        return None;
+    }
+
+    let mut depth = 0i32;
+    let mut close_idx = None;
+    for (idx, ch) in expr.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close_idx = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close_idx?;
+    if close != expr.len() - 1 {
+        return None;
+    }
+
+    let inner = expr[open + 1..close].trim().to_string();
+    if inner.is_empty() {
+        return None;
+    }
+
+    Some((func, inner))
+}
+
+fn parse_transform(raw: &str) -> Result<BackfillTransform> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Ok(BackfillTransform::Identity);
+    }
+
+    if normalized == "identity" || normalized == "copy" {
+        return Ok(BackfillTransform::Identity);
