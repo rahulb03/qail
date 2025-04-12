@@ -600,3 +600,606 @@ impl RuntimeGuard {
                     WorkflowOperationStatus::Started => Some(operation),
                     WorkflowOperationStatus::InProgress => {
                         return Err(WorkflowError::Other(format!(
+                            "Workflow operation '{}' is already in progress",
+                            operation.idempotency_key
+                        )));
+                    }
+                    WorkflowOperationStatus::Completed { state } => {
+                        ensure_definition_text(&state, "Workflow completed operation state")?;
+                        return Ok(RuntimeEntry::Completed(state));
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let lease = lease_options.map(|lease_options| WorkflowLease {
+            workflow_id: workflow_id.to_string(),
+            owner: runtime_lease_owner(
+                &lease_options.owner,
+                workflow_name,
+                workflow_id,
+                &kind,
+                operation
+                    .as_ref()
+                    .map(|operation| operation.idempotency_key.as_str()),
+                Utc::now(),
+            ),
+            ttl: lease_options.ttl,
+        });
+
+        let lease = match lease {
+            Some(lease) => match executor.acquire_workflow_lease(&lease).await {
+                Ok(true) => Some(lease),
+                Ok(false) => {
+                    let error = format!("Workflow '{}' is already locked", workflow_id);
+                    if let Some(operation) = &operation {
+                        let _ = executor.fail_workflow_operation(operation, &error).await;
+                    }
+                    return Err(WorkflowError::Other(error));
+                }
+                Err(err) => {
+                    if let Some(operation) = &operation {
+                        let _ = executor
+                            .fail_workflow_operation(operation, &err.to_string())
+                            .await;
+                    }
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
+
+        Ok(RuntimeEntry::Active(Self { lease, operation }))
+    }
+
+    async fn finish<E: WorkflowExecutor>(
+        self,
+        executor: &E,
+        result: &Result<String, WorkflowError>,
+    ) -> Result<(), WorkflowError> {
+        let operation_result = match &self.operation {
+            Some(operation) => match result {
+                Ok(state) => executor.complete_workflow_operation(operation, state).await,
+                Err(err) => {
+                    executor
+                        .fail_workflow_operation(operation, &err.to_string())
+                        .await
+                }
+            },
+            None => Ok(()),
+        };
+
+        let release_result = match &self.lease {
+            Some(lease) => executor.release_workflow_lease(lease).await,
+            None => Ok(()),
+        };
+
+        match (operation_result, release_result) {
+            (Err(err), _) => Err(err),
+            (Ok(()), Err(err)) => Err(err),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+}
+
+fn runtime_lease_owner(
+    owner: &str,
+    workflow_name: &str,
+    workflow_id: &str,
+    kind: &WorkflowOperationKind,
+    idempotency_key: Option<&str>,
+    acquired_at: DateTime<Utc>,
+) -> String {
+    serde_json::json!([
+        "qail-workflow-lease",
+        1,
+        owner,
+        workflow_name,
+        workflow_id,
+        operation_kind_lease_key(kind),
+        idempotency_key,
+        acquired_at.to_rfc3339_opts(SecondsFormat::Micros, true)
+    ])
+    .to_string()
+}
+
+fn operation_kind_lease_key(kind: &WorkflowOperationKind) -> serde_json::Value {
+    match kind {
+        WorkflowOperationKind::Run => serde_json::json!(["run"]),
+        WorkflowOperationKind::Resume { event } => serde_json::json!(["resume", event]),
+        WorkflowOperationKind::Timeout => serde_json::json!(["timeout"]),
+    }
+}
+
+async fn finish_runtime_operation<E: WorkflowExecutor>(
+    executor: &E,
+    guard: RuntimeGuard,
+    result: Result<String, WorkflowError>,
+) -> Result<String, WorkflowError> {
+    let finish_result = guard.finish(executor, &result).await;
+    match (result, finish_result) {
+        (Ok(state), Ok(())) => Ok(state),
+        (Ok(_), Err(err)) => Err(err),
+        (Err(err), Ok(())) | (Err(err), Err(_)) => Err(err),
+    }
+}
+
+fn invalid_cursor(message: impl Into<String>) -> WorkflowError {
+    WorkflowError::Other(format!(
+        "Invalid workflow resume cursor: {}",
+        message.into()
+    ))
+}
+
+fn set_timeout_fallback(
+    ctx: &mut WorkflowContext,
+    wait: &WorkflowPendingWait,
+) -> Result<(), WorkflowError> {
+    let value = serde_json::to_value(wait)
+        .map_err(|e| WorkflowError::Other(format!("Failed to serialize timeout cursor: {e}")))?;
+    ctx.set(TIMEOUT_FALLBACK_KEY, value);
+    Ok(())
+}
+
+fn timeout_fallback_from_context(
+    ctx: &WorkflowContext,
+) -> Result<Option<WorkflowPendingWait>, WorkflowError> {
+    let Some(value) = ctx.get(TIMEOUT_FALLBACK_KEY) else {
+        return Ok(None);
+    };
+    serde_json::from_value(value.clone())
+        .map(Some)
+        .map_err(|e| invalid_cursor(format!("timeout fallback metadata is invalid: {e}")))
+}
+
+fn clear_timeout_fallback(ctx: &mut WorkflowContext) {
+    if ctx.data.remove(TIMEOUT_FALLBACK_KEY).is_some() {
+        ctx.updated_at = Utc::now();
+    }
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn ensure_no_child_cursor(
+    step_name: &str,
+    cursor_frames: &[WorkflowCursorFrame],
+) -> Result<(), WorkflowError> {
+    if cursor_frames.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid_cursor(format!(
+            "{step_name} cannot resume nested cursor frames"
+        )))
+    }
+}
+
+fn ensure_step_position(
+    step: &WorkflowStep,
+    idx: usize,
+    step_count: usize,
+) -> Result<(), WorkflowError> {
+    if matches!(step, WorkflowStep::Transition { .. }) && idx + 1 < step_count {
+        return Err(WorkflowError::Other(
+            "Transition steps must be the final step in their block; move follow-up work before the Transition or into the target state's transition".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_wait_event_name(event: &str) -> Result<(), WorkflowError> {
+    if event.trim().is_empty() {
+        return Err(WorkflowError::Other(
+            "Wait event name must not be empty".to_string(),
+        ));
+    }
+    if event.trim() != event {
+        return Err(WorkflowError::Other(
+            "Wait event name must not have leading or trailing whitespace".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_definition_text(value: &str, usage: &str) -> Result<(), WorkflowError> {
+    if value.trim().is_empty() {
+        return Err(WorkflowError::Other(format!("{usage} must not be empty")));
+    }
+    if value.trim() != value {
+        return Err(WorkflowError::Other(format!(
+            "{usage} must not have leading or trailing whitespace"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_workflow_context_identity(ctx: &WorkflowContext) -> Result<(), WorkflowError> {
+    ensure_definition_text(&ctx.workflow_id, "Workflow id")?;
+    ensure_definition_text(&ctx.current_state, "Workflow current state")?;
+    Ok(())
+}
+
+fn ensure_user_context_key(key: &str, usage: &str) -> Result<(), WorkflowError> {
+    ensure_definition_text(key, usage)?;
+    if key.contains('.') {
+        return Err(WorkflowError::Other(format!(
+            "Workflow {usage} must be a top-level context key; dot notation is only supported for lookups"
+        )));
+    }
+    if RESERVED_CONTEXT_KEYS.contains(&key) {
+        return Err(WorkflowError::Other(format!(
+            "Workflow {usage} uses reserved context key '{key}'"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_context_lookup_key(key: &str, usage: &str) -> Result<(), WorkflowError> {
+    ensure_definition_text(key, usage)?;
+    if key.split('.').any(str::is_empty) {
+        return Err(WorkflowError::Other(format!(
+            "{usage} must not contain empty dot-notation path segments"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_optional_user_context_key(
+    key: Option<&String>,
+    usage: &str,
+) -> Result<(), WorkflowError> {
+    if let Some(key) = key {
+        ensure_user_context_key(key, usage)?;
+    }
+    Ok(())
+}
+
+fn ensure_cursor_has_frames(cursor: &WorkflowCursor) -> Result<(), WorkflowError> {
+    if cursor.frames.is_empty() {
+        return Err(invalid_cursor("resume cursor has no frames"));
+    }
+    Ok(())
+}
+
+fn ensure_unique_branch_values(
+    condition_key: &str,
+    branches: &[(String, Vec<WorkflowStep>)],
+) -> Result<(), WorkflowError> {
+    let mut seen = std::collections::HashSet::new();
+    for (branch_value, _) in branches {
+        if !seen.insert(branch_value.as_str()) {
+            return Err(WorkflowError::Other(format!(
+                "Ambiguous workflow branch for '{condition_key}': duplicate value '{branch_value}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_unique_branch_conditions(
+    condition_key: &str,
+    branches: &[(WorkflowBranchCondition, Vec<WorkflowStep>)],
+) -> Result<(), WorkflowError> {
+    let mut seen = std::collections::HashSet::new();
+    for (condition, _) in branches {
+        validate_branch_condition(condition_key, condition)?;
+        if !seen.insert(condition) {
+            return Err(WorkflowError::Other(format!(
+                "Ambiguous workflow branch for '{condition_key}': duplicate condition '{condition:?}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_branch_condition(
+    condition_key: &str,
+    condition: &WorkflowBranchCondition,
+) -> Result<(), WorkflowError> {
+    match condition {
+        WorkflowBranchCondition::OneOf(expected_values) if expected_values.is_empty() => {
+            Err(WorkflowError::Other(format!(
+                "Ambiguous workflow branch for '{condition_key}': OneOf condition must include at least one value"
+            )))
+        }
+        WorkflowBranchCondition::StringContains(needle) if needle.is_empty() => {
+            Err(WorkflowError::Other(format!(
+                "Ambiguous workflow branch for '{condition_key}': StringContains condition must not be empty"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn branch_condition_matches(condition: &WorkflowBranchCondition, value: Option<&Value>) -> bool {
+    match condition {
+        WorkflowBranchCondition::Exists => value.is_some(),
+        WorkflowBranchCondition::Missing => value.is_none(),
+        WorkflowBranchCondition::Null => matches!(value, Some(Value::Null)),
+        WorkflowBranchCondition::Bool(expected) => {
+            value.and_then(Value::as_bool) == Some(*expected)
+        }
+        WorkflowBranchCondition::Equals(expected) => {
+            value.map(branch_condition_text).as_deref() == Some(expected.as_str())
+        }
+        WorkflowBranchCondition::NotEquals(expected) => value
+            .map(branch_condition_text)
+            .is_some_and(|actual| actual != *expected),
+        WorkflowBranchCondition::OneOf(expected_values) => value
+            .map(branch_condition_text)
+            .is_some_and(|actual| expected_values.iter().any(|expected| expected == &actual)),
+        WorkflowBranchCondition::NumberGt(expected) => value
+            .and_then(|value| branch_condition_number_cmp(value, *expected))
+            .is_some_and(|ordering| ordering == Ordering::Greater),
+        WorkflowBranchCondition::NumberGte(expected) => value
+            .and_then(|value| branch_condition_number_cmp(value, *expected))
+            .is_some_and(|ordering| ordering != Ordering::Less),
+        WorkflowBranchCondition::NumberLt(expected) => value
+            .and_then(|value| branch_condition_number_cmp(value, *expected))
+            .is_some_and(|ordering| ordering == Ordering::Less),
+        WorkflowBranchCondition::NumberLte(expected) => value
+            .and_then(|value| branch_condition_number_cmp(value, *expected))
+            .is_some_and(|ordering| ordering != Ordering::Greater),
+        WorkflowBranchCondition::StringContains(needle) => value
+            .map(branch_condition_text)
+            .is_some_and(|actual| actual.contains(needle)),
+    }
+}
+
+fn branch_condition_text(value: &Value) -> String {
+    match value {
+        Value::String(value) => value.clone(),
+        _ => value.to_string(),
+    }
+}
+
+fn branch_condition_number_cmp(value: &Value, expected: i64) -> Option<Ordering> {
+    let Value::Number(number) = value else {
+        return None;
+    };
+
+    if let Some(actual) = number.as_i64() {
+        return Some(actual.cmp(&expected));
+    }
+
+    if let Some(actual) = number.as_u64() {
+        return Some(if expected < 0 {
+            Ordering::Greater
+        } else {
+            actual.cmp(&(expected as u64))
+        });
+    }
+
+    let actual = number.as_f64()?;
+    actual.partial_cmp(&(expected as f64))
+}
+
+fn find_single_transition<'a>(
+    definition: &'a WorkflowDefinition,
+    state: &str,
+) -> Result<Option<&'a StateTransition>, WorkflowError> {
+    let mut matches = definition.transitions.iter().filter(|t| t.from == state);
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        let count = definition.transitions_from(state).len();
+        return Err(WorkflowError::Other(format!(
+            "Ambiguous workflow definition '{}': state '{state}' has {count} outgoing transitions; use a Branch step or split states explicitly",
+            definition.name
+        )));
+    }
+    Ok(Some(first))
+}
+
+fn validate_workflow_definition(definition: &WorkflowDefinition) -> Result<(), WorkflowError> {
+    ensure_definition_text(&definition.name, "Workflow definition name")?;
+    ensure_definition_text(&definition.initial_state, "Workflow initial state")?;
+    if let Some(version) = &definition.version {
+        ensure_definition_text(version, "Workflow definition version")?;
+    }
+
+    let mut seen_states = std::collections::HashMap::<&str, usize>::new();
+    for transition in &definition.transitions {
+        ensure_definition_text(&transition.from, "Workflow transition source state")?;
+        ensure_definition_text(&transition.to, "Workflow transition target state")?;
+        *seen_states.entry(&transition.from).or_default() += 1;
+        validate_workflow_steps(&transition.steps)?;
+    }
+
+    if let Some((state, count)) = seen_states.into_iter().find(|(_, count)| *count > 1) {
+        return Err(WorkflowError::Other(format!(
+            "Ambiguous workflow definition '{}': state '{state}' has {count} outgoing transitions; use a Branch step or split states explicitly",
+            definition.name
+        )));
+    }
+
+    Ok(())
+}
+
+fn ensure_context_definition(
+    ctx: &mut WorkflowContext,
+    definition: &WorkflowDefinition,
+) -> Result<(), WorkflowError> {
+    if let Some(context_name) = &ctx.definition_name
+        && context_name != &definition.name
+    {
+        return Err(WorkflowError::Other(format!(
+            "Workflow context '{}' belongs to definition '{context_name}', not '{}'",
+            ctx.workflow_id, definition.name
+        )));
+    }
+
+    if let Some(context_version) = &ctx.definition_version
+        && Some(context_version) != definition.version.as_ref()
+    {
+        return Err(WorkflowError::Other(format!(
+            "Workflow context '{}' uses definition version '{}', not '{}'",
+            ctx.workflow_id,
+            context_version,
+            definition.version.as_deref().unwrap_or("<unversioned>")
+        )));
+    }
+
+    if ctx.definition_name.is_none() {
+        ctx.definition_name = Some(definition.name.clone());
+        ctx.updated_at = Utc::now();
+    }
+    if ctx.definition_version.is_none()
+        && let Some(version) = &definition.version
+    {
+        ctx.definition_version = Some(version.clone());
+        ctx.updated_at = Utc::now();
+    }
+
+    Ok(())
+}
+
+fn validate_workflow_steps(steps: &[WorkflowStep]) -> Result<(), WorkflowError> {
+    for (idx, step) in steps.iter().enumerate() {
+        ensure_step_position(step, idx, steps.len())?;
+        match step {
+            WorkflowStep::Query { cmd_json, store_as } => {
+                normalize_query_wire_for_execution(cmd_json)?;
+                ensure_optional_user_context_key(store_as.as_ref(), "Query store_as")?;
+            }
+            WorkflowStep::Wait {
+                event, on_timeout, ..
+            } => {
+                ensure_wait_event_name(event)?;
+                if steps_contain_wait(on_timeout) {
+                    return Err(WorkflowError::Other(
+                        "Wait steps inside on_timeout fallback are not supported".to_string(),
+                    ));
+                }
+                validate_workflow_steps(on_timeout)?;
+            }
+            WorkflowStep::Branch {
+                condition_key,
+                branches,
+                default,
+            } => {
+                ensure_context_lookup_key(condition_key, "Branch condition_key")?;
+                ensure_unique_branch_values(condition_key, branches)?;
+                for (_, branch_steps) in branches {
+                    validate_workflow_steps(branch_steps)?;
+                }
+                validate_workflow_steps(default)?;
+            }
+            WorkflowStep::BranchWhen {
+                condition_key,
+                branches,
+                default,
+            } => {
+                ensure_context_lookup_key(condition_key, "BranchWhen condition_key")?;
+                ensure_unique_branch_conditions(condition_key, branches)?;
+                for (_, branch_steps) in branches {
+                    validate_workflow_steps(branch_steps)?;
+                }
+                validate_workflow_steps(default)?;
+            }
+            WorkflowStep::ForEach { list_key, steps } => {
+                ensure_context_lookup_key(list_key, "ForEach list_key")?;
+                validate_workflow_steps(steps)?;
+            }
+            WorkflowStep::Charge {
+                amount_key,
+                reference_key,
+                description_key,
+                payment_method_key,
+                order_origin_key,
+                store_as,
+                ..
+            } => {
+                ensure_context_lookup_key(amount_key, "Charge amount_key")?;
+                ensure_context_lookup_key(reference_key, "Charge reference_key")?;
+                if let Some(description_key) = description_key {
+                    ensure_context_lookup_key(description_key, "Charge description_key")?;
+                }
+                if let Some(payment_method_key) = payment_method_key {
+                    ensure_context_lookup_key(payment_method_key, "Charge payment_method_key")?;
+                }
+                if let Some(order_origin_key) = order_origin_key {
+                    ensure_context_lookup_key(order_origin_key, "Charge order_origin_key")?;
+                }
+                ensure_optional_user_context_key(store_as.as_ref(), "Charge store_as")?;
+            }
+            WorkflowStep::Notify {
+                template,
+                recipient_key,
+                payload_key,
+                ..
+            } => {
+                ensure_definition_text(template, "Notify template")?;
+                ensure_context_lookup_key(recipient_key, "Notify recipient_key")?;
+                if let Some(payload_key) = payload_key {
+                    ensure_context_lookup_key(payload_key, "Notify payload_key")?;
+                }
+            }
+            WorkflowStep::Transition { to } => {
+                ensure_definition_text(to, "Transition target state")?;
+            }
+            WorkflowStep::Log { .. } => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn deadline_from_timeout(timeout: &std::time::Duration) -> Result<DateTime<Utc>, WorkflowError> {
+    let timeout = chrono::Duration::from_std(*timeout).map_err(|_| {
+        WorkflowError::Other("Wait timeout duration is too large to represent".to_string())
+    })?;
+    Utc::now()
+        .checked_add_signed(timeout)
+        .ok_or_else(|| WorkflowError::Other("Wait timeout deadline overflowed".to_string()))
+}
+
+fn cursor_frame_for_index(kind: &StepListCursorKind, index: usize) -> WorkflowCursorFrame {
+    match kind {
+        StepListCursorKind::Steps => WorkflowCursorFrame::Steps { index },
+        StepListCursorKind::Branch { selection } => WorkflowCursorFrame::Branch {
+            selection: selection.clone(),
+            index,
+        },
+        StepListCursorKind::ForEach { item_index, item } => WorkflowCursorFrame::ForEachItem {
+            item_index: *item_index,
+            index,
+            item: item.clone(),
+        },
+    }
+}
+
+fn cursor_frames_for_index(
+    path_prefix: &[WorkflowCursorFrame],
+    kind: &StepListCursorKind,
+    index: usize,
+) -> Vec<WorkflowCursorFrame> {
+    let mut frames = Vec::with_capacity(path_prefix.len() + 1);
+    frames.extend_from_slice(path_prefix);
+    frames.push(cursor_frame_for_index(kind, index));
+    frames
+}
+
+async fn checkpoint_cursor<E: WorkflowExecutor>(
+    executor: &E,
+    ctx: &mut WorkflowContext,
+    state: &str,
+    frames: Vec<WorkflowCursorFrame>,
+    wait: Option<WorkflowPendingWait>,
+    timeout_fallback: bool,
+) -> Result<(), WorkflowError> {
+    if !timeout_fallback {
+        clear_timeout_fallback(ctx);
+    }
+    let wait = if timeout_fallback && wait.is_none() {
+        timeout_fallback_from_context(ctx)?
