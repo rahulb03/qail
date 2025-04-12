@@ -108,3 +108,114 @@ pub enum TableConstraint {
 }
 
 /// Fluent builder for ALTER TABLE statements
+#[derive(Debug, Clone)]
+pub struct AlterTable {
+    /// Target table.
+    pub table: String,
+    /// Queued operations.
+    pub ops: Vec<AlterOp>,
+    /// ALTER TABLE ONLY.
+    pub only: bool,
+    /// IF EXISTS.
+    pub if_exists: bool,
+}
+
+impl AlterTable {
+    /// Create a new ALTER TABLE builder
+    pub fn new(table: impl Into<String>) -> Self {
+        Self {
+            table: table.into(),
+            ops: Vec::new(),
+            only: false,
+            if_exists: false,
+        }
+    }
+
+    /// ALTER TABLE ONLY (no child tables)
+    pub fn only(mut self) -> Self {
+        self.only = true;
+        self
+    }
+
+    /// ALTER TABLE IF EXISTS
+    pub fn if_exists(mut self) -> Self {
+        self.if_exists = true;
+        self
+    }
+
+    /// ADD COLUMN
+    pub fn add_column(mut self, col: Column) -> Self {
+        self.ops.push(AlterOp::AddColumn(Box::new(col)));
+        self
+    }
+
+    /// DROP COLUMN
+    pub fn drop_column(mut self, name: impl Into<String>) -> Self {
+        self.ops.push(AlterOp::DropColumn {
+            name: name.into(),
+            cascade: false,
+        });
+        self
+    }
+
+    /// DROP COLUMN CASCADE
+    pub fn drop_column_cascade(mut self, name: impl Into<String>) -> Self {
+        self.ops.push(AlterOp::DropColumn {
+            name: name.into(),
+            cascade: true,
+        });
+        self
+    }
+
+    /// RENAME COLUMN old TO new
+    pub fn rename_column(mut self, from: impl Into<String>, to: impl Into<String>) -> Self {
+        self.ops.push(AlterOp::RenameColumn {
+            from: from.into(),
+            to: to.into(),
+        });
+        self
+    }
+
+    /// ALTER COLUMN TYPE.
+    pub fn set_type(mut self, column: impl Into<String>, new_type: ColumnType) -> Self {
+        self.ops.push(AlterOp::AlterType {
+            column: column.into(),
+            new_type,
+            using: None,
+        });
+        self
+    }
+
+    /// ALTER COLUMN TYPE … USING expression.
+    pub fn set_type_using(
+        mut self,
+        column: impl Into<String>,
+        new_type: ColumnType,
+        using: impl Into<String>,
+    ) -> Self {
+        self.ops.push(AlterOp::AlterType {
+            column: column.into(),
+            new_type,
+            using: Some(using.into()),
+        });
+        self
+    }
+
+    /// ALTER COLUMN SET NOT NULL
+    pub fn set_not_null(mut self, column: impl Into<String>) -> Self {
+        self.ops.push(AlterOp::SetNotNull(column.into()));
+        self
+    }
+
+    /// ALTER COLUMN DROP NOT NULL
+    pub fn drop_not_null(mut self, column: impl Into<String>) -> Self {
+        self.ops.push(AlterOp::DropNotNull(column.into()));
+        self
+    }
+
+    /// ALTER COLUMN SET DEFAULT.
+    pub fn set_default(mut self, column: impl Into<String>, expr: impl Into<String>) -> Self {
+        self.ops.push(AlterOp::SetDefault {
+            column: column.into(),
+            expr: expr.into(),
+        });
