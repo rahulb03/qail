@@ -108,3 +108,113 @@ pub async fn migrate_up(
         let code_refs = scanner.scan(code_path);
         let impact = MigrationImpact::analyze(&cmds, &code_refs, &old_schema, &new_schema);
 
+        if !impact.safe_to_run {
+            println!();
+            println!(
+                "{}",
+                "⚠️  BREAKING CHANGES DETECTED IN CODEBASE".red().bold()
+            );
+            println!(
+                "   {} file(s) affected, {} reference(s) found",
+                impact.affected_files,
+                code_refs.len()
+            );
+            println!();
+
+            for change in &impact.breaking_changes {
+                match change {
+                    qail_core::analyzer::BreakingChange::DroppedColumn {
+                        table,
+                        column,
+                        references,
+                    } => {
+                        println!(
+                            "   {} {}.{} ({} refs)",
+                            "DROP COLUMN".red(),
+                            table.yellow(),
+                            column.yellow(),
+                            references.len()
+                        );
+                        for r in references.iter().take(3) {
+                            println!(
+                                "     ❌ {}:{} → uses {} in {}",
+                                r.file.display(),
+                                r.line,
+                                column.cyan().bold(),
+                                r.snippet.dimmed()
+                            );
+                        }
+                    }
+                    qail_core::analyzer::BreakingChange::DroppedTable { table, references } => {
+                        println!(
+                            "   {} {} ({} refs)",
+                            "DROP TABLE".red(),
+                            table.yellow(),
+                            references.len()
+                        );
+                        for r in references.iter().take(3) {
+                            println!(
+                                "     ❌ {}:{} → {}",
+                                r.file.display(),
+                                r.line,
+                                r.snippet.cyan()
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            print_impact_warnings(&impact);
+
+            if !force {
+                println!();
+                println!(
+                    "{}",
+                    "Migration BLOCKED. Fix your code first, or use --force to proceed anyway."
+                        .red()
+                );
+                return Err(anyhow::anyhow!(
+                    "Migration blocked: breaking code references detected. \
+                     Update code or re-run with --force."
+                ));
+            } else {
+                println!();
+                println!(
+                    "{}",
+                    "⚠️  Proceeding anyway due to --force flag...".yellow()
+                );
+            }
+        } else {
+            println!(
+                "   {} No verified Qail AST breaking changes detected",
+                "✓".green()
+            );
+            print_impact_warnings(&impact);
+        }
+    }
+
+    let (host, port, user, password, database) = parse_pg_url(url)?;
+    let mut driver = if let Some(pwd) = password {
+        PgDriver::connect_with_password(&host, port, &user, &database, &pwd)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to connect: {}", e))?
+    } else {
+        PgDriver::connect(&host, port, &user, &database)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to connect: {}", e))?
+    };
+    acquire_migration_lock(
+        &mut driver,
+        "migrate up",
+        wait_for_lock,
+        lock_timeout_secs,
+        Some(database.as_str()),
+    )
+    .await?;
+
+    // === PHASE 0.5: Shadow Receipt Verification ===
+    if !policy.require_shadow_receipt {
+        println!(
+            "{}",
+            "⚠️  Shadow receipt verification disabled by migrations.policy.require_shadow_receipt=false"
