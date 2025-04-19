@@ -642,3 +642,325 @@ fn new_check_column_additions_requiring_validation(old: &Schema, new: &Schema) -
             }
         }
     }
+
+    changes.sort();
+    changes
+}
+
+fn new_columns<'a>(
+    old_table: &'a super::schema::Table,
+    new_table: &'a super::schema::Table,
+) -> impl Iterator<Item = &'a super::schema::Column> {
+    new_table.columns.iter().filter(|new_col| {
+        !old_table
+            .columns
+            .iter()
+            .any(|old_col| old_col.name == new_col.name)
+    })
+}
+
+fn column_has_value_source(column: &super::schema::Column) -> bool {
+    column.default.is_some() || column.generated.is_some()
+}
+
+fn check_expr_requires_existing_row_validation(expr: &super::schema::CheckExpr) -> bool {
+    match expr {
+        super::schema::CheckExpr::NotNull { .. } | super::schema::CheckExpr::Sql(_) => true,
+        super::schema::CheckExpr::And(left, right) | super::schema::CheckExpr::Or(left, right) => {
+            check_expr_requires_existing_row_validation(left)
+                || check_expr_requires_existing_row_validation(right)
+        }
+        super::schema::CheckExpr::Not(inner) => check_expr_requires_existing_row_validation(inner),
+        _ => false,
+    }
+}
+
+fn same_name_index_definition_diffs(old: &Schema, new: &Schema) -> Vec<String> {
+    let mut changes = Vec::new();
+
+    for new_idx in &new.indexes {
+        let Some(old_idx) = old
+            .indexes
+            .iter()
+            .find(|old_idx| old_idx.name == new_idx.name)
+        else {
+            continue;
+        };
+
+        let reasons = index_difference_reasons(old_idx, new_idx);
+        if !reasons.is_empty() {
+            changes.push(format!("{} ({})", new_idx.name, reasons.join("; ")));
+        }
+    }
+
+    changes.sort();
+    changes.dedup();
+    changes
+}
+
+fn existing_table_rls_downgrades(old: &Schema, new: &Schema) -> Vec<String> {
+    let mut changes = Vec::new();
+
+    for (table_name, old_table) in &old.tables {
+        let Some(new_table) = new.tables.get(table_name) else {
+            continue;
+        };
+
+        if old_table.enable_rls && !new_table.enable_rls {
+            changes.push(format!("{table_name} (disable RLS)"));
+        }
+        if old_table.force_rls && !new_table.force_rls {
+            changes.push(format!("{table_name} (drop FORCE RLS)"));
+        }
+    }
+
+    changes.sort();
+    changes
+}
+
+fn check_signatures(column: &super::schema::Column) -> Vec<String> {
+    column
+        .checks()
+        .map(|check| {
+            let mut signature = normalize_index_sql_fragment(&check_expr_to_sql(&check.expr));
+            if check.not_valid {
+                signature.push_str(" NOT VALID");
+            }
+            if check.not_enforced {
+                signature.push_str(" NOT ENFORCED");
+            }
+            signature
+        })
+        .collect()
+}
+
+fn foreign_key_signature(fk: &Option<super::schema::ForeignKey>) -> Option<String> {
+    fk.as_ref().map(|fk| format!("{:?}", fk))
+}
+
+fn multi_column_fk_signature(fk: &super::schema::MultiColumnForeignKey) -> String {
+    match &fk.name {
+        Some(name) => format!("constraint:{name}"),
+        None => format!("{:?}->{:?}.{:?}", fk.columns, fk.ref_table, fk.ref_columns),
+    }
+}
+
+fn generated_signature(column: &super::schema::Column) -> Option<String> {
+    let identity_options = column.identity_options.to_sql();
+    match &column.generated {
+        Some(Generated::AlwaysStored(expr)) => Some(format!("stored:{expr}")),
+        Some(Generated::AlwaysVirtual(expr)) => Some(format!("virtual:{expr}")),
+        Some(Generated::AlwaysIdentity) => Some(format!("identity:always{identity_options}")),
+        Some(Generated::ByDefaultIdentity) => {
+            Some(format!("identity:by_default{identity_options}"))
+        }
+        None => None,
+    }
+}
+
+fn existing_column_collation_diffs(old: &Schema, new: &Schema) -> Vec<String> {
+    let mut changes = Vec::new();
+
+    for (table_name, new_table) in &new.tables {
+        let Some(old_table) = old.tables.get(table_name) else {
+            continue;
+        };
+        for new_col in &new_table.columns {
+            let Some(old_col) = old_table
+                .columns
+                .iter()
+                .find(|old_col| old_col.name == new_col.name)
+            else {
+                continue;
+            };
+            if old_col.collation != new_col.collation {
+                changes.push(format!(
+                    "{}.{} ({:?} -> {:?})",
+                    table_name, new_col.name, old_col.collation, new_col.collation
+                ));
+            }
+        }
+    }
+
+    changes.sort();
+    changes
+}
+
+fn column_constraints_for_create(col: &super::schema::Column) -> Vec<Constraint> {
+    let mut constraints = Vec::new();
+    if let Some(generated) = &col.generated {
+        constraints.push(generated_column_constraint(
+            generated,
+            &col.identity_options,
+        ));
+    }
+    if let Some(collation) = &col.collation {
+        constraints.push(Constraint::Collate(collation.clone()));
+    }
+    constraints
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ComparableIndex {
+    table: String,
+    /// Key list as rendered into CREATE INDEX. Pull and the parser classify a
+    /// fragment such as `email text_pattern_ops` differently (expression vs
+    /// column) while the DDL is identical, so they are compared as one list.
+    key_parts: Vec<String>,
+    unique: bool,
+    method: &'static str,
+    where_clause: Option<String>,
+    include: Vec<String>,
+    nulls_not_distinct: bool,
+    storage_params: Vec<String>,
+}
+
+fn normalized_storage_params(params: &[String]) -> Vec<String> {
+    let mut normalized = params
+        .iter()
+        .map(|param| match param.split_once('=') {
+            Some((name, value)) => {
+                let value = value.trim();
+                let value = value
+                    .strip_prefix('\'')
+                    .and_then(|v| v.strip_suffix('\''))
+                    .unwrap_or(value);
+                format!("{}={}", name.trim().to_ascii_lowercase(), value)
+            }
+            None => param.trim().to_string(),
+        })
+        .collect::<Vec<_>>();
+    normalized.sort();
+    normalized
+}
+
+fn comparable_index(idx: &super::schema::Index) -> ComparableIndex {
+    ComparableIndex {
+        table: idx.table.clone(),
+        key_parts: normalized_index_fragments(if idx.expressions.is_empty() {
+            &idx.columns
+        } else {
+            &idx.expressions
+        }),
+        unique: idx.unique,
+        method: index_method_str(&idx.method),
+        where_clause: idx
+            .where_clause
+            .as_ref()
+            .map(check_expr_to_sql)
+            .map(|fragment| normalize_index_sql_fragment(&fragment)),
+        include: normalized_index_fragments(&idx.include),
+        nulls_not_distinct: idx.nulls_not_distinct,
+        storage_params: normalized_storage_params(&idx.storage_params),
+    }
+}
+
+fn index_difference_reasons(
+    old_idx: &super::schema::Index,
+    new_idx: &super::schema::Index,
+) -> Vec<String> {
+    let old = comparable_index(old_idx);
+    let new = comparable_index(new_idx);
+    let mut reasons = Vec::new();
+
+    push_index_diff(&mut reasons, "table", &old.table, &new.table);
+    push_index_diff(&mut reasons, "columns", &old.key_parts, &new.key_parts);
+    push_index_diff(&mut reasons, "unique", &old.unique, &new.unique);
+    push_index_diff(&mut reasons, "method", &old.method, &new.method);
+    push_index_diff(&mut reasons, "where", &old.where_clause, &new.where_clause);
+    push_index_diff(&mut reasons, "include", &old.include, &new.include);
+    push_index_diff(
+        &mut reasons,
+        "nulls_not_distinct",
+        &old.nulls_not_distinct,
+        &new.nulls_not_distinct,
+    );
+    push_index_diff(
+        &mut reasons,
+        "storage_params",
+        &old.storage_params,
+        &new.storage_params,
+    );
+
+    reasons
+}
+
+fn push_index_diff<T>(reasons: &mut Vec<String>, label: &str, old: &T, new: &T)
+where
+    T: std::fmt::Debug + PartialEq,
+{
+    if old != new {
+        reasons.push(format!("{label}: {old:?} -> {new:?}"));
+    }
+}
+
+fn normalized_index_fragments(values: &[String]) -> Vec<String> {
+    values
+        .iter()
+        .map(|value| normalize_index_sql_fragment(value))
+        .collect()
+}
+
+fn normalize_index_sql_fragment(input: &str) -> String {
+    let mut normalized = compact_sql_for_index_compare(input);
+    normalized = normalized.replace("!=", "<>");
+    normalized = normalized.replace("::charactervarying", "");
+    normalized = normalized.replace("::varchar", "");
+    normalized = normalized.replace("::text", "");
+    normalized = unquote_simple_lowercase_identifiers(&normalized);
+
+    loop {
+        let stripped = strip_redundant_outer_parens(&normalized);
+        let simplified = simplify_parenthesized_identifiers(&stripped);
+        if simplified == normalized {
+            normalized = simplified;
+            break;
+        }
+        normalized = simplified;
+    }
+
+    normalize_any_array_predicate(&normalized)
+}
+
+fn unquote_simple_lowercase_identifiers(input: &str) -> String {
+    let mut out = String::new();
+    let mut chars = input.char_indices().peekable();
+    let mut last = 0usize;
+    let mut in_single = false;
+
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\'' {
+            if in_single && chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                chars.next();
+                continue;
+            }
+            in_single = !in_single;
+            continue;
+        }
+        if in_single {
+            continue;
+        }
+        if ch != '"' {
+            continue;
+        }
+
+        out.push_str(&input[last..idx]);
+        let content_start = idx + ch.len_utf8();
+        let mut content = String::new();
+        let mut end = None;
+        while let Some((inner_idx, inner_ch)) = chars.next() {
+            if inner_ch == '"' {
+                if chars.peek().is_some_and(|(_, next)| *next == '"') {
+                    chars.next();
+                    content.push('"');
+                    continue;
+                }
+                end = Some(inner_idx);
+                break;
+            }
+            content.push(inner_ch);
+        }
+
+        let Some(end_idx) = end else {
+            out.push('"');
+            out.push_str(&input[content_start..]);
