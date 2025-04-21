@@ -1,0 +1,267 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CARGO_TERM_COLOR: always
+  DATABASE_URL: postgres://postgres:postgres@localhost:5432/qail_test
+  QAIL_TEST_DB_URL: postgres://postgres:postgres@localhost:5432/qail_test
+  DART_VERSION: "3.12.2"
+  DART_SHA256: 28e47b44cf075f36771046c068bb0d174201cf9c7608744aed1cc23204299c2d
+
+jobs:
+  test:
+    name: Tests (PG ${{ matrix.pg_version }} / ${{ matrix.scope }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - pg_version: 14
+            scope: smoke
+          - pg_version: 15
+            scope: smoke
+          - pg_version: 16
+            scope: smoke
+          - pg_version: 17
+            scope: full
+
+    services:
+      postgres:
+        image: postgres:${{ matrix.pg_version }}-alpine
+        env:
+          POSTGRES_DB: qail_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          key: pg-${{ matrix.pg_version }}
+
+      # Run full workspace tests once on the canonical lane.
+      - name: Unit tests (full lane)
+        if: matrix.scope == 'full'
+        run: cargo test --workspace --lib
+
+      - name: Migration DB atomicity/lock gates (full lane)
+        if: matrix.scope == 'full'
+        run: |
+          cargo test -p qail migrations::apply::execute::tests::apply_failpoint_before_receipt_rolls_back_commands_in_real_db -- --nocapture
+          cargo test -p qail migrations::apply::backfill::runtime_backfill_tests::chunked_backfill_supports_uuid_pk_runtime -- --nocapture
+          cargo test -p qail migrations::rollback::tests::rollback_failpoint_before_history_delete_preserves_history_in_real_db -- --nocapture
+          cargo test -p qail migrations::lock::tests::advisory_lock_real_db_contention_and_timeout -- --nocapture
+
+      - name: Integration tests (full lane)
+        if: matrix.scope == 'full'
+        run: cargo test --workspace --test '*'
+
+      # Keep compatibility confidence on older PGs with a narrower smoke suite.
+      - name: Integration smoke (qail-pg)
+        if: matrix.scope == 'smoke'
+        run: cargo test -p qail-pg --test '*'
+
+      - name: Doc tests (full lane)
+        if: matrix.scope == 'full'
+        run: cargo test --workspace --doc
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      - run: cargo clippy --workspace -- -D warnings
+
+  core-semantic-ir-scanner:
+    name: qail-core semantic IR scanner drift gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          key: core-semantic-ir-scanner
+      - name: Run qail-core tests (semantic IR scanner)
+        run: cargo test -p qail-core --lib
+      - name: Clippy qail-core (semantic IR scanner)
+        run: cargo clippy -p qail-core -- -D warnings
+
+  typescript-sdk:
+    name: TypeScript SDK
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+
+      - name: Show Node toolchain
+        run: |
+          node --version
+          npm --version
+
+      - name: Install SDK dependencies
+        working-directory: sdk/typescript
+        run: npm ci
+
+      - name: Lint SDK
+        working-directory: sdk/typescript
+        run: npm run lint
+
+      - name: Test SDK
+        working-directory: sdk/typescript
+        run: npm test
+
+      - name: Build SDK
+        working-directory: sdk/typescript
+        run: npm run build
+
+      - name: Audit SDK dependencies
+        working-directory: sdk/typescript
+        run: npm audit --audit-level=moderate
+
+  dart-sdk:
+    name: Dart SDK
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - name: Setup Dart
+        run: .github/scripts/setup-dart-linux-x64.sh
+
+      - name: Install SDK dependencies
+        working-directory: sdk/dart
+        run: dart pub get
+
+      - name: Check SDK formatting
+        working-directory: sdk/dart
+        run: dart format --output=none --set-exit-if-changed .
+
+      - name: Analyze SDK
+        working-directory: sdk/dart
+        run: dart analyze --fatal-infos
+
+      - name: Test SDK
+        working-directory: sdk/dart
+        run: dart test
+
+  wire-fuzz:
+    name: qail-pg wire decode fuzz gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      PROPTEST_CASES: 800
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          key: wire-fuzz
+      - name: Backend decoder panic-safety proptest
+        run: cargo test -p qail-pg --test wire_proptest backend_decode_never_panics
+      - name: Backend decoder mutation fuzz tests
+        run: cargo test -p qail-pg --test wire_decode_fuzz
+
+  io-uring:
+    name: qail-pg io_uring (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      QAIL_PG_IO_BACKEND: io_uring
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          key: io-uring-linux
+
+      - name: Check qail-pg with io_uring
+        run: cargo check -p qail-pg --features native-io-uring
+
+      - name: Unit tests qail-pg with io_uring
+        run: cargo test -p qail-pg --lib --features native-io-uring
+
+      - name: Linux io_uring backend smoke test
+        run: cargo test -p qail-pg --test io_uring_backend_smoke --features native-io-uring
+
+      - name: Clippy qail-pg with io_uring
+        run: cargo clippy -p qail-pg --features native-io-uring -- -D warnings
+
+      - name: Assert backend-labeled connect metrics are wired
+        run: |
+          grep -n 'qail_pg_connect_attempt_total' pg/src/driver/connection/helpers.rs
+          grep -n 'qail_pg_connect_duration_seconds' pg/src/driver/connection/helpers.rs
+          grep -n 'qail_pg_connect_success_total' pg/src/driver/connection/helpers.rs
+          grep -n 'qail_pg_connect_failure_total' pg/src/driver/connection/helpers.rs
+          grep -n '"transport" => ' pg/src/driver/connection/helpers.rs
+          grep -n '"backend" => ' pg/src/driver/connection/helpers.rs
+
+  panic-safety:
+    name: Panic Safety Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      - run: ./scripts/check-panic-safety.sh
+
+  fmt:
+    name: Formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  github-actions-lint:
+    name: GitHub Actions lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - name: Install actionlint
+        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - name: Lint workflows
+        run: |
+          "$(go env GOPATH)/bin/actionlint" -color
