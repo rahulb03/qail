@@ -1,0 +1,112 @@
+//! Pool configuration, URL parsing, and builder.
+
+use crate::driver::{
+    AuthSettings, GssEncMode, GssTokenProvider, PgError, PgResult, ScramChannelBindingMode,
+    TlsConfig, TlsMode,
+};
+use std::time::Duration;
+
+/// Configuration for a PostgreSQL connection pool.
+///
+/// Use the builder pattern to customise settings:
+///
+/// ```ignore
+/// use std::time::Duration;
+/// use qail_pg::driver::pool::PoolConfig;
+/// let config = PoolConfig::new("localhost", 5432, "app", "mydb")
+///     .password("secret")
+///     .max_connections(20)
+///     .acquire_timeout(Duration::from_secs(5));
+/// ```
+#[derive(Clone)]
+pub struct PoolConfig {
+    /// PostgreSQL server hostname or IP address.
+    pub host: String,
+    /// PostgreSQL server port (default: 5432).
+    pub port: u16,
+    /// Database role / user name.
+    pub user: String,
+    /// Target database name.
+    pub database: String,
+    /// Optional password for authentication.
+    pub password: Option<String>,
+    /// Hard upper limit on simultaneous connections (default: 10).
+    pub max_connections: usize,
+    /// Minimum idle connections kept warm in the pool (default: 1).
+    pub min_connections: usize,
+    /// Close idle connections after this duration (default: 10 min).
+    pub idle_timeout: Duration,
+    /// Maximum time to wait when acquiring a connection (default: 30s).
+    pub acquire_timeout: Duration,
+    /// TCP connect timeout for new connections (default: 10s).
+    pub connect_timeout: Duration,
+    /// Optional maximum lifetime of any connection in the pool.
+    pub max_lifetime: Option<Duration>,
+    /// Maximum number of leaked-connection cleanup tasks that may run concurrently.
+    ///
+    /// When a `PooledConnection` is dropped without calling `release()`, the pool
+    /// can attempt async reset-and-return. This bound prevents unbounded cleanup fanout.
+    pub leaked_cleanup_queue: usize,
+    /// When `true`, run a health check (`SELECT 1`) before handing out a connection.
+    pub test_on_acquire: bool,
+    /// Slots of `max_connections` kept back for nested acquires, one entry per
+    /// nesting level. Empty (the default): one shared set of slots.
+    ///
+    /// See [`PoolConfig::nested_reserve`].
+    pub nested_reserve: Vec<usize>,
+    /// TLS mode for new connections.
+    pub tls_mode: TlsMode,
+    /// Optional custom CA bundle (PEM) for server certificate validation.
+    pub tls_ca_cert_pem: Option<Vec<u8>>,
+    /// Optional mTLS client certificate/key configuration.
+    pub mtls: Option<TlsConfig>,
+    /// Optional stateful callback for Kerberos/GSS/SSPI token generation.
+    pub gss_token_provider: Option<GssTokenProvider>,
+    /// Number of retries for transient GSS/Kerberos connection failures.
+    pub gss_connect_retries: usize,
+    /// Base delay for GSS/Kerberos connect retry backoff.
+    pub gss_retry_base_delay: Duration,
+    /// Transient GSS failures in one window before opening the local circuit.
+    pub gss_circuit_breaker_threshold: usize,
+    /// Rolling window used to count transient GSS failures.
+    pub gss_circuit_breaker_window: Duration,
+    /// Cooldown duration while the local GSS circuit stays open.
+    pub gss_circuit_breaker_cooldown: Duration,
+    /// Password-auth policy.
+    pub auth_settings: AuthSettings,
+    /// GSSAPI session encryption mode (`gssencmode` URL parameter).
+    pub gss_enc_mode: GssEncMode,
+    /// Opt into Linux io_uring for plain TCP transport.
+    ///
+    /// Disabled by default because some production environments disallow
+    /// io_uring for security policy reasons. TLS/mTLS/GSSENC paths ignore this.
+    pub io_uring: bool,
+}
+
+impl PoolConfig {
+    /// Create a new pool configuration with **production-safe** defaults.
+    ///
+    /// Defaults: `tls_mode = Require`, `auth_settings = scram_only()`.
+    /// For local development without TLS, use [`PoolConfig::new_dev`].
+    ///
+    /// # Arguments
+    ///
+    /// * `host` — PostgreSQL server hostname or IP.
+    /// * `port` — TCP port (typically 5432).
+    /// * `user` — PostgreSQL role name.
+    /// * `database` — Target database name.
+    pub fn new(host: &str, port: u16, user: &str, database: &str) -> Self {
+        Self {
+            host: host.to_string(),
+            port,
+            user: user.to_string(),
+            database: database.to_string(),
+            password: None,
+            max_connections: 10,
+            min_connections: 1,
+            idle_timeout: Duration::from_secs(600), // 10 minutes
+            acquire_timeout: Duration::from_secs(30), // 30 seconds
+            connect_timeout: Duration::from_secs(10), // 10 seconds
+            max_lifetime: None,                     // No limit by default
+            leaked_cleanup_queue: 64,               // Bounded cleanup fanout
+            test_on_acquire: false,                 // Disabled by default for performance
