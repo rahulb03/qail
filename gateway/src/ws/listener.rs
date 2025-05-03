@@ -124,3 +124,130 @@ pub(super) async fn run_listener_session(
             continue;
         }
         if conn.is_some() {
+            last_unavailable_notice = None;
+        }
+
+        if let Some(c) = conn.as_mut() {
+            tokio::select! {
+                cmd = control_rx.recv() => {
+                    match cmd {
+                        Some(ListenControl::Listen { channel, reply }) => {
+                            if channels.contains(&channel) {
+                                let _ = reply.send(Ok(()));
+                                continue;
+                            }
+                            if channels.len() >= WS_MAX_SUBSCRIPTIONS_PER_CONNECTION {
+                                let _ = reply.send(Err(format!(
+                                    "Too many subscriptions (max {})",
+                                    WS_MAX_SUBSCRIPTIONS_PER_CONNECTION
+                                )));
+                                continue;
+                            }
+                            if let Err(e) = c.listen(&channel).await {
+                                tracing::warn!("WS listener LISTEN failed: {}", e);
+                                let _ = reply.send(Err("Subscribe failed".to_string()));
+                                release_listener_conn(&mut conn).await;
+                            } else if reply.send(Ok(())).is_err() {
+                                // Caller timed out/cancelled; roll back LISTEN to avoid
+                                // ghost subscriptions not tracked by connection state.
+                                if let Err(e) = c.unlisten(&channel).await {
+                                    tracing::warn!(
+                                        "WS listener rollback UNLISTEN failed after dropped reply: {}",
+                                        e
+                                    );
+                                    let _ = c.unlisten_all().await;
+                                }
+                            } else {
+                                channels.insert(channel);
+                            }
+                        }
+                        Some(ListenControl::Unlisten { channel, reply }) => {
+                            channels.remove(&channel);
+                            if let Err(e) = c.unlisten(&channel).await {
+                                tracing::warn!("WS listener UNLISTEN failed: {}", e);
+                                let _ = reply.send(Err("Unsubscribe failed".to_string()));
+                                release_listener_conn(&mut conn).await;
+                            } else {
+                                let _ = reply.send(Ok(()));
+                            }
+                            if channels.is_empty() {
+                                release_listener_conn(&mut conn).await;
+                            }
+                        }
+                        Some(ListenControl::Shutdown) | None => break,
+                    }
+                }
+                result = c.recv_notification() => {
+                    match result {
+                        Ok(notification) => {
+                            let channel = notification.channel;
+                            if channels.contains(&channel) {
+                                match notify_tx.send(ListenerNotification {
+                                    channel,
+                                    payload: notification.payload,
+                                }).await {
+                                    Ok(()) => {}
+                                    Err(_) => {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("WS listener recv_notification failed: {}", e);
+                            release_listener_conn(&mut conn).await;
+                            if channels.is_empty() {
+                                tokio::time::sleep(std::time::Duration::from_millis(WS_LISTENER_RETRY_MS)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            match control_rx.recv().await {
+                Some(ListenControl::Listen { channel, reply }) => {
+                    if channels.contains(&channel) {
+                        let _ = reply.send(Ok(()));
+                        continue;
+                    }
+                    if channels.len() >= WS_MAX_SUBSCRIPTIONS_PER_CONNECTION {
+                        let _ = reply.send(Err(format!(
+                            "Too many subscriptions (max {})",
+                            WS_MAX_SUBSCRIPTIONS_PER_CONNECTION
+                        )));
+                        continue;
+                    }
+                    channels.insert(channel.clone());
+                    match ensure_listener_conn(&state, &mut conn, &channels).await {
+                        Ok(()) => {
+                            if reply.send(Ok(())).is_err() {
+                                // Caller timed out/cancelled; roll back state and backend LISTEN.
+                                channels.remove(&channel);
+                                if let Some(c) = conn.as_mut()
+                                    && let Err(e) = c.unlisten(&channel).await
+                                {
+                                    tracing::warn!(
+                                        "WS listener rollback UNLISTEN failed after dropped reply: {}",
+                                        e
+                                    );
+                                    let _ = c.unlisten_all().await;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            channels.remove(&channel);
+                            let _ = reply.send(Err("Subscribe failed".to_string()));
+                        }
+                    }
+                }
+                Some(ListenControl::Unlisten { channel, reply }) => {
+                    channels.remove(&channel);
+                    let _ = reply.send(Ok(()));
+                }
+                Some(ListenControl::Shutdown) | None => break,
+            }
+        }
+    }
+
+    release_listener_conn(&mut conn).await;
+}
