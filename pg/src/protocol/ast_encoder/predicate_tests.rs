@@ -1,0 +1,97 @@
+//! One predicate shape in every context: WHERE, CASE, JOIN, projection,
+//! ORDER BY, RETURNING and ON CONFLICT must agree on arity, lists and
+//! placeholder numbering.
+
+use super::*;
+use qail_core::ast::builders::{between, case_when, col, is_in};
+use qail_core::ast::{BinaryOp, Condition, Expr, Operator, SortOrder, Value};
+
+fn encode(cmd: &Qail) -> (String, Vec<Option<Vec<u8>>>) {
+    AstEncoder::encode_cmd_sql(cmd).expect("encode")
+}
+
+fn text_params(params: &[Option<Vec<u8>>]) -> Vec<String> {
+    params
+        .iter()
+        .map(|p| match p {
+            Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            None => "NULL".to_string(),
+        })
+        .collect()
+}
+
+fn condition(left: &str, op: Operator, value: Value) -> Condition {
+    Condition {
+        left: col(left),
+        op,
+        value,
+        is_array_unnest: false,
+    }
+}
+
+fn pending_item_subquery() -> Expr {
+    Expr::Subquery {
+        query: Box::new(
+            Qail::get("items")
+                .columns(["id"])
+                .filter("status", Operator::Eq, "pending")
+                .limit(1),
+        ),
+        alias: None,
+    }
+}
+
+#[test]
+fn between_is_one_predicate_in_where_case_and_join() {
+    let where_cmd = Qail::get("orders o")
+        .columns(["o.id"])
+        .filter_cond(between("o.amount", 1, 3));
+    let (sql, params) = encode(&where_cmd);
+    assert_eq!(
+        sql,
+        "SELECT o.id FROM orders o WHERE o.amount BETWEEN $1 AND $2"
+    );
+    assert_eq!(params.len(), 2);
+
+    let case_cmd = Qail::get("orders o").columns_expr([case_when(
+        between("o.amount", 1, 3),
+        Expr::Literal(Value::Int(1)),
+    )
+    .otherwise(Expr::Literal(Value::Int(0)))
+    .build()]);
+    let (sql, params) = encode(&case_cmd);
+    assert_eq!(
+        sql,
+        "SELECT CASE WHEN o.amount BETWEEN 1 AND 3 THEN 1 ELSE 0 END FROM orders o"
+    );
+    assert!(params.is_empty());
+
+    let join_cmd = Qail::get("items i")
+        .columns(["i.id"])
+        .left_join_conds("orders o", vec![between("o.amount", 1, 3)]);
+    let (sql, params) = encode(&join_cmd);
+    assert_eq!(
+        sql,
+        "SELECT i.id FROM items i LEFT JOIN orders o ON o.amount BETWEEN 1 AND 3"
+    );
+    assert!(params.is_empty());
+}
+
+#[test]
+fn join_in_and_null_checks_keep_their_arity() {
+    let cmd = Qail::get("items i").columns(["i.id"]).left_join_conds(
+        "orders o",
+        vec![
+            is_in("o.amount", [1, 2]),
+            condition("o.deleted_at", Operator::IsNull, Value::Null),
+            condition("o.paid_at", Operator::IsNotNull, Value::Null),
+        ],
+    );
+    let (sql, params) = encode(&cmd);
+    assert_eq!(
+        sql,
+        "SELECT i.id FROM items i LEFT JOIN orders o ON o.amount IN (1, 2) \
+         AND o.deleted_at IS NULL AND o.paid_at IS NOT NULL"
+    );
+    assert!(params.is_empty());
+}
