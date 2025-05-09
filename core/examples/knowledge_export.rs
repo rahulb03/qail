@@ -1,0 +1,100 @@
+//! Export machine-readable knowledge artifacts about the QAIL language.
+//!
+//! QAIL v2 has no formal grammar document — the parser *is* the specification,
+//! and `docs/src/core/text-syntax.md` covers a fraction of it. This binary
+//! extracts the language's real shape from source so documentation and the MCP
+//! knowledge server describe what the parser actually accepts, rather than what
+//! someone remembered writing.
+//!
+//! Two stages:
+//!
+//! **A. Grammar extraction** walks `core/src/parser/grammar/*.rs` and records,
+//! per production: its doc comment, the `tag_no_case` keyword literals it
+//! matches, and the productions it delegates to.
+//!
+//! **B. Example mining** collects candidate QAIL snippets from the parser test
+//! suite, grammar doc comments, and ```qail fences in the docs, then *runs each
+//! one through the real parser and transpiler*. Snippets that parse become
+//! verified examples carrying their AST and generated SQL; snippets that fail
+//! become a negative corpus carrying the real error text.
+//!
+//! Because docs examples are executed, a ```qail block that stops parsing fails
+//! this binary — the documentation is linted by construction.
+//!
+//! ```sh
+//! cargo run -p qail-core --example knowledge_export -- --out docs/generated
+//! ```
+
+use qail_core::parse;
+use qail_core::transpiler::{Dialect, ToSql};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use syn::visit::Visit;
+
+/// Maximum QAIL input the parser accepts; mirrors `parser::MAX_INPUT_LENGTH`.
+const MAX_INPUT_LENGTH: usize = 64 * 1024;
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let mut out_dir = PathBuf::from("docs/generated");
+    let mut strict = true;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--out" => {
+                out_dir = PathBuf::from(args.next().unwrap_or_else(|| {
+                    eprintln!("error: --out requires a path");
+                    std::process::exit(2);
+                }));
+            }
+            // Escape hatch for working on the docs; CI must run without it.
+            "--allow-doc-failures" => strict = false,
+            other => {
+                eprintln!("error: unknown argument: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let root = repo_root();
+    fs::create_dir_all(&out_dir).expect("create output directory");
+
+    let productions = extract_grammar(&root);
+    let (valid, invalid, doc_failures) = mine_examples(&root);
+
+    println!("grammar productions : {}", productions.len());
+    println!("verified examples   : {}", valid.len());
+    println!("negative examples   : {}", invalid.len());
+
+    write_json(&out_dir.join("grammar-productions.json"), &productions);
+    write_json(&out_dir.join("verified-examples.json"), &valid);
+    write_json(&out_dir.join("invalid-examples.json"), &invalid);
+
+    if !doc_failures.is_empty() {
+        eprintln!(
+            "\n{} documentation example(s) do not parse:",
+            doc_failures.len()
+        );
+        for (source, snippet, err) in &doc_failures {
+            eprintln!("  {source}\n    {snippet}\n    -> {err}");
+        }
+        if strict {
+            eprintln!(
+                "\nDocumentation examples must parse. Fix them, or pass \
+                       --allow-doc-failures while iterating."
+            );
+            std::process::exit(1);
+        }
+    }
+
+    println!("\nwrote artifacts to {}", out_dir.display());
+}
+
+// ---------------------------------------------------------------------------
+// Stage A: grammar extraction
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct Production {
+    name: String,
