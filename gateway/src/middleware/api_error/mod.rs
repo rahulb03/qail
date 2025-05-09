@@ -118,3 +118,123 @@ impl ApiError {
 
     /// Query rejected by EXPLAIN pre-check - cost or row estimate too high.
     ///
+    /// The `detail` is embedded as JSON in the `details` field so that
+    /// client SDKs can programmatically parse cost/row/suggestion data.
+    pub fn too_expensive(
+        msg: impl Into<String>,
+        detail: qail_pg::explain::ExplainRejectionDetail,
+    ) -> Self {
+        let suggestions: Vec<String> = detail
+            .suggestions
+            .iter()
+            .map(|s| format!("\"{}\"", s))
+            .collect();
+        let detail_json = format!(
+            r#"{{"estimated_cost":{:.0},"cost_limit":{:.0},"estimated_rows":{},"row_limit":{},"suggestions":[{}]}}"#,
+            detail.estimated_cost,
+            detail.cost_limit,
+            detail.estimated_rows,
+            detail.row_limit,
+            suggestions.join(","),
+        );
+        crate::metrics::record_explain_rejected(detail.estimated_cost, detail.cost_limit);
+        Self::new(ApiErrorData {
+            code: "QUERY_TOO_EXPENSIVE".to_string(),
+            message: msg.into(),
+            details: Some(detail_json),
+            request_id: None,
+            hint: Some("Add filters, reduce columns, or add indexes".to_string()),
+            table: None,
+            column: None,
+        })
+    }
+
+    /// Create a 401 authentication error.
+    pub fn auth_error(msg: impl Into<String>) -> Self {
+        Self::new(ApiErrorData {
+            code: "UNAUTHORIZED".to_string(),
+            message: msg.into(),
+            details: None,
+            request_id: None,
+            hint: Some("Provide a valid JWT in the Authorization header".to_string()),
+            table: None,
+            column: None,
+        })
+    }
+
+    /// Create a 403 forbidden error.
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self::new(ApiErrorData {
+            code: "FORBIDDEN".to_string(),
+            message: msg.into(),
+            details: None,
+            request_id: None,
+            hint: None,
+            table: None,
+            column: None,
+        })
+    }
+
+    /// Create a 404 not-found error.
+    pub fn not_found(resource: impl Into<String>) -> Self {
+        Self::new(ApiErrorData {
+            code: "NOT_FOUND".to_string(),
+            message: format!("{} not found", resource.into()),
+            details: None,
+            request_id: None,
+            hint: None,
+            table: None,
+            column: None,
+        })
+    }
+
+    /// Create a 500 internal error (detail is logged but not leaked to client).
+    pub fn internal(msg: impl Into<String>) -> Self {
+        let detail = msg.into();
+        tracing::error!(detail = %detail, "internal_error");
+        Self::new(ApiErrorData {
+            code: "INTERNAL_ERROR".to_string(),
+            message: "An internal error occurred.".to_string(),
+            details: None,
+            request_id: None,
+            hint: None,
+            table: None,
+            column: None,
+        })
+    }
+
+    /// Validation error with table/column context.
+    pub fn validation_error(
+        table: impl Into<String>,
+        column: impl Into<String>,
+        msg: impl Into<String>,
+    ) -> Self {
+        Self::new(ApiErrorData {
+            code: "VALIDATION_ERROR".to_string(),
+            message: msg.into(),
+            details: None,
+            request_id: None,
+            hint: None,
+            table: Some(table.into()),
+            column: Some(column.into()),
+        })
+    }
+
+    /// Bad request with a custom error code - for handler-specific validation errors.
+    pub fn bad_request(code: impl Into<String>, msg: impl Into<String>) -> Self {
+        Self::new(ApiErrorData {
+            code: code.into(),
+            message: msg.into(),
+            details: None,
+            request_id: None,
+            hint: None,
+            table: None,
+            column: None,
+        })
+    }
+
+    /// Database connection / pool error - maps to 503 SERVICE_UNAVAILABLE.
+    pub fn connection_error(msg: impl Into<String>) -> Self {
+        let detail = msg.into();
+        tracing::error!(detail = %detail, "connection_error");
+        Self::new(ApiErrorData {
