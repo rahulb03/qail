@@ -1,0 +1,112 @@
+//! Replication protocol hardening tests.
+//!
+//! Verifies replication stream state transitions are fail-closed.
+
+use qail_pg::protocol::PROTOCOL_VERSION_3_2;
+use qail_pg::{ConnectOptions, PgConnection};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{Duration, timeout};
+
+async fn mock_listener() -> (TcpListener, u16) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
+}
+
+async fn read_startup_message(sock: &mut TcpStream) {
+    let mut len_buf = [0u8; 4];
+    sock.read_exact(&mut len_buf).await.unwrap();
+    let len = u32::from_be_bytes(len_buf) as usize;
+    assert!(len >= 8, "StartupMessage must be at least 8 bytes");
+
+    let mut rest = vec![0u8; len - 4];
+    sock.read_exact(&mut rest).await.unwrap();
+    let version = i32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
+    assert_eq!(
+        version, PROTOCOL_VERSION_3_2,
+        "Expected default protocol 3.2 StartupMessage"
+    );
+}
+
+async fn read_frontend_frame(sock: &mut TcpStream) -> (u8, Vec<u8>) {
+    let mut head = [0u8; 5];
+    sock.read_exact(&mut head).await.unwrap();
+    let msg_type = head[0];
+    let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    assert!(len >= 4, "frontend frame length must be >= 4");
+    let payload_len = len - 4;
+    let mut payload = vec![0u8; payload_len];
+    sock.read_exact(&mut payload).await.unwrap();
+    (msg_type, payload)
+}
+
+fn backend_frame(msg_type: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 4 + payload.len());
+    out.push(msg_type);
+    out.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn auth_ok() -> Vec<u8> {
+    backend_frame(b'R', &0i32.to_be_bytes())
+}
+
+fn ready_idle() -> Vec<u8> {
+    backend_frame(b'Z', b"I")
+}
+
+fn copy_both_response_text_zero_cols() -> Vec<u8> {
+    // format=0 (text), num_columns=0
+    backend_frame(b'W', &[0, 0, 0])
+}
+
+fn copy_both_response_binary_zero_cols() -> Vec<u8> {
+    // format=1 (binary), num_columns=0
+    backend_frame(b'W', &[1, 0, 0])
+}
+
+fn copy_both_response_text_one_col() -> Vec<u8> {
+    // format=0 (text), num_columns=1, col[0]=0 (text)
+    backend_frame(b'W', &[0, 0, 1, 0, 0])
+}
+
+fn copy_data(payload: &[u8]) -> Vec<u8> {
+    backend_frame(b'd', payload)
+}
+
+fn copy_data_xlog(wal_start: u64, wal_end: u64, server_time_micros: i64, data: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(1 + 8 + 8 + 8 + data.len());
+    payload.push(b'w');
+    payload.extend_from_slice(&wal_start.to_be_bytes());
+    payload.extend_from_slice(&wal_end.to_be_bytes());
+    payload.extend_from_slice(&server_time_micros.to_be_bytes());
+    payload.extend_from_slice(data);
+    copy_data(&payload)
+}
+
+fn copy_data_keepalive(wal_end: u64, server_time_micros: i64, reply_requested: bool) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(1 + 8 + 8 + 1);
+    payload.push(b'k');
+    payload.extend_from_slice(&wal_end.to_be_bytes());
+    payload.extend_from_slice(&server_time_micros.to_be_bytes());
+    payload.push(if reply_requested { 1 } else { 0 });
+    copy_data(&payload)
+}
+
+async fn connect_plain(port: u16) -> PgConnection {
+    PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+        .await
+        .unwrap()
+}
+
+async fn connect_replication_mode(port: u16) -> PgConnection {
+    PgConnection::connect_with_options(
+        "127.0.0.1",
+        port,
+        "test_user",
+        "test_db",
+        None,
+        ConnectOptions::default().with_logical_replication(),
+    )
