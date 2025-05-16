@@ -259,3 +259,134 @@ async fn test_with_session_enforces_statement_limit_and_records_metrics() {
 
 #[tokio::test]
 async fn test_reap_expired_records_idle_timeout_metrics() {
+    let _serial = crate::metrics::txn_test_serial_guard().await;
+    reset_txn_test_metrics();
+    let mgr = TransactionSessionManager::new(10, 1, 900, 1000);
+    insert_test_session(
+        &mgr,
+        "s_idle",
+        "tenant_c",
+        Duration::from_secs(10),
+        Duration::from_secs(5),
+        3,
+    )
+    .await;
+
+    mgr.reap_expired().await;
+
+    assert_eq!(mgr.active_count().await, 0);
+    let snapshot = txn_test_metrics_snapshot();
+    assert_eq!(snapshot.forced_idle, 1);
+}
+
+#[tokio::test]
+async fn test_with_session_allow_aborted_enables_recovery_flow() {
+    let mgr = TransactionSessionManager::new(10, 30, 900, 1000);
+    insert_test_session(
+        &mgr,
+        "s_aborted",
+        "tenant_d",
+        Duration::from_secs(0),
+        Duration::from_secs(0),
+        0,
+    )
+    .await;
+
+    {
+        let sessions = mgr.sessions.lock().await;
+        let session = std::sync::Arc::clone(sessions.get("s_aborted").expect("session exists"));
+        drop(sessions);
+        let mut guard = session.lock().await;
+        guard.pg_aborted = true;
+    }
+
+    let blocked = mgr
+        .with_session(
+            "s_aborted",
+            "tenant_d",
+            Some("test-user"),
+            TEST_AUTH_FINGERPRINT,
+            |_session| Box::pin(async move { Ok(()) }),
+        )
+        .await;
+    assert!(matches!(blocked, Err(TransactionError::Aborted)));
+
+    let recovered = mgr
+        .with_session_allow_aborted(
+            "s_aborted",
+            "tenant_d",
+            Some("test-user"),
+            TEST_AUTH_FINGERPRINT,
+            |_session| Box::pin(async move { Ok(()) }),
+        )
+        .await;
+    // Test helper sessions have no pinned connection. Reaching SessionNotFound
+    // here confirms we passed the aborted-state guard.
+    assert!(matches!(recovered, Err(TransactionError::SessionNotFound)));
+}
+
+#[tokio::test]
+async fn test_with_session_refreshes_last_used_after_success_when_database_url_set() {
+    let Some(conn) = test_pooled_connection_from_env().await else {
+        eprintln!(
+            "DATABASE_URL unavailable or unreachable; skipping live transaction timestamp test"
+        );
+        return;
+    };
+
+    let mgr = TransactionSessionManager::new(10, 30, 900, 1000);
+    let now = Instant::now();
+    let session = TransactionSession {
+        conn: Some(conn),
+        tenant_id: "tenant_touch".to_string(),
+        user_id: Some("test-user".to_string()),
+        auth_fingerprint: TEST_AUTH_FINGERPRINT.to_string(),
+        created_at: now,
+        last_used: now - Duration::from_secs(60),
+        closed: false,
+        statements_executed: 0,
+        pg_aborted: false,
+        mutated_tables: std::collections::HashSet::new(),
+    };
+    {
+        let mut sessions = mgr.sessions.lock().await;
+        sessions.insert("s_touch".to_string(), Arc::new(Mutex::new(session)));
+        crate::metrics::record_txn_active_sessions(sessions.len());
+    }
+
+    let operation_finished_at = Arc::new(Mutex::new(None));
+    let operation_finished_at_for_closure = Arc::clone(&operation_finished_at);
+    let result = mgr
+        .with_session(
+            "s_touch",
+            "tenant_touch",
+            Some("test-user"),
+            TEST_AUTH_FINGERPRINT,
+            move |_session| {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    *operation_finished_at_for_closure.lock().await = Some(Instant::now());
+                    Ok(())
+                })
+            },
+        )
+        .await;
+    assert!(result.is_ok());
+
+    let operation_finished_at = operation_finished_at
+        .lock()
+        .await
+        .expect("closure should record its finish time");
+    let session = {
+        let sessions = mgr.sessions.lock().await;
+        Arc::clone(sessions.get("s_touch").expect("session remains open"))
+    };
+    let mut guard = session.lock().await;
+    assert!(
+        guard.last_used >= operation_finished_at,
+        "last_used must be refreshed after the operation completes"
+    );
+    let conn = guard.conn.take();
+    drop(guard);
+    TransactionSessionManager::rollback_and_release(conn).await;
+}
