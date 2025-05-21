@@ -1,0 +1,110 @@
+//! Type conversion traits and implementations for PostgreSQL types.
+//!
+//! This module provides traits for converting Rust types to/from PostgreSQL wire format.
+
+pub mod array;
+pub mod numeric;
+pub mod temporal;
+
+pub use array::{ArrayDimension, PgArray};
+pub use numeric::Numeric;
+pub use temporal::{Date, Time, Timestamp};
+
+use crate::protocol::types::{decode_json, decode_jsonb, decode_uuid, oid, try_decode_text_array};
+
+/// Error type for type conversion failures.
+#[derive(Debug, Clone)]
+pub enum TypeError {
+    /// Wrong OID for expected type
+    UnexpectedOid {
+        /// Human-readable name of the expected type (e.g. `"uuid"`).
+        expected: &'static str,
+        /// Actual OID received from the server.
+        got: u32,
+    },
+    /// Invalid binary data
+    InvalidData(String),
+    /// Null value where non-null expected
+    UnexpectedNull,
+}
+
+impl std::fmt::Display for TypeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TypeError::UnexpectedOid { expected, got } => {
+                write!(f, "Expected {} type, got OID {}", expected, got)
+            }
+            TypeError::InvalidData(msg) => write!(f, "Invalid data: {}", msg),
+            TypeError::UnexpectedNull => write!(f, "Unexpected NULL value"),
+        }
+    }
+}
+
+impl std::error::Error for TypeError {}
+
+/// Trait for converting PostgreSQL binary/text data to Rust types.
+pub trait FromPg: Sized {
+    /// Convert from PostgreSQL wire format.
+    /// # Arguments
+    /// * `bytes` - Raw bytes from PostgreSQL (may be text or binary format)
+    /// * `oid` - PostgreSQL type OID
+    /// * `format` - 0 = text, 1 = binary
+    fn from_pg(bytes: &[u8], oid: u32, format: i16) -> Result<Self, TypeError>;
+}
+
+/// Trait for converting Rust types to PostgreSQL wire format.
+pub trait ToPg {
+    /// Convert to PostgreSQL wire format.
+    /// Returns (bytes, oid, format_code)
+    fn to_pg(&self) -> (Vec<u8>, u32, i16);
+}
+
+// ==================== String Types ====================
+
+impl FromPg for String {
+    fn from_pg(bytes: &[u8], _oid: u32, _format: i16) -> Result<Self, TypeError> {
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|e| TypeError::InvalidData(format!("Invalid UTF-8: {}", e)))
+    }
+}
+
+impl ToPg for String {
+    fn to_pg(&self) -> (Vec<u8>, u32, i16) {
+        (self.as_bytes().to_vec(), oid::TEXT, 0)
+    }
+}
+
+impl ToPg for &str {
+    fn to_pg(&self) -> (Vec<u8>, u32, i16) {
+        (self.as_bytes().to_vec(), oid::TEXT, 0)
+    }
+}
+
+// ==================== Integer Types ====================
+
+impl FromPg for i32 {
+    fn from_pg(bytes: &[u8], oid_val: u32, format: i16) -> Result<Self, TypeError> {
+        if format == 1 {
+            match oid_val {
+                oid::INT2 => {
+                    if bytes.len() != 2 {
+                        return Err(TypeError::InvalidData(
+                            "Expected 2 bytes for int2".to_string(),
+                        ));
+                    }
+                    Ok(i16::from_be_bytes([bytes[0], bytes[1]]) as i32)
+                }
+                oid::INT4 => {
+                    if bytes.len() != 4 {
+                        return Err(TypeError::InvalidData(
+                            "Expected 4 bytes for int4".to_string(),
+                        ));
+                    }
+                    Ok(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                }
+                _ => Err(TypeError::UnexpectedOid {
+                    expected: "int2/int4",
+                    got: oid_val,
+                }),
+            }
