@@ -130,3 +130,135 @@ impl ExtendedFlowTracker {
                     ));
                 }
                 if self.saw_parse_complete {
+                    return Err(violation(context, "duplicate ParseComplete"));
+                }
+                if self.saw_bind_complete {
+                    return Err(violation(context, "ParseComplete after BindComplete"));
+                }
+                if self.saw_completion {
+                    return Err(violation(context, "ParseComplete after completion"));
+                }
+                self.saw_parse_complete = true;
+                return Ok(());
+            }
+            ParameterDescription(_) => {
+                if !self.cfg.allow_parameter_description {
+                    return Err(violation(context, "unexpected ParameterDescription"));
+                }
+                if self.cfg.expect_parse_complete && !self.saw_parse_complete {
+                    return Err(violation(
+                        context,
+                        "ParameterDescription before ParseComplete",
+                    ));
+                }
+                if self.saw_bind_complete {
+                    return Err(violation(
+                        context,
+                        "ParameterDescription after BindComplete",
+                    ));
+                }
+                if self.saw_completion {
+                    return Err(violation(context, "ParameterDescription after completion"));
+                }
+                return Ok(());
+            }
+            BindComplete => {
+                if self.saw_bind_complete {
+                    return Err(violation(context, "duplicate BindComplete"));
+                }
+                if self.cfg.expect_parse_complete
+                    && !self.saw_parse_complete
+                    && !error_pending
+                    && !self.saw_error_response
+                {
+                    return Err(violation(context, "BindComplete before ParseComplete"));
+                }
+                if self.saw_completion {
+                    return Err(violation(context, "BindComplete after completion"));
+                }
+                self.saw_bind_complete = true;
+                return Ok(());
+            }
+            RowDescription(_) => {
+                if self.saw_completion {
+                    return Err(violation(context, "RowDescription after completion"));
+                }
+                if !self.saw_bind_complete {
+                    if !self.cfg.allow_row_description_before_bind {
+                        return Err(violation(context, "RowDescription before BindComplete"));
+                    }
+                    if self.cfg.expect_parse_complete && !self.saw_parse_complete {
+                        return Err(violation(context, "RowDescription before ParseComplete"));
+                    }
+                }
+                return Ok(());
+            }
+            NoData => {
+                if self.saw_completion {
+                    return Err(violation(context, "NoData after completion"));
+                }
+                if self.saw_bind_complete {
+                    if !self.cfg.allow_no_data_after_bind {
+                        return Err(violation(context, "unexpected NoData after BindComplete"));
+                    }
+                } else {
+                    if !self.cfg.allow_no_data_before_bind {
+                        return Err(violation(context, "unexpected NoData before BindComplete"));
+                    }
+                    if self.cfg.expect_parse_complete && !self.saw_parse_complete {
+                        return Err(violation(context, "NoData before ParseComplete"));
+                    }
+                }
+                return Ok(());
+            }
+            DataRow(_) => {
+                if !self.saw_bind_complete {
+                    return Err(violation(context, "DataRow before BindComplete"));
+                }
+                if self.saw_completion {
+                    return Err(violation(context, "DataRow after completion"));
+                }
+                return Ok(());
+            }
+            CommandComplete(_) | PortalSuspended | EmptyQueryResponse => {
+                if !self.saw_bind_complete && !error_pending && !self.saw_error_response {
+                    return Err(violation(context, "completion before BindComplete"));
+                }
+                if self.saw_completion {
+                    return Err(violation(context, "duplicate completion message"));
+                }
+                self.saw_completion = true;
+                return Ok(());
+            }
+            ReadyForQuery(_) => {
+                if error_pending || self.saw_error_response {
+                    return Ok(());
+                }
+                if self.cfg.expect_parse_complete && !self.saw_parse_complete {
+                    return Err(violation(context, "ReadyForQuery before ParseComplete"));
+                }
+                if self.cfg.require_bind_complete_on_success && !self.saw_bind_complete {
+                    return Err(violation(context, "ReadyForQuery before BindComplete"));
+                }
+                if self.cfg.require_completion_on_success && !self.saw_completion {
+                    return Err(violation(
+                        context,
+                        "ReadyForQuery before completion message",
+                    ));
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    /// Validate one backend message by wire-type byte.
+    ///
+    /// Useful for fast receive paths that inspect message type without
+    /// constructing full `BackendMessage` values.
+    pub(crate) fn validate_msg_type(
+        &mut self,
+        msg_type: u8,
+        context: &'static str,
