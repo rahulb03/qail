@@ -91,3 +91,96 @@ SELECT \
     (p.provariadic <> 0) AS is_variadic, \
     COALESCE(to_jsonb(COALESCE(p.proargnames, ARRAY[]::text[])), '[]'::jsonb)::text AS arg_names_json, \
     COALESCE(to_jsonb(COALESCE(p.proargmodes, ARRAY[]::\"char\"[])), '[]'::jsonb)::text AS arg_modes_json, \
+    COALESCE((\
+        SELECT jsonb_agg((arg_oid)::regtype::text ORDER BY ord) \
+        FROM unnest(\
+            CASE \
+                WHEN p.pronargs = 0 THEN ARRAY[]::oid[] \
+                ELSE string_to_array(BTRIM(p.proargtypes::text), ' ')::oid[] \
+            END\
+        ) WITH ORDINALITY AS args(arg_oid, ord)\
+    ), '[]'::jsonb)::text AS arg_types_json, \
+    pg_catalog.pg_get_function_identity_arguments(p.oid) AS identity_args, \
+    pg_catalog.pg_get_function_result(p.oid) AS result_type \
+FROM pg_catalog.pg_proc p \
+JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+WHERE p.prokind = 'f' \
+  AND n.nspname NOT IN ('pg_catalog'::name, 'information_schema'::name) \
+  AND LOWER(n.nspname::text || '.' || p.proname::text) = ANY($1::text[]) \
+ORDER BY n.nspname, p.proname, p.oid \
+LIMIT $2::int8";
+
+fn encode_pg_text_array(values: &[String]) -> Vec<u8> {
+    let mut out = String::from("{");
+    for (idx, value) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        for ch in value.chars() {
+            if ch == '"' || ch == '\\' {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+    }
+    out.push('}');
+    out.into_bytes()
+}
+
+fn rpc_contract_catalog_query(allowed_rpc_names: &[String]) -> RpcContractCatalogQuery {
+    RpcContractCatalogQuery {
+        sql: RPC_CONTRACT_CATALOG_SQL,
+        params: vec![
+            Some(encode_pg_text_array(allowed_rpc_names)),
+            Some(
+                rpc_contract_catalog_row_limit(allowed_rpc_names.len())
+                    .to_string()
+                    .into_bytes(),
+            ),
+        ],
+    }
+}
+
+fn required_non_negative_usize(
+    row: &qail_pg::PgRow,
+    name: &str,
+    idx: usize,
+    label: &str,
+) -> Result<usize, ApiError> {
+    let value = row
+        .try_get_by_name::<i32>(name)
+        .ok()
+        .or_else(|| row.get_i32(idx))
+        .ok_or_else(|| ApiError::internal(format!("Invalid RPC {} metadata", label)))?;
+    usize::try_from(value)
+        .map_err(|_| ApiError::internal(format!("Invalid negative RPC {} metadata", label)))
+}
+
+fn required_bool(
+    row: &qail_pg::PgRow,
+    name: &str,
+    idx: usize,
+    label: &str,
+) -> Result<bool, ApiError> {
+    row.try_get_by_name::<bool>(name)
+        .ok()
+        .or_else(|| row.get_bool(idx))
+        .ok_or_else(|| ApiError::internal(format!("Invalid RPC {} metadata", label)))
+}
+
+fn required_string(
+    row: &qail_pg::PgRow,
+    name: &str,
+    idx: usize,
+    label: &str,
+) -> Result<String, ApiError> {
+    row.try_get_by_name::<String>(name)
+        .ok()
+        .or_else(|| row.get_string(idx))
+        .ok_or_else(|| ApiError::internal(format!("Invalid RPC {} metadata", label)))
+}
+
+fn rpc_contract_from_row(
+    row: &qail_pg::PgRow,
