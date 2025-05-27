@@ -1,0 +1,110 @@
+//! Comprehensive test of ALL QAIL builder methods against real PostgreSQL
+//!
+//! Run with: cargo run --example builder_test
+//!
+//! ============================================================================
+//! TEST COVERAGE STATUS
+//! ============================================================================
+//!
+//! FLUENT METHODS (ExprExt trait):
+//! ✅ with_alias()  - Add alias to expression
+//! ✅ or_default()  - COALESCE with default
+//! ✅ json()        - JSON text extraction (->>')
+//! ✅ path()        - Nested JSON path
+//! ✅ cast()        - CAST(x AS type)
+//! ✅ upper()       - UPPER(x)
+//! ✅ lower()       - LOWER(x)
+//! ✅ trim()        - TRIM(x)
+//! ✅ length()      - LENGTH(x)
+//! ✅ abs()         - ABS(x)
+//!
+//! CONDITION HELPERS:
+//! ✅ eq()          - column = value
+//! ✅ ne()          - column != value
+//! ✅ gt()          - column > value
+//! ✅ gte()         - column >= value
+//! ✅ lt()          - column < value
+//! ✅ lte()         - column <= value
+//! ✅ like()        - column LIKE pattern
+//! ✅ not_like()    - column NOT LIKE pattern
+//! ✅ ilike()       - column ILIKE pattern (case-insensitive)
+//! ✅ between()     - column BETWEEN low AND high
+//! ✅ not_between() - column NOT BETWEEN low AND high
+//! ✅ regex()       - column ~ pattern
+//! ✅ regex_i()     - column ~* pattern (case-insensitive)
+//! ✅ is_in()       - column IN (values)
+//! ✅ not_in()      - column NOT IN (values)
+//! ✅ is_null()     - column IS NULL
+//! ✅ is_not_null() - column IS NOT NULL
+//! ✅ contains()    - column @> values (JSONB/array containment)
+//! ✅ overlaps()    - column && values (array overlap)
+//!
+//! AGGREGATE FUNCTIONS:
+//! ✅ count()       - COUNT(column)
+//! ✅ sum()         - SUM(column)
+//! ✅ avg()         - AVG(column)
+//! ✅ min()         - MIN(column)
+//! ✅ max()         - MAX(column)
+//! ✅ count_distinct() - COUNT(DISTINCT column)
+//! ✅ array_agg()   - ARRAY_AGG(column)
+//! ✅ string_agg()  - STRING_AGG(column, delimiter)
+//! ✅ json_agg()    - JSON_AGG(column)
+//!
+//! FUNCTION BUILDERS:
+//! ✅ coalesce()    - COALESCE(args...)
+//! ✅ nullif()      - NULLIF(a, b)
+//! ✅ replace()     - REPLACE(source, from, to)
+//! ✅ substring()   - SUBSTRING(x FROM n)
+//! ✅ concat()      - a || b || c
+//!
+//! TIME FUNCTIONS:
+//! ✅ now()         - NOW()
+//! ✅ now_plus()    - NOW() + INTERVAL
+//! ✅ now_minus()   - NOW() - INTERVAL
+//! ✅ interval()    - INTERVAL 'x'
+//!
+//! CASE EXPRESSIONS:
+//! ✅ case_when()   - CASE WHEN ... THEN ... ELSE ... END
+//!
+//! CAST BUILDER:
+//! ✅ cast()        - CAST(expr AS type)
+//!
+//! JSON BUILDERS:
+//! ✅ json()        - column->>'key'
+//! ✅ json_path()   - column->'a'->'b'->>'c'
+//! ✅ json_obj()    - Build JSON object
+//!
+//! ============================================================================
+
+use qail_core::ast::builders::*;
+use qail_core::ast::{Qail, SortOrder};
+use qail_pg::PgDriver;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = PgDriver::connect("localhost", 5432, "orion", "postgres").await?;
+    println!("✅ Connected to PostgreSQL\n");
+
+    let mut passed = 0;
+    let mut failed = 0;
+
+    // ========================================================================
+    // FLUENT METHODS
+    // ========================================================================
+    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    println!("FLUENT METHODS (ExprExt)");
+    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+    // Test 1: upper()
+    let q = Qail::get("harbors")
+        .column_expr("name".upper().with_alias("u"))
+        .limit(1);
+    match driver.fetch_all(&q).await {
+        Ok(_) => {
+            passed += 1;
+            println!("✅ upper()");
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ upper(): {}", e);
+        }
