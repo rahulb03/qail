@@ -132,3 +132,138 @@ fn native_scope_survives_every_conflict_builder_order() {
         assert_eq!(params[2], params[3], "{mode}");
     }
 }
+
+#[test]
+fn replacing_conflict_keeps_predicates_and_rescoping_replaces_tenant() {
+    register();
+    let mut cmd = command("scope-last", 1, "a", "changed");
+    cmd.on_conflict
+        .as_mut()
+        .unwrap()
+        .where_conditions
+        .push(eq(&format!("{TABLE}.status"), "ready"));
+    let cmd = update(cmd.on_conflict_nothing(&["id"]))
+        .with_rls(&RlsContext::tenant("b"))
+        .unwrap();
+    let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+    assert!(sql.contains("status = $4"), "{sql}");
+    assert!(sql.ends_with("tenant_id = $5"), "{sql}");
+    assert_eq!(params[2].as_deref(), Some(b"b".as_slice()));
+    assert_eq!(params[3].as_deref(), Some(b"ready".as_slice()));
+    assert_eq!(params[4].as_deref(), Some(b"b".as_slice()));
+}
+
+#[test]
+fn late_scope_assignment_or_removed_guard_fails_native_validation() {
+    register();
+    let scoped = command("scope-first", 1, "a", "changed");
+    let forbidden = scoped.clone().on_conflict_update(
+        &["id"],
+        &[("tenant_id", Expr::Named("EXCLUDED.tenant_id".into()))],
+    );
+    assert!(AstEncoder::encode_cmd(&forbidden).is_err());
+    let mut missing = scoped;
+    missing
+        .on_conflict
+        .as_mut()
+        .unwrap()
+        .where_conditions
+        .clear();
+    assert!(AstEncoder::encode_cmd(&missing).is_err());
+}
+
+#[test]
+fn positional_scope_and_filter_parameters_keep_their_order() {
+    register();
+    let base = Qail::add(TABLE)
+        .columns(["id", "status"])
+        .values(vec![Value::Int(1), Value::String("changed".into())]);
+    let cmd = update(base.with_rls(&RlsContext::tenant("a'bound")).unwrap())
+        .eq(format!("{TABLE}.id"), 1)
+        .or_filter(format!("{TABLE}.status"), Operator::Eq, "initial")
+        .or_filter(format!("{TABLE}.status"), Operator::Eq, "ready");
+    let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+    assert!(sql.ends_with("WHERE qail_e1_builder_rows.id = $4 AND (qail_e1_builder_rows.status = $5 OR qail_e1_builder_rows.status = $6) AND qail_e1_builder_rows.tenant_id = $7"), "{sql}");
+    assert_eq!(params.len(), 7);
+    assert_eq!(params[2], params[6]);
+    assert_eq!(params[6].as_deref(), Some(b"a'bound".as_slice()));
+}
+
+#[test]
+fn replacing_conflict_preserves_additional_scope_column_predicates() {
+    register();
+    for mode in MODES {
+        let mut cmd = command(mode, 1, "a", "changed");
+        let restriction = eq(&format!("{TABLE}.tenant_id"), "b");
+        cmd.on_conflict
+            .as_mut()
+            .unwrap()
+            .where_conditions
+            .push(restriction.clone());
+        let cmd = update(update(cmd.on_conflict_nothing(&["id"])));
+        let guards = &cmd.on_conflict.as_ref().unwrap().where_conditions;
+        assert!(guards.contains(&restriction), "{mode}: {guards:?}");
+        assert_eq!(guards.len(), 2, "{mode}");
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert!(
+            sql.ends_with("tenant_id = $4 AND qail_e1_builder_rows.tenant_id = $5"),
+            "{sql}"
+        );
+        assert_eq!(params[3].as_deref(), Some(b"a".as_slice()));
+        assert_eq!(params[4].as_deref(), Some(b"b".as_slice()));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (QAIL_TEST_DB_URL)"]
+async fn synthetic_lab_both_scope_orders_and_replacements() -> PgResult<()> {
+    register();
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    // Fixed name is session-local: parallel tests cannot see or change this table.
+    driver.execute_simple(&format!("CREATE TEMP TABLE {TABLE} (id integer PRIMARY KEY, tenant_id text NOT NULL, status text NOT NULL)")).await?;
+    driver
+        .execute_simple(&format!("INSERT INTO {TABLE} VALUES (1, 'a', 'initial')"))
+        .await?;
+    let mut failures = Vec::new();
+    for mode in MODES {
+        driver.begin().await?;
+        let cmd = command(mode, 1, "b", "must-not-land");
+        let affected = driver.execute(&cmd).await?;
+        let returned = driver.fetch_all(&cmd.returning(["status"])).await?.len();
+        let rows = driver
+            .simple_query(&format!("SELECT status FROM {TABLE} WHERE id=1"))
+            .await?;
+        let status = rows[0].get_string(0).unwrap();
+        driver.rollback().await?;
+        println!(
+            "{mode}: unauthorized affected={affected}, returning={returned}, status={status}; rolled back"
+        );
+        if (affected, returned, status.as_str()) != (0, 0, "initial") {
+            failures.push(mode);
+        }
+        driver.begin().await?;
+        assert_eq!(
+            driver.execute(&command(mode, 1, "a", "permitted")).await?,
+            1
+        );
+        assert_eq!(
+            driver
+                .fetch_all(&command(mode, 1, "a", "permitted").returning(["status"]))
+                .await?
+                .len(),
+            1
+        );
+        assert_eq!(driver.execute(&command(mode, 2, "b", "inserted")).await?, 1);
+        let rows = driver
+            .simple_query(&format!("SELECT tenant_id, status FROM {TABLE} WHERE id=2"))
+            .await?;
+        assert_eq!(rows[0].get_string(0).as_deref(), Some("b"));
+        assert_eq!(rows[0].get_string(1).as_deref(), Some("inserted"));
+        driver.rollback().await?;
+        println!("{mode}: permitted affected=1/returning=1, nonconflicting insert=1; rolled back");
+        driver.begin().await?;
+        let mut composed = command(mode, 1, "a", "composed")
+            .eq(format!("{TABLE}.id"), 1)
+            .or_filter(format!("{TABLE}.status"), Operator::Eq, "initial")
+            .or_filter(format!("{TABLE}.status"), Operator::Eq, "ready");
+        composed
