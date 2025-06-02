@@ -131,3 +131,137 @@ fn query_error_string(err: PgError) -> PgResult<String> {
     match err {
         PgError::Query(message) | PgError::Connection(message) | PgError::Encode(message) => {
             Ok(message)
+        }
+        other => Err(other),
+    }
+}
+
+fn text_cell(row: &qail_pg::PgRow, idx: usize, label: &str) -> PgResult<String> {
+    row.get_string(idx)
+        .ok_or_else(|| PgError::Query(format!("missing {label} cell")))
+}
+
+#[tokio::test]
+#[ignore = "Requires live PostgreSQL; default local target is qail-pg18-lab on 127.0.0.1:55432"]
+async fn checked_driver_fetch_execute_and_batch_preflight_against_postgres() -> PgResult<()> {
+    let mut driver = connect().await?;
+    let table = test_table("qail_access_driver");
+    create_access_table(&mut driver, &table).await?;
+
+    let result = async {
+        driver
+            .execute_simple(&format!(
+                "INSERT INTO {table} (id, name, private_note, tenant_id)
+                 VALUES (1, 'seed', 'secret', '{TENANT_A}')"
+            ))
+            .await?;
+
+        let policy = policy_for(&table);
+        let ctx = access_ctx();
+        let allowed_read = Qail::get(&table).columns(["id", "name"]).order_asc("id");
+        let rows = driver
+            .fetch_all_checked(&allowed_read, &ctx, &policy)
+            .await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(text_cell(&rows[0], 1, "name")?, "seed");
+
+        let denied_read = Qail::get(&table).columns(["id", "private_note"]);
+        let err = driver
+            .fetch_all_checked(&denied_read, &ctx, &policy)
+            .await
+            .err()
+            .ok_or_else(|| PgError::Query("private_note read should be denied".into()))?;
+        assert!(query_error_string(err)?.contains("private_note"));
+
+        let one = driver
+            .fetch_one_checked(
+                &Qail::get(&table).columns(["id"]).eq("id", 1),
+                &ctx,
+                &policy,
+            )
+            .await?;
+        assert_eq!(
+            one.get_i32(0)
+                .ok_or_else(|| PgError::Query("missing id cell".into()))?,
+            1
+        );
+
+        let add = Qail::add(&table)
+            .columns(["id", "name"])
+            .values([Value::Int(2), Value::String("created".into())]);
+        assert_eq!(driver.execute_checked(&add, &ctx, &policy).await?, 1);
+
+        let batch_allowed = Qail::add(&table)
+            .columns(["id", "name"])
+            .values([Value::Int(3), Value::String("batch-should-not-run".into())]);
+        let batch_denied = Qail::add(&table)
+            .columns(["id", "private_note"])
+            .values([Value::Int(4), Value::String("denied".into())]);
+        let err = driver
+            .execute_batch_checked(&[batch_allowed, batch_denied], &ctx, &policy)
+            .await
+            .err()
+            .ok_or_else(|| PgError::Query("denied batch command should fail".into()))?;
+        assert!(query_error_string(err)?.contains("private_note"));
+
+        let skipped = driver
+            .fetch_all(&Qail::get(&table).columns(["id"]).eq("id", 3))
+            .await?;
+        assert!(
+            skipped.is_empty(),
+            "batch preflight must reject before the first command executes"
+        );
+
+        Ok(())
+    }
+    .await;
+
+    let cleanup = drop_table(&mut driver, &table).await;
+    result.and(cleanup)
+}
+
+#[tokio::test]
+#[ignore = "Requires live PostgreSQL; default local target is qail-pg18-lab on 127.0.0.1:55432"]
+async fn checked_copy_and_stream_paths_against_postgres() -> PgResult<()> {
+    let mut driver = connect().await?;
+    let table = test_table("qail_access_copy");
+    create_access_table(&mut driver, &table).await?;
+
+    let result = async {
+        let policy = policy_for(&table);
+        let ctx = access_ctx();
+
+        let bulk_cmd = Qail::add(&table).columns(["id", "name"]);
+        let rows = vec![
+            vec![Value::Int(10), Value::String("bulk-a".into())],
+            vec![Value::Int(11), Value::String("bulk-b".into())],
+        ];
+        assert_eq!(
+            driver
+                .copy_bulk_checked(&bulk_cmd, &rows, &ctx, &policy)
+                .await?,
+            2
+        );
+
+        let denied_bulk = Qail::add(&table).columns(["id", "private_note"]);
+        let err = driver
+            .copy_bulk_checked(
+                &denied_bulk,
+                &[vec![Value::Int(12), Value::String("hidden".into())]],
+                &ctx,
+                &policy,
+            )
+            .await
+            .err()
+            .ok_or_else(|| PgError::Query("private_note COPY insert should be denied".into()))?;
+        assert!(query_error_string(err)?.contains("private_note"));
+
+        let export_columns = vec!["id".to_string(), "name".to_string()];
+        let exported = driver
+            .copy_export_table_checked(&table, &export_columns, &ctx, &policy)
+            .await?;
+        let exported = String::from_utf8(exported)
+            .map_err(|err| PgError::Protocol(format!("COPY output was not UTF-8: {err}")))?;
+        assert!(exported.contains("bulk-a"));
+        assert!(exported.contains("bulk-b"));
+
