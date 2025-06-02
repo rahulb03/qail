@@ -110,3 +110,116 @@ fn corpus() -> Vec<(&'static str, Qail)> {
                 .column_expr(count().alias("n"))
                 .group_by(["status"])
                 .having_cond(cond(count().build(), Operator::Gt, 1)),
+        ),
+        (
+            "window without frame",
+            Qail::get("orders").column_expr(window("row_number", None)),
+        ),
+        (
+            "window with aggregate filter",
+            Qail::get("orders").column_expr(filtered_window()),
+        ),
+        (
+            "window rows frame",
+            Qail::get("orders").column_expr(window(
+                "sum",
+                Some(WindowFrame::Rows {
+                    start: FrameBound::UnboundedPreceding,
+                    end: FrameBound::CurrentRow,
+                    exclude: FrameExclusion::NoOthers,
+                }),
+            )),
+        ),
+        (
+            "window range frame",
+            Qail::get("orders").column_expr(window(
+                "avg",
+                Some(WindowFrame::Range {
+                    start: FrameBound::Preceding(3),
+                    end: FrameBound::Following(2),
+                    exclude: FrameExclusion::NoOthers,
+                }),
+            )),
+        ),
+        (
+            "window groups frame with exclusion",
+            Qail::get("orders").column_expr(window(
+                "sum",
+                Some(WindowFrame::Groups {
+                    start: FrameBound::Preceding(1),
+                    end: FrameBound::CurrentRow,
+                    exclude: FrameExclusion::Ties,
+                }),
+            )),
+        ),
+        (
+            "window interval range frame",
+            Qail::get("orders").column_expr(window(
+                "avg",
+                Some(WindowFrame::Range {
+                    start: FrameBound::IntervalPreceding {
+                        amount: 7,
+                        unit: IntervalUnit::Day,
+                    },
+                    end: FrameBound::CurrentRow,
+                    exclude: FrameExclusion::CurrentRow,
+                }),
+            )),
+        ),
+        (
+            "array slice",
+            Qail::get("orders").column_expr(Expr::ArraySlice {
+                expr: Box::new(Expr::Named("tags".to_string())),
+                lower: Some(Box::new(Expr::Literal(Value::Int(1)))),
+                upper: Some(Box::new(Expr::Literal(Value::Int(2)))),
+                alias: Some("first_tags".to_string()),
+            }),
+        ),
+        (
+            "for update nowait of",
+            base().for_update().nowait().lock_of(["orders"]),
+        ),
+        ("for update", base().where_eq("id", 1).for_update()),
+        ("skip locked", base().limit(5).for_update_skip_locked()),
+        ("for no key update", base().for_no_key_update()),
+        ("for share", base().for_share()),
+        ("for key share", base().for_key_share()),
+        (
+            "cte",
+            Qail::get("recent")
+                .with("recent", base().order_desc("id").limit(3))
+                .columns(["id"]),
+        ),
+        ("recursive cte", {
+            let cte = CTEDef {
+                name: "tree".to_string(),
+                recursive: true,
+                columns: vec!["id".to_string(), "parent_id".to_string()],
+                base_query: Box::new(Qail::get("nodes").columns(["id", "parent_id"])),
+                recursive_query: Some(Box::new(
+                    Qail::get("nodes")
+                        .columns(["nodes.id", "nodes.parent_id"])
+                        .inner_join("tree", "nodes.parent_id", "tree.id"),
+                )),
+                source_table: None,
+                materialization: None,
+                search: None,
+                cycle: None,
+            };
+            Qail::get("tree").with_cte(cte).columns(["id"])
+        }),
+        ("materialized cte", {
+            let cte = CTEDef {
+                name: "recent".to_string(),
+                recursive: false,
+                columns: Vec::new(),
+                base_query: Box::new(base().order_desc("id").limit(3)),
+                recursive_query: None,
+                source_table: None,
+                materialization: Some(CteMaterialization::Materialized),
+                search: None,
+                cycle: None,
+            };
+            Qail::get("recent").with_cte(cte).columns(["id"])
+        }),
+        (
