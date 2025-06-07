@@ -114,3 +114,120 @@ enum Mode {
 }
 
 impl Mode {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "single" => Ok(Self::Single),
+            "pipeline" => Ok(Self::Pipeline),
+            "pool10" | "pool" => Ok(Self::Pool10),
+            "latency" | "lat" => Ok(Self::Latency),
+            other => Err(format!(
+                "unknown mode '{}' (expected single | pipeline | pool10 | latency)",
+                other
+            )),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Pipeline => "pipeline",
+            Self::Pool10 => "pool10",
+            Self::Latency => "latency",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatementMode {
+    Prepared,
+    Unprepared,
+}
+
+impl StatementMode {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "prepared" | "prep" => Ok(Self::Prepared),
+            "unprepared" | "uncached" | "raw" => Ok(Self::Unprepared),
+            other => Err(format!(
+                "unknown statement mode '{}' (expected prepared | unprepared)",
+                other
+            )),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Prepared => "prepared",
+            Self::Unprepared => "unprepared",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Workload {
+    Point,
+    WideRows,
+    LargeRows,
+    ManyParams,
+    MonsterCte,
+}
+
+impl Workload {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "point" | "lookup" => Ok(Self::Point),
+            "wide_rows" | "wide" => Ok(Self::WideRows),
+            "large_rows" | "large" => Ok(Self::LargeRows),
+            "many_params" | "params" => Ok(Self::ManyParams),
+            "monster_cte" | "cte" | "server_heavy" => Ok(Self::MonsterCte),
+            other => Err(format!(
+                "unknown workload '{}' (expected point | wide_rows | large_rows | many_params | monster_cte)",
+                other
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultMode {
+    CompleteOnly,
+    ScalarInt,
+    WideRows,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WorkloadSpec {
+    workload: Workload,
+    name: &'static str,
+    sql: &'static str,
+    total_queries: usize,
+    iterations: usize,
+    latency_samples: usize,
+    result_mode: ResultMode,
+    requires_bench_payload: bool,
+}
+
+impl WorkloadSpec {
+    fn new(workload: Workload) -> Self {
+        match workload {
+            Workload::Point => Self {
+                workload,
+                name: "point",
+                sql: SQL_BY_ID,
+                total_queries: POINT_TOTAL_QUERIES,
+                iterations: POINT_ITERATIONS,
+                latency_samples: 2_000,
+                result_mode: ResultMode::CompleteOnly,
+                requires_bench_payload: false,
+            },
+            Workload::WideRows => Self {
+                workload,
+                name: "wide_rows",
+                sql: WIDE_ROWS_SQL,
+                total_queries: WIDE_ROWS_TOTAL_QUERIES,
+                iterations: WIDE_ROWS_ITERATIONS,
+                latency_samples: 120,
+                result_mode: ResultMode::WideRows,
+                requires_bench_payload: false,
+            },
+            Workload::LargeRows => Self {
