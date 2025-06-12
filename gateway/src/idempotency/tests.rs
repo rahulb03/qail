@@ -102,3 +102,107 @@ fn idempotency_scope_keeps_users_isolated_without_tenant() {
 }
 
 #[test]
+fn idempotency_scope_for_anonymous_is_shared_literal() {
+    let auth = crate::auth::AuthContext::anonymous();
+    assert_eq!(idempotency_scope_from_auth(&auth), "anonymous");
+}
+
+#[test]
+fn store_different_keys_independent() {
+    let store = IdempotencyStore::new(100, Duration::from_secs(60));
+
+    store.insert(
+        "op-1",
+        "key-a",
+        CachedResponse {
+            status: 201,
+            body: b"a".to_vec(),
+            content_type: "application/json".to_string(),
+            replay_headers: vec![],
+            request_fingerprint: "POST:/test".to_string(),
+        },
+    );
+    store.insert(
+        "op-1",
+        "key-b",
+        CachedResponse {
+            status: 200,
+            body: b"b".to_vec(),
+            content_type: "application/json".to_string(),
+            replay_headers: vec![],
+            request_fingerprint: "POST:/test".to_string(),
+        },
+    );
+
+    let a = store.get("op-1", "key-a").unwrap();
+    let b = store.get("op-1", "key-b").unwrap();
+    assert_eq!(a.status, 201);
+    assert_eq!(b.status, 200);
+}
+
+#[test]
+fn is_mutation_method_check() {
+    assert!(is_mutation_method(&Method::POST));
+    assert!(is_mutation_method(&Method::PATCH));
+    assert!(is_mutation_method(&Method::DELETE));
+    assert!(!is_mutation_method(&Method::GET));
+    assert!(!is_mutation_method(&Method::HEAD));
+    assert!(!is_mutation_method(&Method::OPTIONS));
+    assert!(!is_mutation_method(&Method::PUT));
+}
+
+#[test]
+fn transaction_paths_bypass_idempotency() {
+    for path in [
+        "/txn",
+        "/txn/begin",
+        "/txn/query",
+        "/txn/commit?trace=1",
+        "/txn/rollback",
+        "/txn/savepoint",
+    ] {
+        let uri = path.parse::<Uri>().expect("valid transaction uri");
+        assert!(is_transaction_path(&uri), "{path} should bypass");
+    }
+
+    for path in ["/txns/begin", "/api/txn/begin", "/transaction/begin"] {
+        let uri = path.parse::<Uri>().expect("valid non-transaction uri");
+        assert!(!is_transaction_path(&uri), "{path} should not bypass");
+    }
+}
+
+#[test]
+fn extract_idempotency_key_from_header() {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/test")
+        .header("idempotency-key", "abc-123")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        extract_idempotency_key(&req).unwrap(),
+        Some("abc-123".to_string())
+    );
+
+    let req2 = Request::builder()
+        .method(Method::POST)
+        .uri("/test")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(extract_idempotency_key(&req2).unwrap(), None);
+
+    let req3 = Request::builder()
+        .method(Method::POST)
+        .uri("/test")
+        .header("idempotency-key", "  ")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(extract_idempotency_key(&req3).unwrap(), None);
+}
+
+#[test]
+fn extract_idempotency_key_rejects_invalid_keys() {
+    let long_key = "a".repeat(256);
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/test")
