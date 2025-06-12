@@ -1,0 +1,128 @@
+use std::sync::Arc;
+
+use axum::extract::ws::{Message, WebSocket};
+use futures::{SinkExt, StreamExt};
+use tokio::sync::mpsc;
+
+use crate::GatewayState;
+use crate::auth::ensure_tenant_rate_limit;
+
+use super::listener::{listener_rpc, run_listener_session};
+use super::message::handle_client_message;
+use super::{
+    ListenControl, ListenerNotification, WS_MAX_MESSAGE_BYTES, WS_NOTIFY_QUEUE_CAPACITY,
+    WS_OUTBOX_CAPACITY, WsClientMessage, WsConnectionState, WsServerMessage,
+    decrement_channel_refcount, prune_finished_live_query_tasks,
+};
+
+const WS_ERR_TOKEN_EXPIRED: &str = "Authentication token expired; reconnect with a fresh token";
+
+async fn send_token_expired(tx: &mpsc::Sender<WsServerMessage>) {
+    let _ = tx
+        .send(WsServerMessage::Error {
+            message: WS_ERR_TOKEN_EXPIRED.to_string(),
+        })
+        .await;
+}
+
+pub(super) async fn handle_socket(
+    socket: WebSocket,
+    state: Arc<GatewayState>,
+    auth: crate::auth::AuthContext,
+) {
+    let user_id = auth.user_id.clone();
+    let (mut sender, mut receiver) = socket.split();
+
+    let (tx, mut rx) = mpsc::channel::<WsServerMessage>(WS_OUTBOX_CAPACITY);
+    let (notify_tx, mut notify_rx) =
+        mpsc::channel::<ListenerNotification>(WS_NOTIFY_QUEUE_CAPACITY);
+    let (listener_tx, listener_rx) = mpsc::unbounded_channel::<ListenControl>();
+    let mut listener_task = tokio::spawn(run_listener_session(
+        Arc::clone(&state),
+        tx.clone(),
+        notify_tx,
+        listener_rx,
+    ));
+
+    let send_task = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            let text = match serde_json::to_string(&msg) {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::error!("Failed to serialize WS message: {}", e);
+                    continue;
+                }
+            };
+
+            if sender.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut conn_state = WsConnectionState {
+        subscribed_channels: Vec::new(),
+        manual_subscriptions: std::collections::HashSet::new(),
+        channel_refcounts: std::collections::HashMap::new(),
+        live_query_tasks: std::collections::HashMap::new(),
+        live_query_triggers: std::collections::HashMap::new(),
+        live_query_channels: std::collections::HashMap::new(),
+    };
+
+    loop {
+        if auth.is_token_expired_now() {
+            send_token_expired(&tx).await;
+            break;
+        }
+
+        // Keep task tracking bounded when pollers exit due transient failures.
+        prune_finished_live_query_tasks(&mut conn_state.live_query_tasks);
+        let stale_tables: Vec<String> = conn_state
+            .live_query_channels
+            .keys()
+            .filter(|table| !conn_state.live_query_tasks.contains_key(*table))
+            .cloned()
+            .collect();
+        for table in stale_tables {
+            conn_state.live_query_triggers.remove(&table);
+            if let Some(channel) = conn_state.live_query_channels.remove(&table)
+                && decrement_channel_refcount(&mut conn_state, &channel)
+                && let Err(e) = listener_rpc(&listener_tx, |reply| ListenControl::Unlisten {
+                    channel: channel.clone(),
+                    reply,
+                })
+                .await
+            {
+                tracing::warn!(
+                    table = %table,
+                    channel = %channel,
+                    "WS stale LiveQuery UNLISTEN failed: {}",
+                    e
+                );
+            }
+        }
+
+        tokio::select! {
+            maybe_msg = receiver.next() => {
+                let Some(msg_result) = maybe_msg else {
+                    break;
+                };
+                let Ok(msg) = msg_result else {
+                    break;
+                };
+                match msg {
+                    Message::Text(text) => {
+                        if auth.is_token_expired_now() {
+                            send_token_expired(&tx).await;
+                            break;
+                        }
+                        if let Err(e) = ensure_tenant_rate_limit(state.as_ref(), &auth).await {
+                            let _ = tx
+                                .send(WsServerMessage::Error {
+                                    message: e.message.clone(),
+                                })
+                                .await;
+                            continue;
+                        }
+                        if text.len() > WS_MAX_MESSAGE_BYTES {
+                            let _ = tx
