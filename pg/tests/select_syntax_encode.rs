@@ -262,3 +262,135 @@ fn dsl_merge_returning() {
     let cmd = parsed(
         "merge users as u using staging_users as s on u.id = s.id \
          when matched then delete returning u.id",
+    );
+    assert_eq!(cmd.returning, Some(vec![Expr::Named("u.id".to_string())]));
+    assert!(
+        cmd.to_sql().ends_with(" RETURNING u.id"),
+        "{}",
+        cmd.to_sql()
+    );
+    assert!(
+        native(&cmd).ends_with(" RETURNING u.id"),
+        "{}",
+        native(&cmd)
+    );
+}
+
+#[test]
+fn dsl_qualified_wildcard() {
+    assert_both(
+        &parsed("get orders fields orders.*, orders.id"),
+        "SELECT orders.*, orders.id FROM orders",
+    );
+}
+
+#[test]
+fn dsl_subscripts() {
+    assert_both(
+        &parsed("get orders fields arr[1] as first"),
+        "SELECT arr[1] AS first FROM orders",
+    );
+    assert_both(
+        &parsed("get orders fields array_append(arr, 2)[1]"),
+        "SELECT (ARRAY_APPEND(arr, 2))[1] FROM orders",
+    );
+}
+
+// ---------------------------------------------------------------- B7
+
+#[test]
+fn dsl_row_locks() {
+    assert_both(
+        &parsed("get jobs for update"),
+        "SELECT * FROM jobs FOR UPDATE",
+    );
+    let cmd = parsed("get jobs where state = 'queued' limit 5 for update skip locked");
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT * FROM jobs WHERE state = 'queued' LIMIT 5 FOR UPDATE SKIP LOCKED"
+    );
+    assert_eq!(
+        native(&cmd),
+        "SELECT * FROM jobs WHERE state = $1 LIMIT 5 FOR UPDATE SKIP LOCKED"
+    );
+    assert_both(
+        &parsed("get jobs for no key update nowait"),
+        "SELECT * FROM jobs FOR NO KEY UPDATE NOWAIT",
+    );
+    assert_both(
+        &parsed("get jobs for key share of jobs"),
+        "SELECT * FROM jobs FOR KEY SHARE OF jobs",
+    );
+    assert!(qail_core::parse("get jobs for update nowait skip locked").is_err());
+}
+
+// ---------------------------------------------------------------- B8
+
+#[test]
+fn dsl_cte_materialization() {
+    let cmd = parsed(
+        "with recent as materialized (get orders fields id where paid = true) get recent fields id",
+    );
+    let (preview, wire) = both(&cmd);
+    assert!(
+        preview.starts_with("WITH recent AS MATERIALIZED (SELECT id FROM orders"),
+        "{preview}"
+    );
+    assert!(
+        wire.starts_with("WITH recent AS MATERIALIZED (SELECT id FROM orders"),
+        "{wire}"
+    );
+
+    let cmd = parsed("with recent as not materialized (get orders fields id) get recent fields id");
+    assert!(
+        cmd.to_sql().contains("AS NOT MATERIALIZED ("),
+        "{}",
+        cmd.to_sql()
+    );
+    assert!(
+        native(&cmd).contains("AS NOT MATERIALIZED ("),
+        "{}",
+        native(&cmd)
+    );
+}
+
+// ---------------------------------------------------------------- B5
+
+#[test]
+fn dsl_groups_frame_with_exclusion() {
+    assert_both(
+        &parsed(
+            "get orders fields sum(amount) over (order by day groups between 1 preceding and current row exclude ties) as s",
+        ),
+        "SELECT SUM(amount) OVER (ORDER BY day ASC GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES) AS s FROM orders",
+    );
+}
+
+// ---------------------------------------------------------------- B11
+
+#[test]
+fn dsl_array_slices() {
+    assert_both(
+        &parsed("get orders fields arr[1:3] as head"),
+        "SELECT arr[1:3] AS head FROM orders",
+    );
+    assert_both(
+        &parsed("get orders fields arr[2:], arr[:2]"),
+        "SELECT arr[2:], arr[:2] FROM orders",
+    );
+}
+
+#[test]
+fn params_number_left_to_right_around_new_syntax() {
+    let cmd = Qail::get("orders")
+        .column_expr(appended_first())
+        .eq("status", "paid")
+        .eq("region", "eu");
+    let (sql, params) = native_with_params(&cmd);
+    assert_eq!(
+        sql,
+        "SELECT (ARRAY_APPEND(ARRAY[1], 2))[1] AS first FROM orders WHERE status = $1 AND region = $2"
+    );
+    assert_eq!(params[0].as_deref(), Some(b"paid".as_slice()));
+    assert_eq!(params[1].as_deref(), Some(b"eu".as_slice()));
+}
