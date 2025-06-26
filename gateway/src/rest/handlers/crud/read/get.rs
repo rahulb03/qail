@@ -114,3 +114,120 @@ pub(crate) async fn get_by_id_handler(
     };
 
     let mut data = rows.first().map(row_to_json);
+
+    // Branch overlay: check if this row is overridden on the branch.
+    if let Some(branch_name) = branch_ctx.branch_name() {
+        let overlay_rows = match read_branch_overlay_rows(&mut conn, branch_name, &table_name).await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                conn.release().await;
+                return Err(err);
+            }
+        };
+        data = apply_branch_overlay_to_single_row(&overlay_rows, data, pk, &id)?;
+    }
+
+    conn.release().await;
+
+    if let Some(row) = data.as_mut()
+        && !apply_branch_single_row_constraints(
+            row,
+            &branch_policy_filter_cages,
+            branch_projection.as_deref(),
+        )?
+    {
+        data = None;
+    }
+
+    let mut data = data.ok_or_else(|| ApiError::not_found(format!("{}/{}", table_name, id)))?;
+
+    // ── Tenant Boundary Invariant ────────────────────────────────────
+    if let Some((scope_column, tenant_id)) = tenant_scope.as_ref() {
+        let _proof = crate::tenant_guard::verify_tenant_boundary(
+            std::slice::from_ref(&data),
+            tenant_id,
+            scope_column,
+            &table_name,
+            "rest_get_by_id",
+        )
+        .map_err(|v| {
+            tracing::error!("{}", v);
+            ApiError::internal("Data integrity error")
+        })?;
+    }
+    if strip_tenant_scope_column && let Some((scope_column, _)) = tenant_scope.as_ref() {
+        crate::tenant_guard::strip_tenant_column_from_json_rows(
+            std::slice::from_mut(&mut data),
+            scope_column,
+        );
+    }
+
+    Ok(Json(SingleResponse { data }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_branch_single_row_constraints;
+    use qail_core::ast::{
+        Cage, CageKind, Condition, Expr, LogicalOp, Operator, Value as QailValue,
+    };
+    use serde_json::json;
+
+    fn policy_cage(column: &str, op: Operator, value: QailValue) -> Cage {
+        Cage {
+            kind: CageKind::Filter,
+            conditions: vec![Condition {
+                left: Expr::Named(column.to_string()),
+                op,
+                value,
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::Or,
+        }
+    }
+
+    #[test]
+    fn branch_single_row_overlay_applies_policy_filter_and_projection() {
+        let cages = vec![policy_cage(
+            "region",
+            Operator::Eq,
+            QailValue::String("west".to_string()),
+        )];
+        let selected = vec![
+            "id".to_string(),
+            "name".to_string(),
+            "tenant_id".to_string(),
+        ];
+        let mut row = json!({
+            "id": "order-1",
+            "name": "visible",
+            "region": "west",
+            "secret": "hidden",
+            "tenant_id": "tenant-a"
+        });
+
+        let visible =
+            apply_branch_single_row_constraints(&mut row, &cages, Some(&selected)).unwrap();
+
+        assert!(visible);
+        assert_eq!(
+            row,
+            json!({"id": "order-1", "name": "visible", "tenant_id": "tenant-a"})
+        );
+    }
+
+    #[test]
+    fn branch_single_row_overlay_policy_mismatch_is_hidden() {
+        let cages = vec![policy_cage(
+            "region",
+            Operator::Eq,
+            QailValue::String("west".to_string()),
+        )];
+        let mut row = json!({"id": "order-1", "region": "east", "tenant_id": "tenant-a"});
+
+        let visible = apply_branch_single_row_constraints(&mut row, &cages, None).unwrap();
+
+        assert!(!visible);
+    }
+}
