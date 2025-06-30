@@ -117,3 +117,122 @@ fn normalize_trigger_rejects_invalid_header_name() {
 fn delivery_headers_fail_closed_on_invalid_or_reserved_values() {
     let mut headers = HashMap::new();
     headers.insert("x-api-key".to_string(), "secret".to_string());
+    let validated = super::delivery::validate_delivery_headers(&headers).unwrap();
+    assert_eq!(validated.len(), 1);
+
+    headers.insert("content-type".to_string(), "text/plain".to_string());
+    let err = super::delivery::validate_delivery_headers(&headers).unwrap_err();
+    assert!(err.contains("reserved header"));
+
+    let mut headers = HashMap::new();
+    headers.insert("bad header".to_string(), "value".to_string());
+    let err = super::delivery::validate_delivery_headers(&headers).unwrap_err();
+    assert!(err.contains("invalid header name"));
+
+    let mut headers = HashMap::new();
+    headers.insert("x-api-key".to_string(), "bad\r\nvalue".to_string());
+    let err = super::delivery::validate_delivery_headers(&headers).unwrap_err();
+    assert!(err.contains("invalid header value"));
+}
+
+#[test]
+fn delivery_headers_enforce_config_size_limits() {
+    let mut headers = HashMap::new();
+    for idx in 0..=MAX_WEBHOOK_HEADERS {
+        headers.insert(format!("x-test-{}", idx), "value".to_string());
+    }
+    let err = super::delivery::validate_delivery_headers(&headers).unwrap_err();
+    assert!(err.contains("too many headers"));
+
+    let mut headers = HashMap::new();
+    headers.insert(
+        "x".repeat(MAX_WEBHOOK_HEADER_NAME_LEN + 1),
+        "value".to_string(),
+    );
+    let err = super::delivery::validate_delivery_headers(&headers).unwrap_err();
+    assert!(err.contains("max name length"));
+
+    let mut headers = HashMap::new();
+    headers.insert(
+        "x-test".to_string(),
+        "v".repeat(MAX_WEBHOOK_HEADER_VALUE_LEN + 1),
+    );
+    let err = super::delivery::validate_delivery_headers(&headers).unwrap_err();
+    assert!(err.contains("max value length"));
+}
+
+#[test]
+fn retry_delay_is_bounded() {
+    assert_eq!(retry_delay(1), Duration::from_secs(1));
+    assert_eq!(retry_delay(2), Duration::from_secs(2));
+    assert_eq!(
+        retry_delay(MAX_BACKOFF_EXPONENT + 20),
+        Duration::from_secs(1u64 << MAX_BACKOFF_EXPONENT)
+    );
+}
+
+#[test]
+fn webhook_permit_gate_sheds_when_full() {
+    let sem = Arc::new(tokio::sync::Semaphore::new(1));
+    let held = try_acquire_webhook_permit(&sem, "t").expect("first permit should succeed");
+    assert!(
+        try_acquire_webhook_permit(&sem, "t").is_none(),
+        "second permit should be rejected while full"
+    );
+    drop(held);
+    assert!(
+        try_acquire_webhook_permit(&sem, "t").is_some(),
+        "permit should be available after release"
+    );
+}
+
+// ══════════════════════════════════════════════════════════════════
+// SECURITY: SSRF protection red-team tests (E4)
+// ══════════════════════════════════════════════════════════════════
+
+#[test]
+fn ssrf_allows_public_https() {
+    assert!(validate_webhook_url("https://api.example.com/hook").is_ok());
+    assert!(validate_webhook_url("https://hooks.slack.com/services/T00/B00/xxx").is_ok());
+}
+
+#[test]
+fn ssrf_allows_public_http() {
+    assert!(validate_webhook_url("http://webhook.example.com/trigger").is_ok());
+}
+
+#[test]
+fn ssrf_rejects_localhost_variations() {
+    assert!(validate_webhook_url("http://localhost/hook").is_err());
+    assert!(validate_webhook_url("http://localhost:8080/hook").is_err());
+    assert!(validate_webhook_url("http://LOCALHOST/hook").is_err());
+    assert!(validate_webhook_url("http://api.localhost/hook").is_err());
+    assert!(validate_webhook_url("http://printer.local/hook").is_err());
+    assert!(validate_webhook_url("http://router.localdomain/hook").is_err());
+    assert!(validate_webhook_url("http://internal.home.arpa/hook").is_err());
+    assert!(validate_webhook_url("http://127.0.0.1/hook").is_err());
+    assert!(validate_webhook_url("http://127.0.0.1:3000/hook").is_err());
+    assert!(validate_webhook_url("http://[::1]/hook").is_err());
+}
+
+#[test]
+fn ssrf_rejects_private_rfc1918() {
+    // 10.0.0.0/8
+    assert!(validate_webhook_url("http://10.0.0.1/hook").is_err());
+    assert!(validate_webhook_url("http://10.255.255.255/hook").is_err());
+    // 172.16.0.0/12
+    assert!(validate_webhook_url("http://172.16.0.1/hook").is_err());
+    assert!(validate_webhook_url("http://172.31.255.255/hook").is_err());
+    // 192.168.0.0/16
+    assert!(validate_webhook_url("http://192.168.1.1/hook").is_err());
+    assert!(validate_webhook_url("http://192.168.0.1:9090/hook").is_err());
+}
+
+#[test]
+fn ssrf_rejects_link_local() {
+    assert!(validate_webhook_url("http://169.254.1.1/hook").is_err());
+    assert!(validate_webhook_url("http://169.254.169.254/hook").is_err());
+}
+
+#[test]
+fn ssrf_rejects_cloud_metadata() {
