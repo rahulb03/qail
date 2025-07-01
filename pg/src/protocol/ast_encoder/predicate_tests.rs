@@ -95,3 +95,100 @@ fn join_in_and_null_checks_keep_their_arity() {
     );
     assert!(params.is_empty());
 }
+
+#[test]
+fn case_json_exists_uses_function_syntax() {
+    let cmd = qail_core::parser::parse(
+        "get events fields case when payload json_exists '$.a' then 1 else 0 end",
+    )
+    .expect("parse");
+    let (sql, _) = encode(&cmd);
+    assert!(
+        sql.contains("CASE WHEN JSON_EXISTS(payload, '$.a') THEN 1 ELSE 0 END"),
+        "{sql}"
+    );
+}
+
+#[test]
+fn case_exists_and_array_membership_match_where() {
+    let exists = Condition {
+        left: Expr::Named(String::new()),
+        op: Operator::Exists,
+        value: Value::Subquery(Box::new(Qail::get("items").columns(["id"]))),
+        is_array_unnest: false,
+    };
+    let member = Condition {
+        left: col("o.tag_ids"),
+        op: Operator::Eq,
+        value: Value::Column("t.id".to_string()),
+        is_array_unnest: true,
+    };
+    let cmd = Qail::get("orders o").columns_expr([case_when(exists, Expr::Literal(Value::Int(1)))
+        .when(member, Expr::Literal(Value::Int(2)))
+        .otherwise(Expr::Literal(Value::Int(0)))
+        .build()]);
+    let (sql, _) = encode(&cmd);
+    assert_eq!(
+        sql,
+        "SELECT CASE WHEN EXISTS (SELECT id FROM items) THEN 1 \
+         WHEN EXISTS (SELECT 1 FROM unnest(o.tag_ids) _el WHERE _el = t.id) THEN 2 \
+         ELSE 0 END FROM orders o"
+    );
+}
+
+#[test]
+fn projected_null_checks_are_unary() {
+    let cmd = Qail::get("orders").columns_expr([
+        Expr::Binary {
+            left: Box::new(col("amount")),
+            op: BinaryOp::IsNull,
+            right: Box::new(Expr::Literal(Value::Null)),
+            alias: None,
+        },
+        Expr::Binary {
+            left: Box::new(col("amount")),
+            op: BinaryOp::IsNotNull,
+            right: Box::new(Expr::Literal(Value::Null)),
+            alias: Some("has_amount".to_string()),
+        },
+    ]);
+    let (sql, _) = encode(&cmd);
+    assert_eq!(
+        sql,
+        "SELECT (amount IS NULL), (amount IS NOT NULL) AS has_amount FROM orders"
+    );
+}
+
+#[test]
+fn bound_subquery_in_order_by_shares_parameters() {
+    let cmd = Qail::get("orders")
+        .columns(["id"])
+        .filter("status", Operator::Eq, "paid")
+        .order_by_expr(pending_item_subquery(), SortOrder::Asc);
+    let (sql, params) = encode(&cmd);
+    assert_eq!(
+        sql,
+        "SELECT id FROM orders WHERE status = $1 ORDER BY \
+         (SELECT id FROM items WHERE status = $2 LIMIT 1)"
+    );
+    assert_eq!(text_params(&params), ["paid", "pending"]);
+}
+
+#[test]
+fn bound_subquery_in_group_by_binds_between_where_and_having() {
+    let cmd = Qail::get("orders")
+        .columns(["id"])
+        .filter("status", Operator::Eq, "paid")
+        .group_by_expr([pending_item_subquery()])
+        .having_cond(condition("total", Operator::Gt, Value::Int(2)));
+    let (sql, params) = encode(&cmd);
+    assert_eq!(
+        sql,
+        "SELECT id FROM orders WHERE status = $1 GROUP BY \
+         (SELECT id FROM items WHERE status = $2 LIMIT 1) HAVING total > $3"
+    );
+    assert_eq!(text_params(&params), ["paid", "pending", "2"]);
+}
+
+#[test]
+fn bound_subquery_on_where_left_shares_parameters() {
