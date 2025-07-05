@@ -236,3 +236,122 @@ fn ssrf_rejects_link_local() {
 
 #[test]
 fn ssrf_rejects_cloud_metadata() {
+    // AWS/GCP/Azure metadata endpoint
+    assert!(validate_webhook_url("http://169.254.169.254/latest/meta-data/").is_err());
+    assert!(validate_webhook_url("http://169.254.169.254/computeMetadata/v1/").is_err());
+}
+
+#[test]
+fn ssrf_rejects_zero_address() {
+    assert!(validate_webhook_url("http://0.0.0.0/hook").is_err());
+    assert!(validate_webhook_url("http://0.0.0.0:8080/hook").is_err());
+}
+
+#[test]
+fn ssrf_rejects_file_scheme() {
+    assert!(validate_webhook_url("file:///etc/passwd").is_err());
+}
+
+#[test]
+fn ssrf_rejects_gopher_scheme() {
+    assert!(validate_webhook_url("gopher://evil.com").is_err());
+}
+
+#[test]
+fn ssrf_rejects_ftp_scheme() {
+    assert!(validate_webhook_url("ftp://evil.com/file").is_err());
+}
+
+#[test]
+fn ssrf_rejects_url_credentials() {
+    // user:pass@host can be used to smuggle requests
+    assert!(validate_webhook_url("http://admin:password@internal.example.com/hook").is_err());
+    assert!(validate_webhook_url("https://user@10.0.0.1/hook").is_err());
+}
+
+#[test]
+fn ssrf_rejects_ipv6_mapped_ipv4_loopback() {
+    // ::ffff:127.0.0.1 — IPv6-mapped IPv4 bypass attempt
+    assert!(validate_webhook_url("http://[::ffff:127.0.0.1]/hook").is_err());
+    assert!(
+        super::ssrf::reject_private_ip("::ffff:127.0.0.1".parse::<std::net::IpAddr>().unwrap())
+            .is_err()
+    );
+}
+
+#[test]
+fn ssrf_rejects_ipv6_mapped_ipv4_private() {
+    assert!(validate_webhook_url("http://[::ffff:10.0.0.1]/hook").is_err());
+    assert!(validate_webhook_url("http://[::ffff:192.168.1.1]/hook").is_err());
+}
+
+#[test]
+fn ssrf_rejects_ipv6_unique_local() {
+    // fd00::/8 — IPv6 private range
+    assert!(validate_webhook_url("http://[fd00::1]/hook").is_err());
+    assert!(validate_webhook_url("http://[fc00::1]/hook").is_err());
+}
+
+#[test]
+fn ssrf_rejects_ipv6_link_local() {
+    assert!(validate_webhook_url("http://[fe80::1]/hook").is_err());
+}
+
+#[test]
+fn ssrf_rejects_metadata_hostname() {
+    // GCP metadata hostname
+    assert!(validate_webhook_url("http://metadata.google.internal/computeMetadata/v1/").is_err());
+    // Generic metadata keyword
+    assert!(validate_webhook_url("http://instance-metadata.local/hook").is_err());
+}
+
+#[test]
+fn ssrf_rejects_internal_hostname() {
+    assert!(validate_webhook_url("http://api.internal/hook").is_err());
+    assert!(validate_webhook_url("http://service.internal:8080/hook").is_err());
+}
+
+#[test]
+fn ssrf_rejects_current_network() {
+    // 0.x.x.x — current network
+    assert!(validate_webhook_url("http://0.1.2.3/hook").is_err());
+}
+
+#[test]
+fn ssrf_rejects_non_global_special_ipv4_ranges() {
+    assert!(validate_webhook_url("http://100.64.0.1/hook").is_err());
+    assert!(validate_webhook_url("http://100.127.255.255/hook").is_err());
+    assert!(validate_webhook_url("http://198.18.0.1/hook").is_err());
+    assert!(validate_webhook_url("http://192.0.2.1/hook").is_err());
+    assert!(validate_webhook_url("http://198.51.100.10/hook").is_err());
+    assert!(validate_webhook_url("http://203.0.113.10/hook").is_err());
+    assert!(validate_webhook_url("http://224.0.0.1/hook").is_err());
+    assert!(validate_webhook_url("http://240.0.0.1/hook").is_err());
+}
+
+#[test]
+fn ssrf_rejects_legacy_numeric_ipv4_spellings() {
+    assert!(validate_webhook_url("http://2130706433/hook").is_err());
+    assert!(validate_webhook_url("http://0177.0.0.1/hook").is_err());
+    assert!(validate_webhook_url("http://0x7f.0.0.1/hook").is_err());
+    assert!(validate_webhook_url("http://127.1/hook").is_err());
+}
+
+#[test]
+fn ssrf_rejects_ipv6_documentation_and_multicast() {
+    assert!(validate_webhook_url("http://[2001:db8::1]/hook").is_err());
+    assert!(validate_webhook_url("http://[ff02::1]/hook").is_err());
+}
+
+#[test]
+fn ssrf_allows_public_ip() {
+    assert!(validate_webhook_url("http://8.8.8.8/hook").is_ok());
+    assert!(validate_webhook_url("https://1.1.1.1/hook").is_ok());
+}
+
+#[test]
+fn ssrf_rejects_empty_and_garbage() {
+    assert!(validate_webhook_url("").is_err());
+    assert!(validate_webhook_url("not-a-url").is_err());
+    assert!(validate_webhook_url("://missing-scheme").is_err());
+}
