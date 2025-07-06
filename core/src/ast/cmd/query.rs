@@ -109,3 +109,114 @@ impl Qail {
         if let Some(cage) = filter_cage {
             cage.conditions.push(condition);
         } else {
+            self.cages.push(Cage {
+                kind: CageKind::Filter,
+                conditions: vec![condition],
+                logical_op: LogicalOp::And,
+            });
+        }
+        self
+    }
+
+    /// Add an OR filter condition.
+    pub fn or_filter(
+        mut self,
+        column: impl AsRef<str>,
+        op: Operator,
+        value: impl Into<Value>,
+    ) -> Self {
+        let condition = Condition {
+            left: Expr::Named(column.as_ref().to_string()),
+            op,
+            value: value.into(),
+            is_array_unnest: false,
+        };
+
+        let or_filter_cage = self
+            .cages
+            .iter_mut()
+            .find(|c| matches!(c.kind, CageKind::Filter) && c.logical_op == LogicalOp::Or);
+
+        if let Some(cage) = or_filter_cage {
+            cage.conditions.push(condition);
+        } else {
+            self.cages.push(Cage {
+                kind: CageKind::Filter,
+                conditions: vec![condition],
+                logical_op: LogicalOp::Or,
+            });
+        }
+        self
+    }
+
+    /// Filter: column = value.
+    pub fn where_eq(self, column: impl AsRef<str>, value: impl Into<Value>) -> Self {
+        self.filter(column, Operator::Eq, value)
+    }
+
+    /// Filter: column = value (alias for `where_eq`).
+    pub fn eq(self, column: impl AsRef<str>, value: impl Into<Value>) -> Self {
+        self.filter(column, Operator::Eq, value)
+    }
+
+    /// Filter: column != value.
+    pub fn ne(self, column: impl AsRef<str>, value: impl Into<Value>) -> Self {
+        self.filter(column, Operator::Ne, value)
+    }
+
+    /// Filter: column > value.
+    pub fn gt(self, column: impl AsRef<str>, value: impl Into<Value>) -> Self {
+        self.filter(column, Operator::Gt, value)
+    }
+    /// Filter: column >= value.
+    pub fn gte(self, column: impl AsRef<str>, value: impl Into<Value>) -> Self {
+        self.filter(column, Operator::Gte, value)
+    }
+
+    /// Filter: column < value
+    pub fn lt(self, column: impl AsRef<str>, value: impl Into<Value>) -> Self {
+        self.filter(column, Operator::Lt, value)
+    }
+
+    /// Filter: column <= value.
+    pub fn lte(self, column: impl AsRef<str>, value: impl Into<Value>) -> Self {
+        self.filter(column, Operator::Lte, value)
+    }
+
+    /// Filter: column IS NULL.
+    pub fn is_null(self, column: impl AsRef<str>) -> Self {
+        self.filter(column, Operator::IsNull, Value::Null)
+    }
+
+    /// Filter: column IS NOT NULL.
+    pub fn is_not_null(self, column: impl AsRef<str>) -> Self {
+        self.filter(column, Operator::IsNotNull, Value::Null)
+    }
+
+    /// Filter: column LIKE pattern.
+    pub fn like(self, column: impl AsRef<str>, pattern: impl Into<Value>) -> Self {
+        self.filter(column, Operator::Like, pattern)
+    }
+
+    /// Filter: column ILIKE pattern.
+    pub fn ilike(self, column: impl AsRef<str>, pattern: impl Into<Value>) -> Self {
+        self.filter(column, Operator::ILike, pattern)
+    }
+
+    /// Filter: does `text` contain any element from `array_column`?
+    ///
+    /// Generates an `EXISTS (SELECT 1 FROM unnest(array_column) _el WHERE ...)`
+    /// predicate with case-insensitive matching.
+    pub fn array_elem_contained_in_text(
+        self,
+        array_column: impl AsRef<str>,
+        text: impl Into<Value>,
+    ) -> Self {
+        self.filter_cond(Condition {
+            left: Expr::Named(array_column.as_ref().to_string()),
+            op: Operator::ArrayElemContainedInText,
+            value: text.into(),
+            is_array_unnest: true,
+        })
+    }
+
