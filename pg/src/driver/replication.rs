@@ -114,3 +114,120 @@ fn validate_ident(kind: &str, ident: &str) -> PgResult<()> {
             return Err(PgError::Query(format!(
                 "{} '{}' must start with [A-Za-z_]",
                 kind, ident
+            )));
+        }
+    }
+    if !chars.all(|c| c == '_' || c.is_ascii_alphanumeric()) {
+        return Err(PgError::Query(format!(
+            "{} '{}' contains unsupported characters (allowed: [A-Za-z0-9_])",
+            kind, ident
+        )));
+    }
+    Ok(())
+}
+
+fn sql_single_quote_literal(value: &str) -> PgResult<String> {
+    if value.contains('\0') {
+        return Err(PgError::Query(
+            "replication option value contains NUL byte".to_string(),
+        ));
+    }
+    Ok(value.replace('\'', "''"))
+}
+
+fn parse_lsn_text(lsn: &str) -> PgResult<u64> {
+    let mut parts = lsn.split('/');
+    let high = parts
+        .next()
+        .ok_or_else(|| PgError::Query(format!("Invalid LSN '{}'", lsn)))?;
+    let low = parts
+        .next()
+        .ok_or_else(|| PgError::Query(format!("Invalid LSN '{}'", lsn)))?;
+    if parts.next().is_some() {
+        return Err(PgError::Query(format!("Invalid LSN '{}'", lsn)));
+    }
+    let high = u32::from_str_radix(high, 16)
+        .map_err(|_| PgError::Query(format!("Invalid LSN '{}'", lsn)))?;
+    let low = u32::from_str_radix(low, 16)
+        .map_err(|_| PgError::Query(format!("Invalid LSN '{}'", lsn)))?;
+    Ok(((high as u64) << 32) | (low as u64))
+}
+
+#[cfg(test)]
+fn format_lsn(lsn: u64) -> String {
+    format!("{:X}/{:08X}", (lsn >> 32) as u32, lsn as u32)
+}
+
+fn required_text(row: &PgRow, idx: usize, field: &str) -> PgResult<String> {
+    row.get_string(idx).ok_or_else(|| {
+        PgError::Protocol(format!("Missing or invalid '{}' in replication row", field))
+    })
+}
+
+fn parse_identify_system_row(row: &PgRow) -> PgResult<IdentifySystem> {
+    let system_id = required_text(row, 0, "systemid")?;
+    let timeline = required_text(row, 1, "timeline")?
+        .parse::<u32>()
+        .map_err(|e| PgError::Protocol(format!("Invalid timeline value: {}", e)))?;
+    let xlog_pos = required_text(row, 2, "xlogpos")?;
+    let dbname = row.get_string(3).filter(|v| !v.is_empty());
+
+    Ok(IdentifySystem {
+        system_id,
+        timeline,
+        xlog_pos,
+        dbname,
+    })
+}
+
+fn parse_create_slot_row(row: &PgRow) -> PgResult<ReplicationSlotInfo> {
+    let slot_name = required_text(row, 0, "slot_name")?;
+    let consistent_point = required_text(row, 1, "consistent_point")?;
+    let snapshot_name = row.get_string(2).filter(|v| !v.is_empty());
+    let output_plugin = required_text(row, 3, "output_plugin")?;
+
+    Ok(ReplicationSlotInfo {
+        slot_name,
+        consistent_point,
+        snapshot_name,
+        output_plugin,
+    })
+}
+
+fn build_create_logical_replication_slot_sql(
+    slot_name: &str,
+    output_plugin: &str,
+    temporary: bool,
+    two_phase: bool,
+) -> PgResult<String> {
+    validate_ident("slot_name", slot_name)?;
+    validate_ident("output_plugin", output_plugin)?;
+
+    let mut sql = String::from("CREATE_REPLICATION_SLOT ");
+    sql.push_str(slot_name);
+    if temporary {
+        sql.push_str(" TEMPORARY");
+    }
+    sql.push_str(" LOGICAL ");
+    sql.push_str(output_plugin);
+    if two_phase {
+        sql.push_str(" TWO_PHASE");
+    }
+    Ok(sql)
+}
+
+fn build_drop_replication_slot_sql(slot_name: &str, wait: bool) -> PgResult<String> {
+    validate_ident("slot_name", slot_name)?;
+    let mut sql = String::from("DROP_REPLICATION_SLOT ");
+    sql.push_str(slot_name);
+    if wait {
+        sql.push_str(" WAIT");
+    }
+    Ok(sql)
+}
+
+fn build_start_logical_replication_sql(
+    slot_name: &str,
+    start_lsn: &str,
+    options: &[ReplicationOption],
+) -> PgResult<String> {
