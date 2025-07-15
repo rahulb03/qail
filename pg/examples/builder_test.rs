@@ -108,3 +108,113 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             failed += 1;
             println!("❌ upper(): {}", e);
         }
+    }
+
+    // Test 2: lower()
+    let q = Qail::get("harbors")
+        .column_expr("name".lower().with_alias("l"))
+        .limit(1);
+    match driver.fetch_all(&q).await {
+        Ok(_) => {
+            passed += 1;
+            println!("✅ lower()");
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ lower(): {}", e);
+        }
+    }
+
+    // Test 3: trim()
+    let q = Qail::get("harbors")
+        .column_expr("name".trim().with_alias("t"))
+        .limit(1);
+    match driver.fetch_all(&q).await {
+        Ok(_) => {
+            passed += 1;
+            println!("✅ trim()");
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ trim(): {}", e);
+        }
+    }
+
+    // Test 4: length()
+    let q = Qail::get("harbors")
+        .column_expr("name".length().with_alias("len"))
+        .limit(1);
+    match driver.fetch_all(&q).await {
+        Ok(_) => {
+            passed += 1;
+            println!("✅ length()");
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ length(): {}", e);
+        }
+    }
+
+    // Test 5: abs()
+    let q = Qail::get("harbors")
+        .column_expr(col("id").abs().with_alias("a"))
+        .limit(1);
+    match driver.fetch_all(&q).await {
+        Ok(_) => {
+            passed += 1;
+            println!("✅ abs()");
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ abs(): {}", e);
+        }
+    }
+
+    // Test 6: cast()
+    let q = Qail::get("harbors")
+        .column_expr(col("id").cast("text").with_alias("c"))
+        .limit(1);
+    match driver.fetch_all(&q).await {
+        Ok(_) => {
+            passed += 1;
+            println!("✅ cast()");
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ cast(): {}", e);
+        }
+    }
+
+    // Test 7: or_default()
+    let q = Qail::get("harbors")
+        .column_expr(col("name").or_default(text("N/A")).with_alias("d"))
+        .limit(1);
+    match driver.fetch_all(&q).await {
+        Ok(_) => {
+            passed += 1;
+            println!("✅ or_default()");
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ or_default(): {}", e);
+        }
+    }
+
+    // ========================================================================
+    // COMPARISON CONDITIONS
+    // ========================================================================
+    println!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    println!("COMPARISON CONDITIONS");
+    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+    // Test 8: eq()
+    let q = Qail::get("harbors").column("id").filter_cond(eq("id", 1));
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ eq() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ eq(): {}", e);
+        }
