@@ -98,3 +98,103 @@ COMMIT;   -- Ends txn opened by RLS setup; resets transaction-local GUCs
 
 With transaction-local settings (`set_config(..., true)` + `SET LOCAL`), this resets:
 - RLS context GUCs
+- `statement_timeout`
+
+Prepared statement caches are intentionally preserved for performance while tenant context is reset on each release.
+
+### Why `acquire_raw()` Is Restricted
+
+`acquire_raw()` returns a connection with **no RLS context**. If used for tenant queries, it would bypass row-level security entirely.
+
+Every internal call site must include a `// SAFETY:` comment explaining why raw acquisition is justified (typically: "RLS context is set immediately on the next line"). This convention is enforced via CI:
+
+```bash
+# Must return empty — every acquire_raw() must have a SAFETY comment
+grep -rn "acquire_raw" pg/src/ | grep -v "// SAFETY:"
+```
+
+---
+
+## Core Invariants
+
+These are the properties the system guarantees. If any are violated, it's a bug.
+
+### 1. Fail-Closed RLS
+
+Every tenant query runs on a connection where RLS GUCs are set **before** any SQL executes. If GUC setup fails, the connection is not used — the error propagates to the caller.
+
+There is no code path where a tenant query runs on a connection with another tenant's context.
+
+### 2. Cost-Bounded Execution
+
+Read queries are gated by EXPLAIN analysis before execution. If the estimated cost or row count exceeds configured limits, the query is rejected **before** touching the database.
+
+Limits are configurable per role via `[gateway.role_overrides.<role>]` in `qail.toml`, allowing analytics roles to run heavier queries without weakening default safety.
+
+### 3. Tenant Isolation on Connection Reuse
+
+When a connection is released and re-acquired by a different tenant:
+
+1. `COMMIT` resets transaction-local RLS state and timeout
+2. New RLS context is set for the new tenant
+3. Query executes under the new tenant context
+
+The integration test `test_pool_connection_recycling_isolation` verifies this with a pool of size 1, forcing the same physical connection to serve two different tenants sequentially.
+
+### 4. Bounded Resource Consumption
+
+| Resource | Bound | Mechanism |
+|----------|-------|-----------|
+| Connections | `max_connections` | Pool size cap |
+| Per-tenant connections | `tenant_max_concurrent` | Semaphore per tenant |
+| Result rows | `max_result_rows` | Row cap per query |
+| Query duration | `statement_timeout_ms` | PostgreSQL `SET LOCAL` |
+| Query cost | `explain_max_cost` | EXPLAIN pre-check |
+| Request body | 2 MiB | Axum body limit layer |
+| Cache entries | `max_entries` | moka TinyLFU eviction |
+| Cache entry TTL | `ttl_secs` | moka time-to-live |
+
+### 5. Graceful Shutdown
+
+On `SIGTERM` or `Ctrl+C`:
+
+1. Stop accepting new connections
+2. Wait for in-flight requests to complete
+3. Drain the connection pool
+4. Exit cleanly
+
+No request is silently dropped. No connection is leaked.
+
+---
+
+## Component Map
+
+```
+GatewayState (shared Arc across all handlers)
+├── pool: PgPool                    — Connection pool with RLS-aware acquisition
+├── config: GatewayConfig           — All configuration (qail.toml + env overrides)
+├── policy_engine: PolicyEngine     — legacy gateway per-table/per-role policies
+├── access_policy: Option<AccessPolicy> — native operation/column policy
+├── schema: SchemaRegistry          — Auto-discovered table/column/FK metadata
+├── cache: QueryCache               — moka-backed LRU with table-level invalidation
+├── rate_limiter: RateLimiter       — Token bucket rate limiting
+├── explain_cache: ExplainCache     — Cached EXPLAIN results per query shape
+├── explain_config: ExplainConfig   — Cost/row thresholds for EXPLAIN pre-check
+├── tenant_semaphore: TenantSemaphore — Per-tenant concurrency limiter
+├── event_engine: EventTriggerEngine  — Webhook triggers on mutations
+└── user_tenant_map: HashMap        — JWT user_id -> tenant_id resolution cache
+```
+
+---
+
+## Where to Hook Observability
+
+| Signal | Endpoint / Header | Format |
+|--------|-------------------|--------|
+| Metrics | `GET /metrics` | Prometheus |
+| Request ID | `X-Request-Id` response header | UUID |
+| Latency | `X-Response-Time` response header | Duration string |
+| Health | `GET /health` | `200 OK` or error |
+| Schema | `GET /api/_schema` | JSON |
+| OpenAPI | `GET /api/_openapi` | OpenAPI 3.0 JSON |
+| Cache stats | Via `/metrics` | hit/miss/entries/weighted_size |
