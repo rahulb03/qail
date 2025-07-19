@@ -1,0 +1,103 @@
+/// Base parsing utilities (identifiers, literals, whitespace).
+pub mod base;
+/// Binary operator parsing (AND, OR, arithmetic).
+pub mod binary_ops;
+/// CASE WHEN expression parsing.
+pub mod case_when;
+/// Clause parsing (WHERE, ORDER BY, LIMIT, etc.).
+pub mod clauses;
+/// Common Table Expression (WITH) parsing.
+pub mod cte;
+/// Data Definition Language parsing (CREATE TABLE, INDEX).
+pub mod ddl;
+/// Data Manipulation Language parsing (INSERT values, ON CONFLICT).
+pub mod dml;
+/// Expression parsing (columns, functions, sub-expressions).
+pub mod expressions;
+/// Function call parsing.
+pub mod functions;
+/// JOIN clause parsing.
+pub mod joins;
+/// PostgreSQL MERGE parsing.
+pub mod merge;
+/// Special function parsing (COALESCE, NULLIF, GREATEST, etc.).
+pub mod special_funcs;
+
+use self::base::*;
+use self::clauses::*;
+use self::ddl::*;
+use self::dml::*;
+use self::joins::*;
+use crate::ast::*;
+use nom::{
+    IResult, Parser,
+    bytes::complete::tag_no_case,
+    character::complete::{multispace0, multispace1},
+    combinator::opt,
+    multi::many0,
+};
+// use self::expressions::*; // Used in clauses module
+
+/// Parse a QAIL query with comment preprocessing.
+/// This is the recommended entry point - handles SQL comment stripping
+/// and `table[filter]` shorthand desugaring.
+pub fn parse(input: &str) -> Result<Qail, String> {
+    let cleaned = strip_sql_comments(input);
+    // Desugar table[filter] shorthand: "set users[active = true] fields ..."
+    // → "set users fields ... where active = true"
+    let desugared = desugar_bracket_filter(&cleaned);
+    match parse_root(&desugared) {
+        Ok(("", cmd)) => Ok(cmd),
+        Ok((remaining, _)) => Err(format!("Unexpected trailing content: '{}'", remaining)),
+        Err(e) => Err(format!("Parse error: {:?}", e)),
+    }
+}
+
+/// Desugar `table[filter]` shorthand into `table ... where filter`.
+/// Transforms: `action table[cond] rest` → `action table rest where cond`
+fn desugar_bracket_filter(input: &str) -> String {
+    let trimmed = input.trim();
+    // Find the opening bracket after the table name
+    // Must be: action<ws>table[...] — the [ must immediately follow the table name
+    if let Some(bracket_start) = trimmed.find('[') {
+        // Ensure the bracket is in the table position (after action + space + identifier)
+        let before_bracket = &trimmed[..bracket_start];
+        // There should be at least "action table" before the bracket
+        if !before_bracket.contains(' ') {
+            return trimmed.to_string();
+        }
+
+        // Guard: don't treat brackets in clauses/values as table shorthand.
+        // Example to avoid: `... where tags && '["a","b"]'`, `fields arr[1]`.
+        // Split on any whitespace: formatted text puts each clause on its own line.
+        let before_lower = before_bracket.to_ascii_lowercase();
+        if before_lower.split_whitespace().any(|word| {
+            matches!(
+                word,
+                "where" | "fields" | "having" | "order" | "limit" | "offset" | "join"
+            )
+        }) {
+            return trimmed.to_string();
+        }
+
+        // Find matching closing bracket, respecting nesting and quotes
+        let after_bracket = &trimmed[bracket_start + 1..];
+        let mut depth = 1;
+        let mut in_single_quote = false;
+        let mut in_double_quote = false;
+        let mut bracket_end = None;
+
+        for (i, c) in after_bracket.char_indices() {
+            match c {
+                '\'' if !in_double_quote => in_single_quote = !in_single_quote,
+                '"' if !in_single_quote => in_double_quote = !in_double_quote,
+                '[' if !in_single_quote && !in_double_quote => depth += 1,
+                ']' if !in_single_quote && !in_double_quote => {
+                    depth -= 1;
+                    if depth == 0 {
+                        bracket_end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
