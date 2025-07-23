@@ -106,3 +106,112 @@ pub async fn idempotency_middleware(
     }
 
     let cache_key = IdempotencyStore::cache_key(&idempotency_scope, &idempotency_key);
+    {
+        let mut in_flight = lock_in_flight_set(&state.idempotency_store.in_flight);
+        if !in_flight.insert(cache_key.clone()) {
+            tracing::warn!(
+                idempotency_scope = %idempotency_scope,
+                idempotency_key = %idempotency_key,
+                "Idempotency key in-flight — concurrent request rejected"
+            );
+            let mut response = json_response(
+                StatusCode::CONFLICT,
+                r#"{"error":"idempotency_key_in_flight","message":"A request with this idempotency key is already being processed. Retry after completion."}"#,
+            );
+            response
+                .headers_mut()
+                .insert("retry-after", HeaderValue::from_static("1"));
+            return response;
+        }
+    }
+    let _in_flight_guard = InFlightGuard {
+        store_in_flight: Arc::clone(&state.idempotency_store.in_flight),
+        key: cache_key,
+    };
+
+    let response = next.run(request).await;
+
+    let (parts, body) = response.into_parts();
+    if !should_capture_response_for_idempotency(parts.status, &parts.headers, body_limit) {
+        let mut parts = parts;
+        if parts.status.is_success()
+            && response_exceeds_idempotency_body_limit(&parts.headers, body_limit)
+        {
+            state.idempotency_store.insert(
+                &idempotency_scope,
+                &idempotency_key,
+                CachedResponse {
+                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                    body: IDEMPOTENCY_RESPONSE_TOO_LARGE_BODY.as_bytes().to_vec(),
+                    content_type: "application/json".to_string(),
+                    replay_headers: Vec::new(),
+                    request_fingerprint,
+                },
+            );
+            parts.headers.insert(
+                "x-idempotency-body-capture-failed",
+                HeaderValue::from_static("true"),
+            );
+        }
+        return Response::from_parts(parts, body);
+    }
+
+    let body_bytes = match axum::body::to_bytes(body, body_limit).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                idempotency_key = %idempotency_key,
+                status = %parts.status,
+                "Failed to capture bounded response body for idempotency cache"
+            );
+            state.idempotency_store.insert(
+                &idempotency_scope,
+                &idempotency_key,
+                CachedResponse {
+                    status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                    body: IDEMPOTENCY_RESPONSE_TOO_LARGE_BODY.as_bytes().to_vec(),
+                    content_type: "application/json".to_string(),
+                    replay_headers: Vec::new(),
+                    request_fingerprint,
+                },
+            );
+            let mut resp = json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                IDEMPOTENCY_RESPONSE_TOO_LARGE_BODY,
+            );
+            resp.headers_mut().insert(
+                "x-idempotency-body-capture-failed",
+                HeaderValue::from_static("true"),
+            );
+            return resp;
+        }
+    };
+
+    let content_type = parts
+        .headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+
+    let cached = CachedResponse {
+        status: parts.status.as_u16(),
+        body: body_bytes.to_vec(),
+        content_type,
+        replay_headers: capture_replay_headers(&parts.headers),
+        request_fingerprint,
+    };
+
+    state
+        .idempotency_store
+        .insert(&idempotency_scope, &idempotency_key, cached);
+
+    tracing::debug!(
+        idempotency_scope = %idempotency_scope,
+        idempotency_key = %idempotency_key,
+        "Idempotency key stored"
+    );
+
+    Response::from_parts(parts, Body::from(body_bytes))
+}

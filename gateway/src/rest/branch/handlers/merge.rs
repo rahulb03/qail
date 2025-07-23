@@ -234,3 +234,121 @@ fn required_overlay_merge_string(
         .ok_or_else(|| format!("Invalid branch overlay {} metadata", name))?;
     if value.is_empty() {
         return Err(format!("Invalid empty branch overlay {} metadata", name));
+    }
+    Ok(value)
+}
+
+fn optional_overlay_merge_string(row: &qail_pg::PgRow, name: &str, idx: usize) -> Option<String> {
+    row.try_get_by_name::<String>(name)
+        .ok()
+        .or_else(|| row.get_string(idx))
+}
+
+fn branch_overlay_merge_row_from_pg(row: &qail_pg::PgRow) -> Result<BranchOverlayMergeRow, String> {
+    let table = required_overlay_merge_string(row, "table_name", 0)?;
+    if !crate::rest::filters::is_safe_identifier(&table) {
+        return Err(format!("Invalid branch overlay table '{}'", table));
+    }
+    let row_pk = required_overlay_merge_string(row, "row_pk", 1)?;
+    let operation = required_overlay_merge_string(row, "operation", 2)?;
+    let row_data = match operation.as_str() {
+        "insert" | "update" => required_overlay_merge_string(row, "row_data", 3)?,
+        "delete" => optional_overlay_merge_string(row, "row_data", 3).unwrap_or_default(),
+        _ => String::new(),
+    };
+
+    Ok(BranchOverlayMergeRow {
+        table,
+        row_pk,
+        operation,
+        row_data,
+    })
+}
+
+/// POST /api/_branch/:name/merge — Merge branch overlay into main tables.
+pub(crate) async fn branch_merge_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    let auth = match authenticate_request(state.as_ref(), &headers).await {
+        Ok(auth) => auth,
+        Err(e) => return e.into_response(),
+    };
+    if !auth.is_authenticated() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "Authentication required for branch operations"})),
+        )
+            .into_response();
+    }
+    if !auth.can_use_branching() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "Platform administrator role required for branch merge"})),
+        )
+            .into_response();
+    }
+    if let Err(e) = validate_branch_name(&name) {
+        return e.into_response();
+    }
+
+    let mut conn = match state.acquire_with_auth_rls_guarded(&auth, None).await {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+
+    let stats_sql = qail_pg::driver::branch_sql::branch_stats_sql(&name);
+    let stats = match conn.get_mut() {
+        Ok(pg_conn) => match pg_conn.simple_query(&stats_sql).await {
+            Ok(rows) => rows.iter().map(row_to_json).collect::<Vec<_>>(),
+            Err(_) => vec![],
+        },
+        Err(_) => vec![],
+    };
+
+    if let Err(e) = conn.savepoint(BRANCH_MERGE_SAVEPOINT).await {
+        tracing::error!("Branch merge savepoint start failed: {}", e);
+        conn.release().await;
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Failed to start merge transaction"})),
+        )
+            .into_response();
+    }
+
+    let lock_sql = qail_pg::driver::branch_sql::lock_active_branch_for_merge_sql(&name);
+    match conn.get_mut() {
+        Ok(pg_conn) => match pg_conn.simple_query(&lock_sql).await {
+            Ok(rows) if !rows.is_empty() => {}
+            Ok(_) => {
+                let _ = conn.rollback_to(BRANCH_MERGE_SAVEPOINT).await;
+                let _ = conn.release_savepoint(BRANCH_MERGE_SAVEPOINT).await;
+                conn.release().await;
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": "Branch not found or not active"})),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                tracing::error!("Branch merge lock failed for '{}': {}", name, e);
+                let _ = conn.rollback_to(BRANCH_MERGE_SAVEPOINT).await;
+                let _ = conn.release_savepoint(BRANCH_MERGE_SAVEPOINT).await;
+                conn.release().await;
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "Failed to lock branch for merge"})),
+                )
+                    .into_response();
+            }
+        },
+        Err(e) => {
+            tracing::error!("Branch connection unavailable before merge lock: {}", e);
+            let _ = conn.rollback_to(BRANCH_MERGE_SAVEPOINT).await;
+            let _ = conn.release_savepoint(BRANCH_MERGE_SAVEPOINT).await;
+            conn.release().await;
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "Database connection unavailable"})),
+            )
