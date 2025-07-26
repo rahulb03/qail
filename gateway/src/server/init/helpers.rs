@@ -106,3 +106,111 @@ pub(super) async fn build_pool(config: &GatewayConfig) -> Result<PgPool, Gateway
 
     let stats = pool.stats().await;
     tracing::info!(
+        "Connection pool: {} idle, {} max",
+        stats.idle,
+        stats.max_size
+    );
+
+    Ok(pool)
+}
+
+fn parse_pool_size_override(name: &str, value: &str) -> Result<usize, GatewayError> {
+    value
+        .parse::<usize>()
+        .map_err(|_| GatewayError::Config(format!("Invalid {name} value: {value}")))
+}
+
+fn validate_pool_size_bounds(
+    min_connections: usize,
+    max_connections: usize,
+) -> Result<(), GatewayError> {
+    if max_connections == 0 {
+        return Err(GatewayError::Config(
+            "POOL_MAX_CONNECTIONS must be greater than 0".to_string(),
+        ));
+    }
+    if min_connections > max_connections {
+        return Err(GatewayError::Config(format!(
+            "POOL_MIN_CONNECTIONS ({min_connections}) must be <= POOL_MAX_CONNECTIONS ({max_connections})"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) async fn verify_schema_drift(
+    pool: &PgPool,
+    schema: &SchemaRegistry,
+    statement_timeout_ms: u32,
+    lock_timeout_ms: u32,
+) -> Result<(), GatewayError> {
+    if schema.table_names().is_empty() {
+        return Ok(());
+    }
+
+    tracing::info!("Verifying schema against database...");
+    let mut conn = pool
+        .acquire_with_rls_timeouts(
+            qail_core::rls::RlsContext::empty(),
+            statement_timeout_ms,
+            lock_timeout_ms,
+        )
+        .await
+        .map_err(|e| {
+            GatewayError::Database(format!("Schema verification connection failed: {}", e))
+        })?;
+
+    let cmd = qail_core::ast::Qail::get("information_schema.tables")
+        .columns(["table_name"])
+        .eq(
+            "table_schema",
+            qail_core::ast::Value::String("public".into()),
+        );
+
+    match conn.fetch_all_uncached(&cmd).await {
+        Ok(rows) => {
+            let db_tables: HashSet<String> = rows
+                .iter()
+                .filter_map(|row| {
+                    row.try_get_by_name::<String>("table_name")
+                        .ok()
+                        .or_else(|| row.get_string(0))
+                })
+                .collect();
+
+            let mut missing = Vec::new();
+            for table in schema.table_names() {
+                if !db_tables.contains(table) {
+                    missing.push(table.to_string());
+                }
+            }
+
+            if !missing.is_empty() {
+                let msg = format!(
+                    "Schema drift detected! {} table(s) defined in .qail but missing from database: {}",
+                    missing.len(),
+                    missing.join(", ")
+                );
+                tracing::error!("{}", msg);
+                conn.release().await;
+                return Err(GatewayError::Config(msg));
+            }
+
+            tracing::info!(
+                "Schema verified: {} tables match ({} in DB)",
+                schema.table_names().len(),
+                db_tables.len()
+            );
+        }
+        Err(e) => {
+            let msg = format!("Schema verification query failed: {}", e);
+            tracing::error!("{}", msg);
+            let _ = conn.rollback_and_release().await;
+            return Err(GatewayError::Database(msg));
+        }
+    }
+
+    conn.release().await;
+    Ok(())
+}
+
+pub(super) fn load_event_engine(
