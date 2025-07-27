@@ -341,3 +341,347 @@ pub async fn migrate_apply(url: &str, options: MigrateApplyOptions<'_>) -> Resul
             continue;
         }
 
+        let content = fs::read_to_string(&mig.path)
+            .context(format!("Failed to read {}", mig.path.display()))?;
+
+        let mut risk_summary = format!(
+            "source=folder_apply;direction={};phase={}",
+            match direction {
+                MigrateDirection::Up => "up",
+                MigrateDirection::Down => "down",
+            },
+            mig.phase
+        );
+
+        let started_ms = now_epoch_ms();
+        let mut chunked_backfill_spec = None;
+        let (cmds, executed_sql_for_receipt, receipt_checksum, legacy_receipt_checksum) =
+            if matches!(direction, MigrateDirection::Up) && mig.phase == MigrationPhase::Backfill {
+                if let Some(spec) = parse_backfill_spec(&content, backfill_chunk_size)? {
+                    chunked_backfill_spec = Some(spec);
+                    (
+                        Vec::new(),
+                        content.clone(),
+                        crate::time::md5_hex(&content),
+                        None,
+                    )
+                } else {
+                    let cmds = parse_qail_to_commands_strict(&content)
+                        .context("Failed to compile backfill migration to AST commands")?;
+                    let sql = commands_to_sql(&cmds);
+                    let checksums = expected_checksums_for_commands(&cmds, &sql);
+                    risk_summary.push_str(";chunked_backfill=false");
+                    (cmds, sql, checksums.current, checksums.legacy)
+                }
+            } else {
+                let cmds = parse_qail_to_commands_strict(&content)
+                    .context("Failed to compile migration to AST commands")?;
+                let sql = commands_to_sql(&cmds);
+                let checksums = expected_checksums_for_commands(&cmds, &sql);
+                (cmds, sql, checksums.current, checksums.legacy)
+            };
+
+        if matches!(direction, MigrateDirection::Up)
+            && let Some(stored_checksum) = applied_migrations.get(&mig.display_name)
+        {
+            let receipt = ensure_applied_checksum_matches(
+                &mig.display_name,
+                stored_checksum,
+                &receipt_checksum,
+                legacy_receipt_checksum.as_deref(),
+                || qail_302_migration_checksums(&content, mig.phase, backfill_chunk_size),
+            )?;
+            let note = match receipt {
+                ReceiptMatch::Current => "(already applied)",
+                ReceiptMatch::Qail302 => {
+                    "(already applied by qail 3.0.2, which read a CHECK in it differently)"
+                }
+            };
+            println!(
+                "  {} {} {}",
+                "‒".dimmed(),
+                mig.display_name.dimmed(),
+                note.dimmed()
+            );
+            skipped += 1;
+            continue;
+        }
+
+        if matches!(direction, MigrateDirection::Up) && !cmds.is_empty() && enforce_shadow_receipt {
+            let planned_checksum = stable_cmds_checksum(&cmds);
+            let has_receipt =
+                has_verified_shadow_receipt_with_driver(&mut pg, &planned_checksum).await?;
+            if !has_receipt {
+                bail!(
+                    "Migration blocked: no verified shadow receipt for '{}'.\n\
+                     Expected checksum: {}.\n\
+                     Run 'qail migrate shadow <old.qail:new.qail> --url <db>' first, \
+                     or re-run apply with --allow-no-shadow-receipt.",
+                    mig.display_name,
+                    planned_checksum
+                );
+            }
+            println!(
+                "  {} Verified shadow receipt checksum: {}",
+                "✓".green(),
+                planned_checksum.cyan()
+            );
+        }
+
+        if should_run_apply_lock_risk_preflight(direction, &cmds) {
+            preflight_lock_risk(
+                &mut pg,
+                &cmds,
+                allow_lock_risk,
+                policy.lock_risk,
+                policy.lock_risk_max_score,
+            )
+            .await?;
+        }
+
+        if matches!(direction, MigrateDirection::Up) && !cmds.is_empty() {
+            let mut destructive_ops = Vec::<String>::new();
+            for cmd in &cmds {
+                let impact = analyze_impact(&mut pg, cmd).await?;
+                if impact.is_destructive {
+                    destructive_ops.push(format!("{} {}", impact.operation, impact.table));
+                }
+            }
+
+            enforce_apply_destructive_policy(
+                &mig.display_name,
+                &destructive_ops,
+                &policy,
+                allow_destructive,
+            )?;
+        }
+
+        if matches!(direction, MigrateDirection::Down) && !cmds.is_empty() {
+            enforce_apply_down_destructive_policy(
+                &mig.display_name,
+                &cmds,
+                &policy,
+                allow_destructive,
+            )?;
+        }
+
+        if matches!(direction, MigrateDirection::Up) && mig.phase == MigrationPhase::Contract {
+            enforce_contract_safety(
+                &mig.display_name,
+                &executed_sql_for_receipt,
+                codebase,
+                allow_contract_with_references,
+            )?;
+        }
+
+        let backfill_result = if let Some(spec) = chunked_backfill_spec {
+            let backfill_result = run_chunked_backfill(&mut pg, &mig.display_name, &spec)
+                .await
+                .with_context(|| format!("Failed to run chunked backfill {}", mig.display_name))?;
+            risk_summary.push_str(&format!(
+                ";chunked_backfill=true;rows_updated={};chunks={};resumed={}",
+                backfill_result.rows_updated, backfill_result.chunks, backfill_result.resumed
+            ));
+            backfill_result
+        } else {
+            BackfillRun::default()
+        };
+
+        let affected_rows_est = if backfill_result.rows_updated > 0 {
+            Some(backfill_result.rows_updated)
+        } else {
+            None
+        };
+        risk_summary.push_str(&format!(
+            ";allow_destructive_flag={};allow_lock_risk_flag={};adopt_existing_flag={};shadow_receipt_required={};policy_destructive={:?};policy_lock_risk={:?};policy_lock_risk_max_score={}",
+            allow_destructive,
+            allow_lock_risk,
+            adopt_existing,
+            matches!(direction, MigrateDirection::Up) && enforce_shadow_receipt,
+            policy.destructive,
+            policy.lock_risk,
+            policy.lock_risk_max_score
+        ));
+        if matches!(direction, MigrateDirection::Down) {
+            apply_down_commands_and_reconcile_history_atomic(
+                &mut pg,
+                &cmds,
+                ApplyDownContext {
+                    migration_name: &mig.display_name,
+                    started_ms,
+                    executed_sql_for_receipt,
+                    checksum: receipt_checksum,
+                    risk_summary,
+                    versions_to_delete: versions_to_delete.as_slice(),
+                    failpoint_override: None,
+                },
+            )
+            .await
+            .context(format!(
+                "Failed to apply down migration {}",
+                mig.display_name
+            ))?;
+
+            for version in &versions_to_delete {
+                applied_migrations.remove(version);
+            }
+            applied_up_versions_by_group.remove(&mig.group_key);
+        } else {
+            apply_commands_and_record_receipt_atomic(
+                &mut pg,
+                &cmds,
+                adopt_existing,
+                ApplyReceiptContext {
+                    migration_name: &mig.display_name,
+                    started_ms,
+                    executed_sql_for_receipt,
+                    checksum: receipt_checksum.clone(),
+                    risk_summary,
+                    affected_rows_est,
+                    failpoint_override: None,
+                },
+            )
+            .await
+            .context(format!("Failed to apply migration {}", mig.display_name))?;
+
+            applied_migrations.insert(mig.display_name.clone(), receipt_checksum);
+        }
+
+        println!("{}", "✓".green());
+        applied += 1;
+    }
+
+    // Summary
+    if applied > 0 {
+        println!(
+            "\n{}",
+            format!("✓ {} migration(s) applied successfully!", applied)
+                .green()
+                .bold()
+        );
+    }
+    if skipped > 0 {
+        println!(
+            "  {} {} migration(s) already applied (skipped)",
+            "‒".dimmed(),
+            skipped
+        );
+    }
+    if applied == 0 && skipped > 0 {
+        println!("\n{}", "✓ Database is up to date.".green().bold());
+    }
+    Ok(())
+}
+
+fn resolve_apply_shadow_receipt_policy(
+    policy: &MigrationPolicy,
+    allow_no_shadow_receipt: bool,
+) -> Result<bool> {
+    if allow_no_shadow_receipt {
+        println!(
+            "{}",
+            "⚠️  --allow-no-shadow-receipt is ignored for native folder apply; \
+             expand/backfill/contract migrations use phase guardrails instead"
+                .yellow()
+        );
+    } else if policy.require_shadow_receipt {
+        println!(
+            "{}",
+            "↷ Shadow receipt verification is scoped to state-diff `migrate up`; \
+             native folder apply uses expand/backfill/contract guardrails"
+                .yellow()
+        );
+    }
+    Ok(false)
+}
+
+fn should_run_apply_lock_risk_preflight(direction: MigrateDirection, cmds: &[Qail]) -> bool {
+    !cmds.is_empty() && matches!(direction, MigrateDirection::Up | MigrateDirection::Down)
+}
+
+fn enforce_apply_destructive_policy(
+    migration_name: &str,
+    destructive_ops: &[String],
+    policy: &MigrationPolicy,
+    allow_destructive: bool,
+) -> Result<()> {
+    if destructive_ops.is_empty() {
+        return Ok(());
+    }
+
+    let detail = destructive_ops
+        .iter()
+        .take(4)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    ensure_destructive_policy_declared(policy, &detail)?;
+
+    match policy.destructive {
+        EnforcementMode::Deny => bail!(
+            "Migration blocked: destructive operations are disabled by migrations.policy.destructive=deny (migration '{}'; examples: {}).",
+            migration_name,
+            detail
+        ),
+        EnforcementMode::RequireFlag if !allow_destructive => bail!(
+            "Migration blocked: destructive operations detected in '{}'. \
+             Re-run with --allow-destructive to continue (examples: {}).",
+            migration_name,
+            detail
+        ),
+        EnforcementMode::RequireFlag => {
+            println!(
+                "{}",
+                "⚠️  Destructive changes acknowledged via --allow-destructive".yellow()
+            );
+        }
+        EnforcementMode::Allow => {
+            println!(
+                "{}",
+                "⚠️  Destructive changes allowed by migrations.policy.destructive=allow".yellow()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn enforce_apply_down_destructive_policy(
+    migration_name: &str,
+    cmds: &[Qail],
+    policy: &MigrationPolicy,
+    allow_destructive: bool,
+) -> Result<()> {
+    let destructive_ops = obvious_destructive_ops(cmds);
+    enforce_apply_destructive_policy(migration_name, &destructive_ops, policy, allow_destructive)
+}
+
+fn obvious_destructive_ops(cmds: &[Qail]) -> Vec<String> {
+    let mut ops = Vec::new();
+
+    for cmd in cmds {
+        match cmd.action {
+            Action::Drop => ops.push(format!("DROP TABLE {}", cmd.table)),
+            Action::AlterDrop => {
+                for col in &cmd.columns {
+                    match col {
+                        Expr::Named(name) => {
+                            ops.push(format!("DROP COLUMN {}.{}", cmd.table, name));
+                        }
+                        Expr::Def { name, .. } => {
+                            ops.push(format!("DROP COLUMN {}.{}", cmd.table, name));
+                        }
+                        _ => ops.push(format!("DROP COLUMN {}", cmd.table)),
+                    }
+                }
+                if cmd.columns.is_empty() {
+                    ops.push(format!("DROP COLUMN {}", cmd.table));
+                }
+            }
+            Action::AlterDropConstraint => {
+                let name = cmd.channel.as_deref().unwrap_or("<unknown>");
+                ops.push(format!("DROP CONSTRAINT {}.{}", cmd.table, name));
+            }
+            Action::DropIndex => {
+                let name = cmd
+                    .index_def
