@@ -146,3 +146,151 @@ pub fn recent(duration: &str) -> Condition {
 /// // updated_at > NOW() - INTERVAL '7 days'
 /// recent_col("updated_at", "7 days")
 /// ```
+pub fn recent_col(column: &str, duration: &str) -> Condition {
+    Condition {
+        left: Expr::Named(column.to_string()),
+        op: Operator::Gt,
+        // AST-native: use now_minus() which produces Expr::Binary AST node
+        value: Value::Expr(Box::new(now_minus(duration))),
+        is_array_unnest: false,
+    }
+}
+
+/// IN list condition - shorthand for is_in
+/// # Example
+/// ```ignore
+/// in_list("status", ["delivered", "read"])
+/// ```
+pub fn in_list<I, S>(column: &str, values: I) -> Condition
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let list: Vec<Value> = values
+        .into_iter()
+        .map(|v| Value::String(v.as_ref().to_string()))
+        .collect();
+
+    Condition {
+        left: Expr::Named(column.to_string()),
+        op: Operator::In,
+        value: Value::Array(list),
+        is_array_unnest: false,
+    }
+}
+
+/// Calculate percentage with safe division (returns 0 if denominator is 0)
+/// AST-native: produces CASE WHEN, Binary, and Cast AST nodes!
+/// # Example
+/// ```ignore
+/// percentage("delivered", "sent").alias("delivery_rate")
+/// // Expands to: CASE WHEN sent > 0 THEN (delivered::float8 / sent::float8) * 100 ELSE 0 END
+/// ```
+pub fn percentage(numerator: &str, denominator: &str) -> super::CaseBuilder {
+    let division = binary(
+        cast(col(numerator), "float8").build(),
+        BinaryOp::Div,
+        cast(col(denominator), "float8").build(),
+    )
+    .build();
+
+    let multiplied = binary(division, BinaryOp::Mul, Expr::Literal(Value::Float(100.0))).build();
+
+    case_when(super::gt(denominator, 0), multiplied).otherwise(Expr::Literal(Value::Float(0.0)))
+}
+
+/// Create an EXISTS subquery expression
+///
+/// # Example
+/// ```ignore
+/// // EXISTS(SELECT 1 FROM harbor_images WHERE harbor_id = h.id)
+/// exists(Qail::get("harbor_images").eq("harbor_id", col_ref).limit(1))
+/// ```
+pub fn exists(query: crate::ast::Qail) -> Expr {
+    Expr::Exists {
+        query: Box::new(query),
+        negated: false,
+        alias: None,
+    }
+}
+
+/// Create a NOT EXISTS subquery expression
+pub fn not_exists(query: crate::ast::Qail) -> Expr {
+    Expr::Exists {
+        query: Box::new(query),
+        negated: true,
+        alias: None,
+    }
+}
+
+/// Create a scalar subquery expression
+///
+/// # Example
+/// ```ignore
+/// // (SELECT image_url FROM harbor_images WHERE ... ORDER BY ... LIMIT 1)
+/// subquery(Qail::get("harbor_images").column("image_url").eq("harbor_id", id).limit(1))
+/// ```
+pub fn subquery(query: crate::ast::Qail) -> Expr {
+    Expr::Subquery {
+        query: Box::new(query),
+        alias: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::builders::eq;
+
+    #[test]
+    fn test_count_where() {
+        let agg = count_where(eq("status", "active"));
+        let expr = agg.alias("active_count");
+        assert!(matches!(expr, Expr::Aggregate { alias: Some(a), .. } if a == "active_count"));
+    }
+
+    #[test]
+    fn test_recent_is_ast_native() {
+        let cond = recent("24 hours");
+        assert!(matches!(cond.op, Operator::Gt));
+        // Verify it uses Value::Expr, not Value::Function (raw SQL)
+        assert!(matches!(cond.value, Value::Expr(_)));
+    }
+
+    #[test]
+    fn test_in_list() {
+        let cond = in_list("status", ["a", "b", "c"]);
+        assert!(matches!(cond.op, Operator::In));
+    }
+
+    #[test]
+    fn test_percentage() {
+        let builder = percentage("delivered", "sent");
+        let expr = builder.alias("rate");
+        assert!(matches!(expr, Expr::Case { alias: Some(a), .. } if a == "rate"));
+    }
+
+    #[test]
+    fn test_add_expr() {
+        let expr = add_expr(col("a"), int(2));
+        assert!(matches!(
+            expr,
+            Expr::Binary {
+                op: BinaryOp::Add,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_inc() {
+        let expr = inc("counter", 1);
+        assert!(matches!(
+            expr,
+            Expr::Binary {
+                op: BinaryOp::Add,
+                ..
+            }
+        ));
+    }
+}
