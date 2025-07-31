@@ -147,3 +147,153 @@ pub(super) async fn load_user_tenant_map(
     lock_timeout_ms: u32,
 ) -> Result<Arc<RwLock<HashMap<String, String>>>, GatewayError> {
     // Legacy variable/function name kept to avoid wide call-site churn.
+    // Values are tenant IDs from `users.tenant_id`.
+    let user_tenant_map = Arc::new(RwLock::new(HashMap::new()));
+    let token = qail_core::rls::SuperAdminToken::for_system_process("embedded_user_map");
+    let rls = qail_core::rls::RlsContext::super_admin(token);
+    let mut conn = pool
+        .acquire_with_rls_timeouts(rls, statement_timeout_ms, lock_timeout_ms)
+        .await
+        .map_err(|e| GatewayError::Database(format!("User lookup connection failed: {}", e)))?;
+    let rows_result = conn
+        .fetch_all_uncached(
+            &qail_core::ast::Qail::get("users")
+                .columns(["id", "tenant_id"])
+                .limit(10_000),
+        )
+        .await;
+
+    match rows_result {
+        Ok(rows) => {
+            let mut map = user_tenant_map.write().await;
+            for row in &rows {
+                let uid = row
+                    .try_get_by_name::<String>("id")
+                    .ok()
+                    .or_else(|| row.get_string(0));
+                let tenant_id = row
+                    .try_get_by_name::<String>("tenant_id")
+                    .ok()
+                    .or_else(|| row.get_string(1));
+
+                if let (Some(uid), Some(tenant_id)) = (uid, tenant_id)
+                    && !tenant_id.is_empty()
+                {
+                    map.insert(uid, tenant_id);
+                }
+            }
+            tracing::info!(
+                "Loaded {} user→tenant mappings for JWT resolution",
+                map.len()
+            );
+        }
+        Err(e) => {
+            tracing::warn!("Could not load user→tenant map (non-fatal): {}", e);
+        }
+    }
+    conn.release().await;
+    Ok(user_tenant_map)
+}
+
+pub(super) fn build_prometheus_handle() -> Result<Arc<PrometheusHandle>, GatewayError> {
+    let builder = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .set_buckets(&[
+            0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+        ])
+        .map_err(|e| GatewayError::Config(format!("Failed to set Prometheus buckets: {}", e)))?;
+    let recorder = builder.build_recorder();
+    let handle = recorder.handle();
+    Ok(Arc::new(handle))
+}
+
+pub(super) fn load_allow_list(config: &GatewayConfig) -> Result<QueryAllowList, GatewayError> {
+    let mut allow_list = QueryAllowList::new();
+    if let Some(ref path) = config.allow_list_path {
+        let canonical = crate::config::validate_config_path(path, config.config_root.as_deref())
+            .map_err(GatewayError::Config)?;
+        allow_list
+            .load_from_file(canonical.to_str().unwrap_or(path))
+            .map_err(|e| {
+                GatewayError::Config(format!("Failed to load allow-list from '{}': {}", path, e))
+            })?;
+    }
+    Ok(allow_list)
+}
+
+pub(super) fn load_rpc_allow_list_from_config(
+    config: &GatewayConfig,
+) -> Result<Option<HashSet<String>>, GatewayError> {
+    if let Some(ref path) = config.rpc_allowlist_path {
+        let canonical = crate::config::validate_config_path(path, config.config_root.as_deref())
+            .map_err(GatewayError::Config)?;
+        return Ok(Some(load_rpc_allow_list(&canonical)?));
+    }
+    Ok(None)
+}
+
+pub(super) async fn load_jwks_store() -> Option<crate::jwks::JwksKeyStore> {
+    if let Some(store) = crate::jwks::JwksKeyStore::from_env() {
+        match store.initial_fetch().await {
+            Ok(n) => {
+                tracing::info!("JWKS: loaded {} keys from endpoint", n);
+                store.start_refresh_task();
+                Some(store)
+            }
+            Err(e) => {
+                tracing::warn!("JWKS: initial fetch failed (non-fatal): {}", e);
+                Some(store)
+            }
+        }
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_config_root_and_outside_file() -> (std::path::PathBuf, std::path::PathBuf) {
+        let unique = format!(
+            "qail-embedded-config-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        );
+        let base = std::env::temp_dir().join(unique);
+        let root = base.join("root");
+        let outside = base.join("outside.txt");
+        std::fs::create_dir_all(&root).expect("create temp config root");
+        std::fs::write(&outside, "SELECT 1\n").expect("write outside config file");
+        (root, outside)
+    }
+
+    #[test]
+    fn embedded_allow_list_fails_when_config_path_escapes_root() {
+        let (root, outside) = temp_config_root_and_outside_file();
+        let cfg = GatewayConfig {
+            allow_list_path: Some(outside.to_string_lossy().to_string()),
+            config_root: Some(root.to_string_lossy().to_string()),
+            ..GatewayConfig::default()
+        };
+
+        let err = load_allow_list(&cfg).expect_err("escaped allow-list path must fail");
+        assert!(err.to_string().contains("escapes config_root"));
+    }
+
+    #[test]
+    fn embedded_rpc_allow_list_fails_when_config_path_escapes_root() {
+        let (root, outside) = temp_config_root_and_outside_file();
+        let cfg = GatewayConfig {
+            rpc_allowlist_path: Some(outside.to_string_lossy().to_string()),
+            config_root: Some(root.to_string_lossy().to_string()),
+            ..GatewayConfig::default()
+        };
+
+        let err = load_rpc_allow_list_from_config(&cfg)
+            .expect_err("escaped RPC allow-list path must fail");
+        assert!(err.to_string().contains("escapes config_root"));
+    }
+}
