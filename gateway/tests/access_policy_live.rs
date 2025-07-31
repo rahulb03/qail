@@ -117,3 +117,123 @@ async fn create_table(driver: &mut PgDriver, table: &str) {
         .execute_simple(&format!(
             "CREATE TABLE {table} (
                 id integer PRIMARY KEY,
+                name text NOT NULL,
+                private_note text NOT NULL,
+                tenant_id text
+            )"
+        ))
+        .await
+        .expect("create live table");
+    driver
+        .execute_simple(&format!(
+            "INSERT INTO {table} (id, name, private_note, tenant_id)
+             VALUES (1, 'visible', 'secret', 'tenant-a')"
+        ))
+        .await
+        .expect("seed live table");
+}
+
+async fn private_note(driver: &mut PgDriver, table: &str) -> String {
+    let rows = driver
+        .fetch_all_uncached(&Qail::get(table).columns(["private_note"]).filter(
+            "id",
+            Operator::Eq,
+            QailValue::Int(1),
+        ))
+        .await
+        .expect("read private_note");
+    rows.first()
+        .and_then(|row| row.try_get_by_name::<String>("private_note").ok())
+        .expect("private_note row")
+}
+
+async fn visible_name(driver: &mut PgDriver, table: &str) -> String {
+    let rows = driver
+        .fetch_all_uncached(&Qail::get(table).columns(["name"]).filter(
+            "id",
+            Operator::Eq,
+            QailValue::Int(1),
+        ))
+        .await
+        .expect("read name");
+    rows.first()
+        .and_then(|row| row.try_get_by_name::<String>("name").ok())
+        .expect("name row")
+}
+
+async fn response_json(response: axum::response::Response) -> Value {
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read response body");
+    serde_json::from_slice(&body).expect("valid JSON response")
+}
+
+fn operator_request(builder: axum::http::request::Builder) -> axum::http::request::Builder {
+    builder
+        .header("x-user-id", "operator-1")
+        .header("x-user-role", "operator")
+        .header("x-tenant-id", "tenant-a")
+}
+
+fn admin_request(builder: axum::http::request::Builder) -> axum::http::request::Builder {
+    builder
+        .header("x-user-id", "admin-1")
+        .header("x-user-role", "administrator")
+}
+
+async fn post_binary(app: axum::Router, cmd: &Qail, admin: bool) -> axum::response::Response {
+    let payload = qail_core::wire::encode_cmd_binary(cmd).expect("encode QWB2 payload");
+    let builder = Request::builder()
+        .method("POST")
+        .uri("/qail/binary")
+        .header("content-type", "application/octet-stream");
+    let builder = if admin {
+        admin_request(builder)
+    } else {
+        operator_request(builder)
+    };
+    app.oneshot(builder.body(Body::from(payload)).expect("request"))
+        .await
+        .expect("execute request")
+}
+
+#[tokio::test]
+#[ignore = "Requires live PostgreSQL; set QAIL_GATEWAY_ACCESS_DATABASE_URL or DATABASE_URL"]
+async fn gateway_native_access_policy_enforces_live_queries() {
+    let database_url = database_url();
+    let table = test_table();
+    let policy_path = write_access_policy(&table);
+
+    let mut driver = PgDriver::connect_url(&database_url)
+        .await
+        .expect("connect setup driver");
+    create_table(&mut driver, &table).await;
+
+    let pool = PgPool::connect(pool_config_from_database_url(&database_url))
+        .await
+        .expect("gateway pool");
+    let config = GatewayConfig {
+        database_url: database_url.clone(),
+        production_strict: false,
+        require_auth: false,
+        bind_address: "127.0.0.1:0".to_string(),
+        binary_requires_allow_list: false,
+        access_policy_path: Some(policy_path.to_string_lossy().into_owned()),
+        ..GatewayConfig::default()
+    };
+    let state = Arc::new(
+        GatewayState::new_embedded(pool, config)
+            .await
+            .expect("embedded gateway state"),
+    );
+    let _dev_auth = EnvGuard::set("QAIL_DEV_MODE", "true");
+    let app = create_router(Arc::clone(&state), &[]);
+
+    let allowed_read = post_binary(
+        app.clone(),
+        &Qail::get(&table).columns(["id", "name"]).order_asc("id"),
+        false,
+    )
+    .await;
+    assert_eq!(allowed_read.status(), StatusCode::OK);
+    let body = response_json(allowed_read).await;
