@@ -1,0 +1,68 @@
+{
+  "timestamp": "2026-08-24T18:10:29.571184",
+  "crates": {
+    "pg": {
+      "total": 13,
+      "by_file": {
+        "pg/src/driver/auto_mode.rs": 5,
+        "pg/src/driver/replication.rs": 2,
+        "pg/src/protocol/wire/types.rs": 6
+      },
+      "by_type": {
+        "struct field": 5,
+        "associated function": 2,
+        "enum": 1,
+        "variant": 5
+      }
+    },
+    "core": {
+      "total": 47,
+      "by_file": {
+        "core/src/build/validate.rs": 2,
+        "core/src/optimizer/nested_batch.rs": 6,
+        "core/src/optimizer/normalized_mutation.rs": 18,
+        "core/src/optimizer/normalized_select.rs": 18,
+        "core/src/sanitize.rs": 3
+      },
+      "by_type": {
+        "struct field": 40,
+        "variant": 7
+      }
+    },
+    "gateway": {
+      "total": 17,
+      "by_file": {
+        "gateway/src/auth/extract.rs": 1,
+        "gateway/src/auth/jwt.rs": 1,
+        "gateway/src/db_backpressure/mod.rs": 2,
+        "gateway/src/handler/query/endpoints/handlers/text.rs": 1,
+        "gateway/src/tenant_guard.rs": 12
+      },
+      "by_type": {
+        "function": 7,
+        "struct": 4,
+        "associated function": 1,
+        "struct field": 5
+      }
+    },
+    "qdrant": {
+      "total": 6,
+      "by_file": {
+        "qdrant/src/encoder.rs": 6
+      },
+      "by_type": {
+        "struct field": 6
+      }
+    },
+    "workflow": {
+      "total": 0,
+      "by_file": {},
+      "by_type": {}
+    },
+    "cli": {
+      "total": 0,
+      "by_file": {},
+      "by_type": {}
+    }
+  }
+}
