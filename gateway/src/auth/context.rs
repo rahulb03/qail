@@ -100,3 +100,105 @@ impl AuthContext {
             _ => None,
         }
     }
+
+    /// Returns true when the JWT has expired according to `exp`.
+    ///
+    /// Contexts without `exp` are treated as non-expiring for compatibility
+    /// (for example dev-mode header auth).
+    pub fn is_token_expired_now(&self) -> bool {
+        let Some(exp) = self.token_expiry_unix() else {
+            return false;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(i64::MAX);
+        now >= exp
+    }
+
+    /// Resolve tenant_id from the user→tenant cache when the JWT doesn't include it.
+    ///
+    /// Engine-style JWTs often only contain `user_id` and `role` — the tenant id
+    /// must be looked up from the database. This method checks the startup-loaded
+    /// cache and fills in `tenant_id` if missing.
+    pub async fn enrich_with_tenant_map(
+        &mut self,
+        map: &tokio::sync::RwLock<std::collections::HashMap<String, String>>,
+    ) {
+        if self.role.eq_ignore_ascii_case("administrator") && self.has_platform_admin_claim() {
+            return;
+        }
+        if self.tenant_id.is_none() && self.is_authenticated() {
+            let guard = map.read().await;
+            if let Some(tenant_id) = guard.get(&self.user_id) {
+                self.tenant_id = Some(tenant_id.clone());
+            }
+        }
+    }
+
+    /// Convert gateway AuthContext to PgDriver's RlsContext for Postgres-native RLS.
+    ///
+    /// Mapping:
+    /// - `tenant_id` → tenant scope
+    /// - explicit platform-admin claim + role `administrator` + empty tenant
+    ///   scope → `is_super_admin`
+    ///
+    /// 2.0: a JWT `agent_id` claim is an ordinary flattened claim — it no
+    /// longer influences the derived `RlsContext` (the agent identity plane
+    /// was removed).
+    pub fn to_rls_context(&self) -> qail_core::rls::RlsContext {
+        // Only platform-level administrators (no tenant scope) bypass RLS.
+        // Tenant-scoped roles (including tenant-bound "administrator") use tenant filtering.
+        let is_super_admin = self.is_platform_admin();
+
+        // Audit log: super_admin activation is a high-privilege event
+        if is_super_admin {
+            tracing::warn!(
+                user_id = %self.user_id,
+                tenant_id = ?self.tenant_id,
+                event = "super_admin_rls_bypass",
+                "SUPER_ADMIN access activated — RLS bypass enabled"
+            );
+            let token = qail_core::rls::SuperAdminToken::for_auth("admin_rls_bypass");
+            return qail_core::rls::RlsContext::super_admin(token);
+        }
+
+        let tenant_id = self.tenant_id.clone().unwrap_or_default();
+        let rls = qail_core::rls::RlsContext::tenant(&tenant_id);
+
+        if self.is_authenticated() {
+            rls.with_user(&self.user_id)
+        } else {
+            rls
+        }
+    }
+
+    /// Stable fingerprint for long-lived transaction ownership checks.
+    ///
+    /// A transaction pins PostgreSQL-local RLS settings at BEGIN. Reusing it
+    /// with a different role, claim set, or derived RLS mode would execute new
+    /// requests against the original pinned scope.
+    pub fn transaction_scope_fingerprint(&self) -> String {
+        let mut claims: Vec<_> = self.claims.iter().collect();
+        claims.sort_by_key(|(left, _)| *left);
+        let claims: Vec<_> = claims
+            .into_iter()
+            .map(|(key, value)| serde_json::json!([key, value]))
+            .collect();
+
+        serde_json::json!({
+            "user_id": self.user_id,
+            "role": self.role,
+            "tenant_id": self.tenant_id,
+            "platform_admin": self.is_platform_admin(),
+            "rls": {
+                // 2.0: agent_id no longer influences the RLS context; tokens
+                // that differ only in claims still fingerprint differently
+                // via the full "claims" list below.
+                "super_admin": self.is_platform_admin(),
+            },
+            "claims": claims,
+        })
+        .to_string()
+    }
+}
