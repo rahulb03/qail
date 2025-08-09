@@ -113,3 +113,118 @@ tracing::info!("Executing text query: {} (user: {})", query_text, auth.user_id);
 
 ---
 
+### M3. FFI Encoder — Missing Null Checks on Some Pointers
+
+**File:** `encoder/src/lib.rs`
+
+**Issue:** Some FFI functions use `CStr::from_ptr` after a null check, but others do not. Examples:
+- `qail_encode_parse`: `sql` is checked, but if `name` is null it is handled; when `name` is non-null, `CStr::from_ptr(name)` is used correctly.
+- `qail_encode_bind_execute_batch`: `params.add(i)` may yield invalid pointers if `params` is non-null but points to an undersized array.
+
+**Impact:** Undefined behavior if C callers pass invalid pointers (e.g., truncated arrays).
+
+**Remediation:** Add explicit null checks before all `from_ptr`/deref. Validate array bounds for `params` and `params_count` before indexing.
+
+---
+
+### M4. `/api/_schema` and `/metrics` Lack Auth
+
+**Files:** `gateway/src/rest.rs`, `gateway/src/metrics.rs`
+
+**Issue:** `/api/_schema` (schema introspection) and `/metrics` (Prometheus) are unauthenticated. Schema exposure can reveal table/column structure; metrics can expose internal behavior.
+
+**Remediation:**
+- Protect with API key, mTLS, or network isolation (e.g., Prometheus scraping from trusted network only).
+- Or add config: `schema_endpoint_public: false`, `metrics_endpoint_public: false` with auth when disabled.
+
+---
+
+## Low Findings
+
+### L1. Document Webhook Auth Proxy Requirement
+
+**File:** `docs/src/gateway/auth.md`
+
+**Issue:** Docs say “The gateway forwards the specified headers to your auth endpoint,” but the implementation does not call the webhook. If the design is “trust proxy headers,” this must be clearly documented.
+
+**Remediation:** Update docs to state that webhook auth **requires** a trusted reverse proxy that performs the webhook call and sets `x-webhook-*` headers. Warn that direct exposure with `WEBHOOK_AUTH_URL` allows header spoofing.
+
+---
+
+### L2. `qail_response_get_string` Returns Dangling Pointer Documentation
+
+**File:** `encoder/src/lib.rs:679-681`
+
+**Issue:** The returned pointer is valid only until the response is freed. Callers can easily use it after `qail_response_free()`.
+
+**Remediation:** Document clearly and consider returning owned data (e.g., copy into caller buffer) or a different lifecycle model.
+
+---
+
+---
+
+## What’s Solid
+
+| Area | Status |
+|------|--------|
+| SQL injection | AST-native; values are parameterized or escaped |
+| Policy filter injection | `expand_filter` escapes `$user_id`, `$role`, claims |
+| RLS and tenant isolation | `acquire_raw` restricted; RLS context set before queries |
+| Rate limiting | Token bucket, IP-based, max bucket cap |
+| Body size | 2 MiB limit |
+| Security headers | X-Content-Type-Options, X-Frame-Options, Referrer-Policy |
+| Query cost checks | EXPLAIN pre-check with cost/row limits |
+| Connection reuse | DISCARD ALL + RLS reset between tenants |
+| Super admin abuse | JWT `is_super_admin` claim ignored; only role used |
+
+---
+
+## Hasura Comparison Checklist
+
+| Feature | QAIL | Notes |
+|--------|------|-------|
+| JWT auth | Yes | HS256/RS256 |
+| Permissions per role/table | Yes | YAML policy engine |
+| RLS integration | Yes | PostgreSQL session vars |
+| SQL injection resistance | Yes | AST-based |
+| Rate limiting | Yes | Per-IP |
+| CORS | Configurable | Default allows all — tighten for prod |
+| Schema introspection | Yes | `/api/_schema` — consider protecting |
+| Webhook auth | Broken | Fix or disable |
+| Tenant isolation | Yes | RLS + policy filters |
+
+---
+
+---
+
+## Extended Audit (Phase 2)
+
+### E1. Cache Key Missing `tenant_id` — Cross-Tenant Cache Poisoning (High)
+
+**Files:** `gateway/src/handler.rs:219`, `gateway/src/rest.rs:568`
+
+**Issue:** Cache keys use `user_id` but not `tenant_id`:
+- `/qail` handler: `format!("{}:{}", auth.user_id, shape_cache_key(cmd))`
+- REST handler: `format!("rest:{}:{}:{}", table_name, auth.user_id, request.uri())`
+
+When the same user has access to multiple tenants (e.g. one person managing several orgs), their `user_id` is identical across tenants. Tenant A runs `GET orders` → cached. Tenant B (same user, different tenant) runs `GET orders` → cache HIT → receives Tenant A's data.
+
+**Remediation:** Include `tenant_id` (or `operator_id`) in all cache keys:
+```rust
+let tenant = auth.tenant_id.as_deref().unwrap_or("anon");
+let cache_key = format!("{}:{}:{}", tenant, auth.user_id, shape_cache_key(cmd));
+```
+
+---
+
+### E2. Batch Endpoint — No Query Count Limit (Medium)
+
+**File:** `gateway/src/handler.rs:356-370`
+
+**Issue:** `execute_batch` accepts `Vec<String>` with no upper bound. An attacker can send thousands of queries in one request, exhausting DB connections or CPU.
+
+**Remediation:** Add `max_batch_queries` config (default 50–100), reject with 413 if exceeded.
+
+---
+
+### E3. Bincode Deserialization — Allocation Bombs (Medium)
