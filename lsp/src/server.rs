@@ -114,3 +114,120 @@ impl QailLanguageServer {
         schema_watch_mtimes: Vec<(PathBuf, Option<SystemTime>)>,
     ) {
         let Ok(content) = source.read_merged() else {
+            if let Ok(mut schemas) = self.schemas.write() {
+                schemas.remove(workspace_root);
+            }
+            return;
+        };
+
+        let validator = Schema::from_qail_schema(&content)
+            .ok()
+            .map(|schema| Arc::new(schema.to_validator()));
+        let build_schema = BuildSchema::parse(&content).ok();
+
+        if let Ok(mut schemas) = self.schemas.write() {
+            schemas.insert(
+                workspace_root.to_path_buf(),
+                WorkspaceSchemaCache {
+                    schema_path: source.root,
+                    schema_watch_mtimes,
+                    validator,
+                    build_schema,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn schema_validator_for_uri(&self, uri: &str) -> Option<Arc<Validator>> {
+        let root = self.try_load_schema_from_uri(uri)?;
+        self.schemas.read().ok()?.get(&root)?.validator.clone()
+    }
+
+    pub(crate) fn extract_query_at_position(
+        &self,
+        uri: &str,
+        position: Position,
+    ) -> Option<EmbeddedQuery> {
+        let docs = self.documents.read().ok()?;
+        let content = &docs.get(uri)?.text;
+
+        if uri.ends_with(".rs") {
+            return extract_rust_query_at_position(content, position);
+        }
+
+        extract_text_query_at_position(content, position)
+    }
+
+    pub(crate) fn with_document<R>(&self, uri: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
+        let docs = self.documents.read().ok()?;
+        Some(f(&docs.get(uri)?.text))
+    }
+
+    /// Get diagnostics for a document. Pass the file URI to enable N+1 detection for `.rs` files.
+    pub fn get_diagnostics(&self, text: &str, uri: &str) -> Vec<Diagnostic> {
+        let mut diagnostics = Vec::new();
+        let schema_root = self.try_load_schema_from_uri(uri);
+
+        // ── QAIL query syntax diagnostics ──
+        if uri.ends_with(".rs") {
+            diagnostics.extend(collect_rust_qail_diagnostics(text));
+        } else {
+            diagnostics.extend(collect_text_qail_diagnostics(text));
+        }
+
+        // ── N+1 detection for Rust files ──
+        if uri.ends_with(".rs") {
+            let file_path = uri.strip_prefix("file://").unwrap_or(uri);
+            let nplus1_diags = qail_core::analyzer::detect_n_plus_one_in_file(file_path, text);
+            let utf16 = Utf16Index::new(text);
+
+            for diag in nplus1_diags {
+                let severity = match diag.severity {
+                    qail_core::analyzer::NPlusOneSeverity::Error => DiagnosticSeverity::ERROR,
+                    qail_core::analyzer::NPlusOneSeverity::Warning => DiagnosticSeverity::WARNING,
+                };
+                let start_char = utf16
+                    .one_based_byte_col_to_utf16(diag.line, diag.column)
+                    .unwrap_or(diag.column.saturating_sub(1));
+                let end_char = utf16
+                    .one_based_byte_col_to_utf16(diag.line, diag.end_column)
+                    .unwrap_or(diag.end_column.saturating_sub(1));
+
+                let mut message = diag.message.clone();
+                if let Some(ref hint) = diag.hint {
+                    message.push_str(&format!("\nHint: {}", hint));
+                }
+
+                diagnostics.push(Diagnostic {
+                    range: Range {
+                        start: Position {
+                            line: (diag.line.saturating_sub(1)) as u32,
+                            character: start_char as u32,
+                        },
+                        end: Position {
+                            line: (diag.line.saturating_sub(1)) as u32,
+                            character: end_char as u32,
+                        },
+                    },
+                    severity: Some(severity),
+                    code: Some(NumberOrString::String(diag.code.as_str().to_string())),
+                    source: Some("qail-nplus1".to_string()),
+                    message,
+                    ..Default::default()
+                });
+            }
+        }
+
+        // ── Schema + RLS semantic diagnostics (matches build/CLI pipeline) ──
+        if let Some(root) = schema_root
+            && let Ok(schemas) = self.schemas.read()
+            && let Some(cache) = schemas.get(&root)
+            && let Some(build_schema) = cache.build_schema.as_ref()
+        {
+            diagnostics.extend(collect_semantic_qail_diagnostics(text, uri, build_schema));
+        }
+
+        diagnostics
+    }
+}
+
