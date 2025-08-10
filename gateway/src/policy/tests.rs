@@ -218,3 +218,223 @@ fn test_apply_policies_recurses_into_expression_subquery_body() {
 
     let mut cmd = Qail::get("orders").columns(["id"]);
     cmd.columns.push(Expr::Subquery {
+        query: Box::new(Qail::get("source_orders").columns(["total"])),
+        alias: Some("source_total".to_string()),
+    });
+    engine.apply_policies(&auth, &mut cmd).unwrap();
+
+    let subquery = cmd
+        .columns
+        .iter()
+        .find_map(|expr| {
+            if let Expr::Subquery { query, .. } = expr {
+                Some(query)
+            } else {
+                None
+            }
+        })
+        .expect("expression subquery");
+    let condition = &subquery.cages[0].conditions[0];
+    assert_eq!(condition.left, Expr::Named("tenant_id".to_string()));
+    assert_eq!(condition.value, Value::String("tenant-1".to_string()));
+}
+
+#[test]
+fn test_apply_policies_recurses_into_merge_query_source() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "orders_update".to_string(),
+        table: "orders".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Update],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+    engine.add_policy(PolicyDef {
+        name: "source_tenant".to_string(),
+        table: "source_orders".to_string(),
+        filter: Some("tenant_id = $tenant_id".to_string()),
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "user_merge_source".to_string(),
+        role: "user".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let source = Qail::get("source_orders").columns(["id", "total"]);
+    let mut cmd = Qail::merge_into("orders")
+        .using_query_as(source, "s")
+        .merge_on_column("orders.id", Operator::Eq, "s.id")
+        .when_matched_update(&[("total", Expr::Named("s.total".to_string()))]);
+    engine.apply_policies(&auth, &mut cmd).unwrap();
+
+    let merge = cmd.merge.as_ref().expect("merge spec");
+    let qail_core::ast::MergeSource::Query { query, .. } = &merge.source else {
+        panic!("expected query source");
+    };
+    let condition = &query.cages[0].conditions[0];
+    assert_eq!(condition.left, Expr::Named("tenant_id".to_string()));
+    assert_eq!(condition.value, Value::String("tenant-1".to_string()));
+}
+
+#[test]
+fn test_apply_policies_adds_joined_table_filter_to_join_clause() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "orders_read".to_string(),
+        table: "orders".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+    engine.add_policy(PolicyDef {
+        name: "users_tenant".to_string(),
+        table: "users".to_string(),
+        filter: Some("tenant_id = $tenant_id".to_string()),
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "user_join".to_string(),
+        role: "user".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::get("orders").left_join("users", "orders.user_id", "users.id");
+    engine.apply_policies(&auth, &mut cmd).unwrap();
+
+    let join = cmd.joins.first().expect("join");
+    let on = join.on.as_ref().expect("join conditions");
+    assert!(on.iter().any(|condition| {
+        condition.left == Expr::Named("users.tenant_id".to_string())
+            && condition.value == Value::String("tenant-1".to_string())
+    }));
+}
+
+#[test]
+fn test_apply_policies_rejects_joined_table_column_policy() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "orders_read".to_string(),
+        table: "orders".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+    engine.add_policy(PolicyDef {
+        name: "users_columns".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec!["id".to_string()],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "user_join".to_string(),
+        role: "user".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::get("orders").left_join("users", "orders.user_id", "users.id");
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+    assert!(err.to_string().contains("column policies"));
+}
+
+#[test]
+fn test_create_policy_filter_is_injected_into_insert_payload() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "operator_create".to_string(),
+        table: "orders".to_string(),
+        filter: Some("operator_id = $user_id".to_string()),
+        role: None,
+        operations: vec![OperationType::Create],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "operator-1".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::add("orders")
+        .set_value("id", "order-1")
+        .set_value("operator_id", "attacker");
+    engine.apply_policies(&auth, &mut cmd).unwrap();
+
+    let payload = cmd
+        .cages
+        .iter()
+        .find(|cage| matches!(cage.kind, CageKind::Payload))
+        .expect("payload cage");
+    assert!(payload.conditions.iter().any(|condition| {
+        condition.left == Expr::Named("operator_id".to_string())
+            && condition.value == Value::String("operator-1".to_string())
+    }));
+    assert!(
+        !payload
+            .conditions
+            .iter()
+            .any(|condition| { condition.value == Value::String("attacker".to_string()) })
+    );
+}
+
+#[test]
+fn test_create_policy_rejects_multiple_filtered_policies() {
+    let mut engine = PolicyEngine::new();
+    for name in ["operator_create", "region_create"] {
+        engine.add_policy(PolicyDef {
+            name: name.to_string(),
+            table: "orders".to_string(),
+            filter: Some(if name == "operator_create" {
+                "operator_id = $user_id".to_string()
+            } else {
+                "region = 'west'".to_string()
+            }),
+            role: None,
+            operations: vec![OperationType::Create],
+            allowed_columns: vec![],
+            denied_columns: vec![],
+        });
+    }
+
+    let auth = AuthContext {
+        user_id: "operator-1".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::add("orders").set_value("id", "order-1");
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Multiple filtered create policies")
+    );
+}
+
+#[test]
+fn test_create_policy_rewrites_insert_select_projection() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
