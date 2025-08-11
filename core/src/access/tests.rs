@@ -109,3 +109,114 @@ fn quoted_schema_table_refs_match_normalized_policy_keys() {
 
     policy
         .check_command(
+            &AccessContext::anonymous(),
+            &Qail::get("\"public\".\"users\"").columns(["id"]),
+        )
+        .expect("quoted schema-qualified table should match normalized policy key");
+}
+
+#[test]
+fn write_column_allowlist_checks_update_insert_upsert_and_merge() {
+    let policy = AccessPolicy::new()
+        .with_table(
+            "orders",
+            TableAccessPolicy::new()
+                .allow_operations([
+                    AccessOperation::Create,
+                    AccessOperation::Update,
+                    AccessOperation::Delete,
+                ])
+                .write_columns(ColumnRule::only(["status", "total"])),
+        )
+        .with_table(
+            "incoming_orders",
+            TableAccessPolicy::new().allow_operations([AccessOperation::Read]),
+        );
+
+    let update = Qail::set("orders").set_value("admin_note", "nope");
+    assert_eq!(
+        policy
+            .check_command(&AccessContext::anonymous(), &update)
+            .expect_err("update denied column should fail")
+            .kind,
+        AccessErrorKind::ColumnDenied {
+            column: "admin_note".to_string()
+        }
+    );
+
+    let insert = Qail::add("orders")
+        .columns(["status"])
+        .values(["paid"])
+        .on_conflict_update(
+            &["id"],
+            &[("total", Expr::Named("EXCLUDED.total".to_string()))],
+        );
+    policy
+        .check_command(&AccessContext::anonymous(), &insert)
+        .expect("insert and conflict update columns should pass");
+
+    let mixed_insert = Qail::add("orders")
+        .columns(["status"])
+        .set_value("admin_note", "hidden");
+    assert_eq!(
+        policy
+            .check_command(&AccessContext::anonymous(), &mixed_insert)
+            .expect_err("named payload columns must still be checked when columns are set")
+            .kind,
+        AccessErrorKind::ColumnDenied {
+            column: "admin_note".to_string()
+        }
+    );
+
+    let merge = Qail::merge_into("orders")
+        .using_table_as("incoming_orders", "src")
+        .merge_on_condition(Condition {
+            left: Expr::Named("orders.id".to_string()),
+            op: Operator::Eq,
+            value: Value::Column("src.id".to_string()),
+            is_array_unnest: false,
+        })
+        .when_matched_update(&[("private_note", Expr::Named("src.note".to_string()))])
+        .when_not_matched_insert(
+            &["status", "total"],
+            &[
+                Expr::Named("src.status".to_string()),
+                Expr::Named("src.total".to_string()),
+            ],
+        );
+    assert_eq!(
+        policy
+            .check_command(&AccessContext::anonymous(), &merge)
+            .expect_err("merge update denied column should fail")
+            .kind,
+        AccessErrorKind::ColumnDenied {
+            column: "private_note".to_string()
+        }
+    );
+}
+
+#[test]
+fn merge_write_targets_reject_qualified_builder_columns_before_policy_allowlist() {
+    let policy = AccessPolicy::new()
+        .with_table(
+            "orders",
+            TableAccessPolicy::new()
+                .allow_operations([AccessOperation::Create, AccessOperation::Update])
+                .write_columns(ColumnRule::only(["status"])),
+        )
+        .with_table(
+            "incoming_orders",
+            TableAccessPolicy::new().allow_operations([AccessOperation::Read]),
+        );
+
+    let qualified_update = Qail::merge_into("orders")
+        .using_table_as("incoming_orders", "src")
+        .merge_on_condition(Condition {
+            left: Expr::Named("orders.id".to_string()),
+            op: Operator::Eq,
+            value: Value::Column("src.id".to_string()),
+            is_array_unnest: false,
+        })
+        .when_matched_update(&[("orders.status", Expr::Named("src.status".to_string()))]);
+
+    assert_eq!(
