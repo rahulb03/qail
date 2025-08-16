@@ -194,3 +194,101 @@ pub async fn txn_query(
         .map_err(|e| ApiError::parse_error(e.to_string()))?;
     let query_text = std::str::from_utf8(&body)
         .map_err(|e| ApiError::parse_error(format!("Request body is not valid UTF-8: {}", e)))?
+        .trim();
+    if query_text.is_empty() {
+        return Err(ApiError::bad_request("EMPTY_QUERY", "Empty query"));
+    }
+
+    // Parse the query
+    let mut cmd = qail_core::parser::parse(query_text)
+        .map_err(|e| ApiError::bad_request("PARSE_ERROR", format!("Parse error: {}", e)))?;
+
+    // Security: reject dangerous actions
+    crate::handler::query::reject_dangerous_action(&cmd)?;
+
+    // Security: reject DDL inside transactions
+    reject_ddl_in_transaction(&cmd)?;
+
+    let tenant_guard_plan =
+        crate::tenant_guard::prepare_tenant_guarded_query(state.as_ref(), &auth, &mut cmd)
+            .map_err(|e| ApiError::bad_request("TENANT_GUARD_PROJECTION", e.to_string()))?;
+
+    // Enforce query allow-list parity with non-transaction endpoints.
+    if !crate::handler::is_query_allowed(&state.allow_list, &cmd) {
+        return Err(ApiError::with_code(
+            "QUERY_NOT_ALLOWED",
+            "Query not in allow-list",
+        ));
+    }
+
+    // Apply policy filters/rewrites before execution.
+    state
+        .policy_engine
+        .apply_policies(&auth, &mut cmd)
+        .map_err(|e| ApiError::with_code("POLICY_DENIED", e.to_string()))?;
+
+    if let Some(ref plan) = tenant_guard_plan
+        && plan.verify_rows
+    {
+        crate::tenant_guard::ensure_verifiable_tenant_projection(&cmd, &plan.column)
+            .map_err(|e| ApiError::forbidden(e.to_string()))?;
+    }
+
+    // Clamp LIMIT to prevent oversized result sets in long-lived txn sessions.
+    crate::handler::clamp_query_limit(&mut cmd, state.config.max_result_rows);
+    state.optimize_qail_for_execution(&mut cmd);
+    crate::access::check_access_policy(state.as_ref(), &auth, &cmd)?;
+
+    // Complexity guard parity with /qail.
+    let (depth, filters, joins) = crate::handler::query::query_complexity(&cmd);
+    if let Err(api_err) = state.complexity_guard.check(depth, filters, joins) {
+        crate::metrics::record_complexity_rejected();
+        return Err(api_err);
+    }
+
+    let cmd_table = cmd.table.clone();
+    let mutated_tables = txn_mutated_tables(&cmd);
+
+    // Execute within the pinned session
+    let mut rows = state
+        .transaction_manager
+        .with_session(
+            &txn_id,
+            &tenant_id,
+            Some(auth.user_id.as_str()),
+            &auth_fingerprint,
+            |session| {
+                Box::pin(async move {
+                    use crate::handler::convert::row_to_json;
+                    let conn = session
+                        .conn
+                        .as_mut()
+                        .ok_or(crate::transaction::TransactionError::SessionNotFound)?;
+                    let result =
+                        conn.fetch_all_uncached(&cmd)
+                            .await
+                            .map_err(|e: qail_pg::PgError| {
+                                crate::transaction::TransactionError::Database(e.to_string())
+                            })?;
+
+                    let json_rows: Vec<serde_json::Value> =
+                        result.iter().map(row_to_json).collect();
+                    session.mutated_tables.extend(mutated_tables);
+
+                    Ok(json_rows)
+                })
+            },
+        )
+        .await
+        .map_err(txn_err_to_api)?;
+
+    if let (Some(tenant_id_str), Some(plan)) =
+        (auth.tenant_id.as_deref(), tenant_guard_plan.as_ref())
+        && plan.verify_rows
+        && let Err(v) = crate::tenant_guard::verify_tenant_boundary(
+            &rows,
+            tenant_id_str,
+            &plan.column,
+            &cmd_table,
+            "txn_query",
+        )
