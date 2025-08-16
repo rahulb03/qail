@@ -117,3 +117,123 @@ pub fn detect_query_calls(source: &str) -> Vec<QueryCall> {
             }
             continue;
         }
+
+        if starts_with(bytes, i, b"/*") {
+            i = consume_block_comment(bytes, i);
+            continue;
+        }
+
+        if let Some(next) = consume_rust_literal(bytes, i) {
+            i = next;
+            continue;
+        }
+
+        let mut matched = false;
+
+        for pat in QUERY_PATTERNS {
+            if !starts_with(bytes, i, pat.full.as_bytes()) {
+                continue;
+            }
+            if !is_valid_query_boundary(bytes, i, pat) {
+                continue;
+            }
+
+            if let Some((call, end_offset)) = parse_query_call(source, &line_starts, i, pat) {
+                out.push(call);
+                i = end_offset;
+                matched = true;
+                break;
+            }
+        }
+
+        if !matched {
+            i += 1;
+        }
+    }
+
+    out
+}
+
+fn parse_query_call(
+    source: &str,
+    line_starts: &[usize],
+    start: usize,
+    pat: &QueryFnPattern,
+) -> Option<(QueryCall, usize)> {
+    let bytes = source.as_bytes();
+
+    let mut cursor = start + pat.full.len();
+    cursor = skip_ws(bytes, cursor);
+
+    let mut return_type = None;
+    if starts_with(bytes, cursor, b"::") {
+        let type_start = skip_ws(bytes, cursor + 2);
+        if bytes.get(type_start).copied() == Some(b'<') {
+            let end_angle = find_matching_delim(source, type_start, b'<', b'>')?;
+            if let Some(args) = source.get(type_start + 1..end_angle) {
+                return_type = extract_second_turbofish_type(args);
+            }
+            cursor = end_angle + 1;
+            cursor = skip_ws(bytes, cursor);
+        }
+    }
+
+    if bytes.get(cursor).copied() != Some(b'(') {
+        return None;
+    }
+
+    let call_end = find_matching_delim(source, cursor, b'(', b')')?;
+    let args = source.get(cursor + 1..call_end)?;
+    let first_arg = extract_first_argument(args);
+    let sql = extract_first_string_literal(first_arg)?;
+    let sql_type = classify_sql_type(&sql);
+
+    let await_pos = find_await_in_chain(source, call_end + 1)?;
+    let chain = source.get(call_end + 1..await_pos).unwrap_or_default();
+    let binds = extract_bind_args(chain);
+    let fetch_method = detect_fetch_method(chain);
+
+    let end_offset = await_pos + ".await".len();
+    let (start_line, start_column) = offset_to_line_col(line_starts, start);
+    let (end_line, end_column) = offset_to_line_col(line_starts, end_offset);
+
+    Some((
+        QueryCall {
+            start_line,
+            start_column,
+            end_line,
+            end_column,
+            sql,
+            sql_type,
+            binds,
+            fetch_method,
+            return_type,
+            query_fn: pat.query_fn.to_string(),
+        },
+        end_offset,
+    ))
+}
+
+fn is_valid_query_boundary(bytes: &[u8], start: usize, pat: &QueryFnPattern) -> bool {
+    let prev = start.checked_sub(1).and_then(|idx| bytes.get(idx).copied());
+    let next = bytes.get(start + pat.full.len()).copied();
+
+    if let Some(prev) = prev
+        && is_ident_byte(prev)
+    {
+        return false;
+    }
+
+    if pat.requires_colon_guard
+        && prev == Some(b':')
+        && start.checked_sub(2).and_then(|idx| bytes.get(idx).copied()) != Some(b':')
+    {
+        return false;
+    }
+
+    if let Some(next) = next
+        && is_ident_byte(next)
+    {
+        return false;
+    }
+
