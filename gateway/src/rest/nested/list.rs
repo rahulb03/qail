@@ -144,3 +144,149 @@ pub(crate) async fn nested_list_handler(
     // Sorting (multi-column)
     if let Some(ref sort) = params.sort {
         cmd = apply_sorting(cmd, sort).map_err(ApiError::parse_error)?;
+    }
+
+    // Distinct
+    if let Some(ref distinct) = params.distinct {
+        let cols = parse_identifier_csv(distinct).map_err(ApiError::parse_error)?;
+        cmd = cmd.distinct_on(cols);
+    }
+
+    // Parse and apply filters from query string
+    let query_string = request.uri().query().unwrap_or("");
+    let filters = parse_filters_checked(query_string).map_err(ApiError::parse_error)?;
+    cmd = crate::rest::filters::apply_filters_owned(cmd, filters);
+    if let Some((scope_column, tenant_id)) = tenant_scope.as_ref() {
+        cmd = cmd.filter(
+            scope_column,
+            Operator::Eq,
+            QailValue::String(tenant_id.clone()),
+        );
+    }
+
+    // Full-text search
+    if let Some(ref term) = params.search {
+        let cols = parse_nested_search_columns(params.search_columns.as_deref())
+            .map_err(ApiError::parse_error)?;
+        cmd = cmd.filter(&cols, Operator::TextSearch, QailValue::String(term.clone()));
+    }
+
+    cmd = cmd.limit(limit);
+    cmd = cmd.offset(offset);
+
+    // Apply RLS
+    state
+        .policy_engine
+        .apply_policies(&auth, &mut parent_cmd)
+        .map_err(|e| ApiError::forbidden(e.to_string()))?;
+    state
+        .policy_engine
+        .apply_policies(&auth, &mut cmd)
+        .map_err(|e| ApiError::forbidden(e.to_string()))?;
+    state.optimize_qail_for_execution(&mut parent_cmd);
+    state.optimize_qail_for_execution(&mut cmd);
+    crate::access::check_access_policy(state.as_ref(), &auth, &parent_cmd)?;
+    crate::access::check_access_policy(state.as_ref(), &auth, &cmd)?;
+
+    // Execute — parent proof first, then the child query.
+    let mut conn = state
+        .acquire_with_auth_rls_guarded(&auth, Some(&child_table))
+        .await?;
+
+    let parent_rows = match conn.fetch_all_uncached(&parent_cmd).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            conn.release().await;
+            return Err(ApiError::from_pg_driver_error(&e, Some(&parent_table)));
+        }
+    };
+    if parent_rows.is_empty() {
+        conn.release().await;
+        return Err(ApiError::not_found(format!(
+            "{}/{}",
+            parent_table, parent_id
+        )));
+    }
+
+    let rows = conn
+        .fetch_all_uncached(&cmd)
+        .await
+        .map_err(|e| ApiError::from_pg_driver_error(&e, Some(&child_table)));
+
+    // Release connection back to pool before processing results
+    conn.release().await;
+
+    let rows = rows?;
+    let mut data: Vec<Value> = rows.iter().map(row_to_json).collect();
+
+    // ── Tenant Boundary Invariant ────────────────────────────────────
+    if let Some((scope_column, tenant_id)) = tenant_scope.as_ref() {
+        let _proof = crate::tenant_guard::verify_tenant_boundary(
+            &data,
+            tenant_id,
+            scope_column,
+            &child_table,
+            "rest_nested_list",
+        )
+        .map_err(|v| {
+            tracing::error!("{}", v);
+            crate::middleware::ApiError::internal("Data integrity error")
+        })?;
+    }
+    if strip_tenant_scope_column && let Some(scope_column) = tenant_scope_column {
+        crate::tenant_guard::strip_tenant_column_from_json_rows(&mut data, scope_column);
+    }
+
+    let count = data.len();
+
+    Ok(Json(ListResponse {
+        data,
+        count,
+        total: None,
+        limit,
+        offset,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{nested_parent_probe_cmd, parse_nested_search_columns};
+    use qail_core::ast::{Expr, Operator, Value as QailValue};
+
+    #[test]
+    fn nested_search_columns_accept_csv_and_default() {
+        assert_eq!(parse_nested_search_columns(None).unwrap(), "name");
+        assert_eq!(
+            parse_nested_search_columns(Some("name, description,name")).unwrap(),
+            "name,description"
+        );
+    }
+
+    #[test]
+    fn nested_search_columns_reject_fail_open_inputs() {
+        assert!(parse_nested_search_columns(Some("")).is_err());
+        assert!(parse_nested_search_columns(Some("name,")).is_err());
+        assert!(parse_nested_search_columns(Some("name,bad-col")).is_err());
+    }
+
+    #[test]
+    fn nested_parent_probe_filters_parent_id_and_tenant_scope() {
+        let cmd = nested_parent_probe_cmd("users", "id", "user-1", Some(("tenant_id", "tenant-a")));
+
+        assert_eq!(cmd.table, "users");
+        assert!(cmd.cages.iter().any(|cage| {
+            cage.conditions.iter().any(|condition| {
+                condition.left == Expr::Named("id".to_string())
+                    && condition.op == Operator::Eq
+                    && condition.value == QailValue::String("user-1".to_string())
+            })
+        }));
+        assert!(cmd.cages.iter().any(|cage| {
+            cage.conditions.iter().any(|condition| {
+                condition.left == Expr::Named("tenant_id".to_string())
+                    && condition.op == Operator::Eq
+                    && condition.value == QailValue::String("tenant-a".to_string())
+            })
+        }));
+    }
+}
