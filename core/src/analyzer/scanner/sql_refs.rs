@@ -822,3 +822,415 @@ fn parse_sql_utility_references(
         SqlStmtKind::Cluster => parse_sql_table_maintenance_reference(
             sql,
             SqlStmtKind::Cluster,
+            "CLUSTER",
+            &["VERBOSE"],
+        ),
+        SqlStmtKind::Refresh => parse_sql_refresh_references(sql),
+        SqlStmtKind::Drop => parse_sql_drop_references(sql),
+        SqlStmtKind::Select
+        | SqlStmtKind::Insert
+        | SqlStmtKind::Update
+        | SqlStmtKind::Delete
+        | SqlStmtKind::Merge
+        | SqlStmtKind::Truncate
+        | SqlStmtKind::Copy
+        | SqlStmtKind::Lock => Vec::new(),
+    }
+}
+
+fn parse_sql_create_references(
+    sql: &str,
+    inherited_cte_aliases: &[String],
+    local_cte_aliases: &[String],
+) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    if find_keyword_top_level_from(sql, "TRIGGER", 0).is_some() {
+        return parse_sql_create_trigger_references(sql);
+    }
+    if find_keyword_top_level_from(sql, "RULE", 0).is_some() {
+        return parse_sql_create_rule_references(sql, inherited_cte_aliases, local_cte_aliases);
+    }
+    if find_keyword_top_level_from(sql, "PUBLICATION", 0).is_some() {
+        return parse_sql_create_publication_references(sql);
+    }
+    if find_keyword_top_level_from(sql, "STATISTICS", 0).is_some() {
+        return parse_sql_create_statistics_references(sql);
+    }
+    if find_keyword_top_level_from(sql, "POLICY", 0).is_some() {
+        return parse_sql_create_policy_references(sql);
+    }
+    if find_keyword_top_level_from(sql, "INDEX", 0).is_some() {
+        return parse_sql_create_index_references(sql);
+    }
+
+    let view_idx = find_keyword_top_level_from(sql, "VIEW", 0);
+    let table_idx = find_keyword_top_level_from(sql, "TABLE", 0);
+    let Some(object_idx) = (match (view_idx, table_idx) {
+        (Some(view), Some(table)) => Some(view.min(table)),
+        (Some(view), None) => Some(view),
+        (None, Some(table)) => Some(table),
+        (None, None) => None,
+    }) else {
+        return Vec::new();
+    };
+
+    if Some(object_idx) == table_idx {
+        let refs = parse_sql_create_table_references(sql, object_idx);
+        if !refs.is_empty() {
+            return refs;
+        }
+    }
+
+    let Some((_, object_end)) = parse_sql_object_name_with_end(sql, object_idx) else {
+        return Vec::new();
+    };
+    let Some(as_idx) = find_keyword_top_level_from(sql, "AS", object_end) else {
+        return Vec::new();
+    };
+    let Some(query) = sql.get(as_idx + "AS".len()..).map(str::trim) else {
+        return Vec::new();
+    };
+    if classify_sql_kind(query) != Some(SqlStmtKind::Select) {
+        return Vec::new();
+    }
+
+    let mut aliases = inherited_cte_aliases.to_vec();
+    aliases.extend(local_cte_aliases.iter().cloned());
+    parse_sql_references_with_cte_aliases(query, &aliases)
+}
+
+fn parse_sql_create_trigger_references(sql: &str) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(trigger_idx) = find_keyword_top_level_from(sql, "TRIGGER", 0) else {
+        return Vec::new();
+    };
+    let Some(on_idx) = find_keyword_top_level_from(sql, "ON", trigger_idx + "TRIGGER".len()) else {
+        return Vec::new();
+    };
+    let Some((table, table_end)) = parse_sql_write_object_name_with_end(sql, on_idx + "ON".len())
+    else {
+        return Vec::new();
+    };
+
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(update_of_idx) = find_keyword_top_level_from(sql, "UPDATE OF", trigger_idx)
+        && update_of_idx < on_idx
+        && let Some(segment) = sql.get(update_of_idx + "UPDATE OF".len()..on_idx)
+    {
+        collect_sql_column_list(segment, &mut cols, &mut seen);
+    }
+    collect_sql_parenthesized_clause_columns(sql, "WHEN", table_end, &mut cols, &mut seen);
+
+    vec![(SqlStmtKind::Create, table, cols)]
+}
+
+fn parse_sql_create_rule_references(
+    sql: &str,
+    inherited_cte_aliases: &[String],
+    local_cte_aliases: &[String],
+) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(rule_idx) = find_keyword_top_level_from(sql, "RULE", 0) else {
+        return Vec::new();
+    };
+    let Some(on_idx) = find_keyword_top_level_from(sql, "ON", rule_idx + "RULE".len()) else {
+        return Vec::new();
+    };
+    let Some(to_idx) = find_keyword_top_level_from(sql, "TO", on_idx + "ON".len()) else {
+        return Vec::new();
+    };
+    let Some((table, table_end)) = parse_sql_write_object_name_with_end(sql, to_idx + "TO".len())
+    else {
+        return Vec::new();
+    };
+
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(where_idx) = find_keyword_top_level_from(sql, "WHERE", table_end) {
+        let do_idx = find_keyword_top_level_from(sql, "DO", table_end).unwrap_or(sql.len());
+        if where_idx < do_idx
+            && let Some(segment) = sql.get(where_idx + "WHERE".len()..do_idx)
+        {
+            collect_sql_identifier_columns(segment, &mut cols, &mut seen);
+        }
+    }
+
+    let mut refs = vec![(SqlStmtKind::Create, table, cols)];
+    if let Some(do_idx) = find_keyword_top_level_from(sql, "DO", table_end)
+        && let Some(action) = sql.get(do_idx + "DO".len()..).map(str::trim)
+    {
+        refs.extend(parse_sql_rule_action_references(
+            action,
+            inherited_cte_aliases,
+            local_cte_aliases,
+        ));
+    }
+    refs
+}
+
+fn parse_sql_rule_action_references(
+    action: &str,
+    inherited_cte_aliases: &[String],
+    local_cte_aliases: &[String],
+) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let mut action = action.trim();
+    for keyword in ["ALSO", "INSTEAD"] {
+        if starts_with_keyword_at(action, 0, keyword) {
+            action = action.get(keyword.len()..).unwrap_or_default().trim_start();
+            break;
+        }
+    }
+    if starts_with_keyword_at(action, 0, "NOTHING") {
+        return Vec::new();
+    }
+
+    let mut aliases = inherited_cte_aliases.to_vec();
+    aliases.extend(local_cte_aliases.iter().cloned());
+    if action.starts_with('(')
+        && let Some((segment, _)) = balanced_paren_segment(action, 0)
+    {
+        let mut refs = Vec::new();
+        for stmt in split_sql_top_level(segment, ';') {
+            let stmt = stmt.trim();
+            if classify_sql_kind(stmt).is_some() {
+                refs.extend(parse_sql_references_with_cte_aliases(stmt, &aliases));
+            }
+        }
+        return refs;
+    }
+    if classify_sql_kind(action).is_some() {
+        return parse_sql_references_with_cte_aliases(action, &aliases);
+    }
+    Vec::new()
+}
+
+fn parse_sql_create_publication_references(sql: &str) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(for_idx) = find_keyword_top_level_from(sql, "FOR", 0) else {
+        return Vec::new();
+    };
+    let Some(table_idx) = find_keyword_top_level_from(sql, "TABLE", for_idx + "FOR".len()) else {
+        return Vec::new();
+    };
+    parse_sql_publication_table_references(sql, table_idx, SqlStmtKind::Create)
+}
+
+fn parse_sql_create_statistics_references(sql: &str) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(on_idx) = find_keyword_top_level_from(sql, "ON", 0) else {
+        return Vec::new();
+    };
+    let Some(from_idx) = find_keyword_top_level_from(sql, "FROM", on_idx + "ON".len()) else {
+        return Vec::new();
+    };
+    let Some((table, _)) = parse_sql_write_object_name_with_end(sql, from_idx + "FROM".len())
+    else {
+        return Vec::new();
+    };
+
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(segment) = sql.get(on_idx + "ON".len()..from_idx) {
+        collect_sql_identifier_columns(segment, &mut cols, &mut seen);
+    }
+    vec![(SqlStmtKind::Create, table, cols)]
+}
+
+fn parse_sql_create_table_references(
+    sql: &str,
+    table_idx: usize,
+) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let cursor = skip_sql_optional_if_not_exists(sql, table_idx + "TABLE".len());
+    let Some((_, table_end)) = parse_sql_write_object_name_with_end(sql, cursor) else {
+        return Vec::new();
+    };
+
+    let mut refs = Vec::new();
+    let mut scan = table_end;
+    while let Some(like_idx) = find_keyword_at_depth_from(sql, "LIKE", scan, 1) {
+        let Some((table, table_end)) =
+            parse_sql_write_object_name_with_end(sql, like_idx + "LIKE".len())
+        else {
+            scan = like_idx + "LIKE".len();
+            continue;
+        };
+        refs.push((SqlStmtKind::Create, table, Vec::new()));
+        scan = table_end;
+    }
+
+    scan = table_end;
+    while let Some(references_idx) = find_keyword_at_depth_from(sql, "REFERENCES", scan, 1) {
+        let Some((table, ref_table_end)) =
+            parse_sql_object_name_with_end(sql, references_idx + "REFERENCES".len())
+        else {
+            scan = references_idx + "REFERENCES".len();
+            continue;
+        };
+        let mut cols = Vec::new();
+        let mut seen = HashSet::new();
+        let after = skip_sql_ws(sql.as_bytes(), ref_table_end);
+        if sql.as_bytes().get(after).copied() == Some(b'(')
+            && let Some((segment, end)) = balanced_paren_segment(sql, after)
+        {
+            collect_sql_column_list(segment, &mut cols, &mut seen);
+            refs.push((SqlStmtKind::Create, table, cols));
+            scan = end;
+            continue;
+        }
+        refs.push((SqlStmtKind::Create, table, cols));
+        scan = ref_table_end;
+    }
+
+    refs
+}
+
+fn parse_sql_create_index_references(sql: &str) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(index_idx) = find_keyword_top_level_from(sql, "INDEX", 0) else {
+        return Vec::new();
+    };
+    let Some(on_idx) = find_keyword_top_level_from(sql, "ON", index_idx + "INDEX".len()) else {
+        return Vec::new();
+    };
+    let Some((table, table_end)) = parse_sql_write_object_name_with_end(sql, on_idx + "ON".len())
+    else {
+        return Vec::new();
+    };
+
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(open_idx) = find_sql_top_level_byte(sql, table_end, b'(')
+        && let Some((segment, _)) = balanced_paren_segment(sql, open_idx)
+    {
+        collect_sql_index_key_columns(segment, &mut cols, &mut seen);
+    }
+    if let Some(include_idx) = find_keyword_top_level_from(sql, "INCLUDE", table_end) {
+        let after = skip_sql_ws(sql.as_bytes(), include_idx + "INCLUDE".len());
+        if sql.as_bytes().get(after).copied() == Some(b'(')
+            && let Some((segment, _)) = balanced_paren_segment(sql, after)
+        {
+            collect_sql_column_list(segment, &mut cols, &mut seen);
+        }
+    }
+    if let Some(where_segment) = top_level_sql_clause_segment(sql, "WHERE", table_end) {
+        collect_sql_identifier_columns(where_segment, &mut cols, &mut seen);
+    }
+
+    vec![(SqlStmtKind::Create, table, cols)]
+}
+
+fn collect_sql_index_key_columns(
+    segment: &str,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    for item in split_sql_top_level(segment, ',') {
+        let expression = sql_index_key_expression(item);
+        collect_sql_identifier_columns(expression, cols, seen);
+    }
+}
+
+fn sql_index_key_expression(item: &str) -> &str {
+    let item = item.trim();
+    if item.is_empty() {
+        return item;
+    }
+
+    let bytes = item.as_bytes();
+    let start = skip_sql_ws(bytes, 0);
+    if bytes.get(start).copied() == Some(b'(')
+        && let Some((segment, _)) = balanced_paren_segment(item, start)
+    {
+        return segment.trim();
+    }
+
+    let mut i = start;
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+    let mut saw_expression = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if let Some(next) = advance_sql_quoted_index(bytes, i, q) {
+                i = next;
+                continue;
+            }
+            in_quote = None;
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' | b'"' | b'`' => {
+                in_quote = Some(b);
+                saw_expression = true;
+            }
+            b'(' => {
+                depth += 1;
+                saw_expression = true;
+            }
+            b')' => {
+                depth -= 1;
+                saw_expression = true;
+            }
+            _ if b.is_ascii_whitespace() && depth == 0 && saw_expression => {
+                return item.get(start..i).unwrap_or(item).trim();
+            }
+            _ if !b.is_ascii_whitespace() => saw_expression = true,
+            _ => {}
+        }
+
+        i += 1;
+    }
+
+    item.get(start..).unwrap_or(item).trim()
+}
+
+fn parse_sql_create_policy_references(sql: &str) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(policy_idx) = find_keyword_top_level_from(sql, "POLICY", 0) else {
+        return Vec::new();
+    };
+    let Some(on_idx) = find_keyword_top_level_from(sql, "ON", policy_idx + "POLICY".len()) else {
+        return Vec::new();
+    };
+    let Some((table, table_end)) = parse_sql_write_object_name_with_end(sql, on_idx + "ON".len())
+    else {
+        return Vec::new();
+    };
+
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+    collect_sql_parenthesized_clause_columns(sql, "USING", table_end, &mut cols, &mut seen);
+    collect_sql_parenthesized_clause_columns(sql, "WITH CHECK", table_end, &mut cols, &mut seen);
+    vec![(SqlStmtKind::Create, table, cols)]
+}
+
+fn parse_sql_alter_references(sql: &str) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(alter_idx) = find_keyword_top_level_from(sql, "ALTER", 0) else {
+        return Vec::new();
+    };
+    if find_keyword_top_level_from(sql, "POLICY", alter_idx + "ALTER".len()).is_some() {
+        return parse_sql_alter_policy_references(sql);
+    }
+    if find_keyword_top_level_from(sql, "PUBLICATION", alter_idx + "ALTER".len()).is_some() {
+        return parse_sql_alter_publication_references(sql);
+    }
+    if find_keyword_top_level_from(sql, "TRIGGER", alter_idx + "ALTER".len()).is_some() {
+        return parse_sql_alter_trigger_references(sql);
+    }
+    if let Some(view_idx) =
+        find_keyword_top_level_from(sql, "MATERIALIZED VIEW", alter_idx + "ALTER".len())
+    {
+        return parse_sql_alter_view_references(sql, view_idx + "MATERIALIZED VIEW".len());
+    }
+    if let Some(view_idx) = find_keyword_top_level_from(sql, "VIEW", alter_idx + "ALTER".len()) {
+        return parse_sql_alter_view_references(sql, view_idx + "VIEW".len());
+    }
+
+    let Some(table_idx) = find_keyword_top_level_from(sql, "TABLE", alter_idx + "ALTER".len())
+    else {
+        return Vec::new();
+    };
+    let cursor = skip_sql_optional_if_exists(sql, table_idx + "TABLE".len());
+    let Some((table, table_end)) = parse_sql_write_object_name_with_end(sql, cursor) else {
+        return Vec::new();
+    };
+
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
