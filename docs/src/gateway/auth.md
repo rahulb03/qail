@@ -149,3 +149,155 @@ Control CRUD operations per role per table:
 
 | Permission | Operations |
 |-----------|-----------|
+| `read` | `GET` list and single |
+| `create` | `POST` create |
+| `update` | `PATCH` update |
+| `delete` | `DELETE` delete |
+
+---
+
+## Query Allow-Listing
+
+Lock down which queries can run in production:
+
+```toml
+# qail.toml
+[gateway]
+allow_list_path = "allow_list.txt"
+```
+
+When enabled, any query pattern not in the allow-list is rejected with `403 Forbidden`. This provides defense-in-depth: even if auth is bypassed, only pre-approved query shapes can execute.
+
+Each line is one QAIL query (blank lines and `#` comments are skipped). Lines are parsed at load time, and a request is admitted only when the command the gateway is about to run (after tenant-guard rewriting) is exactly the AST of some line. Text, binary, batch, transaction and WebSocket queries are all matched this way, so formatting differences in the request text do not matter, but any extra clause does.
+
+Matching is not done on rendered text: the canonical QAIL text omits clauses (INSERT values, UPDATE assignments, `DISTINCT`, `UNION`, `FOR UPDATE`, …) and the SQL preview omits others, so a string match admitted commands carrying more than the listed one. Lines that do not parse as QAIL, including SQL lines, admit nothing and are reported in a startup warning. Commands that no QAIL line can express are rejected while an allow-list is loaded.
+
+---
+
+## RPC Contract Hardening
+
+Harden `/api/rpc/{function}` with strict function naming and signature checks:
+
+```toml
+[gateway]
+rpc_require_schema_qualified = true
+rpc_allowlist_path = "rpc_allowlist.txt"
+rpc_signature_check = true
+```
+
+`rpc_allowlist_path` format:
+
+```text
+# One function per line (case-insensitive)
+api.search_orders
+public.health_check
+```
+
+What each control does:
+
+| Setting | Effect |
+|--------|--------|
+| `rpc_require_schema_qualified` | Rejects unqualified calls like `search_orders`; requires `schema.function` |
+| `rpc_allowlist_path` | Blocks RPC calls not explicitly listed |
+| `rpc_signature_check` | For named-arg JSON bodies, rejects unknown argument keys not present in PostgreSQL function signatures |
+
+When `rpc_signature_check=true`, the gateway also uses a parser-only PostgreSQL probe (`PREPARE ...; DEALLOCATE`) to align overload resolution with PostgreSQL itself before execution.
+
+RPC DevEx endpoint:
+
+- `GET /api/_rpc/contracts` returns callable function signatures (`identity_args`, defaults, variadic, return type) for typed client generation.
+
+RPC result format control:
+
+- Optional header `x-qail-result-format: binary` enables binary column format on RPC responses.
+- Default is `x-qail-result-format: text`.
+
+---
+
+## Database Auth/TLS Hardening
+
+Gateway database transport/auth policy can be configured through `database_url` query parameters:
+
+```toml
+[gateway]
+database_url = "postgresql://app:secret@db.internal:5432/app\
+?sslmode=require\
+&sslrootcert=/etc/qail/ca.pem\
+&channel_binding=require\
+&auth_mode=scram_only"
+```
+
+Supported parameters:
+
+| Parameter | Values | Effect |
+|-----------|--------|--------|
+| `sslmode` | `disable`, `prefer`, `require` (`verify-ca`/`verify-full` map to `require`) | TLS policy |
+| `sslrootcert` | file path | Custom CA bundle for server cert validation |
+| `sslcert` + `sslkey` | file paths | Enable mTLS client cert auth |
+| `channel_binding` | `disable`, `prefer`, `require` | SCRAM channel-binding policy |
+| `auth_mode` | `scram_only`, `gssapi_only`, `default` | Auth policy preset (the 1.x `compat` alias was removed in 2.0) |
+| `auth_scram` / `auth_md5` / `auth_cleartext` | boolean | Fine-grained mechanism toggles |
+| `auth_kerberos` / `auth_gssapi` / `auth_sspi` | boolean | Enterprise auth mechanism toggles |
+| `gss_provider` | `linux_krb5`, `callback`, `custom` | Selects built-in Linux krb5 provider vs external callback wiring |
+| `gss_service` | string (default `postgres`) | Kerberos service used for host-based target (`service@host`) |
+| `gss_target` | string | Optional full host-based target override |
+| `gss_connect_retries` | integer (default `2`) | Retries transient GSS/Kerberos connect/auth failures |
+| `gss_retry_base_ms` | integer ms (default `150`) | Base delay for exponential GSS retry backoff |
+| `gss_circuit_threshold` | integer (default `8`) | Failures in window before local GSS circuit opens |
+| `gss_circuit_window_ms` | integer ms (default `30000`) | Rolling window for circuit failure counting |
+| `gss_circuit_cooldown_ms` | integer ms (default `15000`) | Cooldown while open circuit blocks new connect attempts |
+
+If `sslcert` or `sslkey` is provided, both must be set.
+
+If `gss_provider=linux_krb5` is set, build the gateway with feature `enterprise-gssapi` on Linux.
+
+Startup runs Kerberos preflight checks and emits clear diagnostics for common misconfiguration
+(missing explicit credential cache/keytab paths, invalid `KRB5_CONFIG`, etc).
+The gateway does not perform enterprise SSO login or ticket acquisition. It
+uses the configured provider to consume Kerberos/GSS tokens from your existing
+OS credential cache, keytab, sidecar, or identity infrastructure, then applies
+the configured database auth policy fail-closed.
+
+Example:
+
+```toml
+[gateway]
+database_url = "postgresql://app@db.internal:5432/app\
+?sslmode=require\
+&auth_mode=gssapi_only\
+&gss_provider=linux_krb5\
+&gss_service=postgres\
+&gss_connect_retries=3\
+&gss_retry_base_ms=200\
+&gss_circuit_threshold=8\
+&gss_circuit_window_ms=30000\
+&gss_circuit_cooldown_ms=15000"
+```
+
+---
+
+## Security Summary
+
+| Threat | Traditional REST | QAIL Gateway |
+|--------|-----------------|-------------|
+| SQL injection | Possible (one mistake) | **Prevented on AST path** |
+| Tenant data leak | Missing WHERE clause | **RLS context set before execution** |
+| N+1 catastrophe | Default behavior | **JOIN/expand plus scanner guardrails** |
+| Over-fetching | Manual column control | **Native access policy column rules** |
+| Query abuse | Rate limiting only | **Allow-list + rate limit** |
+
+---
+
+## Internal Endpoint Protection (M4)
+
+The `/metrics` and `/health/internal` endpoints expose operational details. Protect them in production:
+
+```toml
+# qail.toml
+[gateway]
+admin_token = "your-secret-admin-token"
+```
+
+When set, both endpoints require `Authorization: Bearer <admin_token>`. Without the token, they return `401 Unauthorized`.
+
+Alternatively, restrict access via network policy (firewall rules, reverse proxy).

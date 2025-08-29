@@ -1,0 +1,113 @@
+//! Startup handshake — authentication, parameter negotiation, prepared stmt mgmt.
+
+use super::helpers::{generate_gss_token, md5_password_message, select_scram_mechanism};
+use super::types::{GSS_SESSION_COUNTER, PgConnection, StartupAuthFlow};
+use crate::driver::stream::PgStream;
+use crate::driver::{AuthSettings, EnterpriseAuthMechanism, GssTokenProvider, PgError, PgResult};
+use crate::protocol::{BackendMessage, FrontendMessage, ScramClient, TransactionStatus};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::Ordering;
+
+impl PgConnection {
+    /// Handle startup sequence (auth + params).
+    pub(super) async fn handle_startup(
+        &mut self,
+        user: &str,
+        password: Option<&str>,
+        auth_settings: AuthSettings,
+        gss_token_provider: Option<GssTokenProvider>,
+    ) -> PgResult<()> {
+        let mut scram_client: Option<ScramClient> = None;
+        let mut startup_auth_flow: Option<StartupAuthFlow> = None;
+        let mut saw_auth_ok = false;
+        let gss_session_id = GSS_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut gss_roundtrips: u32 = 0;
+        const MAX_GSS_ROUNDTRIPS: u32 = 32;
+
+        loop {
+            let msg = self.recv().await?;
+            if saw_auth_ok
+                && matches!(
+                    &msg,
+                    BackendMessage::AuthenticationOk
+                        | BackendMessage::AuthenticationKerberosV5
+                        | BackendMessage::AuthenticationGSS
+                        | BackendMessage::AuthenticationSCMCredential
+                        | BackendMessage::AuthenticationGSSContinue(_)
+                        | BackendMessage::AuthenticationSSPI
+                        | BackendMessage::AuthenticationCleartextPassword
+                        | BackendMessage::AuthenticationMD5Password(_)
+                        | BackendMessage::AuthenticationSASL(_)
+                        | BackendMessage::AuthenticationSASLContinue(_)
+                        | BackendMessage::AuthenticationSASLFinal(_)
+                )
+            {
+                return Err(PgError::Protocol(
+                    "Received authentication challenge after AuthenticationOk".to_string(),
+                ));
+            }
+            match msg {
+                BackendMessage::AuthenticationOk => {
+                    if let Some(StartupAuthFlow::Scram {
+                        server_final_seen: false,
+                    }) = startup_auth_flow
+                    {
+                        return Err(PgError::Protocol(
+                            "Received AuthenticationOk before AuthenticationSASLFinal".to_string(),
+                        ));
+                    }
+                    saw_auth_ok = true;
+                }
+                BackendMessage::AuthenticationKerberosV5 => {
+                    if let Some(flow) = startup_auth_flow {
+                        return Err(PgError::Protocol(format!(
+                            "Received AuthenticationKerberosV5 while {} authentication is in progress",
+                            flow.label()
+                        )));
+                    }
+                    startup_auth_flow = Some(StartupAuthFlow::EnterpriseGss {
+                        mechanism: EnterpriseAuthMechanism::KerberosV5,
+                    });
+
+                    if !auth_settings.allow_kerberos_v5 {
+                        return Err(PgError::Auth(
+                            "Server requested Kerberos V5 authentication, but Kerberos V5 is disabled by AuthSettings".to_string(),
+                        ));
+                    }
+
+                    if gss_token_provider.is_none() {
+                        return Err(PgError::Auth(
+                            "Kerberos V5 authentication requested but no GSS token provider is configured. Set ConnectOptions.gss_token_provider.".to_string(),
+                        ));
+                    }
+
+                    let token = generate_gss_token(
+                        gss_session_id,
+                        EnterpriseAuthMechanism::KerberosV5,
+                        None,
+                        gss_token_provider.as_ref(),
+                    )
+                    .map_err(|e| {
+                        PgError::Auth(format!("Kerberos V5 token generation failed: {}", e))
+                    })?;
+
+                    self.send(FrontendMessage::GSSResponse(token)).await?;
+                }
+                BackendMessage::AuthenticationGSS => {
+                    if let Some(flow) = startup_auth_flow {
+                        return Err(PgError::Protocol(format!(
+                            "Received AuthenticationGSS while {} authentication is in progress",
+                            flow.label()
+                        )));
+                    }
+                    startup_auth_flow = Some(StartupAuthFlow::EnterpriseGss {
+                        mechanism: EnterpriseAuthMechanism::GssApi,
+                    });
+
+                    if !auth_settings.allow_gssapi {
+                        return Err(PgError::Auth(
+                            "Server requested GSSAPI authentication, but GSSAPI is disabled by AuthSettings".to_string(),
+                        ));
+                    }
+
+                    if gss_token_provider.is_none() {
