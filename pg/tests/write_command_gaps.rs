@@ -97,3 +97,103 @@ fn delete_using_keeps_with_prefix() {
         sql,
         "WITH chosen(id) AS (SELECT id FROM items WHERE status = $1) \
          DELETE FROM orders USING chosen WHERE orders.id = chosen.id"
+    );
+    assert_eq!(text_params(&params), ["pending"]);
+
+    let preview = cmd.to_sql();
+    assert!(preview.starts_with("WITH "), "{preview}");
+    assert!(preview.contains(" DELETE FROM "), "{preview}");
+}
+
+#[test]
+fn data_modifying_cte_bodies_encode_as_their_own_statements() {
+    let deleted = Qail::get("deleted").with(
+        "deleted",
+        Qail::del("orders").eq("status", "void").returning(["id"]),
+    );
+    let (sql, params) = native(&deleted);
+    assert_eq!(
+        sql,
+        "WITH deleted AS (DELETE FROM orders WHERE status = $1 RETURNING id) \
+         SELECT * FROM deleted"
+    );
+    assert_eq!(text_params(&params), ["void"]);
+    let preview = deleted.to_sql();
+    assert!(
+        preview.contains("AS (DELETE FROM orders WHERE status = 'void'"),
+        "{preview}"
+    );
+
+    let updated = Qail::get("moved").with(
+        "moved",
+        Qail::set("orders")
+            .set_value("status", "moved")
+            .eq("status", "pending")
+            .returning(["id"]),
+    );
+    let (sql, params) = native(&updated);
+    assert_eq!(
+        sql,
+        "WITH moved AS (UPDATE orders SET status = $1 WHERE status = $2 RETURNING id) \
+         SELECT * FROM moved"
+    );
+    assert_eq!(text_params(&params), ["moved", "pending"]);
+    let preview = updated.to_sql();
+    assert!(preview.contains("AS (UPDATE orders SET"), "{preview}");
+
+    let added = Qail::get("made").with(
+        "made",
+        Qail::add("orders")
+            .set_value("status", "new_row")
+            .returning(["id"]),
+    );
+    let (sql, _) = native(&added);
+    assert_eq!(
+        sql,
+        "WITH made AS (INSERT INTO orders (status) VALUES ($1) RETURNING id) \
+         SELECT * FROM made"
+    );
+    let preview = added.to_sql();
+    assert!(preview.contains("AS (INSERT INTO"), "{preview}");
+}
+
+#[test]
+fn data_modifying_cte_stays_rejected_in_subquery_slots() {
+    let inner = Qail::get("d").with("d", Qail::del("orders").returning(["id"]));
+    let cmd = Qail::get("items").filter("id", Operator::In, Value::Subquery(Box::new(inner)));
+    let err = native_err(&cmd);
+    assert!(err.contains("read-only"), "{err}");
+}
+
+// ── E9: targetless DO NOTHING preview ───────────────────────────────
+
+#[test]
+fn targetless_do_nothing_preview_omits_parentheses() {
+    let cmd = Qail::add("orders")
+        .set_value("id", 1)
+        .on_conflict_nothing::<&str>(&[]);
+    let preview = cmd.to_sql();
+    assert!(preview.contains(" ON CONFLICT DO NOTHING"), "{preview}");
+    assert!(!preview.contains("()"), "{preview}");
+    let (sql, _) = native(&cmd);
+    assert!(sql.ends_with(" ON CONFLICT DO NOTHING"), "{sql}");
+}
+
+// ── A7: action parity ───────────────────────────────────────────────
+
+#[test]
+fn truncate_lock_explain_encode_natively() {
+    assert_eq!(native(&Qail::truncate("orders")).0, "TRUNCATE TABLE orders");
+    assert_eq!(
+        native(&Qail::lock("orders")).0,
+        "LOCK TABLE orders IN ACCESS EXCLUSIVE MODE"
+    );
+    let (sql, params) = native(&Qail::explain("orders").eq("status", "paid"));
+    assert_eq!(sql, "EXPLAIN SELECT * FROM orders WHERE status = $1");
+    assert_eq!(text_params(&params), ["paid"]);
+    let (sql, _) = native(&Qail::explain_analyze("orders").limit(1));
+    assert_eq!(sql, "EXPLAIN ANALYZE SELECT * FROM orders LIMIT 1");
+}
+
+#[test]
+fn put_is_rejected_with_a_pointer_to_the_guarded_upsert() {
