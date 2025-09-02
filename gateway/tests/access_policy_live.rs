@@ -237,3 +237,123 @@ async fn gateway_native_access_policy_enforces_live_queries() {
     .await;
     assert_eq!(allowed_read.status(), StatusCode::OK);
     let body = response_json(allowed_read).await;
+    assert_eq!(body["rows"][0]["name"], "visible");
+    assert!(body["rows"][0].get("private_note").is_none());
+
+    let denied_read = post_binary(
+        app.clone(),
+        &Qail::get(&table).columns(["id", "private_note"]),
+        false,
+    )
+    .await;
+    assert_eq!(denied_read.status(), StatusCode::FORBIDDEN);
+
+    let denied_filter = post_binary(
+        app.clone(),
+        &Qail::get(&table)
+            .columns(["id"])
+            .filter("private_note", Operator::Eq, "secret"),
+        false,
+    )
+    .await;
+    assert_eq!(denied_filter.status(), StatusCode::FORBIDDEN);
+
+    let denied_payload_rhs = post_binary(
+        app.clone(),
+        &Qail::set(&table)
+            .set_value("name", QailValue::Column("private_note".to_string()))
+            .filter("id", Operator::Eq, QailValue::Int(1)),
+        false,
+    )
+    .await;
+    assert_eq!(denied_payload_rhs.status(), StatusCode::FORBIDDEN);
+    assert_eq!(visible_name(&mut driver, &table).await, "visible");
+
+    let denied_window_partition = post_binary(
+        app.clone(),
+        &Qail::get(&table).columns(["id"]).order_by_expr(
+            Expr::Window {
+                name: "ranked_rows".to_string(),
+                func: "row_number".to_string(),
+                params: vec![],
+                filter: None,
+                partition: vec!["private_note".to_string()],
+                order: vec![],
+                frame: None,
+            },
+            SortOrder::Asc,
+        ),
+        false,
+    )
+    .await;
+    assert_eq!(denied_window_partition.status(), StatusCode::FORBIDDEN);
+
+    let denied_write = post_binary(
+        app.clone(),
+        &Qail::set(&table)
+            .set_value("private_note", "binary-leak")
+            .filter("id", Operator::Eq, QailValue::Int(1)),
+        false,
+    )
+    .await;
+    assert_eq!(denied_write.status(), StatusCode::FORBIDDEN);
+    assert_eq!(private_note(&mut driver, &table).await, "secret");
+
+    let tx_begin = app
+        .clone()
+        .oneshot(
+            operator_request(Request::builder().method("POST").uri("/txn/begin"))
+                .body(Body::empty())
+                .expect("txn begin request"),
+        )
+        .await
+        .expect("txn begin response");
+    assert_eq!(tx_begin.status(), StatusCode::OK);
+    let txn_id = response_json(tx_begin).await["txn_id"]
+        .as_str()
+        .expect("txn id")
+        .to_string();
+
+    let tx_denied = app
+        .clone()
+        .oneshot(
+            operator_request(Request::builder().method("POST").uri("/txn/query"))
+                .header("x-transaction-id", &txn_id)
+                .header("content-type", "text/plain")
+                .body(Body::from(format!(
+                    "set {table} values private_note = \"txn-leak\" where id = 1"
+                )))
+                .expect("txn query request"),
+        )
+        .await
+        .expect("txn denied response");
+    assert_eq!(tx_denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(private_note(&mut driver, &table).await, "secret");
+
+    let _rollback = app
+        .clone()
+        .oneshot(
+            operator_request(Request::builder().method("POST").uri("/txn/rollback"))
+                .header("x-transaction-id", &txn_id)
+                .body(Body::empty())
+                .expect("txn rollback request"),
+        )
+        .await
+        .expect("txn rollback response");
+
+    let admin_read = post_binary(
+        app,
+        &Qail::get(&table).columns(["id", "private_note"]),
+        true,
+    )
+    .await;
+    assert_eq!(admin_read.status(), StatusCode::OK);
+    let body = response_json(admin_read).await;
+    assert_eq!(body["rows"][0]["private_note"], "secret");
+
+    driver
+        .execute_simple(&format!("DROP TABLE IF EXISTS {table}"))
+        .await
+        .expect("drop live table");
+    let _ = std::fs::remove_file(policy_path);
+}
