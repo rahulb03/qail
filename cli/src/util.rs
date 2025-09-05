@@ -106,3 +106,111 @@ pub fn redact_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
+    // Check for userinfo@host
+    let Some((userinfo, hostpart)) = rest.split_once('@') else {
+        return url.to_string(); // no @ → no credentials
+    };
+    // Check for user:password
+    if let Some((user, _password)) = userinfo.split_once(':') {
+        format!("{}://{}:***@{}", scheme, user, hostpart)
+    } else {
+        url.to_string() // no password in userinfo
+    }
+}
+
+fn default_port(scheme: &str) -> u16 {
+    match scheme {
+        "http" => 80,
+        "https" => 443,
+        "postgres" | "postgresql" => 5432,
+        _ => 5432,
+    }
+}
+
+fn percent_decode(s: &str) -> Result<String> {
+    fn hex_value(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let bytes = s.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                anyhow::bail!("Invalid percent encoding: '%' must be followed by two hex digits");
+            }
+            let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) else {
+                anyhow::bail!("Invalid percent encoding: '%' must be followed by two hex digits");
+            };
+            decoded.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+
+    String::from_utf8(decoded)
+        .map_err(|_| anyhow::anyhow!("Invalid percent encoding: decoded value is not valid UTF-8"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qail_exists_projection_encodes_as_literal_select_one() {
+        let cmd = qail_core::prelude::Qail::get("users")
+            .column_expr(qail_exists_projection())
+            .limit(1);
+        let (sql, params) = qail_pg::protocol::AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert_eq!(sql, "SELECT 1 FROM users LIMIT 1");
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_redact_url_with_password() {
+        assert_eq!(
+            redact_url("postgres://admin:s3cret@db.example.com:5432/mydb"),
+            "postgres://admin:***@db.example.com:5432/mydb"
+        );
+    }
+
+    #[test]
+    fn test_redact_url_no_password() {
+        assert_eq!(
+            redact_url("postgres://admin@localhost/mydb"),
+            "postgres://admin@localhost/mydb"
+        );
+    }
+
+    #[test]
+    fn test_redact_url_no_userinfo() {
+        assert_eq!(
+            redact_url("postgres://localhost/mydb"),
+            "postgres://localhost/mydb"
+        );
+    }
+
+    #[test]
+    fn test_redact_url_preserves_query_params() {
+        assert_eq!(
+            redact_url("postgres://user:pass@host:5432/db?max_connections=10"),
+            "postgres://user:***@host:5432/db?max_connections=10"
+        );
+    }
+
+    #[test]
+    fn test_redact_url_hides_percent_encoded_password() {
+        let redacted = redact_url("postgresql://us%40er:p%40ss%2Fword@db.example.com/app");
+
+        assert_eq!(redacted, "postgresql://us%40er:***@db.example.com/app");
+        assert!(!redacted.contains("p%40ss"));
