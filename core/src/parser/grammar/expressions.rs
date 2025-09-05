@@ -137,3 +137,143 @@ pub fn parse_json_or_ident(input: &str) -> IResult<&str, Expr> {
         };
         input = rest;
     }
+
+    Ok((input, expr))
+}
+
+/// Postfix `[index]` / `[lower:upper]` chains written directly after an atom.
+fn parse_subscripts(mut input: &str, mut expr: Expr) -> IResult<&str, Expr> {
+    use nom::character::complete::char;
+
+    while let Ok((after_open, _)) = char::<_, nom::error::Error<&str>>('[').parse(input) {
+        let (rest, _) = multispace0(after_open)?;
+        // `[:name` reads both as a slice to column `name` and as an index by
+        // the named parameter `:name`; refuse rather than pick one.
+        if rest
+            .strip_prefix(':')
+            .and_then(|after| after.chars().next())
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        {
+            return Err(hard_failure(rest));
+        }
+        let (rest, lower) = if rest.starts_with(':') {
+            (rest, None)
+        } else {
+            opt(parse_expression).parse(rest)?
+        };
+        let (rest, _) = multispace0(rest)?;
+        let (rest, colon) = opt(char(':')).parse(rest)?;
+        let (rest, _) = multispace0(rest)?;
+        let (rest, upper) = if colon.is_some() {
+            opt(parse_expression).parse(rest)?
+        } else {
+            (rest, None)
+        };
+        let (rest, _) = multispace0(rest)?;
+        let (rest, _) = char(']').parse(rest)?;
+
+        expr = match (colon, lower) {
+            (None, Some(index)) => Expr::Subscript {
+                expr: Box::new(expr),
+                index: Box::new(index),
+                alias: None,
+            },
+            (None, None) => return Err(hard_failure(input)),
+            (Some(_), lower) => Expr::ArraySlice {
+                expr: Box::new(expr),
+                lower: lower.map(Box::new),
+                upper: upper.map(Box::new),
+                alias: None,
+            },
+        };
+        input = rest;
+    }
+    Ok((input, expr))
+}
+
+/// Cast target: `name[.name]`, PostgreSQL multiword names (`double precision`,
+/// `character varying`, `timestamp with time zone`, ...), an optional typmod
+/// `(n[, m])`, and `[]` array suffixes. Returns normalized text.
+fn parse_cast_type(input: &str) -> IResult<&str, String> {
+    use nom::character::complete::{char, digit1, multispace1};
+
+    let (mut input, base) = parse_identifier(input)?;
+    let mut text = base.to_string();
+    let lower = base.to_ascii_lowercase();
+
+    let word = |input, w: &'static str| -> IResult<&str, &str> {
+        preceded(multispace1, tag_no_case(w)).parse(input)
+    };
+
+    match lower.as_str() {
+        "double" => {
+            if let Ok((rest, _)) = word(input, "precision") {
+                text.push_str(" precision");
+                input = rest;
+            }
+        }
+        "character" | "char" | "bit" => {
+            if let Ok((rest, _)) = word(input, "varying") {
+                text.push_str(" varying");
+                input = rest;
+            }
+        }
+        _ => {}
+    }
+
+    let typmod = |input| -> IResult<&str, String> {
+        let (input, _) = (multispace0, char('('), multispace0).parse(input)?;
+        let (input, first) = digit1(input)?;
+        let (input, second) =
+            opt(preceded((multispace0, char(','), multispace0), digit1)).parse(input)?;
+        let (input, _) = (multispace0, char(')')).parse(input)?;
+        Ok((
+            input,
+            match second {
+                Some(second) => format!("({first},{second})"),
+                None => format!("({first})"),
+            },
+        ))
+    };
+    if let Ok((rest, modifier)) = typmod(input) {
+        text.push_str(&modifier);
+        input = rest;
+    }
+
+    if matches!(lower.as_str(), "timestamp" | "time") {
+        for (lead, rendered) in [
+            ("with", " with time zone"),
+            ("without", " without time zone"),
+        ] {
+            let zone: IResult<&str, _> = (
+                multispace1,
+                tag_no_case(lead),
+                multispace1,
+                tag_no_case("time"),
+                multispace1,
+                tag_no_case("zone"),
+            )
+                .parse(input);
+            if let Ok((rest, _)) = zone {
+                text.push_str(rendered);
+                input = rest;
+                break;
+            }
+        }
+    }
+
+    while let Ok((rest, _)) = (char::<_, nom::error::Error<&str>>('['), char(']')).parse(input) {
+        text.push_str("[]");
+        input = rest;
+    }
+
+    Ok((input, text))
+}
+
+/// Parse a parenthesized expression: `(expr)`, or a boolean expression
+/// `(a > 1 and not b = 2)` built from comparisons, AND, OR and NOT.
+fn parse_grouped_expr(input: &str) -> IResult<&str, Expr> {
+    use nom::character::complete::multispace0;
+
+    delimited(
+        (nom::character::complete::char('('), multispace0),
