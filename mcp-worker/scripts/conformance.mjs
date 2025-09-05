@@ -106,3 +106,111 @@ function parseArgs(argv) {
             opts.url = takeValue(arg, i);
             i += 1;
         } else if (arg.startsWith("--url=")) {
+            opts.url = arg.slice("--url=".length);
+        } else if (arg === "--expect-version") {
+            opts.expectVersion = takeValue(arg, i);
+            i += 1;
+        } else if (arg.startsWith("--expect-version=")) {
+            opts.expectVersion = arg.slice("--expect-version=".length);
+        } else if (arg === "--help" || arg === "-h") {
+            console.log(
+                "usage: node scripts/conformance.mjs [--url <base>] [--expect-version <semver>]\n" +
+                    "                                   [--skip-ratelimit | --ratelimit-probe] [--fresh]",
+            );
+            process.exit(0);
+        } else {
+            fatal(`unknown argument: ${arg}`);
+        }
+    }
+    if (opts.skipRateLimit && opts.rateLimitProbe) {
+        fatal("--skip-ratelimit and --ratelimit-probe are mutually exclusive");
+    }
+    return opts;
+}
+
+function fatal(msg) {
+    console.error(`conformance: ${msg}`);
+    process.exit(2);
+}
+
+const opts = parseArgs(process.argv.slice(2));
+
+// Accept either "https://host" or "https://host/mcp"; derive both endpoints.
+// A bare host root is accepted too, but warns — see the header: it is the shape
+// that silently turns a deliberate mutation test back into a real-endpoint run.
+let ORIGIN_BASE;
+try {
+    const parsed = new URL(opts.url);
+    const supplied = parsed.pathname.replace(/\/+$/, ""); // "", "/mcp", "/docs", ...
+    if (supplied === "") {
+        console.error(
+            `conformance: WARNING — --url ${opts.url} has no path; testing ${parsed.origin}/mcp.\n` +
+                `  A bare host root always resolves to the real MCP endpoint. If you meant to point\n` +
+                `  this suite at a NON-MCP target to prove it can fail, use a non-empty path\n` +
+                `  (e.g. ${parsed.origin}/docs) or a different host.`,
+        );
+    }
+    parsed.pathname = supplied === "/mcp" ? "" : supplied;
+    parsed.search = "";
+    parsed.hash = "";
+    ORIGIN_BASE = parsed.toString().replace(/\/$/, "");
+} catch {
+    fatal(`--url is not a valid URL: ${opts.url}`);
+}
+
+const MCP_URL = `${ORIGIN_BASE}/mcp`;
+const HEALTH_URL = `${ORIGIN_BASE}/mcp/health`;
+// The worker allows its own origin (and any localhost), so this works against
+// both the deployed service and `wrangler dev`.
+const ALLOWED_ORIGIN = new URL(ORIGIN_BASE).origin;
+
+// ---------------------------------------------------------------------------
+// tiny assertion harness
+// ---------------------------------------------------------------------------
+
+let passed = 0;
+const failures = [];
+let currentGroup = "";
+
+function group(name) {
+    currentGroup = name;
+    console.log(`\n── ${name} ─────────────────────────────────────────`);
+}
+
+/**
+ * Record one check. `expected` and `actual` are rendered on failure, so pass
+ * whatever makes the failure diagnosable rather than a bare boolean.
+ */
+function assert(name, condition, expected, actual, hint) {
+    if (condition) {
+        passed += 1;
+        console.log(`ok   ${name}`);
+        return true;
+    }
+    const line = `FAIL ${name} — expected ${render(expected)} got ${render(actual)}`;
+    console.log(hint ? `${line}\n     hint: ${hint}` : line);
+    failures.push({ group: currentGroup, name, expected, actual, hint });
+    return false;
+}
+
+function assertEqual(name, actual, expected, hint) {
+    return assert(name, Object.is(actual, expected), expected, actual, hint);
+}
+
+function render(v) {
+    if (typeof v === "string") return v;
+    try {
+        return JSON.stringify(v);
+    } catch {
+        return String(v);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP helpers
+// ---------------------------------------------------------------------------
+
+/** POST a raw body string. `payload` is sent verbatim — malformed JSON is a case. */
+async function rawPost(payload, headers = {}) {
+    const res = await fetch(MCP_URL, {
+        method: "POST",

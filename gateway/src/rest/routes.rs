@@ -127,3 +127,132 @@ pub(super) fn auto_rest_routes(state: Arc<GatewayState>) -> Router<Arc<GatewaySt
                         table_name,
                         child_table,
                         reason
+                    );
+                    endpoints.push(serde_json::json!({
+                        "path": format!("/api/{}/:id/{}", table_name, child_table),
+                        "methods": ["GET"],
+                        "status": "BLOCKED",
+                        "reason": reason,
+                    }));
+                    continue;
+                }
+                let nested_path = format!("/api/{}/{{id}}/{}", table_name, child_table);
+                if !seen_nested.insert(nested_path.clone()) {
+                    tracing::debug!(
+                        "  AUTO-REST nested: {} → skipped (duplicate FK)",
+                        nested_path
+                    );
+                    continue;
+                }
+                tracing::info!("  AUTO-REST nested: {} → GET", nested_path);
+                endpoints.push(serde_json::json!({
+                    "path": format!("/api/{}/:id/{}", table_name, child_table),
+                    "methods": ["GET"],
+                }));
+                router = router.route(&nested_path, get(nested::nested_list_handler));
+            }
+        }
+
+        manifest_tables.push(serde_json::json!({
+            "table": table_name,
+            "status": "ALLOWED",
+            "has_pk": has_pk,
+            "endpoints": endpoints,
+        }));
+    }
+
+    // DevEx endpoints
+    router = router
+        // POST /api/rpc/{function} — function-as-RPC
+        .route("/api/rpc/{function}", post(handlers::rpc_handler))
+        // GET /api/_schema — Schema introspection
+        .route("/api/_schema", get(devex::schema_introspection_handler))
+        // GET /api/_schema/typescript — TypeScript interfaces from schema
+        .route(
+            "/api/_schema/typescript",
+            get(devex::typescript_types_handler),
+        )
+        // GET /api/_rpc/contracts — RPC function signature contracts
+        .route("/api/_rpc/contracts", get(devex::rpc_contracts_handler))
+        // GET /api/_openapi — Auto-generated OpenAPI 3.0 spec
+        .route("/api/_openapi", get(devex::openapi_spec_handler));
+
+    // Branch management endpoints
+    router = router
+        .route(
+            "/api/_branch",
+            axum::routing::post(branch::branch_create_handler).get(branch::branch_list_handler),
+        )
+        .route(
+            "/api/_branch/{name}",
+            axum::routing::delete(branch::branch_delete_handler),
+        )
+        .route(
+            "/api/_branch/{name}/merge",
+            axum::routing::post(branch::branch_merge_handler),
+        );
+
+    tracing::info!("  RPC: POST /api/rpc/:function → invoke database function");
+    tracing::info!("  DEVEX: GET /api/_schema → Schema introspection");
+    tracing::info!("  DEVEX: GET /api/_schema/typescript → TypeScript interfaces");
+    tracing::info!("  DEVEX: GET /api/_rpc/contracts → RPC contracts");
+    tracing::info!("  DEVEX: GET /api/_openapi → OpenAPI 3.0 spec");
+    tracing::info!(
+        "  BRANCH: POST/GET /api/_branch, DELETE /api/_branch/:name, POST /api/_branch/:name/merge"
+    );
+
+    // ── Write REST manifest to disk ─────────────────────────────────
+    let allowed = manifest_tables
+        .iter()
+        .filter(|t| t["status"] == "ALLOWED")
+        .count();
+    let blocked = manifest_tables
+        .iter()
+        .filter(|t| t["status"] == "BLOCKED")
+        .count();
+
+    let manifest = serde_json::json!({
+        "generated_at": chrono::Utc::now().to_rfc3339(),
+        "summary": {
+            "total_tables": table_names.len(),
+            "allowed": allowed,
+            "blocked": blocked,
+        },
+        "system_endpoints": [
+            { "path": "/api/rpc/:function", "methods": ["POST"] },
+            { "path": "/api/_schema", "methods": ["GET"] },
+            { "path": "/api/_schema/typescript", "methods": ["GET"] },
+            { "path": "/api/_rpc/contracts", "methods": ["GET"] },
+            { "path": "/api/_openapi", "methods": ["GET"] },
+            { "path": "/api/_branch", "methods": ["GET", "POST"] },
+            { "path": "/api/_branch/:name", "methods": ["DELETE"] },
+            { "path": "/api/_branch/:name/merge", "methods": ["POST"] },
+        ],
+        "tables": manifest_tables,
+    });
+
+    // Write manifest to config root (alongside qail.toml, policies.yaml, etc.)
+    if let Some(ref config_root) = state.config.config_root {
+        let manifest_path = std::path::Path::new(config_root).join("rest_manifest.json");
+        match serde_json::to_string_pretty(&manifest) {
+            Ok(json) => match std::fs::write(&manifest_path, &json) {
+                Ok(()) => tracing::info!(
+                    "  MANIFEST: Written to {} ({} allowed, {} blocked)",
+                    manifest_path.display(),
+                    allowed,
+                    blocked
+                ),
+                Err(e) => tracing::warn!(
+                    "  MANIFEST: Failed to write {}: {}",
+                    manifest_path.display(),
+                    e
+                ),
+            },
+            Err(e) => tracing::warn!("  MANIFEST: Failed to serialize: {}", e),
+        }
+    } else {
+        tracing::debug!("  MANIFEST: No config_root set, skipping manifest file write");
+    }
+
+    router
+}
