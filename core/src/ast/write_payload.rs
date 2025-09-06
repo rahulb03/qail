@@ -114,3 +114,120 @@ pub fn simple_write_column(field: &str, expr: &Expr) -> Result<String, String> {
     match expr {
         Expr::Named(name) => Ok(name.to_ascii_lowercase()),
         _ => Err(format!("{field} must be a simple column identifier")),
+    }
+}
+
+/// UPDATE SET target check: a column, optionally followed by `[integer or
+/// column]` subscripts and `.field` selections. Accepts exactly what the
+/// preview's target renderer can write and folds to the lowercased target
+/// text, as the native encoder's `validate_update_target` does, so `col[1]`
+/// and `col[2]` are distinct assignments.
+pub fn update_write_target(field: &str, expr: &Expr) -> Result<String, String> {
+    match expr {
+        Expr::Named(name) => Ok(name.to_ascii_lowercase()),
+        _ => update_target_selection(field, expr),
+    }
+}
+
+fn update_target_selection(field: &str, expr: &Expr) -> Result<String, String> {
+    let invalid = || {
+        format!(
+            "{field} must be a column with optional [integer or column] subscripts \
+             and .field selections"
+        )
+    };
+    match expr {
+        Expr::Subscript {
+            expr,
+            index,
+            alias: None,
+        } => {
+            let base = update_target_base(field, expr)?;
+            let index = match index.as_ref() {
+                Expr::Literal(crate::ast::Value::Int(n)) => n.to_string(),
+                Expr::Named(column) if column.split('.').all(is_update_target_atom) => {
+                    column.to_ascii_lowercase()
+                }
+                _ => return Err(invalid()),
+            };
+            Ok(format!("{base}[{index}]"))
+        }
+        Expr::FieldAccess {
+            expr,
+            field: name,
+            alias: None,
+        } if is_update_target_atom(name) => {
+            let base = update_target_base(field, expr)?;
+            Ok(format!("{base}.{}", name.to_ascii_lowercase()))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// A dotted base would read as `column.field`, not `table.column`.
+fn update_target_base(field: &str, expr: &Expr) -> Result<String, String> {
+    match expr {
+        Expr::Named(name) if is_update_target_atom(name) => Ok(name.to_ascii_lowercase()),
+        Expr::Named(_) => Err(format!(
+            "{field} must be a column with optional [integer or column] subscripts \
+             and .field selections"
+        )),
+        other => update_target_selection(field, other),
+    }
+}
+
+/// Letters, digits and underscore, at most 63 bytes: the rule the preview's
+/// target renderer and the native encoder apply to target parts.
+fn is_update_target_atom(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 63 && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn check_unique_columns<E>(
+    statement: &str,
+    columns: Vec<String>,
+    invalid: &impl Fn(String) -> E,
+) -> Result<(), E> {
+    let mut seen = HashSet::new();
+    for column in columns {
+        if !seen.insert(column.clone()) {
+            return Err(invalid(format!(
+                "{statement} assigns column more than once: {column}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Explicit columns pair with payload values by position. A named payload that
+/// names other columns, or the same ones in another order, would bind values
+/// to the wrong columns, so it is rejected.
+fn check_named_payload_order<E>(
+    statement: &str,
+    explicit: &[String],
+    payload: &[Condition],
+    column: &mut impl FnMut(&str, &Expr) -> Result<String, E>,
+    invalid: &impl Fn(String) -> E,
+) -> Result<(), E> {
+    if payload_shape(payload) != PayloadShape::Named {
+        return Ok(());
+    }
+    let field = format!("{}.payload.column", statement.to_ascii_lowercase());
+    for (expected, condition) in explicit.iter().zip(payload) {
+        let named = column(&field, &condition.left)?;
+        if &named != expected {
+            return Err(invalid(format!(
+                "{statement} payload column {named} does not match column list entry {expected}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate INSERT payload shape. `column` checks one target column and
+/// returns its folded name; `invalid` wraps a shape error message.
+pub fn check_insert_shape<E>(
+    cmd: &Qail,
+    mut column: impl FnMut(&str, &Expr) -> Result<String, E>,
+    invalid: impl Fn(String) -> E,
+) -> Result<(), E> {
+    let payload = payload_cage(cmd);
