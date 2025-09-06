@@ -101,3 +101,106 @@ fn desugar_bracket_filter(input: &str) -> String {
                 }
                 _ => {}
             }
+        }
+
+        if let Some(end_pos) = bracket_end {
+            let filter = &after_bracket[..end_pos];
+            let rest = &after_bracket[end_pos + 1..].trim();
+
+            // Check if there's already a "where" in the rest
+            let rest_lower = rest.to_lowercase();
+            if rest_lower.contains("where ") || rest_lower.contains("where\n") {
+                // Already has WHERE — append with AND
+                return format!("{} {} AND {}", before_bracket, rest, filter);
+            } else if rest.is_empty() {
+                return format!("{} where {}", before_bracket, filter);
+            } else {
+                return format!("{} {} where {}", before_bracket, rest, filter);
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Parse a QAIL query (root entry point).
+/// Note: Does NOT strip comments. Use `parse()` for automatic comment handling.
+pub fn parse_root(input: &str) -> IResult<&str, Qail> {
+    let input = input.trim();
+
+    // Try transaction commands first (single keywords)
+    if let Ok((remaining, cmd)) = parse_txn_command(input) {
+        return Ok((remaining, cmd));
+    }
+
+    // Parse procedural/session commands that don't follow `action table ...`
+    if let Ok((remaining, cmd)) = parse_procedural_command(input) {
+        return Ok((remaining, cmd));
+    }
+
+    // Try CREATE INDEX first (special case: "index name on table ...")
+    if let Ok((remaining, cmd)) = parse_create_index(input) {
+        return Ok((remaining, cmd));
+    }
+
+    // Try WITH clause (CTE) parsing
+    let lower_input = input.to_lowercase();
+    let (input, ctes) = if lower_input.starts_with("with")
+        && lower_input
+            .chars()
+            .nth(4)
+            .map(|c| c.is_whitespace())
+            .unwrap_or(false)
+    {
+        let (remaining, (cte_defs, _is_recursive)) = cte::parse_with_clause(input)?;
+        let (remaining, _) = multispace0(remaining)?;
+        (remaining, cte_defs)
+    } else {
+        (input, vec![])
+    };
+
+    let (input, (action, distinct)) = parse_action(input)?;
+    // v2 syntax only: whitespace separator between action and table
+    let (input, _) = multispace1(input)?;
+
+    // Supports expressions like: CASE WHEN ... END, functions, columns
+    let (input, distinct_on) = if distinct {
+        // If already parsed "get distinct", check for "on (...)"
+        if let Ok((remaining, _)) = tag_no_case::<_, _, nom::error::Error<&str>>("on").parse(input)
+        {
+            let (remaining, _) = multispace0(remaining)?;
+            let (remaining, exprs) = nom::sequence::delimited(
+                nom::character::complete::char('('),
+                nom::multi::separated_list1(
+                    (
+                        multispace0,
+                        nom::character::complete::char(','),
+                        multispace0,
+                    ),
+                    expressions::parse_expression,
+                ),
+                nom::character::complete::char(')'),
+            )
+            .parse(remaining)?;
+            let (remaining, _) = multispace1(remaining)?;
+            (remaining, exprs)
+        } else {
+            (input, vec![])
+        }
+    } else {
+        (input, vec![])
+    };
+
+    let (input, merge_only) = if matches!(action, Action::Merge) {
+        merge::parse_only_keyword(input)?
+    } else {
+        (input, false)
+    };
+
+    //  Parse table name
+    let (input, table) = parse_identifier(input)?;
+    let (input, _) = multispace0(input)?;
+
+    // For MAKE (CREATE TABLE): parse column definitions
+    if matches!(action, Action::Make) {
+        return parse_create_table(input, table);
+    }
