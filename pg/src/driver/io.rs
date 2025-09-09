@@ -171,3 +171,177 @@ fn parse_data_row_payload_reuse(
         if len > payload.len().saturating_sub(pos) {
             return Err(PgError::Protocol(
                 "DataRow truncated: column data exceeds payload".into(),
+            ));
+        }
+        let value = &payload[pos..pos + len];
+        pos += len;
+
+        if idx < previous_len {
+            match &mut columns[idx] {
+                Some(buf) => {
+                    buf.clear();
+                    buf.extend_from_slice(value);
+                }
+                None => columns[idx] = Some(value.to_vec()),
+            }
+        } else {
+            columns.push(Some(value.to_vec()));
+        }
+    }
+
+    if columns.len() > column_count {
+        columns.truncate(column_count);
+    }
+
+    if pos != payload.len() {
+        return Err(PgError::Protocol("DataRow has trailing bytes".into()));
+    }
+
+    Ok(())
+}
+
+#[inline]
+fn parse_data_row_payload_zerocopy(payload: Bytes, row: &mut PgBytesRow) -> PgResult<()> {
+    if payload.len() < 2 {
+        return Err(PgError::Protocol("DataRow payload too short".into()));
+    }
+
+    let raw_count = i16::from_be_bytes([payload[0], payload[1]]);
+    if raw_count < 0 {
+        return Err(PgError::Protocol(format!(
+            "DataRow invalid column count: {}",
+            raw_count
+        )));
+    }
+    let column_count = raw_count as usize;
+    if column_count > (payload.len() - 2) / 4 + 1 {
+        return Err(PgError::Protocol(format!(
+            "DataRow claims {} columns but payload is only {} bytes",
+            column_count,
+            payload.len()
+        )));
+    }
+
+    row.payload = payload;
+    row.spans.clear();
+    if row.spans.capacity() < column_count {
+        row.spans.reserve(column_count - row.spans.capacity());
+    }
+
+    let mut pos = 2usize;
+    for _ in 0..column_count {
+        if pos + 4 > row.payload.len() {
+            return Err(PgError::Protocol(
+                "DataRow truncated: missing column length".into(),
+            ));
+        }
+
+        let len = i32::from_be_bytes([
+            row.payload[pos],
+            row.payload[pos + 1],
+            row.payload[pos + 2],
+            row.payload[pos + 3],
+        ]);
+        pos += 4;
+
+        if len == -1 {
+            row.spans.push(None);
+            continue;
+        }
+        if len < -1 {
+            return Err(PgError::Protocol(format!(
+                "DataRow invalid column length: {}",
+                len
+            )));
+        }
+
+        let len = len as usize;
+        if len > row.payload.len().saturating_sub(pos) {
+            return Err(PgError::Protocol(
+                "DataRow truncated: column data exceeds payload".into(),
+            ));
+        }
+        row.spans.push(Some((pos, len)));
+        pos += len;
+    }
+
+    if pos != row.payload.len() {
+        return Err(PgError::Protocol("DataRow has trailing bytes".into()));
+    }
+
+    Ok(())
+}
+
+#[inline]
+fn parse_first_column_payload_zerocopy(payload: Bytes) -> PgResult<Option<Bytes>> {
+    if payload.len() < 2 {
+        return Err(PgError::Protocol("DataRow payload too short".into()));
+    }
+
+    let raw_count = i16::from_be_bytes([payload[0], payload[1]]);
+    if raw_count < 0 {
+        return Err(PgError::Protocol(format!(
+            "DataRow invalid column count: {}",
+            raw_count
+        )));
+    }
+    let column_count = raw_count as usize;
+    if column_count > (payload.len() - 2) / 4 + 1 {
+        return Err(PgError::Protocol(format!(
+            "DataRow claims {} columns but payload is only {} bytes",
+            column_count,
+            payload.len()
+        )));
+    }
+
+    let mut pos = 2usize;
+    let mut first_column = None;
+
+    for idx in 0..column_count {
+        if pos + 4 > payload.len() {
+            return Err(PgError::Protocol(
+                "DataRow truncated: missing column length".into(),
+            ));
+        }
+
+        let len = i32::from_be_bytes([
+            payload[pos],
+            payload[pos + 1],
+            payload[pos + 2],
+            payload[pos + 3],
+        ]);
+        pos += 4;
+
+        if len == -1 {
+            if idx == 0 {
+                first_column = None;
+            }
+            continue;
+        }
+        if len < -1 {
+            return Err(PgError::Protocol(format!(
+                "DataRow invalid column length: {}",
+                len
+            )));
+        }
+
+        let len = len as usize;
+        if len > payload.len().saturating_sub(pos) {
+            return Err(PgError::Protocol(
+                "DataRow truncated: column data exceeds payload".into(),
+            ));
+        }
+
+        if idx == 0 {
+            first_column = Some(payload.slice(pos..pos + len));
+        }
+        pos += len;
+    }
+
+    if pos != payload.len() {
+        return Err(PgError::Protocol("DataRow has trailing bytes".into()));
+    }
+
+    Ok(first_column)
+}
+
