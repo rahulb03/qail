@@ -110,3 +110,116 @@ async fn connect_replication_mode(port: u16) -> PgConnection {
         None,
         ConnectOptions::default().with_logical_replication(),
     )
+    .await
+    .unwrap()
+}
+
+async fn assert_no_frontend_frame(sock: &mut TcpStream) {
+    let mut first_byte = [0u8; 1];
+    if let Ok(Ok(_)) = timeout(Duration::from_millis(250), sock.read_exact(&mut first_byte)).await {
+        panic!(
+            "unexpected frontend frame type '{}' while operation should be blocked locally",
+            first_byte[0] as char
+        );
+    }
+}
+
+#[tokio::test]
+async fn recv_replication_message_before_start_is_rejected() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn = connect_replication_mode(port).await;
+
+    let err = conn.recv_replication_message().await.unwrap_err();
+    assert!(
+        err.to_string().contains("stream is not active"),
+        "unexpected error: {}",
+        err
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn send_standby_status_update_before_start_is_rejected() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn = connect_replication_mode(port).await;
+
+    let err = conn
+        .send_standby_status_update(0, 0, 0, false)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("stream is not active"),
+        "unexpected error: {}",
+        err
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn start_logical_replication_rejects_second_start() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q', "START_REPLICATION must use simple query");
+        assert!(
+            payload.starts_with(b"START_REPLICATION "),
+            "expected START_REPLICATION query, got {:?}",
+            String::from_utf8_lossy(&payload)
+        );
+
+        sock.write_all(&copy_both_response_text_zero_cols())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        // If client mistakenly sends a second START_REPLICATION, avoid hanging.
+        let mut first_byte = [0u8; 1];
+        if let Ok(Ok(_)) =
+            timeout(Duration::from_millis(250), sock.read_exact(&mut first_byte)).await
+        {
+            let msg_type = first_byte[0];
+            let mut len_buf = [0u8; 4];
+            sock.read_exact(&mut len_buf).await.unwrap();
+            let len = u32::from_be_bytes(len_buf) as usize;
+            assert!(len >= 4, "frontend frame length must be >= 4");
+            let payload_len = len - 4;
+            let mut payload = vec![0u8; payload_len];
+            sock.read_exact(&mut payload).await.unwrap();
+            assert_eq!(msg_type, b'Q');
+            sock.write_all(&ready_idle()).await.unwrap();
+            sock.flush().await.unwrap();
+        }
+    });
+
+    let mut conn = connect_replication_mode(port).await;
+
+    conn.start_logical_replication("slot_a", "0/16B6C50", &[])
+        .await
+        .unwrap();
