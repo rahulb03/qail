@@ -214,3 +214,112 @@ mod tests {
 
         assert_eq!(redacted, "postgresql://us%40er:***@db.example.com/app");
         assert!(!redacted.contains("p%40ss"));
+        assert!(!redacted.contains("word"));
+    }
+
+    #[test]
+    fn test_parse_pg_url_basic() {
+        let (host, port, user, password, database) =
+            parse_pg_url("postgres://admin:pass@localhost:5432/testdb").unwrap();
+        assert_eq!(host, "localhost");
+        assert_eq!(port, 5432);
+        assert_eq!(user, "admin");
+        assert_eq!(password, Some("pass".to_string()));
+        assert_eq!(database, "testdb");
+    }
+
+    #[test]
+    fn test_parse_pg_url_rejects_empty_userinfo_user() {
+        let err = parse_pg_url("postgres://@db.example.com/app")
+            .expect_err("empty URL userinfo user must fail");
+
+        assert!(err.to_string().contains("Missing user"));
+    }
+
+    #[test]
+    fn test_parse_pg_url_decodes_credentials_and_database() {
+        let (host, port, user, password, database) =
+            parse_pg_url("postgres://us%40er:p%40ss%2Fword@db.example.com/my%2Fdb").unwrap();
+        assert_eq!(host, "db.example.com");
+        assert_eq!(port, 5432);
+        assert_eq!(user, "us@er");
+        assert_eq!(password, Some("p@ss/word".to_string()));
+        assert_eq!(database, "my/db");
+    }
+
+    #[test]
+    fn test_parse_pg_url_decodes_utf8_percent_encoding() {
+        let (host, _port, user, password, database) =
+            parse_pg_url("postgres://caf%C3%A9:p%C3%A9ss@db.example.com/app_%E2%9C%93").unwrap();
+
+        assert_eq!(host, "db.example.com");
+        assert_eq!(user, "café");
+        assert_eq!(password, Some("péss".to_string()));
+        assert_eq!(database, "app_✓");
+    }
+
+    #[test]
+    fn test_parse_pg_url_rejects_malformed_percent_encoding() {
+        let err = parse_pg_url("postgres://user:bad%ZZ@db.example.com/app")
+            .expect_err("malformed percent escape must fail");
+        assert!(err.to_string().contains("two hex digits"));
+
+        let err = parse_pg_url("postgres://user:bad%@db.example.com/app")
+            .expect_err("trailing percent escape must fail");
+        assert!(err.to_string().contains("two hex digits"));
+    }
+
+    #[test]
+    fn test_parse_pg_url_rejects_invalid_percent_encoded_utf8() {
+        let err = parse_pg_url("postgres://user:%FF@db.example.com/app")
+            .expect_err("invalid decoded UTF-8 must fail");
+        assert!(err.to_string().contains("not valid UTF-8"));
+    }
+
+    #[test]
+    fn test_parse_pg_url_supports_ipv6() {
+        let (host, port, user, password, database) =
+            parse_pg_url("postgres://admin:pass@[::1]:5544/testdb").unwrap();
+        assert_eq!(host, "[::1]");
+        assert_eq!(port, 5544);
+        assert_eq!(user, "admin");
+        assert_eq!(password, Some("pass".to_string()));
+        assert_eq!(database, "testdb");
+    }
+
+    #[test]
+    fn test_parse_pg_url_rejects_invalid_port() {
+        let err = parse_pg_url("postgres://admin:pass@localhost:notaport/testdb")
+            .expect_err("invalid port must not silently fall back to 5432");
+        assert!(err.to_string().contains("Invalid PostgreSQL URL"));
+    }
+
+    #[test]
+    fn test_parse_url_parts_preserves_query_and_rejects_bad_port() {
+        let (scheme, host, port, path) =
+            parse_url_parts("postgres://user:pass@db.example.com:15432/app?sslmode=require")
+                .unwrap();
+        assert_eq!(scheme, "postgres");
+        assert_eq!(host, "db.example.com");
+        assert_eq!(port, 15432);
+        assert_eq!(path, "/app?sslmode=require");
+
+        assert!(
+            parse_url_parts("postgres://user:pass@db.example.com:bad/app").is_err(),
+            "bad port must fail before SSH tunnel setup"
+        );
+    }
+
+    #[test]
+    fn test_rewrite_url_host_preserves_credentials_path_and_query() {
+        assert_eq!(
+            rewrite_url_host(
+                "postgres://user:p%40ss@db.example.com:15432/app?sslmode=require",
+                "127.0.0.1",
+                6543
+            )
+            .unwrap(),
+            "postgres://user:p%40ss@127.0.0.1:6543/app?sslmode=require"
+        );
+    }
+}
