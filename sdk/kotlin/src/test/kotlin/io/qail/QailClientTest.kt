@@ -131,3 +131,136 @@ class QailClientTest {
         assertEquals("Alice", users[0].name)
     }
 
+    @Test
+    fun testGetById() = runTest {
+        val qail = mockClient { request ->
+            assertEquals("/api/users/42", request.url.encodedPath)
+            jsonResponse("""{"data":{"id":42,"name":"Bob"}}""")
+        }
+        val user = qail.from<User>("users").get<User>(42)
+        assertEquals(42, user.id)
+        assertEquals("Bob", user.name)
+    }
+
+    @Test
+    fun testGetByIdEncodesPathSeparators() = runTest {
+        val qail = mockClient { request ->
+            assertEquals("/api/users/tenant%2Fa%3Fb%23c", request.url.encodedPath)
+            jsonResponse("""{"data":{"id":42,"name":"Bob"}}""")
+        }
+        qail.from<User>("users").get<User>("tenant/a?b#c")
+    }
+
+    @Test
+    fun testExpand() = runTest {
+        val qail = mockClient { request ->
+            val url = request.url.toString()
+            assertTrue(url.contains("expand=users%2Cproducts"))
+            jsonResponse("""{"data":[],"count":0,"limit":50,"offset":0}""")
+        }
+        qail.from<User>("orders")
+            .expand("users")
+            .expand("products")
+            .all<User>()
+    }
+
+    @Test
+    fun testFilterEncodingEscapesReservedCharacters() = runTest {
+        val qail = mockClient { request ->
+            val url = request.url.toString()
+            assertTrue(url.contains("name.eq=A%26B%3D1%20C"))
+            assertFalse(url.contains("name.eq=A&B=1 C"))
+            jsonResponse("""{"data":[{"id":1,"name":"Alice"}],"count":1,"limit":50,"offset":0}""")
+        }
+
+        qail.from<User>("users")
+            .where("name", FilterOp.EQ, "A&B=1 C")
+            .all<User>()
+    }
+
+    // MARK: Insert Builder
+
+    @Test
+    fun testInsert() = runTest {
+        val qail = mockClient { request ->
+            val url = request.url.toString()
+            assertTrue(url.contains("/api/users"))
+            assertEquals("*", request.url.parameters["returning"])
+            assertEquals(HttpMethod.Post, request.method)
+            jsonResponse("""{"data":{"id":1,"name":"New"},"count":1}""")
+        }
+        val res = qail.into<User>("users")
+            .values(mapOf("name" to "New", "email" to "new@test.com"))
+            .returning("*")
+            .exec<User>()
+        assertEquals("New", res.data.name)
+        assertEquals(1, res.count)
+    }
+
+    @Test
+    fun testUpsert() = runTest {
+        val qail = mockClient { request ->
+            val url = request.url.toString()
+            assertTrue(url.contains("on_conflict=id"))
+            assertTrue(url.contains("on_conflict_action=update"))
+            jsonResponse("""{"data":{"id":1,"name":"Updated"},"count":1}""")
+        }
+        qail.into<User>("users")
+            .values(mapOf("name" to "Updated"))
+            .onConflict("id", "update")
+            .exec<User>()
+    }
+
+    // MARK: Update Builder
+
+    @Test
+    fun testUpdate() = runTest {
+        val qail = mockClient { request ->
+            assertEquals("/api/users/1", request.url.encodedPath)
+            assertEquals("*", request.url.parameters["returning"])
+            assertEquals(HttpMethod.Patch, request.method)
+            jsonResponse("""{"data":{"id":1,"name":"Updated"},"count":1}""")
+        }
+        val res = qail.update<User>("users")
+            .set(mapOf("name" to "Updated"))
+            .returning("*")
+            .exec<User>(id = 1)
+        assertEquals("Updated", res.data.name)
+    }
+
+    @Test
+    fun testUpdateEncodesPathSeparators() = runTest {
+        val qail = mockClient { request ->
+            assertEquals("/api/users/tenant%2Fa%3Fb%23c", request.url.encodedPath)
+            assertEquals(HttpMethod.Patch, request.method)
+            jsonResponse("""{"data":{"id":1,"name":"Updated"},"count":1}""")
+        }
+        qail.update<User>("users")
+            .set(mapOf("name" to "Updated"))
+            .exec<User>(id = "tenant/a?b#c")
+    }
+
+    // MARK: Delete Builder
+
+    @Test
+    fun testDelete() = runTest {
+        val qail = mockClient { request ->
+            assertEquals("/api/users/42", request.url.encodedPath)
+            assertEquals(HttpMethod.Delete, request.method)
+            jsonResponse("""{"deleted":true}""")
+        }
+        val res = qail.delete("users").exec(id = 42)
+        assertTrue(res.deleted)
+    }
+
+    @Test
+    fun testDeleteEncodesPathSeparators() = runTest {
+        val qail = mockClient { request ->
+            assertEquals("/api/users/tenant%2Fa%3Fb%23c", request.url.encodedPath)
+            assertEquals(HttpMethod.Delete, request.method)
+            jsonResponse("""{"deleted":true}""")
+        }
+        qail.delete("users").exec(id = "tenant/a?b#c")
+    }
+
+    // MARK: Error Handling
