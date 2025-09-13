@@ -214,3 +214,220 @@ impl MigrationImpact {
 
         for change in &self.breaking_changes {
             match change {
+                BreakingChange::DroppedColumn {
+                    table,
+                    column,
+                    references,
+                } => {
+                    output.push_str(&format!(
+                        "DROP COLUMN {}.{} ({} references)\n",
+                        table,
+                        column,
+                        references.len()
+                    ));
+                    for r in references.iter().take(5) {
+                        // Show the specific column that was matched, not just the generic snippet
+                        output.push_str(&format!(
+                            "  ❌ {}:{} → uses \"{}\" in {}\n",
+                            r.file.display(),
+                            r.line,
+                            column, // The actual matched column
+                            r.snippet
+                        ));
+                    }
+                    if references.len() > 5 {
+                        output.push_str(&format!("  ... and {} more\n", references.len() - 5));
+                    }
+                    output.push('\n');
+                }
+                BreakingChange::DroppedTable { table, references } => {
+                    output.push_str(&format!(
+                        "DROP TABLE {} ({} references)\n",
+                        table,
+                        references.len()
+                    ));
+                    for r in references.iter().take(5) {
+                        output.push_str(&format!(
+                            "  ❌ {}:{} → {}\n",
+                            r.file.display(),
+                            r.line,
+                            r.snippet
+                        ));
+                    }
+                    output.push('\n');
+                }
+                BreakingChange::RenamedColumn {
+                    table,
+                    old_name,
+                    new_name,
+                    references,
+                } => {
+                    output.push_str(&format!(
+                        "RENAME {}.{} → {} ({} references)\n",
+                        table,
+                        old_name,
+                        new_name,
+                        references.len()
+                    ));
+                    for r in references.iter().take(5) {
+                        output.push_str(&format!(
+                            "  ⚠️  {}:{} → {}\n",
+                            r.file.display(),
+                            r.line,
+                            r.snippet
+                        ));
+                    }
+                    output.push('\n');
+                }
+                BreakingChange::TypeChanged {
+                    table,
+                    column,
+                    old_type,
+                    new_type,
+                    references,
+                } => {
+                    output.push_str(&format!(
+                        "TYPE CHANGE {}.{}: {} → {} ({} references)\n",
+                        table,
+                        column,
+                        old_type,
+                        new_type,
+                        references.len()
+                    ));
+                    for r in references.iter().take(5) {
+                        output.push_str(&format!(
+                            "  ⚠️  {}:{} → {}\n",
+                            r.file.display(),
+                            r.line,
+                            r.snippet
+                        ));
+                    }
+                    output.push('\n');
+                }
+            }
+        }
+
+        append_warning_report(&mut output, &self.warnings);
+
+        output
+    }
+}
+
+fn append_warning_report(output: &mut String, warnings: &[Warning]) {
+    if warnings.is_empty() {
+        return;
+    }
+
+    output.push('\n');
+    output.push_str("WARNINGS\n\n");
+    for warning in warnings {
+        match warning {
+            Warning::OrphanedReference { table, references } => {
+                output.push_str(&format!(
+                    "Orphaned reference to {} ({} references)\n",
+                    table,
+                    references.len()
+                ));
+            }
+            Warning::RawSqlUnverified { references } => {
+                output.push_str(&format!(
+                    "Raw SQL detected ({} references). Qail cannot prove migration safety for raw SQL; review manually or convert to native Qail AST for verified checks.\n",
+                    references.len()
+                ));
+                for r in references.iter().take(5) {
+                    output.push_str(&format!(
+                        "  ⚠ {}:{} → {}\n",
+                        r.file.display(),
+                        r.line,
+                        r.snippet
+                    ));
+                }
+                if references.len() > 5 {
+                    output.push_str(&format!("  ... and {} more\n", references.len() - 5));
+                }
+            }
+        }
+        output.push('\n');
+    }
+}
+
+fn cloned_refs_for_table(
+    table_refs: &HashMap<String, Vec<&CodeReference>>,
+    table: &str,
+) -> Vec<CodeReference> {
+    let mut out = Vec::new();
+    for (ref_table, refs) in table_refs {
+        if table_name_matches(table, ref_table) {
+            push_unique_refs(&mut out, refs);
+        }
+    }
+    out
+}
+
+fn cloned_refs_for_column(
+    column_refs: &HashMap<(String, String), Vec<&CodeReference>>,
+    table: &str,
+    column: &str,
+) -> Vec<CodeReference> {
+    let mut out = Vec::new();
+    let column = normalize_ident(column);
+    for ((ref_table, ref_column), refs) in column_refs {
+        let ref_column = normalize_ident(ref_column);
+        if table_name_matches(table, ref_table) && (ref_column == column || ref_column == "*") {
+            push_unique_refs(&mut out, refs);
+        }
+    }
+    out
+}
+
+fn push_unique_refs(out: &mut Vec<CodeReference>, refs: &[&CodeReference]) {
+    for reference in refs {
+        let duplicate = out.iter().any(|existing| {
+            existing.file == reference.file
+                && existing.line == reference.line
+                && existing.table == reference.table
+                && existing.snippet == reference.snippet
+        });
+        if !duplicate {
+            out.push((*reference).clone());
+        }
+    }
+}
+
+fn table_name_matches(command_table: &str, ref_table: &str) -> bool {
+    let command_table = normalize_ident(command_table);
+    let ref_table = normalize_ident(ref_table);
+    if command_table == ref_table {
+        return true;
+    }
+
+    let command_has_schema = command_table.contains('.');
+    let ref_has_schema = ref_table.contains('.');
+    (!command_has_schema || !ref_has_schema)
+        && bare_table_name(&command_table) == bare_table_name(&ref_table)
+}
+
+fn bare_table_name(table: &str) -> &str {
+    table.rsplit_once('.').map_or(table, |(_, bare)| bare)
+}
+
+fn normalize_ident(ident: &str) -> String {
+    ident
+        .split('.')
+        .map(|part| part.trim().trim_matches('"'))
+        .collect::<Vec<_>>()
+        .join(".")
+        .to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn scan_temp_source(prefix: &str, source: &str) -> Vec<CodeReference> {
+        let tmp_name = format!(
+            "{}_{}_{}.ts",
+            prefix,
+            std::process::id(),
+            std::time::SystemTime::now()
