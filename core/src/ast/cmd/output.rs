@@ -109,3 +109,114 @@ impl Qail {
             return Err(OutputIndexError::Star(name.to_string()));
         }
         let at: Vec<usize> = outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, expr)| output_name(expr) == Some(name))
+            .map(|(k, _)| k)
+            .collect();
+        match at.as_slice() {
+            [k] => Ok(*k),
+            [] => Err(OutputIndexError::Missing(name.to_string())),
+            _ => Err(OutputIndexError::Ambiguous(name.to_string(), at)),
+        }
+    }
+
+    /// [`Qail::output_index`] for several names, in the order given.
+    ///
+    /// ```
+    /// use qail_core::Qail;
+    ///
+    /// let q = Qail::get("t").columns(["a", "b"]).column("c");
+    /// let [c, a] = q.output_indexes(["c", "a"]).unwrap();
+    /// assert_eq!((c, a), (2, 0));
+    /// ```
+    pub fn output_indexes<const N: usize>(
+        &self,
+        names: [&str; N],
+    ) -> Result<[usize; N], OutputIndexError> {
+        let mut out = [0usize; N];
+        for (slot, name) in out.iter_mut().zip(names) {
+            *slot = self.output_index(name)?;
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::builders::{ExprExt, col};
+
+    const BOOKING: [&str; 3] = ["id", "status", "request_payload"];
+
+    #[test]
+    fn an_appended_column_is_found_after_the_constant_whatever_its_length() {
+        let q = Qail::get("ledger").columns(BOOKING).column("tenant_id");
+        assert_eq!(q.output_index("tenant_id"), Ok(3));
+
+        let grown: Vec<&str> = BOOKING.iter().copied().chain(["fare"]).collect();
+        let q = Qail::get("ledger").columns(grown).column("tenant_id");
+        assert_eq!(q.output_index("tenant_id"), Ok(4));
+    }
+
+    #[test]
+    fn qualified_columns_answer_to_their_last_segment_and_aliases_to_the_alias() {
+        let q = Qail::get("transfer_bookings")
+            .columns(["transfer_bookings.id", "transfer_bookings.driver_id"])
+            .column_expr(col("veh.make_model").with_alias("vehicle_make_model"))
+            .column_expr(col("transfer_bookings.duration_minutes").with_alias("duration_minutes"));
+        assert_eq!(
+            q.output_indexes(["id", "driver_id", "vehicle_make_model", "duration_minutes"]),
+            Ok([0, 1, 2, 3])
+        );
+        assert_eq!(
+            q.output_index("make_model"),
+            Err(OutputIndexError::Missing("make_model".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_name_two_outputs_share_is_refused() {
+        let q = Qail::get("orders")
+            .columns(["orders.status", "legs.status"])
+            .left_join("legs", "orders.id", "legs.order_id");
+        assert_eq!(
+            q.output_index("status"),
+            Err(OutputIndexError::Ambiguous(
+                "status".to_string(),
+                vec![0, 1]
+            ))
+        );
+    }
+
+    #[test]
+    fn a_star_or_an_empty_select_list_has_no_positions() {
+        assert!(matches!(
+            Qail::get("t").output_index("id"),
+            Err(OutputIndexError::Star(_))
+        ));
+        let q = Qail::get("t").select_all().column("id");
+        assert!(matches!(
+            q.output_index("id"),
+            Err(OutputIndexError::Star(_))
+        ));
+        let q = Qail::get("t").columns(["t.*", "x"]);
+        assert!(matches!(
+            q.output_index("x"),
+            Err(OutputIndexError::Star(_))
+        ));
+    }
+
+    #[test]
+    fn a_write_answers_from_its_returning_list() {
+        let q = Qail::set("t")
+            .set_value("status", "paid")
+            .returning(["id", "status"]);
+        assert_eq!(q.output_index("status"), Ok(1));
+        let q = Qail::set("t").set_value("status", "paid");
+        assert!(matches!(
+            q.output_index("status"),
+            Err(OutputIndexError::NoOutputs(_))
+        ));
+    }
+}
