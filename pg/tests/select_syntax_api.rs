@@ -148,3 +148,154 @@ fn cte_materialization_both_paths() {
     );
 }
 
+#[test]
+fn recursive_cte_search_and_cycle() {
+    let cmd = tree_cte()
+        .cte_search(CteSearch {
+            order: CteSearchOrder::DepthFirst,
+            by: vec!["id".to_string()],
+            set_column: "ord".to_string(),
+        })
+        .cte_cycle(CteCycle {
+            columns: vec!["id".to_string()],
+            set_column: "is_cycle".to_string(),
+            using_column: "path".to_string(),
+        });
+    let expected = "WITH RECURSIVE tree(id, parent_id) AS (SELECT id, parent_id FROM nodes WHERE parent_id IS NULL UNION ALL SELECT n.id, n.parent_id FROM nodes n INNER JOIN tree t ON n.parent_id = t.id) SEARCH DEPTH FIRST BY id SET ord CYCLE id SET is_cycle USING path SELECT id FROM tree";
+    assert_eq!(cmd.to_sql(), expected, "transpiler");
+    assert_eq!(native(&cmd), expected, "native");
+}
+
+#[test]
+fn search_on_non_recursive_cte_fails() {
+    let cmd = Qail::get("recent")
+        .columns(["id"])
+        .with("recent", Qail::get("orders").columns(["id"]))
+        .cte_search(CteSearch {
+            order: CteSearchOrder::BreadthFirst,
+            by: vec!["id".to_string()],
+            set_column: "ord".to_string(),
+        });
+    assert!(native_err(&cmd).contains("SEARCH/CYCLE requires a recursive CTE"));
+    assert!(cmd.to_sql().contains("/* ERROR"), "{}", cmd.to_sql());
+}
+
+// ---------------------------------------------------------------- B5
+
+fn window(frame: WindowFrame) -> Qail {
+    Qail::get("orders").column_expr(Expr::Window {
+        name: "s".to_string(),
+        func: "sum".to_string(),
+        params: vec![Expr::Named("amount".to_string())],
+        filter: None,
+        partition: vec![],
+        order: vec![qail_core::ast::Cage {
+            kind: qail_core::ast::CageKind::Sort(SortOrder::Asc),
+            conditions: vec![qail_core::ast::Condition {
+                left: Expr::Named("placed_at".to_string()),
+                op: qail_core::ast::Operator::Eq,
+                value: Value::Null,
+                is_array_unnest: false,
+            }],
+            logical_op: qail_core::ast::LogicalOp::And,
+        }],
+        frame: Some(frame),
+    })
+}
+
+#[test]
+fn range_interval_offset_and_exclusion() {
+    let cmd = window(WindowFrame::Range {
+        start: FrameBound::IntervalPreceding {
+            amount: 7,
+            unit: IntervalUnit::Day,
+        },
+        end: FrameBound::CurrentRow,
+        exclude: FrameExclusion::CurrentRow,
+    });
+    assert_both(
+        &cmd,
+        "SELECT SUM(amount) OVER (ORDER BY placed_at ASC RANGE BETWEEN INTERVAL '7 days' PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) AS s FROM orders",
+    );
+}
+
+#[test]
+fn groups_frame() {
+    let cmd = window(WindowFrame::Groups {
+        start: FrameBound::Preceding(1),
+        end: FrameBound::Following(1),
+        exclude: FrameExclusion::Group,
+    });
+    assert_both(
+        &cmd,
+        "SELECT SUM(amount) OVER (ORDER BY placed_at ASC GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP) AS s FROM orders",
+    );
+}
+
+#[test]
+fn interval_offset_outside_range_fails() {
+    let cmd = window(WindowFrame::Rows {
+        start: FrameBound::IntervalPreceding {
+            amount: 1,
+            unit: IntervalUnit::Hour,
+        },
+        end: FrameBound::CurrentRow,
+        exclude: FrameExclusion::NoOthers,
+    });
+    assert!(native_err(&cmd).contains("interval frame offsets require RANGE"));
+    assert!(cmd.to_sql().contains("/* ERROR"), "{}", cmd.to_sql());
+}
+
+#[test]
+fn negative_frame_offset_fails() {
+    let cmd = window(WindowFrame::Rows {
+        start: FrameBound::Preceding(-1),
+        end: FrameBound::CurrentRow,
+        exclude: FrameExclusion::NoOthers,
+    });
+    assert!(native_err(&cmd).contains("frame offset must not be negative"));
+    assert!(cmd.to_sql().contains("/* ERROR"), "{}", cmd.to_sql());
+}
+
+// ---------------------------------------------------------------- B11
+
+#[test]
+fn array_slice_bounds() {
+    let slice = |lower: Option<Expr>, upper: Option<Expr>| Expr::ArraySlice {
+        expr: Box::new(Expr::Named("arr".to_string())),
+        lower: lower.map(Box::new),
+        upper: upper.map(Box::new),
+        alias: None,
+    };
+    let cmd = Qail::get("orders").columns_expr([
+        slice(Some(int(1)), Some(int(3))),
+        slice(None, Some(int(2))),
+        slice(Some(int(2)), None),
+        slice(None, None),
+    ]);
+    assert_both(
+        &cmd,
+        "SELECT arr[1:3], arr[:2], arr[2:], arr[:] FROM orders",
+    );
+}
+
+#[test]
+fn array_slice_of_function_result_is_parenthesized() {
+    let cmd = Qail::get("orders").column_expr(Expr::ArraySlice {
+        expr: Box::new(Expr::FunctionCall {
+            name: "string_to_array".to_string(),
+            args: vec![
+                Expr::Named("tags".to_string()),
+                Expr::Literal(Value::String(",".to_string())),
+            ],
+            alias: None,
+        }),
+        lower: Some(Box::new(int(1))),
+        upper: Some(Box::new(int(2))),
+        alias: Some("head".to_string()),
+    });
+    assert_both(
+        &cmd,
+        "SELECT (STRING_TO_ARRAY(tags, ','))[1:2] AS head FROM orders",
+    );
+}
