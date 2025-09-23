@@ -139,3 +139,144 @@ pub(crate) async fn openapi_spec_handler(
             }));
         }
     }
+
+    paths.insert(
+        "/api/rpc/{function}".to_string(),
+        json!({
+            "post": {
+                "summary": "Invoke function (RPC)",
+                "tags": ["rpc"],
+                "parameters": [
+                    {
+                        "name": "function",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"},
+                        "description": "Function name ([schema.]function). Enforce schema-qualified names via gateway config."
+                    },
+                    {
+                        "name": "x-qail-result-format",
+                        "in": "header",
+                        "required": false,
+                        "schema": {"type": "string", "enum": ["text", "binary"]},
+                        "description": "Optional result wire format. `binary` reduces text decode overhead."
+                    }
+                ],
+                "requestBody": {
+                    "required": false,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "oneOf": [
+                                    {"type": "object"},
+                                    {"type": "array"},
+                                    {"type": "string"},
+                                    {"type": "number"},
+                                    {"type": "boolean"},
+                                    {"type": "null"}
+                                ]
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Function result rows",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {"type": "array", "items": {"type": "object"}},
+                                        "count": {"type": "integer"},
+                                        "function": {"type": "string"},
+                                        "result_format": {"type": "string", "enum": ["text", "binary"]}
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "400": {"description": "Invalid arguments or ambiguous overload"},
+                    "401": {"description": "Authentication required"},
+                    "403": {"description": "Blocked by policy or RPC allow-list"},
+                    "503": {"$ref": "#/components/responses/PoolBackpressure"}
+                }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/api/_rpc/contracts".to_string(),
+        json!({
+            "get": {
+                "summary": "List callable RPC function contracts",
+                "tags": ["rpc", "devex"],
+                "responses": {
+                    "200": {"description": "Success"},
+                    "401": {"description": "Authentication required"},
+                    "503": {"$ref": "#/components/responses/PoolBackpressure"}
+                }
+            }
+        }),
+    );
+
+    Ok(Json(json!({
+        "openapi": "3.0.3",
+        "info": {
+            "title": "QAIL Gateway API",
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": "Auto-generated REST API from QAIL schema. Under database acquire pressure, endpoints may return 503 POOL_BACKPRESSURE with Retry-After + x-qail-backpressure-* headers; clients should retry with exponential backoff and jitter."
+        },
+        "paths": paths,
+        "components": {
+            "schemas": schemas,
+            "headers": {
+                "RetryAfter": {
+                    "description": "Minimum wait (seconds) before retrying this request.",
+                    "schema": {"type": "integer", "minimum": 0},
+                    "example": 1
+                },
+                "XQailBackpressureScope": {
+                    "description": "Where shedding occurred.",
+                    "schema": {"type": "string", "enum": ["global", "tenant", "tenant_map", "unknown"]},
+                    "example": "tenant"
+                },
+                "XQailBackpressureReason": {
+                    "description": "Stable machine-readable reason for 503 shedding.",
+                    "schema": {"type": "string", "enum": ["global_waiters_exceeded", "tenant_waiters_exceeded", "tenant_tracker_saturated", "queue_saturated"]},
+                    "example": "tenant_waiters_exceeded"
+                }
+            },
+            "responses": {
+                "PoolBackpressure": {
+                    "description": "Database acquire queue is saturated. Respect Retry-After and retry with exponential backoff + jitter (full-jitter recommended).",
+                    "headers": {
+                        "Retry-After": {"$ref": "#/components/headers/RetryAfter"},
+                        "X-Qail-Backpressure-Scope": {"$ref": "#/components/headers/XQailBackpressureScope"},
+                        "X-Qail-Backpressure-Reason": {"$ref": "#/components/headers/XQailBackpressureReason"}
+                    },
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "code": {"type": "string", "example": "POOL_BACKPRESSURE"},
+                                    "message": {"type": "string", "example": "Tenant database acquire queue is saturated"}
+                                },
+                                "required": ["code", "message"]
+                            }
+                        }
+                    }
+                }
+            },
+            "securitySchemes": {
+                "bearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "bearerFormat": "JWT"
+                }
+            }
+        },
+        "security": [{"bearerAuth": []}],
+    })))
+}
