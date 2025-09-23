@@ -112,3 +112,118 @@ impl AccessPolicy {
             if required_ops.iter().all(|op| *op == AccessOperation::Read) {
                 return Ok(());
             }
+            return Err(AccessError::new(
+                table,
+                None,
+                AccessErrorKind::CteMutationUnsupported,
+            ));
+        }
+
+        for operation in &required_ops {
+            self.check_table_operation(ctx, &table, *operation)?;
+        }
+
+        if required_ops.contains(&AccessOperation::Read) && projection_restricted_action(cmd.action)
+        {
+            self.check_read_columns(&table, AccessOperation::Read, &cmd.columns)?;
+        }
+
+        if required_ops.contains(&AccessOperation::Create) {
+            let columns = create_columns(cmd)?;
+            self.check_write_columns(&table, AccessOperation::Create, &columns)?;
+        }
+
+        if required_ops.contains(&AccessOperation::Update) {
+            let columns = update_columns(cmd)?;
+            self.check_write_columns(&table, AccessOperation::Update, &columns)?;
+        }
+
+        if let Some(returning) = &cmd.returning {
+            self.check_returning_columns(&table, returning)?;
+        }
+
+        Ok(())
+    }
+
+    fn check_merge_table_source(
+        &self,
+        ctx: &AccessContext,
+        source_table: &str,
+    ) -> Result<(), AccessError> {
+        let table = normalize_table_ref(source_table);
+        if table.is_empty() {
+            return Err(AccessError::new(
+                String::new(),
+                Some(AccessOperation::Read),
+                AccessErrorKind::EmptyTable,
+            ));
+        }
+
+        self.check_table_operation(ctx, &table, AccessOperation::Read)?;
+        if self
+            .table_policy(&table)
+            .is_some_and(|policy| policy.read_columns.is_restrictive())
+        {
+            return Err(AccessError::new(
+                table,
+                Some(AccessOperation::Read),
+                AccessErrorKind::SourceTableColumnPolicyUnsupported,
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_table_operation(
+        &self,
+        ctx: &AccessContext,
+        table: &str,
+        operation: AccessOperation,
+    ) -> Result<(), AccessError> {
+        let Some(policy) = self.table_policy(table) else {
+            return match self.default_decision {
+                AccessDecision::Allow => Ok(()),
+                AccessDecision::Deny => Err(AccessError::new(
+                    table.to_string(),
+                    Some(operation),
+                    AccessErrorKind::NoPolicy,
+                )),
+            };
+        };
+
+        if !ctx.has_any_role(&policy.require_any_role) {
+            return Err(AccessError::new(
+                table.to_string(),
+                Some(operation),
+                AccessErrorKind::MissingRole {
+                    required: policy.require_any_role.clone(),
+                },
+            ));
+        }
+
+        if !ctx.has_all_scopes(&policy.require_scopes) {
+            return Err(AccessError::new(
+                table.to_string(),
+                Some(operation),
+                AccessErrorKind::MissingScope {
+                    required: policy.require_scopes.clone(),
+                },
+            ));
+        }
+
+        if !policy.allows_operation(operation) {
+            return Err(AccessError::new(
+                table.to_string(),
+                Some(operation),
+                AccessErrorKind::OperationDenied,
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn check_join_read_access(
+        &self,
+        ctx: &AccessContext,
+        cmd: &Qail,
+        cte_names: &BTreeSet<String>,
+    ) -> Result<(), AccessError> {

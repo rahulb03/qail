@@ -1,0 +1,437 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run preflight only; do not create release assets or publish crates'
+        required: false
+        default: false
+        type: boolean
+      publish_gateway_tag:
+        description: 'Recovery: publish gateway and CLI from this exact release tag using trusted publishing'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    name: Release Preflight
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_gateway_tag == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          components: rustfmt,clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+
+      - name: Check toolchain
+        run: |
+          cargo --version
+          rustc --version
+
+      - name: Verify workspace versions
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          workspace_manifests=(
+            core/Cargo.toml
+            pg/Cargo.toml
+            qdrant/Cargo.toml
+            cli/Cargo.toml
+            gateway/Cargo.toml
+            lsp/Cargo.toml
+            workflow/Cargo.toml
+            workflow-postgres/Cargo.toml
+            mcp/Cargo.toml
+            wasm/Cargo.toml
+          )
+
+          expected_version=""
+          for manifest in "${workspace_manifests[@]}"; do
+            version="$(awk -F '"' '/^version =/ {print $2; exit}' "$manifest")"
+            crate="$(awk -F '"' '/^name =/ {print $2; exit}' "$manifest")"
+            echo "$crate version: $version"
+            if [ -z "$expected_version" ]; then
+              expected_version="$version"
+            elif [ "$version" != "$expected_version" ]; then
+              echo "::error::$manifest has version $version, expected $expected_version"
+              exit 1
+            fi
+          done
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            echo "Tag version: $tag_version"
+            if [ "$expected_version" != "$tag_version" ]; then
+              echo "::error::workspace version $expected_version does not match tag $tag_version"
+              exit 1
+            fi
+          else
+            echo "No release tag detected; verified workspace crates share version $expected_version"
+          fi
+
+          while IFS= read -r line; do
+            dep_version="$(printf '%s\n' "$line" | sed -n 's/.*version = "\([^"]*\)".*/\1/p')"
+            if [ -n "$dep_version" ] && [ "$dep_version" != "$expected_version" ]; then
+              echo "::error::internal dependency version drift: $line"
+              exit 1
+            fi
+          done < <(grep -RInE 'qail-(core|pg|qdrant|gateway|lsp|mcp|workflow)[^=]*=.*version = "' ./*/Cargo.toml || true)
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Panic safety
+        run: ./scripts/check-panic-safety.sh
+
+      - name: Workspace tests
+        run: cargo test --workspace
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Package release crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo publish -p qail-core --dry-run
+          # Cargo cannot fully dry-run downstream crates until their same-version
+          # internal dependencies are visible in crates.io. Those dry-runs happen
+          # immediately before each real publish in the final publish job.
+          mkdir -p target
+          for crate in qail-pg qail-qdrant qail-workflow qail-workflow-postgres qail-gateway qail; do
+            cargo package -p "$crate" --list > "target/package-$crate.files"
+            test -s "target/package-$crate.files"
+          done
+
+  publish-gateway-recovery:
+    name: Publish Gateway and CLI From Tag
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_gateway_tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Validate release tag input
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.publish_gateway_tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag: $RELEASE_TAG"
+            exit 1
+          fi
+
+      - name: Checkout exact release tag
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: ${{ inputs.publish_gateway_tag }}
+
+      - name: Verify tag and gateway version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.publish_gateway_tag }}
+        run: |
+          set -euo pipefail
+          git fetch --force --tags origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+          test "$(git rev-list -n1 "$RELEASE_TAG")" = "$(git rev-parse HEAD)"
+          version="$(awk -F '"' '/^version =/ {print $2; exit}' gateway/Cargo.toml)"
+          test "$version" = "${RELEASE_TAG#v}"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+
+      - name: Authenticate with Crates.io
+        uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18
+        id: auth
+
+      - name: Publish qail-gateway and qail
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          RELEASE_TAG: ${{ inputs.publish_gateway_tag }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          if cargo info --registry crates-io "qail-gateway@$version" >/dev/null 2>&1; then
+            echo "qail-gateway@$version already exists in crates.io; skipping"
+          else
+            cargo publish -p qail-gateway --dry-run
+            cargo publish -p qail-gateway
+          fi
+
+          for attempt in {1..20}; do
+            if cargo info --registry crates-io "qail-gateway@$version" >/dev/null 2>&1; then
+              break
+            fi
+            if [ "$attempt" -eq 20 ]; then
+              echo "::error::qail-gateway@$version did not become visible in crates.io"
+              exit 1
+            fi
+            sleep 30
+          done
+
+          if cargo info --registry crates-io "qail@$version" >/dev/null 2>&1; then
+            echo "qail@$version already exists in crates.io; skipping"
+          else
+            cargo publish -p qail --dry-run
+            cargo publish -p qail
+          fi
+
+  build-lsp-binaries:
+    name: LSP Binary (${{ matrix.target }})
+    needs: preflight
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact_name: qail-lsp
+            asset_name: qail-lsp-linux-x64
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            artifact_name: qail-lsp
+            asset_name: qail-lsp-linux-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact_name: qail-lsp
+            asset_name: qail-lsp-darwin-x64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact_name: qail-lsp
+            asset_name: qail-lsp-darwin-arm64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_name: qail-lsp.exe
+            asset_name: qail-lsp-win-x64.exe
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross-compilation tools (Linux ARM)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Build
+        run: cargo build --release --package qail-lsp --target ${{ matrix.target }}
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ${{ matrix.asset_name }}
+          path: target/${{ matrix.target }}/release/${{ matrix.artifact_name }}
+
+  release-assets:
+    name: Release Assets
+    needs:
+      - build-lsp-binaries
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          path: artifacts
+
+      - name: Collect artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release_assets
+          find artifacts -type f \( -name "*.gz" -o -name "*.zip" \) -exec cp {} release_assets/ \;
+          for dir in artifacts/qail-lsp-*; do
+            [ -d "$dir" ] || continue
+            asset_name="$(basename "$dir")"
+            if [ -f "$dir/qail-lsp.exe" ]; then
+              cp "$dir/qail-lsp.exe" "release_assets/$asset_name"
+            elif [ -f "$dir/qail-lsp" ]; then
+              cp "$dir/qail-lsp" "release_assets/$asset_name"
+            else
+              echo "::error::No LSP binary found in $dir"
+              exit 1
+            fi
+          done
+          ls -la release_assets
+
+      - name: Create Release
+        uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda
+        with:
+          files: release_assets/*
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish:
+    name: Publish Crates
+    needs:
+      - preflight
+      - release-assets
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+
+      - name: Authenticate with Crates.io
+        uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18
+        id: auth
+
+      - name: Publish crates in dependency order
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          set -euo pipefail
+
+          version="${GITHUB_REF_NAME#v}"
+
+          crate_exists_on_registry() {
+            local crate="$1"
+            cargo info --registry crates-io "$crate" >/dev/null 2>&1
+          }
+
+          # Trusted publishing is configured for the established release-line
+          # crates. First/manual workflow crate releases are uploaded by an owner
+          # from this exact tag after their same-version dependencies become
+          # visible; the job waits for them below before declaring completion.
+          # Abort before publishing anything if an established crate vanished.
+          for crate in qail-core qail-pg qail-qdrant qail-gateway qail; do
+            if ! crate_exists_on_registry "$crate"; then
+              echo "::error::$crate has never been published to crates.io, and trusted publishing cannot create a crate. Bootstrap manually as an owner with a user token (cargo login): from a clean checkout of this tag, publish IN DEPENDENCY ORDER (core -> pg -> qdrant -> workflow -> workflow-postgres -> gateway -> qail), waiting for each crate to become visible before the next, until $crate's first release exists — its same-version internal dependencies must be on the registry before 'cargo publish -p $crate' can succeed. Then configure trusted publishing for it and re-run this workflow (already-published versions are skipped). Aborting before any crate is published."
+              exit 1
+            fi
+          done
+
+          crate_available() {
+            local crate="$1"
+            cargo info --registry crates-io "$crate@$version" >/dev/null 2>&1
+          }
+
+          wait_for_crate() {
+            local crate="$1"
+            for attempt in {1..20}; do
+              if crate_available "$crate"; then
+                echo "$crate@$version is visible in crates.io"
+                return 0
+              fi
+              echo "Waiting for $crate@$version to become visible in crates.io (attempt $attempt/20)"
+              sleep 30
+            done
+            echo "::error::$crate@$version was not visible in crates.io after waiting"
+            return 1
+          }
+
+          publish_crate() {
+            local crate="$1"
+            local log
+            log="$(mktemp)"
+
+            if crate_available "$crate"; then
+              echo "$crate@$version already exists in crates.io; skipping"
+              return 0
+            fi
+
+            cargo publish -p "$crate" --dry-run
+
+            set +e
+            cargo publish -p "$crate" 2>&1 | tee "$log"
+            local status="${PIPESTATUS[0]}"
+            set -e
+
+            if [ "$status" -eq 0 ]; then
+              return 0
+            fi
+
+            if grep -Eiq 'already (uploaded|exists)|crate version .* is already uploaded|previously uploaded' "$log"; then
+              echo "$crate@$version was already published by another run; continuing"
+              return 0
+            fi
+
+            echo "::error::cargo publish failed for $crate"
+            return "$status"
+          }
+
+          # Complete dependency graph. Every crate waits for registry
+          # visibility before anything downstream consumes it. qail-workflow,
+          # qail-workflow and qail-workflow-postgres are published manually from
+          # this exact tag because their crates.io trusted-publisher bootstrap is
+          # not available to this job. qail-gateway is an established,
+          # trusted-publishing-only crate. qail-lsp, qail-mcp and qail-wasm are
+          # deliberately NOT published.
+          publish_crate qail-core
+          wait_for_crate qail-core
+
+          publish_crate qail-pg
+          wait_for_crate qail-pg
+
+          publish_crate qail-qdrant
+          wait_for_crate qail-qdrant
+
+          echo "Waiting for manual qail-workflow@$version publication"
+          wait_for_crate qail-workflow
+
+          echo "Waiting for manual qail-workflow-postgres@$version publication"
+          wait_for_crate qail-workflow-postgres
+
+          publish_crate qail-gateway
+          wait_for_crate qail-gateway
+
+          publish_crate qail
