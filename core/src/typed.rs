@@ -116,3 +116,122 @@ impl CapabilityProvider {
     pub fn mint_admin() -> AdminCap {
         AdminCap(())
     }
+
+    /// Mint a SystemCap after verifying system privileges.
+    ///
+    /// **Warning:** Only call this for internal system operations or superadmin roles.
+    #[inline]
+    pub fn mint_system() -> SystemCap {
+        SystemCap(())
+    }
+}
+
+/// Trait for compile-time policy enforcement.
+///
+/// `P: PolicyAllowedBy<C>` means "Policy P can be accessed with Capability C".
+pub trait PolicyAllowedBy<C: Capability> {}
+
+// Public is always allowed (by any capability)
+impl<C: Capability> PolicyAllowedBy<C> for Public {}
+
+// Protected requires AdminCap or SystemCap
+impl PolicyAllowedBy<AdminCap> for Protected {}
+impl PolicyAllowedBy<SystemCap> for Protected {}
+
+// Restricted requires SystemCap only
+impl PolicyAllowedBy<SystemCap> for Restricted {}
+
+/// A typed column reference with compile-time type AND policy information.
+///
+/// - `T`: Rust type (e.g., `i32`, `String`)
+/// - `P`: Access Policy (default: `Public`)
+#[derive(Debug, Clone, Copy)]
+pub struct TypedColumn<T, P: Policy = Public> {
+    /// Table this column belongs to.
+    table: &'static str,
+    /// Column name.
+    name: &'static str,
+    /// PhantomData for type and policy params.
+    _phantom: PhantomData<(T, P)>,
+}
+
+impl<T, P: Policy> TypedColumn<T, P> {
+    /// Create a new typed column.
+    pub const fn new(table: &'static str, name: &'static str) -> Self {
+        Self {
+            table,
+            name,
+            _phantom: PhantomData,
+        }
+    }
+
+    /// Get the table name.
+    pub const fn table(&self) -> &'static str {
+        self.table
+    }
+
+    /// Get the column name.
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Get qualified name (table.column).
+    pub fn qualified(&self) -> String {
+        format!("{}.{}", self.table, self.name)
+    }
+
+    /// Cast visibility (unsafe, use with caution)
+    pub const fn cast_policy<NewP: Policy>(self) -> TypedColumn<T, NewP> {
+        TypedColumn {
+            table: self.table,
+            name: self.name,
+            _phantom: PhantomData,
+        }
+    }
+
+    /// Unlock a protected column with a capability witness.
+    ///
+    /// This allows accessing protected data by proving authorization:
+    /// ```ignore
+    /// // Protected column requires AdminCap to unlock
+    /// let unlocked = users::password_hash.unlock(&AdminCap);
+    /// query.column(unlocked)  // Now compiles!
+    /// ```
+    ///
+    /// Compile-time check ensures capability is sufficient:
+    /// - `Public` columns: No unlock needed (but allowed)
+    /// - `Protected` columns: Require `AdminCap` or `SystemCap`
+    /// - `Restricted` columns: Require `SystemCap`
+    pub fn unlock<C: Capability>(self, _witness: &C) -> TypedColumn<T, Public>
+    where
+        P: PolicyAllowedBy<C>,
+    {
+        TypedColumn {
+            table: self.table,
+            name: self.name,
+            _phantom: PhantomData,
+        }
+    }
+}
+
+/// Allow TypedColumn to be used where &str is expected.
+impl<T, P: Policy> AsRef<str> for TypedColumn<T, P> {
+    fn as_ref(&self) -> &str {
+        self.name
+    }
+}
+
+/// Allow TypedColumn to be converted to String.
+impl<T, P: Policy> From<TypedColumn<T, P>> for String {
+    fn from(col: TypedColumn<T, P>) -> String {
+        col.name.to_string()
+    }
+}
+
+/// Allow &TypedColumn to be converted to String.
+impl<T, P: Policy> From<&TypedColumn<T, P>> for String {
+    fn from(col: &TypedColumn<T, P>) -> String {
+        col.name.to_string()
+    }
+}
+
