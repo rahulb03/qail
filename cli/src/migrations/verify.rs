@@ -97,3 +97,103 @@ fn schema_fingerprint_lines(schema: &Schema) -> Vec<String> {
             table.name, table.enable_rls, table.force_rls
         ));
 
+        let mut columns = table.columns.clone();
+        columns.sort_by(|a, b| a.name.cmp(&b.name));
+        for col in columns {
+            let fk = col
+                .foreign_key
+                .as_ref()
+                .map(|fk| {
+                    format!(
+                        "{}:{}:{:?}:{:?}",
+                        fk.table, fk.column, fk.on_delete, fk.on_update
+                    )
+                })
+                .unwrap_or_else(|| "-".to_string());
+            let generated = match &col.generated {
+                Some(Generated::AlwaysStored(_)) => "stored".to_string(),
+                Some(Generated::AlwaysVirtual(_)) => "virtual".to_string(),
+                Some(Generated::AlwaysIdentity) => {
+                    format!("identity{}", col.identity_options.to_sql())
+                }
+                Some(Generated::ByDefaultIdentity) => {
+                    format!("identity_by_default{}", col.identity_options.to_sql())
+                }
+                None => "-".to_string(),
+            };
+            lines.push(format!(
+                "C|{}|{}|{}|nullable={}|pk={}|unique={}|fk={}|gen={}|collate={}",
+                table.name,
+                col.name,
+                col.data_type.to_pg_type(),
+                effective_nullable(&col),
+                col.primary_key,
+                col.unique,
+                fk,
+                generated,
+                col.collation.as_deref().unwrap_or("-")
+            ));
+        }
+
+        // Temporal keys carry no column flags; without these lines a missing
+        // WITHOUT OVERLAPS key or PERIOD would fingerprint the same. Names are
+        // left out: an unnamed key gets a server-chosen name.
+        let mut temporal_lines: Vec<String> = table
+            .temporal_keys
+            .iter()
+            .map(|key| {
+                format!(
+                    "K|{}|pk={}|cols={}|period={}",
+                    table.name,
+                    key.primary,
+                    key.columns.join(","),
+                    key.period
+                )
+            })
+            .chain(
+                table
+                    .multi_column_fks
+                    .iter()
+                    .filter(|fk| fk.period)
+                    .map(|fk| {
+                        format!(
+                            "P|{}|cols={}|ref={}({})",
+                            table.name,
+                            fk.columns.join(","),
+                            fk.ref_table,
+                            fk.ref_columns.join(",")
+                        )
+                    }),
+            )
+            .collect();
+        temporal_lines.sort();
+        lines.extend(temporal_lines);
+    }
+
+    let mut indexes = schema.indexes.clone();
+    indexes.sort_by(|a, b| a.table.cmp(&b.table).then(a.name.cmp(&b.name)));
+    for idx in indexes {
+        // Fingerprint only simple indexes currently represented by introspection.
+        if !is_simple_index(&idx) {
+            continue;
+        }
+        lines.push(format!(
+            "I|{}|{}|unique={}|cols={}|with={}",
+            idx.table,
+            idx.name,
+            idx.unique,
+            idx.columns
+                .iter()
+                .map(|c| normalize_ident(c))
+                .collect::<Vec<_>>()
+                .join(","),
+            normalized_storage_params(&idx.storage_params)
+        ));
+    }
+
+    lines
+}
+
+fn verify_foreign_keys(expected: &Schema, live: &Schema) -> Result<()> {
+    let mut errors = Vec::<String>::new();
+    for (table_name, expected_table) in &expected.tables {
