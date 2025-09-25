@@ -130,3 +130,136 @@ fn checked_diff_allows_unchanged_constraint_state_and_refuses_new_state() {
     ))
     .expect("parse");
     let err = diff_schemas_checked(&before, &added).expect_err("NOT VALID FK creation");
+    assert!(err.contains("NOT VALID"), "{err}");
+
+    let validated = parse_qail(&format!(
+        "{base}table bookings {{\n  id INT primary_key check(id > 0) check_name bookings_id_positive\n  room_id INT references rooms(id) not_valid\n}}\n"
+    ))
+    .expect("parse");
+    let err = diff_schemas_checked(&unchanged, &validated).expect_err("CHECK state change");
+    assert!(err.contains("CHECK"), "{err}");
+
+    let excluded = parse_qail(&format!(
+        "{base}table bookings {{\n  id INT primary_key\n  exclusion bookings_no_dup EXCLUDE USING btree (id WITH =)\n}}\n"
+    ))
+    .expect("parse");
+    let err = diff_schemas_checked(&before, &excluded).expect_err("EXCLUDE creation");
+    assert!(err.contains("EXCLUDE"), "{err}");
+}
+
+#[test]
+fn transpiler_preview_matches_native_fail_closed_rules() {
+    use qail_core::ast::{
+        Action, Constraint, Expr, ForeignKeyOptions, IndexDef, Qail, TableConstraint,
+        ViewCheckOption,
+    };
+    use qail_core::migrate::policy::RlsPolicy;
+    use qail_core::transpiler::ToSql;
+
+    let not_valid_fk = TableConstraint::ForeignKey {
+        name: None,
+        columns: vec!["room_id".to_string()],
+        ref_table: "rooms".to_string(),
+        ref_columns: vec!["id".to_string()],
+        period: false,
+        on_delete: Some("SET NULL".to_string()),
+        on_update: None,
+        deferrable: None,
+        options: ForeignKeyOptions {
+            match_full: true,
+            on_delete_columns: vec!["room_id".to_string()],
+            not_valid: true,
+            not_enforced: false,
+        },
+    };
+    let alter = Qail {
+        action: Action::Alter,
+        table: "bookings".to_string(),
+        table_constraints: vec![not_valid_fk.clone()],
+        ..Default::default()
+    };
+    assert_eq!(
+        alter.to_sql(),
+        "ALTER TABLE bookings ADD FOREIGN KEY (room_id) REFERENCES rooms(id) MATCH FULL ON DELETE SET NULL (room_id) NOT VALID"
+    );
+    let make = Qail {
+        action: Action::Make,
+        table: "bookings".to_string(),
+        columns: vec![Expr::Def {
+            name: "id".to_string(),
+            data_type: "int".to_string(),
+            constraints: vec![Constraint::PrimaryKey],
+        }],
+        table_constraints: vec![not_valid_fk],
+        ..Default::default()
+    };
+    assert!(make.to_sql().starts_with("/* ERROR"), "{}", make.to_sql());
+
+    let bad_exclude = Qail {
+        action: Action::Alter,
+        table: "bookings".to_string(),
+        table_constraints: vec![TableConstraint::Exclude {
+            name: "x".to_string(),
+            definition: "EXCLUDE USING gist (a WITH =); DROP TABLE rooms".to_string(),
+        }],
+        ..Default::default()
+    };
+    assert!(bad_exclude.to_sql().starts_with("/* ERROR"));
+
+    let view = Qail {
+        action: Action::CreateView,
+        table: "v".to_string(),
+        payload: Some("SELECT id FROM t WHERE id > 0".to_string()),
+        view_security_barrier: true,
+        view_check_option: Some(ViewCheckOption::Cascaded),
+        ..Default::default()
+    };
+    assert_eq!(
+        view.to_sql(),
+        "CREATE VIEW v WITH (security_barrier = true) AS SELECT id FROM t WHERE id > 0 WITH CASCADED CHECK OPTION"
+    );
+    let matview = Qail {
+        action: Action::CreateMaterializedView,
+        ..view
+    };
+    assert!(matview.to_sql().starts_with("/* ERROR"));
+
+    let mixed = Qail {
+        action: Action::CreatePolicy,
+        policy_def: Some(Box::new(
+            RlsPolicy::create("p", "t").to_roles(["public", "app_user"]),
+        )),
+        ..Default::default()
+    };
+    assert!(mixed.to_sql().starts_with("/* ERROR"));
+
+    let index = Qail {
+        action: Action::Index,
+        index_def: Some(Box::new(IndexDef {
+            name: "i".to_string(),
+            table: "t".to_string(),
+            columns: vec!["a".to_string()],
+            unique: false,
+            nulls_not_distinct: true,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    assert!(index.to_sql().starts_with("/* ERROR"));
+}
+
+#[test]
+fn checked_diff_refuses_nulls_not_distinct_change_on_existing_index() {
+    let table = "table handles {\n  id INT primary_key\n  handle TEXT\n}\n\n";
+    let distinct = parse_qail(&format!(
+        "{table}unique index handles_handle_key on handles (handle)\n"
+    ))
+    .expect("parse");
+    let not_distinct = parse_qail(&format!(
+        "{table}unique index handles_handle_key on handles (handle) nulls_not_distinct\n"
+    ))
+    .expect("parse");
+    let err = diff_schemas_checked(&distinct, &not_distinct)
+        .expect_err("NULLS NOT DISTINCT change must not be ignored");
+    assert!(err.contains("nulls_not_distinct"), "{err}");
+}
