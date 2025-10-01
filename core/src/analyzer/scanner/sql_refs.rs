@@ -1234,3 +1234,415 @@ fn parse_sql_alter_references(sql: &str) -> Vec<(SqlStmtKind, String, Vec<String
 
     let mut cols = Vec::new();
     let mut seen = HashSet::new();
+    for keyword in ["DROP COLUMN", "RENAME COLUMN", "ALTER COLUMN", "ADD COLUMN"] {
+        collect_sql_columns_after_keyword(sql, keyword, table_end, &mut cols, &mut seen);
+    }
+    for keyword in ["FOREIGN KEY", "UNIQUE", "PRIMARY KEY"] {
+        collect_sql_parenthesized_clause_columns(sql, keyword, table_end, &mut cols, &mut seen);
+    }
+    collect_sql_parenthesized_clause_columns(sql, "CHECK", table_end, &mut cols, &mut seen);
+
+    let mut refs = vec![(SqlStmtKind::Alter, table, cols)];
+    refs.extend(parse_sql_alter_referenced_table_references(sql, table_end));
+    refs
+}
+
+fn parse_sql_alter_policy_references(sql: &str) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(policy_idx) = find_keyword_top_level_from(sql, "POLICY", 0) else {
+        return Vec::new();
+    };
+    let Some(on_idx) = find_keyword_top_level_from(sql, "ON", policy_idx + "POLICY".len()) else {
+        return Vec::new();
+    };
+    let Some((table, table_end)) = parse_sql_write_object_name_with_end(sql, on_idx + "ON".len())
+    else {
+        return Vec::new();
+    };
+
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+    collect_sql_parenthesized_clause_columns(sql, "USING", table_end, &mut cols, &mut seen);
+    collect_sql_parenthesized_clause_columns(sql, "WITH CHECK", table_end, &mut cols, &mut seen);
+    vec![(SqlStmtKind::Alter, table, cols)]
+}
+
+fn parse_sql_alter_publication_references(sql: &str) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(publication_idx) = find_keyword_top_level_from(sql, "PUBLICATION", 0) else {
+        return Vec::new();
+    };
+    let Some(table_idx) =
+        find_keyword_top_level_from(sql, "TABLE", publication_idx + "PUBLICATION".len())
+    else {
+        return Vec::new();
+    };
+    parse_sql_publication_table_references(sql, table_idx, SqlStmtKind::Alter)
+}
+
+fn parse_sql_alter_trigger_references(sql: &str) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(trigger_idx) = find_keyword_top_level_from(sql, "TRIGGER", 0) else {
+        return Vec::new();
+    };
+    let Some(on_idx) = find_keyword_top_level_from(sql, "ON", trigger_idx + "TRIGGER".len()) else {
+        return Vec::new();
+    };
+    let Some((table, _)) = parse_sql_write_object_name_with_end(sql, on_idx + "ON".len()) else {
+        return Vec::new();
+    };
+    vec![(SqlStmtKind::Alter, table, Vec::new())]
+}
+
+fn parse_sql_alter_view_references(
+    sql: &str,
+    start: usize,
+) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let cursor = skip_sql_optional_if_exists(sql, start);
+    let Some((table, _)) = parse_sql_write_object_name_with_end(sql, cursor) else {
+        return Vec::new();
+    };
+    vec![(SqlStmtKind::Alter, table, Vec::new())]
+}
+
+fn parse_sql_alter_referenced_table_references(
+    sql: &str,
+    min_idx: usize,
+) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let mut refs = Vec::new();
+    let mut cursor = min_idx;
+    while let Some(references_idx) = find_keyword_top_level_from(sql, "REFERENCES", cursor) {
+        let Some((table, table_end)) =
+            parse_sql_object_name_with_end(sql, references_idx + "REFERENCES".len())
+        else {
+            cursor = references_idx + "REFERENCES".len();
+            continue;
+        };
+        let mut cols = Vec::new();
+        let mut seen = HashSet::new();
+        let after = skip_sql_ws(sql.as_bytes(), table_end);
+        if sql.as_bytes().get(after).copied() == Some(b'(')
+            && let Some((segment, end)) = balanced_paren_segment(sql, after)
+        {
+            collect_sql_column_list(segment, &mut cols, &mut seen);
+            refs.push((SqlStmtKind::Alter, table, cols));
+            cursor = end;
+            continue;
+        }
+        refs.push((SqlStmtKind::Alter, table, cols));
+        cursor = table_end;
+    }
+    refs
+}
+
+fn parse_sql_comment_references(sql: &str) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(on_idx) = find_keyword_top_level_from(sql, "ON", 0) else {
+        return Vec::new();
+    };
+    let after_on = skip_sql_ws(sql.as_bytes(), on_idx + "ON".len());
+    if starts_with_keyword_at(sql, after_on, "COLUMN") {
+        let Some((parts, _)) = parse_sql_identifier_path_parts(sql, after_on + "COLUMN".len())
+        else {
+            return Vec::new();
+        };
+        if parts.len() < 2 {
+            return Vec::new();
+        }
+        let table = parts[parts.len() - 2].clone();
+        let column = parts[parts.len() - 1].clone();
+        return vec![(SqlStmtKind::Comment, table, vec![column])];
+    }
+    if starts_with_keyword_at(sql, after_on, "TABLE")
+        && let Some((table, _)) =
+            parse_sql_write_object_name_with_end(sql, after_on + "TABLE".len())
+    {
+        return vec![(SqlStmtKind::Comment, table, Vec::new())];
+    }
+    Vec::new()
+}
+
+fn parse_sql_privilege_references(
+    sql: &str,
+    kind: SqlStmtKind,
+) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(on_idx) = find_keyword_top_level_from(sql, "ON", 0) else {
+        return Vec::new();
+    };
+    let Some(cursor) = sql_privilege_table_target_start(sql, on_idx + "ON".len()) else {
+        return Vec::new();
+    };
+    let target_end =
+        top_level_sql_clause_start(sql, cursor, &["TO", "FROM", "GRANTED BY"]).unwrap_or(sql.len());
+    let tables = parse_sql_table_list(sql, cursor, target_end);
+    if tables.is_empty() {
+        return Vec::new();
+    }
+
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(privileges) = sql.get(..on_idx) {
+        let mut cursor = 0usize;
+        while let Some(open_idx) = find_sql_top_level_byte(privileges, cursor, b'(') {
+            if let Some((segment, end)) = balanced_paren_segment(privileges, open_idx) {
+                collect_sql_column_list(segment, &mut cols, &mut seen);
+                cursor = end;
+            } else {
+                break;
+            }
+        }
+    }
+
+    tables
+        .into_iter()
+        .map(|table| (kind, table, cols.clone()))
+        .collect()
+}
+
+fn sql_privilege_table_target_start(sql: &str, start: usize) -> Option<usize> {
+    let cursor = skip_sql_ws(sql.as_bytes(), start);
+    if starts_with_keyword_at(sql, cursor, "ALL") {
+        return None;
+    }
+    if starts_with_keyword_at(sql, cursor, "FOREIGN TABLE") {
+        return Some(skip_sql_ws(sql.as_bytes(), cursor + "FOREIGN TABLE".len()));
+    }
+    if starts_with_keyword_at(sql, cursor, "TABLE") {
+        return Some(skip_sql_ws(sql.as_bytes(), cursor + "TABLE".len()));
+    }
+    for keyword in [
+        "SCHEMA",
+        "SEQUENCE",
+        "DATABASE",
+        "FUNCTION",
+        "PROCEDURE",
+        "ROUTINE",
+        "TYPE",
+        "LANGUAGE",
+        "TABLESPACE",
+        "FOREIGN DATA WRAPPER",
+        "SERVER",
+        "LARGE OBJECT",
+        "PARAMETER",
+    ] {
+        if starts_with_keyword_at(sql, cursor, keyword) {
+            return None;
+        }
+    }
+    Some(cursor)
+}
+
+fn parse_sql_table_maintenance_reference(
+    sql: &str,
+    kind: SqlStmtKind,
+    keyword: &str,
+    option_keywords: &[&str],
+) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(keyword_idx) = find_keyword_top_level_from(sql, keyword, 0) else {
+        return Vec::new();
+    };
+    let cursor = skip_sql_utility_options(sql, keyword_idx + keyword.len(), option_keywords);
+    let Some((table, table_end)) = parse_sql_write_object_name_with_end(sql, cursor) else {
+        return Vec::new();
+    };
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+    let after = skip_sql_ws(sql.as_bytes(), table_end);
+    if sql.as_bytes().get(after).copied() == Some(b'(')
+        && let Some((segment, _)) = balanced_paren_segment(sql, after)
+    {
+        collect_sql_column_list(segment, &mut cols, &mut seen);
+    }
+    vec![(kind, table, cols)]
+}
+
+fn parse_sql_reindex_references(sql: &str) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(table_idx) = find_keyword_top_level_from(sql, "TABLE", 0) else {
+        return Vec::new();
+    };
+    let cursor =
+        skip_sql_utility_options(sql, table_idx + "TABLE".len(), &["CONCURRENTLY", "VERBOSE"]);
+    let Some((table, _)) = parse_sql_write_object_name_with_end(sql, cursor) else {
+        return Vec::new();
+    };
+    vec![(SqlStmtKind::Reindex, table, Vec::new())]
+}
+
+fn parse_sql_refresh_references(sql: &str) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(view_idx) = find_keyword_top_level_from(sql, "VIEW", 0) else {
+        return Vec::new();
+    };
+    let cursor = skip_sql_utility_options(sql, view_idx + "VIEW".len(), &["CONCURRENTLY"]);
+    let Some((table, _)) = parse_sql_write_object_name_with_end(sql, cursor) else {
+        return Vec::new();
+    };
+    vec![(SqlStmtKind::Refresh, table, Vec::new())]
+}
+
+fn parse_sql_drop_references(sql: &str) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(drop_idx) = find_keyword_top_level_from(sql, "DROP", 0) else {
+        return Vec::new();
+    };
+
+    for (keyword, after_len) in [
+        ("MATERIALIZED VIEW", "MATERIALIZED VIEW".len()),
+        ("FOREIGN TABLE", "FOREIGN TABLE".len()),
+        ("TABLE", "TABLE".len()),
+        ("VIEW", "VIEW".len()),
+    ] {
+        if let Some(keyword_idx) =
+            find_keyword_top_level_from(sql, keyword, drop_idx + "DROP".len())
+        {
+            return parse_sql_drop_object_list(sql, keyword_idx + after_len);
+        }
+    }
+
+    for keyword in ["POLICY", "TRIGGER", "RULE"] {
+        if let Some(keyword_idx) =
+            find_keyword_top_level_from(sql, keyword, drop_idx + "DROP".len())
+        {
+            return parse_sql_drop_on_table_reference(sql, keyword_idx + keyword.len());
+        }
+    }
+
+    Vec::new()
+}
+
+fn parse_sql_drop_object_list(sql: &str, start: usize) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let list_start = skip_sql_optional_if_exists(sql, start);
+    let list_end =
+        top_level_sql_clause_start(sql, list_start, &["CASCADE", "RESTRICT"]).unwrap_or(sql.len());
+    parse_sql_table_list(sql, list_start, list_end)
+        .into_iter()
+        .map(|table| (SqlStmtKind::Drop, table, Vec::new()))
+        .collect()
+}
+
+fn parse_sql_drop_on_table_reference(
+    sql: &str,
+    start: usize,
+) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(on_idx) = find_keyword_top_level_from(sql, "ON", start) else {
+        return Vec::new();
+    };
+    let Some((table, _)) = parse_sql_write_object_name_with_end(sql, on_idx + "ON".len()) else {
+        return Vec::new();
+    };
+    vec![(SqlStmtKind::Drop, table, Vec::new())]
+}
+
+fn parse_sql_publication_table_references(
+    sql: &str,
+    table_idx: usize,
+    kind: SqlStmtKind,
+) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let list_start = table_idx + "TABLE".len();
+    let list_end = top_level_sql_clause_start(sql, list_start, &["WITH"]).unwrap_or(sql.len());
+    let Some(list) = sql.get(list_start..list_end) else {
+        return Vec::new();
+    };
+
+    split_sql_top_level(list, ',')
+        .into_iter()
+        .filter_map(|item| parse_sql_publication_table_item(item, kind))
+        .collect()
+}
+
+fn parse_sql_publication_table_item(
+    item: &str,
+    kind: SqlStmtKind,
+) -> Option<(SqlStmtKind, String, Vec<String>)> {
+    let (table, table_end) = parse_sql_write_object_name_with_end(item, 0)?;
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+    let after_table = skip_sql_ws(item.as_bytes(), table_end);
+    let mut cursor = table_end;
+    if item.as_bytes().get(after_table).copied() == Some(b'(')
+        && let Some((segment, end)) = balanced_paren_segment(item, after_table)
+    {
+        collect_sql_column_list(segment, &mut cols, &mut seen);
+        cursor = end;
+    }
+    collect_sql_clause_columns_until(item, "WHERE", cursor, &[], &mut cols, &mut seen);
+    Some((kind, table, cols))
+}
+
+fn collect_sql_columns_after_keyword(
+    sql: &str,
+    keyword: &str,
+    min_idx: usize,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let mut cursor = min_idx;
+    while let Some(keyword_idx) = find_keyword_top_level_from(sql, keyword, cursor) {
+        let mut column_start = keyword_idx + keyword.len();
+        column_start = skip_sql_optional_if_exists(sql, column_start);
+        column_start = skip_sql_optional_if_not_exists(sql, column_start);
+        if let Some((column, next, _)) = parse_sql_identifier_path(sql, column_start) {
+            push_column_ref(&column, cols, seen);
+            cursor = next;
+        } else {
+            cursor = keyword_idx + keyword.len();
+        }
+    }
+}
+
+fn collect_sql_parenthesized_clause_columns(
+    sql: &str,
+    keyword: &str,
+    min_idx: usize,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let mut cursor = min_idx;
+    while let Some(keyword_idx) = find_keyword_top_level_from(sql, keyword, cursor) {
+        let after_keyword = skip_sql_ws(sql.as_bytes(), keyword_idx + keyword.len());
+        if sql.as_bytes().get(after_keyword).copied() == Some(b'(')
+            && let Some((segment, end)) = balanced_paren_segment(sql, after_keyword)
+        {
+            collect_sql_identifier_columns(segment, cols, seen);
+            cursor = end;
+            continue;
+        }
+        cursor = keyword_idx + keyword.len();
+    }
+}
+
+fn collect_sql_clause_columns_until(
+    sql: &str,
+    keyword: &str,
+    min_idx: usize,
+    end_clauses: &[&str],
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let mut cursor = min_idx;
+    while let Some(keyword_idx) = find_keyword_top_level_from(sql, keyword, cursor) {
+        let start = keyword_idx + keyword.len();
+        let end = top_level_sql_clause_start(sql, start, end_clauses).unwrap_or(sql.len());
+        if let Some(segment) = sql.get(start..end) {
+            collect_sql_identifier_columns(segment, cols, seen);
+        }
+        cursor = end;
+    }
+}
+
+fn skip_sql_utility_options(sql: &str, start: usize, option_keywords: &[&str]) -> usize {
+    let bytes = sql.as_bytes();
+    let mut cursor = skip_sql_ws(bytes, start);
+    if bytes.get(cursor).copied() == Some(b'(')
+        && let Some((_, end)) = balanced_paren_segment(sql, cursor)
+    {
+        cursor = skip_sql_ws(bytes, end);
+    }
+
+    loop {
+        let before = cursor;
+        for keyword in option_keywords {
+            if starts_with_keyword_at(sql, cursor, keyword) {
+                cursor = skip_sql_ws(bytes, cursor + keyword.len());
+                break;
+            }
+        }
+        if cursor == before {
+            break;
+        }
+    }
+    cursor

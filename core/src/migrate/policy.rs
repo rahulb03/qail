@@ -145,3 +145,150 @@ impl RlsPolicy {
 
     /// Set policy target to UPDATE only.
     pub fn for_update(mut self) -> Self {
+        self.target = PolicyTarget::Update;
+        self
+    }
+
+    /// Set policy target to DELETE only.
+    pub fn for_delete(mut self) -> Self {
+        self.target = PolicyTarget::Delete;
+        self
+    }
+
+    /// Make this policy restrictive (AND with other policies).
+    pub fn restrictive(mut self) -> Self {
+        self.permissiveness = PolicyPermissiveness::Restrictive;
+        self
+    }
+
+    /// Set the USING expression (visibility filter for existing rows).
+    /// This is an AST expression, not a raw SQL string.
+    pub fn using(mut self, expr: Expr) -> Self {
+        self.using = Some(expr);
+        self
+    }
+
+    /// Set the WITH CHECK expression (write filter for new rows).
+    /// This is an AST expression, not a raw SQL string.
+    pub fn with_check(mut self, expr: Expr) -> Self {
+        self.with_check = Some(expr);
+        self
+    }
+
+    /// Restrict policy to a specific role.
+    pub fn to_role(mut self, role: impl Into<String>) -> Self {
+        self.role = Some(role.into());
+        self
+    }
+
+    /// Restrict policy to several roles (`TO a, b`). An empty list means PUBLIC.
+    pub fn to_roles<I, S>(mut self, roles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut roles = roles.into_iter().map(Into::into);
+        self.role = roles.next();
+        self.additional_roles = roles.collect();
+        self
+    }
+
+    /// Every role in `TO` order; empty means PUBLIC.
+    pub fn roles(&self) -> Vec<&str> {
+        self.role
+            .iter()
+            .chain(self.additional_roles.iter())
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Reject role lists PostgreSQL would silently reinterpret.
+    pub fn validate_roles(&self) -> Result<(), String> {
+        if self.role.is_none() && !self.additional_roles.is_empty() {
+            return Err(format!(
+                "policy '{}' lists additional roles without a first role",
+                self.name
+            ));
+        }
+        let roles = self.roles();
+        let mut seen = std::collections::HashSet::new();
+        for role in &roles {
+            if role.trim().is_empty() {
+                return Err(format!("policy '{}' has an empty role name", self.name));
+            }
+            if !seen.insert(*role) {
+                return Err(format!(
+                    "policy '{}' lists role '{}' more than once",
+                    self.name, role
+                ));
+            }
+            // PostgreSQL warns and drops every other role when PUBLIC is listed.
+            if roles.len() > 1 && role.eq_ignore_ascii_case("public") {
+                return Err(format!(
+                    "policy '{}' combines PUBLIC with other roles; PostgreSQL would ignore the others",
+                    self.name
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Helper: build the standard tenant isolation expression.
+///
+/// Generates: `column = current_setting('app.session_var')::cast_type`
+///
+/// This is the most common RLS pattern and deserves a first-class helper.
+///
+/// # Example
+/// ```
+/// use qail_core::migrate::policy::tenant_check;
+///
+/// let expr = tenant_check("tenant_id", "app.current_tenant_id", "uuid");
+/// // Equivalent to: tenant_id = current_setting('app.current_tenant_id')::uuid
+/// ```
+pub fn tenant_check(
+    column: impl Into<String>,
+    session_var: impl Into<String>,
+    cast_type: impl Into<String>,
+) -> Expr {
+    use crate::ast::{BinaryOp, Value};
+
+    Expr::Binary {
+        left: Box::new(Expr::Named(column.into())),
+        op: BinaryOp::Eq,
+        right: Box::new(Expr::Cast {
+            expr: Box::new(Expr::FunctionCall {
+                name: "current_setting".into(),
+                args: vec![Expr::Literal(Value::String(session_var.into()))],
+                alias: None,
+            }),
+            target_type: cast_type.into(),
+            alias: None,
+        }),
+        alias: None,
+    }
+}
+
+/// Helper: build a boolean session variable check.
+///
+/// Generates: `current_setting('app.session_var')::boolean = true`
+///
+/// Used for super admin bypass policies.
+///
+/// # Example
+/// ```
+/// use qail_core::migrate::policy::session_bool_check;
+///
+/// let expr = session_bool_check("app.is_super_admin");
+/// // Equivalent to: current_setting('app.is_super_admin')::boolean = true
+/// ```
+pub fn session_bool_check(session_var: impl Into<String>) -> Expr {
+    use crate::ast::{BinaryOp, Value};
+
+    Expr::Binary {
+        left: Box::new(Expr::Cast {
+            expr: Box::new(Expr::FunctionCall {
+                name: "current_setting".into(),
+                args: vec![Expr::Literal(Value::String(session_var.into()))],
+                alias: None,
