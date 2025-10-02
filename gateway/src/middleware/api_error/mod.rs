@@ -238,3 +238,124 @@ impl ApiError {
         let detail = msg.into();
         tracing::error!(detail = %detail, "connection_error");
         Self::new(ApiErrorData {
+            code: "CONNECTION_ERROR".to_string(),
+            message: "Database connection failed.".to_string(),
+            details: None,
+            request_id: None,
+            hint: None,
+            table: None,
+            column: None,
+        })
+    }
+
+    /// Generic constructor with an explicit error code.
+    pub fn with_code(code: impl Into<String>, msg: impl Into<String>) -> Self {
+        Self::new(ApiErrorData {
+            code: code.into(),
+            message: msg.into(),
+            details: None,
+            request_id: None,
+            hint: None,
+            table: None,
+            column: None,
+        })
+    }
+
+    /// Attach a request ID for tracing.
+    pub fn with_request_id(mut self, id: impl Into<String>) -> Self {
+        self.request_id = Some(id.into());
+        self
+    }
+
+    /// Attach a hint for resolving the error.
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// Attach the table that caused the error.
+    pub fn with_table(mut self, table: impl Into<String>) -> Self {
+        self.table = Some(table.into());
+        self
+    }
+
+    /// Attach the column that caused the error.
+    pub fn with_column(mut self, column: impl Into<String>) -> Self {
+        self.column = Some(column.into());
+        self
+    }
+
+    /// Get HTTP status code for this error.
+    pub fn status_code(&self) -> StatusCode {
+        match self.code.as_str() {
+            "RATE_LIMITED" | "TENANT_RATE_LIMIT" => StatusCode::TOO_MANY_REQUESTS,
+            "TIMEOUT" => StatusCode::GATEWAY_TIMEOUT,
+            "PARSE_ERROR"
+            | "VALIDATION_ERROR"
+            | "INVALID_BRANCH_NAME"
+            | "MISSING_TXN_ID"
+            | "INVALID_TXN_ID"
+            | "INVALID_SAVEPOINT_NAME"
+            | "TXN_REJECTED"
+            | "TENANT_GUARD_PROJECTION"
+            | "ENCODE_ERROR"
+            | "EMPTY_QUERY"
+            | "EMPTY_BATCH"
+            | "DECODE_ERROR"
+            | "UNSUPPORTED_ACTION"
+            | "MISSING_VECTOR"
+            | "MISSING_VECTOR_SIZE"
+            | "MISSING_POINT_ID"
+            | "INVALID_POINT_ID"
+            | "INVALID_VECTOR"
+            | "INVALID_VECTOR_SIZE"
+            | "AMBIGUOUS_POINT_ID"
+            | "AMBIGUOUS_VECTOR"
+            | "INVALID_SCORE_THRESHOLD"
+            | "INVALID_QDRANT_COLLECTION"
+            | "INVALID_QDRANT_FILTER"
+            | "INVALID_QDRANT_PAYLOAD"
+            | "INVALID_QDRANT_PROJECTION"
+            | "EXPORT_ONLY"
+            | "AST_VALIDATION_FAILED" => StatusCode::BAD_REQUEST,
+            "PAYLOAD_TOO_LARGE" | "BATCH_TOO_LARGE" => StatusCode::PAYLOAD_TOO_LARGE,
+            "CONFLICT" | "TXN_SESSION_EXPIRED" | "TXN_STATEMENT_LIMIT" | "TXN_ABORTED" => {
+                StatusCode::CONFLICT
+            }
+            "QUERY_ERROR" | "QDRANT_ERROR" | "TXN_ERROR" | "TENANT_BOUNDARY_VIOLATION" => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+            "QUERY_TOO_EXPENSIVE" | "QUERY_TOO_COMPLEX" => StatusCode::UNPROCESSABLE_ENTITY,
+            "UNAUTHORIZED" | "AUTH_DENIED" | "AUTH_REQUIRED" | "AUTH_TENANT_REQUIRED" => {
+                StatusCode::UNAUTHORIZED
+            }
+            "FORBIDDEN" | "QUERY_NOT_ALLOWED" | "POLICY_DENIED" | "ACTION_DENIED" => {
+                StatusCode::FORBIDDEN
+            }
+            "NOT_FOUND" => StatusCode::NOT_FOUND,
+            "CONNECTION_ERROR"
+            | "POOL_BACKPRESSURE"
+            | "TXN_SESSION_LIMIT"
+            | "QDRANT_NOT_CONFIGURED"
+            | "QDRANT_CONNECTION_ERROR"
+            | "BINARY_REQUIRES_ALLOW_LIST" => StatusCode::SERVICE_UNAVAILABLE,
+            "QDRANT_DISABLED" => StatusCode::NOT_IMPLEMENTED,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+impl From<crate::error::GatewayError> for ApiError {
+    fn from(err: crate::error::GatewayError) -> Self {
+        match &err {
+            crate::error::GatewayError::Config(_) => Self::internal(err.to_string()),
+            crate::error::GatewayError::Schema(_) => Self::internal(err.to_string()),
+            crate::error::GatewayError::Policy(_) => Self::internal(err.to_string()),
+            crate::error::GatewayError::Database(_) => Self::connection_error(err.to_string()),
+            crate::error::GatewayError::Auth(_) => Self::auth_error(err.to_string()),
+            crate::error::GatewayError::AccessDenied(_) => Self::forbidden(err.to_string()),
+            crate::error::GatewayError::InvalidQuery(_) => Self::parse_error(err.to_string()),
+            crate::error::GatewayError::Internal(_) => Self::internal(err.to_string()),
+        }
+    }
+}
