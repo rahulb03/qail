@@ -292,3 +292,101 @@ pub async fn txn_query(
             &cmd_table,
             "txn_query",
         )
+    {
+        tracing::error!("{}", v);
+        if let Err(e) = state
+            .transaction_manager
+            .close_session(
+                &txn_id,
+                &tenant_id,
+                Some(auth.user_id.as_str()),
+                &auth_fingerprint,
+                false,
+            )
+            .await
+        {
+            tracing::error!(
+                error = %e,
+                txn_id = %txn_id,
+                "Failed to rollback transaction after tenant boundary violation"
+            );
+        }
+        return Err(ApiError::internal("Data integrity error"));
+    }
+
+    if let Some(plan) = tenant_guard_plan.as_ref()
+        && plan.strip_output_column
+    {
+        crate::tenant_guard::strip_tenant_column_from_json_rows(&mut rows, &plan.column);
+    }
+
+    let count = rows.len();
+    let request_id = match extensions.get::<crate::middleware::RequestId>() {
+        Some(id) => id.0.clone(),
+        None => String::new(),
+    };
+
+    Ok(Json(crate::handler::QueryResponse {
+        rows,
+        count,
+        metadata: Some(crate::handler::ResponseMetadata {
+            request_id,
+            duration_ms: None, // Txn queries don't use the simple QueryTimer yet
+            next_page_offset: None,
+        }),
+    }))
+}
+
+/// `POST /txn/commit` — Commit and close a transaction session.
+///
+/// Requires `X-Transaction-Id` header. The pinned RLS transaction is committed
+/// and the connection is released back to the pool.
+pub async fn txn_commit(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Result<Json<TxnEndResponse>, ApiError> {
+    let auth = authenticate_request(&state, &headers).await?;
+    let txn_id = extract_txn_id(&headers)?;
+    let tenant_id = auth.tenant_id.clone().unwrap_or_default();
+    let auth_fingerprint = auth.transaction_scope_fingerprint();
+
+    let mutated_tables = state
+        .transaction_manager
+        .close_session(
+            &txn_id,
+            &tenant_id,
+            Some(auth.user_id.as_str()),
+            &auth_fingerprint,
+            true,
+        )
+        .await
+        .map_err(txn_err_to_api)?;
+    for table in mutated_tables {
+        state.cache.invalidate_table(&table);
+    }
+
+    Ok(Json(TxnEndResponse {
+        status: "committed".to_string(),
+    }))
+}
+
+/// `POST /txn/rollback` — Rollback and close a transaction session.
+///
+/// Requires `X-Transaction-Id` header. The pinned RLS transaction is rolled
+/// back and the connection is released back to the pool.
+pub async fn txn_rollback(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Result<Json<TxnEndResponse>, ApiError> {
+    let auth = authenticate_request(&state, &headers).await?;
+    let txn_id = extract_txn_id(&headers)?;
+    let tenant_id = auth.tenant_id.clone().unwrap_or_default();
+    let auth_fingerprint = auth.transaction_scope_fingerprint();
+
+    let _ = state
+        .transaction_manager
+        .close_session(
+            &txn_id,
+            &tenant_id,
+            Some(auth.user_id.as_str()),
+            &auth_fingerprint,
