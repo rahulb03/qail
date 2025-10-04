@@ -147,3 +147,152 @@ fn main() {
         ("get users[name =]", "filter missing value"),
         ("get users[= 'val']", "filter missing field 2"),
         ("get users[]", "empty filter"),
+        ("get users[name]", "filter missing operator"),
+        // Deeply nested nonsense
+        ("get users[[name = 'a']]", "double brackets"),
+        ("get users[name = 'a']]", "extra close bracket"),
+        // Invalid actions
+        ("SELECT users", "SQL SELECT keyword"),
+        ("INSERT INTO users", "SQL INSERT keyword"),
+        ("UPDATE users SET name = 'x'", "SQL UPDATE keyword"),
+        ("DELETE FROM users", "SQL DELETE keyword"),
+        ("DROP TABLE users CASCADE", "SQL DROP TABLE"),
+        ("ALTER TABLE users", "SQL ALTER TABLE"),
+        ("GRANT ALL ON users", "SQL GRANT"),
+        ("REVOKE ALL ON users", "SQL REVOKE"),
+        ("CREATE FUNCTION evil()", "SQL CREATE FUNCTION"),
+        // Extreme lengths
+    ];
+    let long_ident = "a".repeat(10000);
+    let long_table = format!("get {}", "a".repeat(10000));
+    let many_cols = format!(
+        "get users fields {}",
+        (0..500)
+            .map(|i| format!("col{}", i))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let many_filters = format!("get users{}", "[name = 'x']".repeat(100));
+    let invalid_extras: Vec<(&str, &str)> = vec![
+        (&long_ident, "10K character identifier"),
+        (&long_table, "10K table name"),
+        (&many_cols, "500 columns"),
+        (&many_filters, "100 chained filters"),
+        // Unicode chaos
+        ("get 用户", "Chinese table name"),
+        ("get مستخدمين", "Arabic table name"),
+        ("get 🏴‍☠️", "emoji table name"),
+        ("get users[name = '🚀🎯💀']", "emoji filter value"),
+        ("get users[name = '中文测试']", "Chinese filter value"),
+        ("get users[name = 'مرحبا']", "Arabic filter value"),
+        ("get users[name = '']", "empty string value"),
+        ("get users[name = 'A\0B']", "null byte in value"),
+        // Unicode normalization attacks
+        (
+            "get users[name = '\u{0041}\u{0300}']",
+            "combining char (À via A+grave)",
+        ),
+        ("get users[name = '\u{FEFF}admin']", "BOM prefix"),
+        (
+            "get users[name = 'admin\u{200B}']",
+            "zero-width space suffix",
+        ),
+        ("get users[name = '\u{202E}nimda']", "RTL override"),
+        // Numerical edge cases
+        ("get users limit -1", "negative limit"),
+        ("get users limit 0.5", "float limit"),
+        (
+            "get users limit 9999999999999999999999",
+            "i64 overflow limit",
+        ),
+        ("get users offset -100", "negative offset"),
+        ("get users limit NaN", "NaN limit"),
+        ("get users limit Infinity", "Infinity limit"),
+        // Repeated keywords
+        ("get get users", "double action"),
+        ("get users limit 10 limit 20", "double limit"),
+        ("get users fields id fields name", "double fields"),
+        ("get users sort name:asc sort age:desc", "double sort"),
+        // Incomplete
+        ("get", "action only no table"),
+        ("get ", "action space no table"),
+        ("count", "count only"),
+        ("add", "add only"),
+        ("set", "set only"),
+        ("del", "del only"),
+        // Tab/newline in query
+        ("get\tusers", "tab between action and table"),
+        ("get\nusers", "newline between action and table"),
+        ("get users\nfields id", "newline before fields"),
+        // Mixed valid/invalid
+        ("get users limit abc", "non-numeric limit"),
+        ("get users offset xyz", "non-numeric offset"),
+        ("get users sort :invalid", "invalid sort syntax"),
+    ];
+
+    let mut invalid_pass = 0u32;
+    let mut invalid_panic = 0u32;
+    for (query, label) in invalid_queries.iter().chain(invalid_extras.iter()) {
+        match std::panic::catch_unwind(|| parse(query)) {
+            Ok(_) => {
+                // Parse succeeded or returned error — both fine
+                invalid_pass += 1;
+                pass += 1;
+            }
+            Err(_) => {
+                println!("  💀 {} — PANIC!", label);
+                invalid_panic += 1;
+                panics += 1;
+            }
+        }
+    }
+    println!(
+        "  ✅ {}/{} invalid queries handled without panic",
+        invalid_pass,
+        invalid_queries.len()
+    );
+    if invalid_panic > 0 {
+        println!("  💀 {} PANICS!", invalid_panic);
+    }
+
+    // ═══════════════════════════════════════════════════
+    // 3. Roundtrip: parse → Display → parse
+    // ═══════════════════════════════════════════════════
+    println!("\n── 3. Parse-Display Roundtrip ──");
+    let roundtrip_queries = vec![
+        "get users",
+        "get users fields id,name",
+        "get users fields id,name limit 10",
+        "count users",
+        "get users[name = 'Alice']",
+        "get users[age > 18]",
+        "del users[id = $1]",
+        "get users sort name:asc",
+    ];
+
+    let mut rt_pass = 0u32;
+    let mut rt_fail = 0u32;
+    for query in &roundtrip_queries {
+        match parse(query) {
+            Ok(ast) => {
+                let displayed = ast.to_string();
+                match parse(&displayed) {
+                    Ok(ast2) => {
+                        // Compare the ASTs
+                        let d1 = format!("{:?}", ast);
+                        let d2 = format!("{:?}", ast2);
+                        if d1 == d2 {
+                            rt_pass += 1;
+                            pass += 1;
+                        } else {
+                            println!("  ❌ Roundtrip mismatch: {:?}", query);
+                            println!(
+                                "     Original:   {}",
+                                d1.chars().take(100).collect::<String>()
+                            );
+                            println!(
+                                "     Roundtrip:  {}",
+                                d2.chars().take(100).collect::<String>()
+                            );
+                            rt_fail += 1;
+                            fail += 1;
