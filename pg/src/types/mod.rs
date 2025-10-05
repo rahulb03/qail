@@ -108,3 +108,113 @@ impl FromPg for i32 {
                     got: oid_val,
                 }),
             }
+        } else {
+            // Text format
+            std::str::from_utf8(bytes)
+                .map_err(|e| TypeError::InvalidData(e.to_string()))?
+                .parse()
+                .map_err(|e| TypeError::InvalidData(format!("Invalid i32: {}", e)))
+        }
+    }
+}
+
+impl ToPg for i32 {
+    fn to_pg(&self) -> (Vec<u8>, u32, i16) {
+        (self.to_be_bytes().to_vec(), oid::INT4, 1)
+    }
+}
+
+impl FromPg for i64 {
+    fn from_pg(bytes: &[u8], oid_val: u32, format: i16) -> Result<Self, TypeError> {
+        if format == 1 {
+            match oid_val {
+                oid::INT2 => {
+                    if bytes.len() != 2 {
+                        return Err(TypeError::InvalidData(
+                            "Expected 2 bytes for int2".to_string(),
+                        ));
+                    }
+                    Ok(i16::from_be_bytes([bytes[0], bytes[1]]) as i64)
+                }
+                oid::INT4 => {
+                    if bytes.len() != 4 {
+                        return Err(TypeError::InvalidData(
+                            "Expected 4 bytes for int4".to_string(),
+                        ));
+                    }
+                    Ok(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as i64)
+                }
+                oid::INT8 => {
+                    if bytes.len() != 8 {
+                        return Err(TypeError::InvalidData(
+                            "Expected 8 bytes for int8".to_string(),
+                        ));
+                    }
+                    Ok(i64::from_be_bytes([
+                        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+                        bytes[7],
+                    ]))
+                }
+                _ => Err(TypeError::UnexpectedOid {
+                    expected: "int2/int4/int8",
+                    got: oid_val,
+                }),
+            }
+        } else {
+            // Text format
+            std::str::from_utf8(bytes)
+                .map_err(|e| TypeError::InvalidData(e.to_string()))?
+                .parse()
+                .map_err(|e| TypeError::InvalidData(format!("Invalid i64: {}", e)))
+        }
+    }
+}
+
+impl ToPg for i64 {
+    fn to_pg(&self) -> (Vec<u8>, u32, i16) {
+        (self.to_be_bytes().to_vec(), oid::INT8, 1)
+    }
+}
+
+// ==================== Float Types ====================
+
+impl FromPg for f64 {
+    fn from_pg(bytes: &[u8], oid_val: u32, format: i16) -> Result<Self, TypeError> {
+        if format == 1 {
+            match oid_val {
+                oid::FLOAT4 => {
+                    if bytes.len() != 4 {
+                        return Err(TypeError::InvalidData(
+                            "Expected 4 bytes for float4".to_string(),
+                        ));
+                    }
+                    Ok(f32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64)
+                }
+                oid::FLOAT8 => {
+                    if bytes.len() != 8 {
+                        return Err(TypeError::InvalidData(
+                            "Expected 8 bytes for float8".to_string(),
+                        ));
+                    }
+                    Ok(f64::from_be_bytes([
+                        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+                        bytes[7],
+                    ]))
+                }
+                _ => Err(TypeError::UnexpectedOid {
+                    expected: "float4/float8",
+                    got: oid_val,
+                }),
+            }
+        } else {
+            // Text format
+            std::str::from_utf8(bytes)
+                .map_err(|e| TypeError::InvalidData(e.to_string()))?
+                .parse()
+                .map_err(|e| TypeError::InvalidData(format!("Invalid f64: {}", e)))
+        }
+    }
+}
+
+impl ToPg for f64 {
+    fn to_pg(&self) -> (Vec<u8>, u32, i16) {
