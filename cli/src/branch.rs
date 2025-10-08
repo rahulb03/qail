@@ -108,3 +108,114 @@ pub async fn branch_merge(name: &str, db_url: &str) -> Result<()> {
             let table = row.get_string(0).unwrap_or_default();
             let op = row.get_string(1).unwrap_or_default();
             let count = row.get_string(2).unwrap_or_default();
+            println!("   {} {} → {} rows", table, op, count);
+        }
+    }
+
+    let applied = merge_branch_transactional(&mut conn, name)
+        .await
+        .context(format!("Failed to merge branch '{}'", name))?;
+
+    println!(
+        "✅ Branch '{}' merged ({} overlay rows applied)",
+        name, applied
+    );
+    Ok(())
+}
+
+// Helpers
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OverlayRow {
+    table: String,
+    row_pk: String,
+    operation: String,
+    row_data: Option<String>,
+}
+
+async fn merge_branch_transactional(
+    conn: &mut qail_pg::driver::PgConnection,
+    name: &str,
+) -> Result<u32> {
+    conn.begin_transaction()
+        .await
+        .context("Failed to begin branch merge transaction")?;
+
+    let result = apply_branch_merge(conn, name).await;
+    match result {
+        Ok(applied) => {
+            if let Err(err) = conn.commit().await {
+                let _ = conn.rollback().await;
+                return Err(err).context("Failed to commit branch merge transaction");
+            }
+            Ok(applied)
+        }
+        Err(err) => {
+            let _ = conn.rollback().await;
+            Err(err)
+        }
+    }
+}
+
+async fn apply_branch_merge(conn: &mut qail_pg::driver::PgConnection, name: &str) -> Result<u32> {
+    let lock_sql = branch_sql::lock_active_branch_for_merge_sql(name);
+    let lock_rows = conn
+        .simple_query(&lock_sql)
+        .await
+        .context("Failed to lock branch for merge")?;
+    if lock_rows.is_empty() {
+        bail!("Branch '{}' was not found or is not active", name);
+    }
+
+    let overlay_sql = branch_sql::merge_overlay_rows_sql(name);
+    let overlay_rows = conn
+        .simple_query(&overlay_sql)
+        .await
+        .context("Failed to read branch overlay rows")?;
+
+    let mut pk_cache = HashMap::<String, String>::new();
+    let mut applied = 0u32;
+    for row in overlay_rows {
+        let overlay = overlay_row_from_pg(&row)?;
+        let pk = primary_key_for_table(conn, &mut pk_cache, &overlay.table).await?;
+        if let Some(sql) = overlay_apply_sql(&overlay, &pk)? {
+            conn.execute_simple(&sql).await.with_context(|| {
+                format!(
+                    "Failed to apply branch overlay row {}.{} ({})",
+                    overlay.table, overlay.row_pk, overlay.operation
+                )
+            })?;
+            applied += 1;
+        }
+    }
+
+    let merge_sql = branch_sql::mark_merged_sql(name);
+    let merged_rows = conn
+        .simple_query(&merge_sql)
+        .await
+        .context("Failed to mark branch merged")?;
+    if merged_rows.is_empty() {
+        bail!("Branch '{}' was not found or is not active", name);
+    }
+
+    Ok(applied)
+}
+
+fn overlay_row_from_pg(row: &qail_pg::driver::PgRow) -> Result<OverlayRow> {
+    Ok(OverlayRow {
+        table: row
+            .get_string(0)
+            .ok_or_else(|| anyhow::anyhow!("Branch overlay row is missing table_name"))?,
+        row_pk: row
+            .get_string(1)
+            .ok_or_else(|| anyhow::anyhow!("Branch overlay row is missing row_pk"))?,
+        operation: row
+            .get_string(2)
+            .ok_or_else(|| anyhow::anyhow!("Branch overlay row is missing operation"))?,
+        row_data: row.get_string(3),
+    })
+}
+
+fn require_branch_returning_row(row_count: usize, missing_message: String) -> Result<()> {
+    if row_count == 0 {
+        bail!(missing_message);

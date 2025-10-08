@@ -144,3 +144,150 @@ fn build_on_conflict_postgres(on_conflict: &OnConflict, generator: &dyn SqlGener
                     .where_conditions
                     .iter()
                     .map(|c| c.to_sql(generator, None))
+                    .collect();
+                sql.push_str(" WHERE ");
+                sql.push_str(&preds.join(" AND "));
+            }
+        }
+    }
+
+    sql
+}
+
+fn render_insert_column(expr: &Expr, generator: &dyn SqlGenerator) -> String {
+    match expr {
+        Expr::Named(name) => generator.quote_identifier(name),
+        _ => "/* ERROR: Invalid insert column */".to_string(),
+    }
+}
+
+fn render_sql_expr(expr: &Expr, generator: &dyn SqlGenerator) -> String {
+    match expr {
+        Expr::Star => "*".to_string(),
+        Expr::Named(name) => render_named_expr(name, generator),
+        Expr::Literal(value) => value.to_string(),
+        Expr::Binary {
+            left, op, right, ..
+        } => match op {
+            op if op.is_postfix() => format!("({} {})", render_sql_expr(left, generator), op),
+            _ => op.infix_sql(
+                &render_sql_expr(left, generator),
+                &render_sql_expr(right, generator),
+            ),
+        },
+        Expr::FunctionCall { name, args, .. } => {
+            let Some(function) = render_function_name(name) else {
+                return "/* ERROR: Invalid function name */".to_string();
+            };
+            match crate::transpiler::render_function_args(args, generator, |arg| {
+                render_sql_expr(arg, generator)
+            }) {
+                Ok(args) => format!("{function}({args})"),
+                Err(error) => error,
+            }
+        }
+        Expr::FunctionArg { .. } => crate::transpiler::MISPLACED_FUNCTION_ARG_SQL.to_string(),
+        Expr::Cast {
+            expr, target_type, ..
+        } => {
+            let Some(target_type) = checked_sql_type_fragment(target_type) else {
+                return "/* ERROR: Invalid cast target type */".to_string();
+            };
+            format!("{}::{}", render_sql_expr(expr, generator), target_type)
+        }
+        Expr::JsonAccess {
+            column,
+            path_segments,
+            ..
+        } => render_json_access(column, path_segments, generator),
+        Expr::Collate {
+            expr, collation, ..
+        } => format!(
+            "{} COLLATE {}",
+            render_sql_expr(expr, generator),
+            render_qualified_identifier(collation, generator)
+        ),
+        Expr::FieldAccess { expr, field, .. } => format!(
+            "({}).{}",
+            render_sql_expr(expr, generator),
+            render_qualified_identifier(field, generator)
+        ),
+        _ => "/* ERROR: Invalid expression */".to_string(),
+    }
+}
+
+fn render_named_expr(name: &str, generator: &dyn SqlGenerator) -> String {
+    if name == "*"
+        || name.starts_with('\'')
+        || name.starts_with('"')
+        || name.starts_with(':')
+        || name.starts_with('$')
+        || name.parse::<f64>().is_ok()
+        || name.eq_ignore_ascii_case("NULL")
+        || name.eq_ignore_ascii_case("TRUE")
+        || name.eq_ignore_ascii_case("FALSE")
+    {
+        name.to_string()
+    } else {
+        generator.quote_identifier(name)
+    }
+}
+
+fn render_function_name(name: &str) -> Option<String> {
+    if name.is_empty()
+        || name.contains('\0')
+        || name.split('.').any(str::is_empty)
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+    {
+        None
+    } else {
+        Some(name.to_uppercase())
+    }
+}
+
+fn checked_sql_type_fragment(fragment: &str) -> Option<String> {
+    let fragment = fragment.trim();
+    if fragment.is_empty()
+        || fragment.contains('\0')
+        || fragment.contains(';')
+        || fragment.contains('\'')
+        || fragment.contains('"')
+        || fragment.contains("--")
+        || fragment.contains("/*")
+        || fragment.contains("*/")
+        || !fragment.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'.' | b' ' | b'(' | b')' | b',' | b'[' | b']' | b'%' | b'+' | b'-'
+                )
+        })
+    {
+        None
+    } else {
+        Some(fragment.to_string())
+    }
+}
+
+fn render_qualified_identifier(value: &str, generator: &dyn SqlGenerator) -> String {
+    if value.is_empty() || value.as_bytes().contains(&0) || value.split('.').any(str::is_empty) {
+        "/* ERROR: Invalid identifier */".to_string()
+    } else {
+        generator.quote_identifier(value)
+    }
+}
+
+fn render_json_access(
+    column: &str,
+    path_segments: &[(JsonPathSegment, bool)],
+    generator: &dyn SqlGenerator,
+) -> String {
+    let mut sql = generator.quote_identifier(column);
+    for (segment, as_text) in path_segments {
+        let op = if *as_text { "->>" } else { "->" };
+        sql.push_str(&format!("{}{}", op, segment));
+    }
+    sql
+}
