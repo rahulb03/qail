@@ -195,3 +195,200 @@ impl FastExtendedFlowTracker {
         msg_type: u8,
         context: &'static str,
         error_pending: bool,
+    ) -> PgResult<FastPipelineEvent> {
+        if is_ignorable_session_msg_type(msg_type) {
+            return Ok(FastPipelineEvent::Continue);
+        }
+
+        if error_pending {
+            if msg_type == b'Z' {
+                return Ok(FastPipelineEvent::ReadyForQuery);
+            }
+            return Ok(FastPipelineEvent::Continue);
+        }
+
+        if msg_type == b'Z' {
+            if self.completed_queries != self.cfg.expected_queries {
+                return Err(PgError::Protocol(format!(
+                    "{}: Pipeline completion mismatch: expected {}, got {}",
+                    context, self.cfg.expected_queries, self.completed_queries
+                )));
+            }
+            if self.current_parse_seen || self.current_bind_seen {
+                return Err(PgError::Protocol(format!(
+                    "{}: ReadyForQuery with incomplete query state",
+                    context
+                )));
+            }
+            if let Some(expected) = self.cfg.expected_parse_completes
+                && self.parse_completes != expected
+            {
+                return Err(PgError::Protocol(format!(
+                    "{}: ParseComplete mismatch: expected {}, got {}",
+                    context, expected, self.parse_completes
+                )));
+            }
+            return Ok(FastPipelineEvent::ReadyForQuery);
+        }
+
+        if self.completed_queries >= self.cfg.expected_queries {
+            return Err(PgError::Protocol(format!(
+                "{}: unexpected message '{}' after all queries completed",
+                context, msg_type as char
+            )));
+        }
+
+        match msg_type {
+            b'1' => {
+                if !self.cfg.allow_parse_complete {
+                    return Err(PgError::Protocol(format!(
+                        "{}: unexpected ParseComplete",
+                        context
+                    )));
+                }
+                if self.current_bind_seen {
+                    return Err(PgError::Protocol(format!(
+                        "{}: ParseComplete after BindComplete",
+                        context
+                    )));
+                }
+                if self.current_parse_seen {
+                    return Err(PgError::Protocol(format!(
+                        "{}: duplicate ParseComplete",
+                        context
+                    )));
+                }
+                self.current_parse_seen = true;
+                self.parse_completes += 1;
+                if let Some(expected) = self.cfg.expected_parse_completes
+                    && self.parse_completes > expected
+                {
+                    return Err(PgError::Protocol(format!(
+                        "{}: ParseComplete mismatch: expected {}, got at least {}",
+                        context, expected, self.parse_completes
+                    )));
+                }
+            }
+            b'2' => {
+                if self.current_bind_seen {
+                    return Err(PgError::Protocol(format!(
+                        "{}: duplicate BindComplete",
+                        context
+                    )));
+                }
+                if self.cfg.require_parse_before_bind && !self.current_parse_seen {
+                    return Err(PgError::Protocol(format!(
+                        "{}: BindComplete before ParseComplete",
+                        context
+                    )));
+                }
+                self.current_bind_seen = true;
+            }
+            b'T' | b't' | b's' => {
+                if !self.current_bind_seen {
+                    return Err(PgError::Protocol(format!(
+                        "{}: '{}' before BindComplete",
+                        context, msg_type as char
+                    )));
+                }
+            }
+            b'D' => {
+                if !self.current_bind_seen {
+                    return Err(PgError::Protocol(format!(
+                        "{}: DataRow before BindComplete",
+                        context
+                    )));
+                }
+            }
+            b'n' => {
+                if !self.current_bind_seen {
+                    return Err(PgError::Protocol(format!(
+                        "{}: NoData before BindComplete",
+                        context
+                    )));
+                }
+                if self.cfg.no_data_counts_as_completion {
+                    self.complete_current();
+                } else if !self.cfg.allow_no_data_nonterminal {
+                    return Err(PgError::Protocol(format!("{}: unexpected NoData", context)));
+                }
+            }
+            b'C' => {
+                if !self.current_bind_seen {
+                    return Err(PgError::Protocol(format!(
+                        "{}: CommandComplete before BindComplete",
+                        context
+                    )));
+                }
+                self.complete_current();
+            }
+            b'I' => {
+                return Err(PgError::Protocol(format!(
+                    "{}: unexpected EmptyQueryResponse in extended pipeline",
+                    context
+                )));
+            }
+            other => return Err(unexpected_backend_msg_type(context, other)),
+        }
+
+        Ok(FastPipelineEvent::Continue)
+    }
+
+    fn complete_current(&mut self) {
+        self.completed_queries += 1;
+        self.current_parse_seen = false;
+        self.current_bind_seen = false;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FastSimpleFlowTracker {
+    expected_queries: usize,
+    completed_queries: usize,
+    current_row_description_seen: bool,
+}
+
+impl FastSimpleFlowTracker {
+    fn new(expected_queries: usize) -> Self {
+        Self {
+            expected_queries,
+            completed_queries: 0,
+            current_row_description_seen: false,
+        }
+    }
+
+    fn completed_queries(&self) -> usize {
+        self.completed_queries
+    }
+
+    fn validate_msg_type(
+        &mut self,
+        msg_type: u8,
+        context: &'static str,
+        error_pending: bool,
+    ) -> PgResult<FastPipelineEvent> {
+        if is_ignorable_session_msg_type(msg_type) {
+            return Ok(FastPipelineEvent::Continue);
+        }
+
+        if error_pending {
+            if msg_type == b'Z' {
+                return Ok(FastPipelineEvent::ReadyForQuery);
+            }
+            return Ok(FastPipelineEvent::Continue);
+        }
+
+        if msg_type == b'Z' {
+            if self.completed_queries != self.expected_queries {
+                return Err(PgError::Protocol(format!(
+                    "{}: Pipeline completion mismatch: expected {}, got {}",
+                    context, self.expected_queries, self.completed_queries
+                )));
+            }
+            if self.current_row_description_seen {
+                return Err(PgError::Protocol(format!(
+                    "{}: ReadyForQuery with incomplete row stream",
+                    context
+                )));
+            }
+            return Ok(FastPipelineEvent::ReadyForQuery);

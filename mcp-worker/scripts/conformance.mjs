@@ -214,3 +214,111 @@ function render(v) {
 async function rawPost(payload, headers = {}) {
     const res = await fetch(MCP_URL, {
         method: "POST",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: payload,
+    });
+    const text = await res.text();
+    let json;
+    try {
+        json = text.length ? JSON.parse(text) : undefined;
+    } catch {
+        json = undefined;
+    }
+    return { res, status: res.status, text, json };
+}
+
+/** POST a JSON-RPC message object. */
+function post(message, headers = {}) {
+    return rawPost(JSON.stringify(message), headers);
+}
+
+function rpc(method, params, id = 1) {
+    const msg = { jsonrpc: "2.0", id, method };
+    if (params !== undefined) msg.params = params;
+    return post(msg);
+}
+
+function callTool(name, args) {
+    return rpc("tools/call", { name, arguments: args });
+}
+
+/** Error code from a JSON-RPC error envelope, or a describable stand-in. */
+function errCode(r) {
+    if (r.json?.error?.code !== undefined) return r.json.error.code;
+    if (r.json?.result !== undefined) return "a result (no error)";
+    return `no JSON-RPC error; body: ${r.text.slice(0, 160)}`;
+}
+
+/**
+ * True when a `ping` actually succeeded.
+ *
+ * The allow-path checks below use this instead of `status !== 403` / `!== 400`.
+ * Asserting the absence of one specific rejection cannot tell "allowed" apart
+ * from "broken": a 500, a 404, or an HTML error page all satisfy `!== 403`, so
+ * such a check passes against a server that has no MCP endpoint at all.
+ */
+function isOkPing(r) {
+    return r.status === 200 && r.json?.result !== undefined;
+}
+
+/** Renders what actually came back, for the failure message of an allow-path check. */
+function describeResponse(r) {
+    if (r.json?.error !== undefined) return `HTTP ${r.status} with error ${render(r.json.error)}`;
+    if (r.json?.result !== undefined) return `HTTP ${r.status} with a result`;
+    return `HTTP ${r.status}, body: ${r.text.slice(0, 160)}`;
+}
+
+/** All text content blocks of a tools/call result, concatenated. */
+function toolText(r) {
+    const content = r.json?.result?.content;
+    if (!Array.isArray(content)) return "";
+    return content
+        .filter((c) => typeof c?.text === "string")
+        .map((c) => c.text)
+        .join("\n");
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Refuse to start while this IP is still being throttled.
+ *
+ * Every protocol check below is a POST, so it spends the same 120/60s budget
+ * as the burst. Running them while throttled turns all ~30 of them into
+ * `-32000 Rate limit exceeded`, which renders as two dozen unrelated protocol
+ * failures — the exact false alarm this suite exists to prevent. So probe
+ * first, and treat "throttled" as a harness precondition (exit 2), never as a
+ * conformance failure (exit 1).
+ */
+async function awaitCleanWindow() {
+    const MAX_ATTEMPTS = 3;
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+        const probe = await post({ jsonrpc: "2.0", id: "preflight", method: "ping" });
+        if (probe.status !== 429) return;
+
+        const retryAfter = Number(probe.res.headers.get("retry-after"));
+        const waitMs = (Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 60) * 1000 + 3_000;
+
+        if (attempt === MAX_ATTEMPTS) {
+            fatal(
+                `endpoint is still rate-limiting this IP after ${MAX_ATTEMPTS} attempts.\n` +
+                    `  The limiter is ${EXPECTED_ALLOWED} requests / ${WINDOW_MS / 1000}s per IP and the ` +
+                    `protocol checks spend that same budget.\n` +
+                    `  Something else is driving traffic from this IP, or a previous run is still in flight. ` +
+                    `Wait a minute and retry.\n` +
+                    `  This is a harness precondition, not a server conformance failure.`,
+            );
+        }
+        console.log(
+            `     preflight: throttled (429). Waiting ${Math.round(waitMs / 1000)}s for the window to clear ` +
+                `[attempt ${attempt}/${MAX_ATTEMPTS - 1}]`,
+        );
+        await sleep(waitMs);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// checks
+// ---------------------------------------------------------------------------
+
+async function transportSemantics() {
