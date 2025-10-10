@@ -107,3 +107,112 @@ pub fn resolve_deltas_dir_from(start: &Path, create_if_missing: bool) -> anyhow:
             path.display()
         );
     }
+
+    // 2. Default: `deltas/` beside the project config, else the starting dir.
+    let base = configs
+        .first()
+        .map(|config| crate::project::config_root(config).to_path_buf())
+        .unwrap_or_else(|| start.to_path_buf());
+    let deltas = base.join("deltas");
+
+    if deltas.is_dir() {
+        return Ok(deltas);
+    }
+    if create_if_missing {
+        std::fs::create_dir_all(&deltas)
+            .with_context(|| format!("Failed to create '{}'", deltas.display()))?;
+        return Ok(deltas);
+    }
+
+    anyhow::bail!(
+        "No deltas/ directory found (looked for '{}'). Run 'qail init' first.\n\
+         Tip: Set a custom path in qail.toml:\n\
+         [project]\n\
+         migrations_dir = \"my_deltas\"",
+        deltas.display()
+    )
+}
+
+/// Read `[project].migrations_dir` out of one `qail.toml`.
+///
+/// Returns `None` when the file declares no `migrations_dir`. A file that
+/// cannot be read or parsed is an error rather than a silent fallback — a
+/// malformed config that quietly resolves to the default `deltas/` would apply
+/// a different set of migrations than the one it names.
+fn declared_migrations_dir(config_path: &Path) -> anyhow::Result<Option<String>> {
+    let content = std::fs::read_to_string(config_path)
+        .with_context(|| format!("Failed to read {}", config_path.display()))?;
+
+    let config: toml::Value = toml::from_str(&content)
+        .map_err(|e| anyhow::anyhow!("Failed to parse {}: {}", config_path.display(), e))?;
+
+    Ok(config
+        .get("project")
+        .and_then(|project| project.get("migrations_dir"))
+        .and_then(|value| value.as_str())
+        .map(str::to_string))
+}
+
+/// Migration table schema in QAIL format (AST-native).
+pub const MIGRATION_TABLE_SCHEMA: &str = r#"
+table _qail_migrations (
+    id serial primary_key,
+    version varchar(255) not null unique,
+    name varchar(255),
+    applied_at timestamptz default NOW(),
+    checksum varchar(64) not null,
+    sql_up text not null,
+    sql_down text,
+    git_sha varchar(64),
+    qail_version varchar(32),
+    actor varchar(255),
+    started_at_ms bigint,
+    finished_at_ms bigint,
+    duration_ms bigint,
+    affected_rows_est bigint,
+    risk_summary text,
+    shadow_checksum varchar(64),
+    receipt_sig text
+)
+"#;
+
+/// Generate migration table DDL from AST (AST-native bootstrap).
+pub fn migration_table_ddl() -> String {
+    let Ok(schema) = Schema::parse(MIGRATION_TABLE_SCHEMA) else {
+        return String::new();
+    };
+
+    schema
+        .tables
+        .first()
+        .map(|table| table.to_ddl())
+        .unwrap_or_default()
+}
+
+/// Stable checksum for a sequence of migration commands.
+///
+/// Uses both transpiled SQL and canonical text so checksums remain distinct even
+/// when preview SQL is lossy for a specific action shape.
+pub fn stable_cmds_checksum(cmds: &[Qail]) -> String {
+    let mut material = String::new();
+    for cmd in cmds {
+        let sql = cmd.to_sql();
+        // Frozen material: `_qail_migrations` rows hold checksums of Display in
+        // QAIL-CMD/1 framing. `encode_cmd_text` now picks v2 for most DDL,
+        // which would report drift for every applied migration.
+        let text = cmd.to_string();
+        material.push_str("SQL:");
+        material.push_str(sql.trim());
+        material.push('\n');
+        material.push_str("AST:QAIL-CMD/1\n");
+        material.push_str(&text.len().to_string());
+        material.push('\n');
+        material.push_str(&text);
+        material.push('\n');
+    }
+    crate::time::md5_hex(&material)
+}
+
+/// Ensure migration table exists and has the latest receipt columns.
+pub async fn ensure_migration_table(driver: &mut PgDriver) -> anyhow::Result<()> {
+    let exists_cmd = Qail::get("information_schema.tables")
