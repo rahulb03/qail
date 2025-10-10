@@ -265,3 +265,137 @@ async fn checked_copy_and_stream_paths_against_postgres() -> PgResult<()> {
         assert!(exported.contains("bulk-a"));
         assert!(exported.contains("bulk-b"));
 
+        let denied_export_columns = vec!["id".to_string(), "private_note".to_string()];
+        let err = driver
+            .copy_export_table_checked(&table, &denied_export_columns, &ctx, &policy)
+            .await
+            .err()
+            .ok_or_else(|| PgError::Query("private_note COPY export should be denied".into()))?;
+        assert!(query_error_string(err)?.contains("private_note"));
+
+        let mut streamed_rows = Vec::new();
+        driver
+            .copy_export_cmd_stream_rows_checked(
+                &Qail::export(&table).columns(["id", "name"]),
+                |row| {
+                    streamed_rows.push(row);
+                    Ok(())
+                },
+                &ctx,
+                &policy,
+            )
+            .await?;
+        assert_eq!(streamed_rows.len(), 2);
+
+        let batches = driver
+            .stream_cmd_checked(
+                &Qail::get(&table).columns(["id", "name"]).order_asc("id"),
+                1,
+                &ctx,
+                &policy,
+            )
+            .await?;
+        assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), 2);
+
+        let err = driver
+            .stream_cmd_checked(
+                &Qail::get(&table).columns(["id", "private_note"]),
+                1,
+                &ctx,
+                &policy,
+            )
+            .await
+            .err()
+            .ok_or_else(|| PgError::Query("private_note cursor stream should be denied".into()))?;
+        assert!(query_error_string(err)?.contains("private_note"));
+
+        driver.execute_simple("SELECT 1").await?;
+        Ok(())
+    }
+    .await;
+
+    let cleanup = drop_table(&mut driver, &table).await;
+    result.and(cleanup)
+}
+
+#[tokio::test]
+#[ignore = "Requires live PostgreSQL; default local target is qail-pg18-lab on 127.0.0.1:55432"]
+async fn checked_pooled_rls_path_applies_vertical_and_tenant_policy() -> PgResult<()> {
+    let mut setup = connect().await?;
+    let table = test_table("qail_access_rls");
+    let role = test_table("qail_access_rls_role");
+    let password = format!("pw_{}", Uuid::new_v4().simple());
+    create_access_table(&mut setup, &table).await?;
+
+    let result = async {
+        let quoted_role = quote_ident(&role);
+        setup
+            .execute_simple(&format!(
+                "INSERT INTO {table} (id, name, private_note, tenant_id)
+                 VALUES
+                   (1, 'tenant-a-row', 'secret-a', '{TENANT_A}'),
+                   (2, 'tenant-b-row', 'secret-b', '{TENANT_B}');
+                 ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE {table} FORCE ROW LEVEL SECURITY;
+                 CREATE POLICY {table}_tenant_policy ON {table}
+                   USING (tenant_id = current_setting('app.current_tenant_id', true))
+                   WITH CHECK (tenant_id = current_setting('app.current_tenant_id', true));
+                 CREATE ROLE {quoted_role}
+                   LOGIN PASSWORD {}
+                   NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+                 GRANT USAGE ON SCHEMA public TO {quoted_role};
+                 GRANT SELECT ON {table} TO {quoted_role}",
+                quote_literal(&password)
+            ))
+            .await?;
+
+        let policy = policy_for(&table);
+        let ctx = access_ctx();
+        let mut pool_config = pool_config_from_url(&database_url())?;
+        pool_config.user = role.clone();
+        pool_config.password = Some(password.clone());
+        let pool = PgPool::connect(pool_config).await?;
+        let rls_sql = qail_pg::rls_sql_with_timeout(&RlsContext::tenant(TENANT_A), 5_000);
+
+        let mut conn = pool.acquire_raw().await?;
+        let rows = conn
+            .fetch_all_with_rls_checked(
+                &Qail::get(&table)
+                    .columns(["id", "name", "tenant_id"])
+                    .order_asc("id"),
+                &rls_sql,
+                &ctx,
+                &policy,
+            )
+            .await?;
+        conn.release_checked().await?;
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(text_cell(&rows[0], 1, "name")?, "tenant-a-row");
+        assert_eq!(text_cell(&rows[0], 2, "tenant_id")?, TENANT_A);
+
+        let mut denied_conn = pool.acquire_raw().await?;
+        let denied_result = denied_conn
+            .fetch_all_with_rls_checked(
+                &Qail::get(&table).columns(["id", "private_note"]),
+                &rls_sql,
+                &ctx,
+                &policy,
+            )
+            .await;
+        let denied_release = denied_conn.release_checked().await;
+        let err = denied_result
+            .err()
+            .ok_or_else(|| PgError::Query("private_note RLS read should be denied".into()))?;
+        denied_release?;
+        assert!(query_error_string(err)?.contains("private_note"));
+
+        pool.close().await;
+        Ok(())
+    }
+    .await;
+
+    let cleanup = drop_table(&mut setup, &table).await;
+    let role_cleanup = drop_role(&mut setup, &role).await;
+    result.and(cleanup).and(role_cleanup)
+}
