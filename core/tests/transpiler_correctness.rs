@@ -105,3 +105,110 @@ fn select_with_offset() {
         table: "products".to_string(),
         cages: vec![Cage {
             kind: CageKind::Offset(20),
+            conditions: vec![],
+            logical_op: LogicalOp::And,
+        }],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.contains("OFFSET 20"), "Must contain OFFSET: {}", sql);
+}
+
+#[test]
+fn select_with_order_by_desc() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "events".to_string(),
+        cages: vec![Cage {
+            kind: CageKind::Sort(SortOrder::Desc),
+            conditions: vec![cond("created_at", Operator::Eq, Value::Null)],
+            logical_op: LogicalOp::And,
+        }],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.contains("ORDER BY"), "Must contain ORDER BY: {}", sql);
+    assert!(sql.contains("DESC"), "Must contain DESC: {}", sql);
+}
+
+// ============================================================================
+// SELECT — WHERE
+// ============================================================================
+
+#[test]
+fn select_with_where_eq() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        cages: vec![filter_cage(vec![cond("id", Operator::Eq, Value::Int(42))])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.contains("WHERE"), "Must contain WHERE: {}", sql);
+    assert!(sql.contains("42"), "Must contain value 42: {}", sql);
+}
+
+#[test]
+fn select_with_where_is_null() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "tasks".to_string(),
+        cages: vec![filter_cage(vec![cond(
+            "deleted_at",
+            Operator::IsNull,
+            Value::Null,
+        )])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.contains("IS NULL"), "Must contain IS NULL: {}", sql);
+}
+
+#[test]
+fn select_with_compound_where() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "orders".to_string(),
+        cages: vec![filter_cage(vec![
+            cond("status", Operator::Eq, Value::String("active".to_string())),
+            cond("total", Operator::Gte, Value::Int(100)),
+        ])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.contains("WHERE"), "Must contain WHERE: {}", sql);
+    assert!(
+        sql.contains("AND"),
+        "Multiple conditions must use AND: {}",
+        sql
+    );
+}
+
+#[test]
+fn select_with_in_operator() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "orders".to_string(),
+        cages: vec![filter_cage(vec![cond(
+            "status",
+            Operator::In,
+            Value::Array(vec![
+                Value::String("active".to_string()),
+                Value::String("pending".to_string()),
+            ]),
+        )])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("IN") || sql.contains("ANY"),
+        "Must contain IN or ANY operator: {}",
+        sql
+    );
+    assert!(sql.contains("active"), "Must contain 'active': {}", sql);
+    assert!(sql.contains("pending"), "Must contain 'pending': {}", sql);
+}
+
+// ============================================================================
+// INSERT
+// ============================================================================
