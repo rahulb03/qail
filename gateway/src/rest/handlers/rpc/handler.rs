@@ -105,3 +105,110 @@ fn enforce_rpc_tenant_arg_boundary(
     }
 
     let tenant_arg_index = rpc_tenant_arg_index(signature, &tenant_column);
+    let tenant_arg = match args {
+        Some(Value::Object(map)) => map.iter().find_map(|(key, value)| {
+            (key.trim().eq_ignore_ascii_case(&tenant_column)).then_some(value)
+        }),
+        Some(Value::Array(items)) => tenant_arg_index.and_then(|idx| items.get(idx)),
+        Some(scalar) => tenant_arg_index
+            .is_some_and(|idx| idx == 0)
+            .then_some(scalar),
+        None => None,
+    };
+
+    if let Some(value) = tenant_arg
+        && !scalar_arg_matches_tenant(value, tenant_id)
+    {
+        return Err(ApiError::forbidden(format!(
+            "RPC tenant argument '{}' for '{}' must match authenticated tenant",
+            tenant_column, function_name
+        )));
+    }
+
+    if tenant_arg.is_none() && tenant_arg_index.is_some() {
+        return Err(ApiError::forbidden(format!(
+            "RPC tenant argument '{}' for '{}' must be supplied and match authenticated tenant",
+            tenant_column, function_name
+        )));
+    }
+
+    Ok(())
+}
+
+/// POST /api/rpc/{function} — invoke PostgreSQL functions with JSON args.
+///
+/// Body forms:
+/// - object: named args (`{ "tenant_id": "...", "limit": 10 }`)
+/// - array: positional args (`["...", 10]`)
+/// - scalar/null: single positional argument
+/// - empty body: no arguments
+pub(crate) async fn rpc_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(function_name): Path<String>,
+    request: axum::extract::Request,
+) -> Result<Json<Value>, ApiError> {
+    let started_at = Instant::now();
+    let auth = authenticate_request(state.as_ref(), &headers).await?;
+    if !auth.is_authenticated() {
+        crate::metrics::record_rpc_call(started_at.elapsed().as_secs_f64() * 1000.0, false, "text");
+        return Err(ApiError::auth_error(
+            "Authentication required for RPC invocation",
+        ));
+    }
+
+    let Some(rpc_allow_list) = state.rpc_allow_list.as_ref() else {
+        crate::metrics::record_rpc_allowlist_rejection();
+        crate::metrics::record_rpc_call(started_at.elapsed().as_secs_f64() * 1000.0, false, "text");
+        return Err(ApiError::forbidden(
+            "RPC endpoint is disabled until rpc_allowlist_path is configured",
+        ));
+    };
+
+    let function = RpcFunctionName::parse(&function_name)?;
+    enforce_rpc_name_contract(
+        state.config.rpc_require_schema_qualified,
+        Some(rpc_allow_list),
+        &function,
+    )?;
+
+    let mut policy_probe = qail_core::ast::Qail::get(function.canonical());
+    state
+        .policy_engine
+        .apply_policies(&auth, &mut policy_probe)
+        .map_err(|e| ApiError::forbidden(e.to_string()))?;
+    crate::access::check_access_policy(state.as_ref(), &auth, &policy_probe)?;
+
+    let body = axum::body::to_bytes(request.into_body(), state.config.max_request_body_bytes)
+        .await
+        .map_err(|e| ApiError::parse_error(e.to_string()))?;
+    let args: Option<Value> = if body.is_empty() {
+        None
+    } else {
+        Some(
+            crate::json_input::decode_value(&body, crate::json_input::JsonInputLimits::default())
+                .map_err(|e| ApiError::parse_error(format!("Invalid RPC JSON body: {}", e)))?,
+        )
+    };
+
+    let result_format = match headers
+        .get("x-qail-result-format")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        None | Some("") => qail_pg::ResultFormat::Text,
+        Some(v) if v.eq_ignore_ascii_case("text") => qail_pg::ResultFormat::Text,
+        Some(v) if v.eq_ignore_ascii_case("binary") => qail_pg::ResultFormat::Binary,
+        Some(other) => {
+            return Err(ApiError::parse_error(format!(
+                "Invalid x-qail-result-format '{}'. Use 'text' or 'binary'.",
+                other
+            )));
+        }
+    };
+    let result_format_label = if matches!(result_format, qail_pg::ResultFormat::Binary) {
+        "binary"
+    } else {
+        "text"
+    };
+
