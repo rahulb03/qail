@@ -262,3 +262,136 @@ impl ExtendedFlowTracker {
         &mut self,
         msg_type: u8,
         context: &'static str,
+        error_pending: bool,
+    ) -> PgResult<()> {
+        if matches!(msg_type, b'N' | b'S') {
+            return Ok(());
+        }
+
+        let msg = match msg_type {
+            b'1' => BackendMessage::ParseComplete,
+            b'2' => BackendMessage::BindComplete,
+            b't' => BackendMessage::ParameterDescription(Vec::new()),
+            b'T' => BackendMessage::RowDescription(Vec::new()),
+            b'n' => BackendMessage::NoData,
+            b'D' => BackendMessage::DataRow(Vec::new()),
+            b'C' => BackendMessage::CommandComplete(String::new()),
+            b's' => BackendMessage::PortalSuspended,
+            b'I' => BackendMessage::EmptyQueryResponse,
+            b'Z' => BackendMessage::ReadyForQuery(TransactionStatus::Idle),
+            _ => {
+                let printable = if msg_type.is_ascii_graphic() {
+                    msg_type as char
+                } else {
+                    '?'
+                };
+                return Err(PgError::Protocol(format!(
+                    "{}: unexpected backend message type byte={} char={}",
+                    context, msg_type, printable
+                )));
+            }
+        };
+        self.validate(&msg, context, error_pending)
+    }
+}
+
+fn violation(context: &'static str, detail: &str) -> PgError {
+    PgError::Protocol(format!("{}: {}", context, detail))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{BackendMessage, TransactionStatus};
+
+    fn parse_complete() -> BackendMessage {
+        BackendMessage::ParseComplete
+    }
+    fn bind_complete() -> BackendMessage {
+        BackendMessage::BindComplete
+    }
+    fn row_desc() -> BackendMessage {
+        BackendMessage::RowDescription(Vec::new())
+    }
+    fn no_data() -> BackendMessage {
+        BackendMessage::NoData
+    }
+    fn data_row() -> BackendMessage {
+        BackendMessage::DataRow(Vec::new())
+    }
+    fn command_complete() -> BackendMessage {
+        BackendMessage::CommandComplete("SELECT 1".to_string())
+    }
+    fn ready() -> BackendMessage {
+        BackendMessage::ReadyForQuery(TransactionStatus::Idle)
+    }
+    fn parameter_description() -> BackendMessage {
+        BackendMessage::ParameterDescription(Vec::new())
+    }
+
+    #[test]
+    fn parse_bind_execute_happy_path() {
+        let mut tracker = ExtendedFlowTracker::new(ExtendedFlowConfig::parse_bind_execute(true));
+        tracker.validate(&parse_complete(), "ctx", false).unwrap();
+        tracker.validate(&bind_complete(), "ctx", false).unwrap();
+        tracker.validate(&row_desc(), "ctx", false).unwrap();
+        tracker.validate(&data_row(), "ctx", false).unwrap();
+        tracker.validate(&command_complete(), "ctx", false).unwrap();
+        tracker.validate(&ready(), "ctx", false).unwrap();
+    }
+
+    #[test]
+    fn parse_bind_execute_rejects_bind_before_parse() {
+        let mut tracker = ExtendedFlowTracker::new(ExtendedFlowConfig::parse_bind_execute(true));
+        let err = tracker
+            .validate(&bind_complete(), "ctx", false)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("BindComplete before ParseComplete")
+        );
+    }
+
+    #[test]
+    fn parse_bind_execute_rejects_data_before_bind() {
+        let mut tracker = ExtendedFlowTracker::new(ExtendedFlowConfig::parse_bind_execute(true));
+        tracker.validate(&parse_complete(), "ctx", false).unwrap();
+        let err = tracker.validate(&data_row(), "ctx", false).unwrap_err();
+        assert!(err.to_string().contains("DataRow before BindComplete"));
+    }
+
+    #[test]
+    fn parse_bind_execute_rejects_ready_before_completion() {
+        let mut tracker = ExtendedFlowTracker::new(ExtendedFlowConfig::parse_bind_execute(true));
+        tracker.validate(&parse_complete(), "ctx", false).unwrap();
+        tracker.validate(&bind_complete(), "ctx", false).unwrap();
+        let err = tracker.validate(&ready(), "ctx", false).unwrap_err();
+        assert!(err.to_string().contains("ReadyForQuery before completion"));
+    }
+
+    #[test]
+    fn parse_describe_statement_allows_pre_bind_describe_messages() {
+        let mut tracker = ExtendedFlowTracker::new(
+            ExtendedFlowConfig::parse_describe_statement_bind_execute(true),
+        );
+        tracker.validate(&parse_complete(), "ctx", false).unwrap();
+        tracker
+            .validate(&parameter_description(), "ctx", false)
+            .unwrap();
+        tracker.validate(&row_desc(), "ctx", false).unwrap();
+        tracker.validate(&bind_complete(), "ctx", false).unwrap();
+        tracker.validate(&command_complete(), "ctx", false).unwrap();
+        tracker.validate(&ready(), "ctx", false).unwrap();
+    }
+
+    #[test]
+    fn parse_bind_describe_portal_allows_no_data_after_bind() {
+        let mut tracker =
+            ExtendedFlowTracker::new(ExtendedFlowConfig::parse_bind_describe_portal_execute());
+        tracker.validate(&parse_complete(), "ctx", false).unwrap();
+        tracker.validate(&bind_complete(), "ctx", false).unwrap();
+        tracker.validate(&no_data(), "ctx", false).unwrap();
+        tracker.validate(&command_complete(), "ctx", false).unwrap();
+        tracker.validate(&ready(), "ctx", false).unwrap();
+    }
+}

@@ -105,3 +105,110 @@ impl Default for MigrationPolicy {
             allow_no_shadow_receipt: true,
             receipt_validation: ReceiptValidationMode::Error,
             source: None,
+            declared: false,
+        }
+    }
+}
+
+/// The outcome of walking the directory tree for a policy.
+#[derive(Debug, Clone)]
+pub struct PolicyResolution {
+    pub policy: MigrationPolicy,
+    /// Other `qail.toml` files on the walked path that declare a
+    /// `[migrations.policy]` disagreeing with the one that won. A genuine
+    /// ambiguity for the developer to resolve, not one to silently pick a
+    /// winner for.
+    pub conflicts: Vec<PathBuf>,
+}
+
+/// Load the migration policy for the current directory and report its origin.
+pub fn load_migration_policy() -> Result<MigrationPolicy> {
+    let cwd = std::env::current_dir()
+        .context("Failed to determine the current directory for qail.toml lookup")?;
+    let resolution = resolve_migration_policy(&cwd)?;
+    report_policy_source(&resolution);
+    Ok(resolution.policy)
+}
+
+/// Resolve the policy by walking from `start` to the filesystem root.
+///
+/// The nearest `qail.toml` that declares `[migrations.policy]` wins. Files
+/// closer to `start` that declare no policy do not mask an ancestor that does.
+pub fn resolve_migration_policy(start: &Path) -> Result<PolicyResolution> {
+    let configs = crate::project::ancestor_configs(start);
+    let nearest_file = configs.first().cloned();
+
+    let mut declared: Vec<MigrationPolicy> = Vec::new();
+    for candidate in &configs {
+        if let Some(policy) = parse_policy_file(candidate)? {
+            declared.push(policy);
+        }
+    }
+
+    // `ancestor_configs` yields nearest-first, so the first declaration wins.
+    let Some(policy) = declared.first().cloned() else {
+        return Ok(PolicyResolution {
+            policy: MigrationPolicy {
+                source: nearest_file,
+                declared: false,
+                ..Default::default()
+            },
+            conflicts: Vec::new(),
+        });
+    };
+
+    let conflicts = declared
+        .iter()
+        .skip(1)
+        .filter(|other| policy_values_differ(&policy, other))
+        .filter_map(|other| other.source.clone())
+        .collect();
+
+    Ok(PolicyResolution { policy, conflicts })
+}
+
+/// Refuse destructive work when no `[migrations.policy]` was declared.
+///
+/// A `deny` policy that is never read is worse than no policy at all: it reads
+/// as a control that is protecting you. Rather than fall back to `require-flag`
+/// — which `--allow-destructive` satisfies — a missing declaration blocks the
+/// operation and says where it looked.
+pub fn ensure_destructive_policy_declared(policy: &MigrationPolicy, detail: &str) -> Result<()> {
+    if policy.declared {
+        return Ok(());
+    }
+
+    let looked = match &policy.source {
+        Some(path) => format!("{} declares no [migrations.policy]", path.display()),
+        None => "no qail.toml was found from the current directory upward".to_string(),
+    };
+
+    bail!(
+        "Migration blocked: destructive operations detected ({}), but {}.\n\
+         Declare the policy explicitly in that file before applying:\n\
+         \n\
+         \x20   [migrations.policy]\n\
+         \x20   destructive = \"deny\"  # or \"require-flag\" / \"allow\"\n\
+         \n\
+         --allow-destructive does not substitute for a declared policy.",
+        detail,
+        looked
+    );
+}
+
+/// Print which file the policy came from, and warn about ambiguity.
+///
+/// One line per run. It converts a silent misconfiguration into an obvious one
+/// for almost nothing.
+fn report_policy_source(resolution: &PolicyResolution) {
+    let policy = &resolution.policy;
+
+    match (&policy.source, policy.declared) {
+        (Some(path), true) => println!(
+            "{} policy: destructive={} lock_risk={} receipt_validation={} (from {})",
+            "→".cyan(),
+            policy.destructive.as_str(),
+            policy.lock_risk.as_str(),
+            match policy.receipt_validation {
+                ReceiptValidationMode::Warn => "warn",
+                ReceiptValidationMode::Error => "error",
