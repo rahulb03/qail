@@ -220,3 +220,114 @@ impl Qail {
         })
     }
 
+    /// Filter: column IN (values).
+    ///
+    /// # Arguments
+    ///
+    /// * `column` — Column name to filter on.
+    /// * `values` — Iterable of values for the IN list.
+    pub fn in_vals<I, V>(self, column: impl AsRef<str>, values: I) -> Self
+    where
+        I: IntoIterator<Item = V>,
+        V: Into<Value>,
+    {
+        let arr: Vec<Value> = values.into_iter().map(|v| v.into()).collect();
+        self.filter(column, Operator::In, Value::Array(arr))
+    }
+
+    /// Add ORDER BY clause.
+    pub fn order_by(mut self, column: impl AsRef<str>, order: SortOrder) -> Self {
+        self.cages.push(Cage {
+            kind: CageKind::Sort(order),
+            conditions: vec![Condition {
+                left: Expr::Named(column.as_ref().to_string()),
+                op: Operator::Eq,
+                value: Value::Null,
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::And,
+        });
+        self
+    }
+
+    /// ORDER BY column DESC.
+    pub fn order_desc(self, column: impl AsRef<str>) -> Self {
+        self.order_by(column, SortOrder::Desc)
+    }
+
+    /// ORDER BY column ASC.
+    pub fn order_asc(self, column: impl AsRef<str>) -> Self {
+        self.order_by(column, SortOrder::Asc)
+    }
+
+    /// Set OFFSET.
+    pub fn offset(mut self, n: i64) -> Self {
+        self.cages.push(Cage {
+            kind: CageKind::Offset(usize::try_from(n).unwrap_or(0)),
+            conditions: vec![],
+            logical_op: LogicalOp::And,
+        });
+        self
+    }
+
+    /// GROUP BY columns.
+    pub fn group_by<I, S>(mut self, cols: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let conditions: Vec<Condition> = cols
+            .into_iter()
+            .map(|c| Condition {
+                left: Expr::Named(c.as_ref().to_string()),
+                op: Operator::Eq,
+                value: Value::Null,
+                is_array_unnest: false,
+            })
+            .collect();
+
+        self.cages.push(Cage {
+            kind: CageKind::Partition,
+            conditions,
+            logical_op: LogicalOp::And,
+        });
+        self
+    }
+
+    /// SELECT DISTINCT (all columns).
+    pub fn distinct_on_all(mut self) -> Self {
+        self.distinct = true;
+        self
+    }
+
+    /// Add a JOIN clause.
+    pub fn join(
+        mut self,
+        kind: JoinKind,
+        table: impl AsRef<str>,
+        left_col: impl AsRef<str>,
+        right_col: impl AsRef<str>,
+    ) -> Self {
+        self.joins.push(Join {
+            kind,
+            table: table.as_ref().to_string(),
+            on: Some(vec![Condition {
+                left: Expr::Named(left_col.as_ref().to_string()),
+                op: Operator::Eq,
+                value: Value::Column(right_col.as_ref().to_string()),
+                is_array_unnest: false,
+            }]),
+            on_true: false,
+        });
+        self
+    }
+
+    /// LEFT JOIN.
+    pub fn left_join(
+        self,
+        table: impl AsRef<str>,
+        left_col: impl AsRef<str>,
+        right_col: impl AsRef<str>,
+    ) -> Self {
+        self.join(JoinKind::Left, table, left_col, right_col)
+    }
