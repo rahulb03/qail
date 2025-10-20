@@ -110,3 +110,116 @@ fn first_op(query: &str) -> Operator {
     let cmd = parse(query).unwrap();
     cmd.cages[0].conditions[0].op
 }
+
+#[test]
+fn test_parse_extended_symbol_operators() {
+    assert_eq!(
+        first_op("get users fields id where name ~* \"^a\""),
+        Operator::RegexI
+    );
+    assert_eq!(
+        first_op("get users fields id where metadata @> '{\"role\":\"admin\"}'"),
+        Operator::Contains
+    );
+    assert_eq!(
+        first_op("get users fields id where tags <@ '[\"a\",\"b\"]'"),
+        Operator::ContainedBy
+    );
+    assert_eq!(
+        first_op("get users fields id where tags && '[\"a\"]'"),
+        Operator::Overlaps
+    );
+    assert_eq!(
+        first_op("get docs fields id where tsv @@ \"rust\""),
+        Operator::TextSearch
+    );
+    assert_eq!(
+        first_op("get docs fields id where data #>> \"{a,b}\""),
+        Operator::JsonPathText
+    );
+    assert_eq!(
+        first_op("get docs fields id where data #> \"{a,b}\""),
+        Operator::JsonPath
+    );
+    assert_eq!(
+        first_op("get docs fields id where data ? \"key\""),
+        Operator::KeyExists
+    );
+    assert_eq!(
+        first_op("get docs fields id where data ?| \"{a,b}\""),
+        Operator::KeyExistsAny
+    );
+    assert_eq!(
+        first_op("get docs fields id where data ?& \"{a,b}\""),
+        Operator::KeyExistsAll
+    );
+}
+
+#[test]
+fn test_parse_extended_keyword_operators() {
+    assert_eq!(
+        first_op("get users fields id where name similar to \"(A|B)%\""),
+        Operator::SimilarTo
+    );
+    assert_eq!(
+        first_op("get docs fields id where payload json_exists \"$.a\""),
+        Operator::JsonExists
+    );
+    assert_eq!(
+        first_op("get docs fields id where payload json_query \"$.a\""),
+        Operator::JsonQuery
+    );
+    assert_eq!(
+        first_op("get docs fields id where payload json_value \"$.a\""),
+        Operator::JsonValue
+    );
+    assert_eq!(
+        first_op("get users fields id where name regex \"^a\""),
+        Operator::Regex
+    );
+}
+
+#[test]
+fn test_interval_month_suffix_is_not_parsed_as_minutes() {
+    let cmd = parse("get subscriptions fields id where age = 6mo").unwrap();
+    assert_eq!(
+        cmd.cages[0].conditions[0].value,
+        Value::Interval {
+            amount: 6,
+            unit: crate::ast::values::IntervalUnit::Month
+        }
+    );
+}
+
+#[test]
+fn test_bracket_literal_does_not_trigger_table_filter_desugar() {
+    let cmd = parse("get users fields id where tags && '[\"a\",\"b\"]'").unwrap();
+    assert_eq!(cmd.action, Action::Get);
+    assert_eq!(cmd.table, "users");
+    assert_eq!(cmd.cages[0].conditions[0].op, Operator::Overlaps);
+}
+
+#[test]
+fn test_json_literals_are_validated_as_json() {
+    let cmd = parse("get docs fields id where metadata @> {\"tags\":[\"a\",{\"b\":true}],\"n\":1}")
+        .unwrap();
+    assert_eq!(
+        cmd.cages[0].conditions[0].value,
+        Value::Json("{\"tags\":[\"a\",{\"b\":true}],\"n\":1}".to_string())
+    );
+
+    for query in [
+        "get docs fields id where metadata @> {]}",
+        "get docs fields id where metadata @> {\"a\": [1, }",
+        "get docs fields id where metadata @> [1, } ]",
+        "get docs fields id where metadata @> {\"a\": \"unterminated}",
+        "get docs fields id where metadata @> {\"a\": tru}",
+        "get docs fields id where metadata @> {\"a\", 1}",
+        "get docs fields id where metadata @> [1,,2]",
+    ] {
+        assert!(
+            parse(query).is_err(),
+            "invalid JSON literal parsed: {query}"
+        );
+    }
+}
