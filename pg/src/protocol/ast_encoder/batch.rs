@@ -1,0 +1,120 @@
+//! Batch and wire protocol encoding.
+//!
+//! Extended Query protocol construction and batch operations.
+
+use bytes::BytesMut;
+use qail_core::ast::{Action, Qail};
+
+use super::dml::{
+    encode_count, encode_delete, encode_export, encode_insert, encode_select_statement,
+    encode_update,
+};
+
+use crate::protocol::EncodeError;
+
+#[inline(always)]
+fn validate_sql_bytes(sql: &[u8]) -> Result<(), EncodeError> {
+    if sql.contains(&0) {
+        return Err(EncodeError::NullByte);
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn checked_i16_count(count: usize) -> Result<i16, EncodeError> {
+    i16::try_from(count).map_err(|_| EncodeError::TooManyParameters(count))
+}
+
+#[inline(always)]
+fn checked_i32_len(len: usize) -> Result<i32, EncodeError> {
+    i32::try_from(len).map_err(|_| EncodeError::MessageTooLarge(len))
+}
+
+#[inline(always)]
+fn checked_wire_len(content_len: usize) -> Result<i32, EncodeError> {
+    let total = content_len
+        .checked_add(4)
+        .ok_or(EncodeError::MessageTooLarge(usize::MAX))?;
+    checked_i32_len(total)
+}
+
+#[inline(always)]
+fn params_wire_size(params: &[Option<Vec<u8>>]) -> Result<usize, EncodeError> {
+    params.iter().try_fold(0usize, |acc, p| {
+        let data_len = p.as_ref().map_or(0, |v| v.len());
+        if data_len > i32::MAX as usize {
+            return Err(EncodeError::MessageTooLarge(data_len));
+        }
+        let field_size = 4usize
+            .checked_add(data_len)
+            .ok_or(EncodeError::MessageTooLarge(usize::MAX))?;
+        acc.checked_add(field_size)
+            .ok_or(EncodeError::MessageTooLarge(usize::MAX))
+    })
+}
+
+#[inline(always)]
+fn result_format_wire_len(result_format: i16) -> usize {
+    if result_format == 0 { 2 } else { 4 }
+}
+
+#[inline(always)]
+fn write_result_formats(buf: &mut BytesMut, result_format: i16) {
+    if result_format == 0 {
+        buf.extend_from_slice(&0i16.to_be_bytes());
+    } else {
+        buf.extend_from_slice(&1i16.to_be_bytes());
+        buf.extend_from_slice(&result_format.to_be_bytes());
+    }
+}
+
+/// Build Extended Query protocol: Parse + Bind + Describe + Execute + Sync.
+/// Includes Describe to get RowDescription (column metadata).
+pub fn build_extended_query(
+    sql: &[u8],
+    params: &[Option<Vec<u8>>],
+) -> Result<BytesMut, EncodeError> {
+    build_extended_query_with_result_format(sql, params, 0)
+}
+
+/// Build Extended Query protocol with explicit result-column format.
+/// `result_format`: 0 = text, 1 = binary.
+pub fn build_extended_query_with_result_format(
+    sql: &[u8],
+    params: &[Option<Vec<u8>>],
+    result_format: i16,
+) -> Result<BytesMut, EncodeError> {
+    if params.len() > i16::MAX as usize {
+        return Err(EncodeError::TooManyParameters(params.len()));
+    }
+    validate_sql_bytes(sql)?;
+
+    let params_size = params_wire_size(params)?;
+    let result_formats_size = result_format_wire_len(result_format);
+    // Extra 6 bytes for Describe message ('D' + len + 'P' + null)
+    let total_size = 9usize
+        .checked_add(sql.len())
+        .and_then(|v| v.checked_add(11))
+        .and_then(|v| v.checked_add(params_size))
+        .and_then(|v| v.checked_add(result_formats_size))
+        .and_then(|v| v.checked_add(6))
+        .and_then(|v| v.checked_add(10))
+        .and_then(|v| v.checked_add(5))
+        .ok_or(EncodeError::MessageTooLarge(usize::MAX))?;
+
+    let mut buf = BytesMut::with_capacity(total_size);
+    build_extended_query_into_with_result_format(&mut buf, sql, params, result_format)?;
+    Ok(buf)
+}
+
+/// Build Extended Query protocol into a CALLER-PROVIDED buffer (ZERO-ALLOC).
+/// Clears the buffer first but keeps capacity for reuse.
+/// Includes Describe to get RowDescription (column metadata).
+///
+/// # Arguments
+///
+/// * `buf` — Caller-owned buffer to write protocol messages into.
+/// * `sql` — SQL query bytes.
+/// * `params` — Bind parameter values; `None` entries encode as SQL NULL.
+pub fn build_extended_query_into(
+    buf: &mut BytesMut,
