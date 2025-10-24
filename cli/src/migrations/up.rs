@@ -218,3 +218,113 @@ pub async fn migrate_up(
         println!(
             "{}",
             "⚠️  Shadow receipt verification disabled by migrations.policy.require_shadow_receipt=false"
+                .yellow()
+        );
+    } else if allow_no_shadow_receipt {
+        if !policy.allow_no_shadow_receipt {
+            return Err(anyhow::anyhow!(
+                "Migration blocked: --allow-no-shadow-receipt is disabled by migrations.policy.allow_no_shadow_receipt=false"
+            ));
+        }
+        println!(
+            "{}",
+            "⚠️  Skipping shadow receipt verification due to --allow-no-shadow-receipt".yellow()
+        );
+    } else {
+        let has_receipt =
+            crate::shadow::has_verified_shadow_receipt_with_driver(&mut driver, &planned_checksum)
+                .await?;
+        if !has_receipt {
+            return Err(anyhow::anyhow!(
+                "Migration blocked: no verified shadow receipt for checksum {}.\n\
+                 Run 'qail migrate shadow <old.qail:new.qail> --url <db>' first, or override with --allow-no-shadow-receipt.",
+                planned_checksum
+            ));
+        }
+        println!(
+            "  {} Verified shadow receipt checksum: {}",
+            "✓".green(),
+            planned_checksum.cyan()
+        );
+    }
+
+    // === PHASE 0.75: Lock Risk Preflight ===
+    preflight_lock_risk(
+        &mut driver,
+        &cmds,
+        allow_lock_risk,
+        policy.lock_risk,
+        policy.lock_risk_max_score,
+    )
+    .await?;
+
+    // === PHASE 1: Impact Analysis ===
+    use crate::backup::{
+        MigrationChoice, analyze_impact, create_snapshots, display_impact, prompt_migration_choice,
+    };
+
+    let mut impacts = Vec::new();
+    for cmd in &cmds {
+        let impact = analyze_impact(&mut driver, cmd).await?;
+        impacts.push(impact);
+    }
+
+    let has_destructive = impacts.iter().any(|i| i.is_destructive);
+
+    if has_destructive {
+        display_impact(&impacts);
+
+        let destructive_detail = impacts
+            .iter()
+            .filter(|i| i.is_destructive)
+            .take(4)
+            .map(|i| format!("{} {}", i.operation, i.table))
+            .collect::<Vec<_>>()
+            .join(", ");
+        ensure_destructive_policy_declared(&policy, &destructive_detail)?;
+
+        match policy.destructive {
+            EnforcementMode::Deny => {
+                return Err(anyhow::anyhow!(
+                    "Migration blocked: destructive operations are disabled by migrations.policy.destructive=deny"
+                ));
+            }
+            EnforcementMode::RequireFlag if !allow_destructive => {
+                return Err(anyhow::anyhow!(
+                    "Migration blocked: destructive operations detected.\n\
+                     Re-run with --allow-destructive to continue."
+                ));
+            }
+            EnforcementMode::RequireFlag => {
+                println!(
+                    "{}",
+                    "⚠️  Destructive changes acknowledged via --allow-destructive".yellow()
+                );
+            }
+            EnforcementMode::Allow => {
+                println!(
+                    "{}",
+                    "⚠️  Destructive changes allowed by migrations.policy.destructive=allow"
+                        .yellow()
+                );
+            }
+        }
+
+        let choice = prompt_migration_choice();
+
+        match choice {
+            MigrationChoice::Cancel => {
+                println!("{}", "Migration cancelled.".yellow());
+                return Ok(());
+            }
+            MigrationChoice::BackupToFile => {
+                create_snapshots(&mut driver, &impacts).await?;
+            }
+            MigrationChoice::BackupToDatabase => {
+                use crate::backup::create_db_snapshots;
+                let migration_version = crate::time::timestamp_version();
+                create_db_snapshots(&mut driver, &migration_version, &impacts).await?;
+            }
+            MigrationChoice::Proceed => {
+                println!("{}", "Proceeding without backup...".dimmed());
+            }
