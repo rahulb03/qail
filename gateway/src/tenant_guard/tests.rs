@@ -103,3 +103,109 @@ total integer
         rpc_allow_list: None,
         rpc_signature_cache: moka::sync::Cache::builder()
             .max_capacity(64)
+            .time_to_live(Duration::from_secs(60))
+            .build(),
+        parse_cache: moka::sync::Cache::builder()
+            .max_capacity(64)
+            .time_to_live(Duration::from_secs(60))
+            .build(),
+        idempotency_store: crate::idempotency::IdempotencyStore::production(),
+        jwks_store: None,
+        jwt_allowed_algorithms: Vec::<Algorithm>::new(),
+        blocked_tables: HashSet::new(),
+        allowed_tables: HashSet::new(),
+        transaction_manager: Arc::new(crate::transaction::TransactionSessionManager::new(
+            txn_max,
+            config.txn_session_timeout_secs,
+            config.txn_max_lifetime_secs,
+            config.txn_max_statements_per_session,
+        )),
+    }
+}
+
+fn tenant_auth() -> crate::auth::AuthContext {
+    crate::auth::AuthContext {
+        user_id: "user-1".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: HashMap::new(),
+    }
+}
+
+#[test]
+fn clean_response_no_violations() {
+    let rows = vec![
+        json!({"id": 1, "operator_id": "op-123", "name": "Order A"}),
+        json!({"id": 2, "operator_id": "op-123", "name": "Order B"}),
+    ];
+    assert!(verify_tenant_boundary(&rows, "op-123", "operator_id", "orders", "GET").is_ok());
+}
+
+#[test]
+fn cross_tenant_violation_detected() {
+    let rows = vec![
+        json!({"id": 1, "operator_id": "op-123", "name": "Order A"}),
+        json!({"id": 2, "operator_id": "op-EVIL", "name": "Leaked!"}),
+        json!({"id": 3, "operator_id": "op-123", "name": "Order C"}),
+    ];
+    let err = verify_tenant_boundary(&rows, "op-123", "operator_id", "orders", "GET").unwrap_err();
+    assert_eq!(err.violation_count, 1);
+}
+
+#[test]
+fn all_rows_wrong_tenant() {
+    let rows = vec![
+        json!({"id": 1, "operator_id": "op-EVIL"}),
+        json!({"id": 2, "operator_id": "op-EVIL"}),
+    ];
+    let err = verify_tenant_boundary(&rows, "op-123", "operator_id", "orders", "GET").unwrap_err();
+    assert_eq!(err.violation_count, 2);
+}
+
+#[test]
+fn rows_without_operator_id_are_violations() {
+    let rows = vec![
+        json!({"id": 1, "name": "No operator_id here"}),
+        json!({"id": 2, "count": 42}),
+    ];
+    let err =
+        verify_tenant_boundary(&rows, "op-123", "operator_id", "aggregate", "GET").unwrap_err();
+    assert_eq!(err.violation_count, 2);
+}
+
+#[test]
+fn null_operator_id_is_violation_for_tenant_scope() {
+    let rows = vec![json!({"id": 1, "operator_id": null, "name": "System row"})];
+    let err = verify_tenant_boundary(&rows, "op-123", "operator_id", "settings", "GET")
+        .expect_err("tenant-scoped verifier must reject NULL tenant rows");
+    assert_eq!(err.violation_count, 1);
+}
+
+#[test]
+fn non_object_rows_are_violations() {
+    let rows = vec![json!("not a row")];
+    let err = verify_tenant_boundary(&rows, "op-123", "operator_id", "orders", "GET").unwrap_err();
+    assert_eq!(err.violation_count, 1);
+}
+
+#[test]
+fn ensure_tenant_column_projected_appends_missing_projection() {
+    let mut cmd = qail_core::ast::Qail::get("orders").columns(["id", "total"]);
+    let injected = ensure_tenant_column_projected(&mut cmd, "operator_id").unwrap();
+
+    assert!(injected);
+    assert!(cmd.columns.iter().any(|expr| {
+        matches!(expr, qail_core::ast::Expr::Named(name) if name == "operator_id")
+    }));
+}
+
+#[test]
+fn ensure_tenant_column_projected_leaves_star_projection() {
+    let mut cmd = qail_core::ast::Qail::get("orders").select_all();
+    let injected = ensure_tenant_column_projected(&mut cmd, "operator_id").unwrap();
+
+    assert!(!injected);
+    assert_eq!(cmd.columns.len(), 1);
+}
+
+#[test]
