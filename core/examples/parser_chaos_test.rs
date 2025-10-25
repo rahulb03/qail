@@ -296,3 +296,153 @@ fn main() {
                             );
                             rt_fail += 1;
                             fail += 1;
+                        }
+                    }
+                    Err(e) => {
+                        println!(
+                            "  ❌ Roundtrip re-parse failed: {} → {} → {:?}",
+                            query, displayed, e
+                        );
+                        rt_fail += 1;
+                        fail += 1;
+                    }
+                }
+            }
+            Err(_) => {
+                // Some queries might not parse, that's OK
+            }
+        }
+    }
+    println!("  ✅ {}/{} roundtrips OK", rt_pass, roundtrip_queries.len());
+
+    // ═══════════════════════════════════════════════════
+    // 4. Fuzz-like random strings
+    // ═══════════════════════════════════════════════════
+    println!("\n── 4. Random String Fuzzing (1000 inputs) ──");
+    let mut fuzz_panic = 0u32;
+    let fuzz_inputs: Vec<String> = (0..1000)
+        .map(|i| match i % 20 {
+            0 => format!("get t{}", i),
+            1 => format!("get users[f{} = {}]", i, i),
+            2 => format!("get users limit {}", i * i * i),
+            3 => format!("count t{}", i),
+            4 => format!("del t{}[id = {}]", i, i),
+            5 => format!("set t{}", i),
+            6 => format!("add t{}", i),
+            7 => (0..i % 50).map(|_| 'A').collect::<String>(),
+            8 => format!(
+                "get {}",
+                (0..i % 100 + 1)
+                    .map(|j| format!("[f{} = {}]", j, j))
+                    .collect::<String>()
+            ),
+            9 => format!(
+                "get users fields {}",
+                (0..i % 50 + 1)
+                    .map(|j| format!("c{}", j))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            10 => format!(
+                "get users sort {}",
+                (0..i % 10 + 1)
+                    .map(|j| format!("c{}:asc", j))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            11 => String::from_utf8(vec![i as u8; (i % 100 + 1) as usize]).unwrap_or_default(),
+            12 => format!("get users[name = '{}']", "x".repeat((i % 500 + 1) as usize)),
+            13 => "get users[a > 1][b < 2][c = 3][d != 4][e >= 5]".to_string(),
+            14 => format!("make t{} columns id:uuid,name:text,age:int,active:bool", i),
+            15 => format!("get users join t{} on users.id = t{}.user_id", i, i),
+            16 => format!(
+                "get users left join t{} on users.id = t{}.uid limit 5",
+                i, i
+            ),
+            17 => "\x00\x01\x02\x03\x04\x05".to_string(),
+            18 => format!("get users[id = ${}]", i),
+            _ => format!("get users[name = :param{}]", i),
+        })
+        .collect();
+
+    for input in &fuzz_inputs {
+        match std::panic::catch_unwind(|| parse(input)) {
+            Ok(_) => { /* ok */ }
+            Err(_) => {
+                fuzz_panic += 1;
+                panics += 1;
+                println!(
+                    "  💀 PANIC on input: {:?}",
+                    &input[..std::cmp::min(input.len(), 80)]
+                );
+            }
+        }
+    }
+    println!(
+        "  ✅ {}/1000 fuzz inputs handled without panic",
+        1000 - fuzz_panic
+    );
+
+    // ═══════════════════════════════════════════════════
+    // 5. All Action Keywords
+    // ═══════════════════════════════════════════════════
+    println!("\n── 5. All Action Keywords ──");
+    let action_keywords = vec![
+        "get",
+        "count",
+        "cnt",
+        "set",
+        "del",
+        "add",
+        "make",
+        "drop",
+        "alter",
+        "index",
+        "export",
+        "explain",
+        "lock",
+        "begin",
+        "commit",
+        "rollback",
+        "savepoint",
+        "listen",
+        "notify",
+        "unlisten",
+        "truncate",
+        "upsert",
+    ];
+    let mut action_pass = 0u32;
+    for kw in &action_keywords {
+        let query = format!("{} test_table", kw);
+        match std::panic::catch_unwind(|| parse(&query)) {
+            Ok(_) => {
+                action_pass += 1;
+                pass += 1;
+            }
+            Err(_) => {
+                println!("  💀 PANIC on action '{}'", kw);
+                panics += 1;
+            }
+        }
+    }
+    println!(
+        "  ✅ {}/{} action keywords handled",
+        action_pass,
+        action_keywords.len()
+    );
+
+    // ═══════════════════════════════════════════════════
+    // SUMMARY
+    // ═══════════════════════════════════════════════════
+    let total = pass + fail + panics;
+    println!("\n═══════════════════════════════════════════════════");
+    println!("  Parser Chaos Results: {} total tests", total);
+    println!("  ✅ {} passed", pass);
+    println!("  ❌ {} failed (parse errors on valid input)", fail);
+    println!("  💀 {} PANICS", panics);
+    println!("═══════════════════════════════════════════════════");
+
+    if panics > 0 {
+        std::process::exit(1);
+    }
+}
