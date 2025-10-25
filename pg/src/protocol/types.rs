@@ -1,0 +1,115 @@
+//! PostgreSQL Type OID Constants
+//!
+//! Reference: <https://github.com/postgres/postgres/blob/master/src/include/catalog/pg_type.dat>
+
+/// PostgreSQL Type OIDs
+///
+/// Constants matching [`pg_type.dat`](https://github.com/postgres/postgres/blob/master/src/include/catalog/pg_type.dat).
+/// Use these with [`oid_to_name`] and [`is_array_oid`] for type introspection.
+pub mod oid {
+    /// Boolean (`bool`) — OID 16.
+    pub const BOOL: u32 = 16;
+
+    /// Variable-length byte string (`bytea`) — OID 17.
+    pub const BYTEA: u32 = 17;
+
+    /// Single character (`"char"`) — OID 18.
+    pub const CHAR: u32 = 18;
+    /// 63-byte internal name type — OID 19.
+    pub const NAME: u32 = 19;
+
+    /// 8-byte signed integer (`bigint`) — OID 20.
+    pub const INT8: u32 = 20;
+    /// 2-byte signed integer (`smallint`) — OID 21.
+    pub const INT2: u32 = 21;
+    /// 4-byte signed integer (`integer`) — OID 23.
+    pub const INT4: u32 = 23;
+
+    /// Variable-length text (`text`) — OID 25.
+    pub const TEXT: u32 = 25;
+    /// Variable-length text with limit (`varchar`) — OID 1043.
+    pub const VARCHAR: u32 = 1043;
+    /// Blank-padded fixed-length character (`char(n)`) — OID 1042.
+    pub const BPCHAR: u32 = 1042;
+
+    /// Object identifier — OID 26.
+    pub const OID: u32 = 26;
+
+    /// JSON text (`json`) — OID 114.
+    pub const JSON: u32 = 114;
+    /// Binary JSON (`jsonb`) — OID 3802.
+    pub const JSONB: u32 = 3802;
+
+    /// 4-byte IEEE 754 float (`real`) — OID 700.
+    pub const FLOAT4: u32 = 700;
+    /// 8-byte IEEE 754 float (`double precision`) — OID 701.
+    pub const FLOAT8: u32 = 701;
+
+    /// Arbitrary-precision numeric (`numeric`) — OID 1700.
+    pub const NUMERIC: u32 = 1700;
+
+    /// Calendar date (`date`) — OID 1082.
+    pub const DATE: u32 = 1082;
+    /// Time of day without timezone (`time`) — OID 1083.
+    pub const TIME: u32 = 1083;
+    /// Date and time without timezone (`timestamp`) — OID 1114.
+    pub const TIMESTAMP: u32 = 1114;
+    /// Date and time with timezone (`timestamptz`) — OID 1184.
+    pub const TIMESTAMPTZ: u32 = 1184;
+    /// Time interval (`interval`) — OID 1186.
+    pub const INTERVAL: u32 = 1186;
+
+    /// UUID (`uuid`) — OID 2950.
+    pub const UUID: u32 = 2950;
+
+    /// IPv4/IPv6 host or network address (`inet`) — OID 869.
+    pub const INET: u32 = 869;
+    /// IPv4/IPv6 network block (`cidr`) — OID 650.
+    pub const CIDR: u32 = 650;
+    /// MAC address (`macaddr`) — OID 829.
+    pub const MACADDR: u32 = 829;
+
+    /// `bool[]` array — OID 1000.
+    pub const BOOL_ARRAY: u32 = 1000;
+    /// `int2[]` array — OID 1005.
+    pub const INT2_ARRAY: u32 = 1005;
+    /// `int4[]` array — OID 1007.
+    pub const INT4_ARRAY: u32 = 1007;
+    /// `int8[]` array — OID 1016.
+    pub const INT8_ARRAY: u32 = 1016;
+    /// `text[]` array — OID 1009.
+    pub const TEXT_ARRAY: u32 = 1009;
+    /// `varchar[]` array — OID 1015.
+    pub const VARCHAR_ARRAY: u32 = 1015;
+    /// `float4[]` array — OID 1021.
+    pub const FLOAT4_ARRAY: u32 = 1021;
+    /// `float8[]` array — OID 1022.
+    pub const FLOAT8_ARRAY: u32 = 1022;
+    /// `uuid[]` array — OID 2951.
+    pub const UUID_ARRAY: u32 = 2951;
+    /// `inet[]` array — OID 1041.
+    pub const INET_ARRAY: u32 = 1041;
+    /// `cidr[]` array — OID 651.
+    pub const CIDR_ARRAY: u32 = 651;
+    /// `macaddr[]` array — OID 1040.
+    pub const MACADDR_ARRAY: u32 = 1040;
+    /// `jsonb[]` array — OID 3807.
+    pub const JSONB_ARRAY: u32 = 3807;
+    /// `json[]` array — OID 199.
+    pub const JSON_ARRAY: u32 = 199;
+    /// `bytea[]` array — OID 1001.
+    pub const BYTEA_ARRAY: u32 = 1001;
+    /// `name[]` array — OID 1003.
+    pub const NAME_ARRAY: u32 = 1003;
+    /// `bpchar[]` array — OID 1014.
+    pub const BPCHAR_ARRAY: u32 = 1014;
+    /// `oid[]` array — OID 1028.
+    pub const OID_ARRAY: u32 = 1028;
+    /// `numeric[]` array — OID 1231.
+    pub const NUMERIC_ARRAY: u32 = 1231;
+    /// `date[]` array — OID 1182.
+    pub const DATE_ARRAY: u32 = 1182;
+    /// `time[]` array — OID 1183.
+    pub const TIME_ARRAY: u32 = 1183;
+    /// `timestamp[]` array — OID 1115.
+    pub const TIMESTAMP_ARRAY: u32 = 1115;
