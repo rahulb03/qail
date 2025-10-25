@@ -197,3 +197,103 @@ fn truncate_lock_explain_encode_natively() {
 
 #[test]
 fn put_is_rejected_with_a_pointer_to_the_guarded_upsert() {
+    let cmd = Qail::put("orders").columns(["id"]).set_value("id", 1);
+    let err = native_err(&cmd);
+    assert!(err.contains("on_conflict_update"), "{err}");
+}
+
+// ── D9: Unicode identifier atoms ────────────────────────────────────
+
+#[test]
+fn unicode_identifier_atoms_encode_natively() {
+    let cmd = Qail::get("café").columns(["naïve"]).eq("größe", 3);
+    let (sql, _) = native(&cmd);
+    assert_eq!(sql, "SELECT naïve FROM café WHERE größe = $1");
+    assert_eq!(cmd.to_sql(), "SELECT naïve FROM café WHERE größe = 3");
+}
+
+// ── D15: UPDATE subscript / field assignment targets ────────────────
+
+fn subscript(column: &str, index: i64) -> Expr {
+    Expr::Subscript {
+        expr: Box::new(Expr::Named(column.into())),
+        index: Box::new(Expr::Literal(Value::Int(index))),
+        alias: None,
+    }
+}
+
+fn assign(target: Expr, value: impl Into<Value>) -> Condition {
+    Condition {
+        left: target,
+        op: Operator::Eq,
+        value: value.into(),
+        is_array_unnest: false,
+    }
+}
+
+#[test]
+fn update_array_element_target() {
+    let mut cmd = Qail::set("people").eq("id", 1);
+    cmd.cages.push(qail_core::ast::Cage {
+        kind: qail_core::ast::CageKind::Payload,
+        conditions: vec![assign(subscript("names", 1), "updated")],
+        logical_op: qail_core::ast::LogicalOp::And,
+    });
+
+    let (sql, params) = native(&cmd);
+    assert_eq!(sql, "UPDATE people SET names[1] = $1 WHERE id = $2");
+    assert_eq!(text_params(&params), ["updated", "1"]);
+    assert_eq!(
+        cmd.to_sql(),
+        "UPDATE people SET names[1] = 'updated' WHERE id = 1"
+    );
+}
+
+#[test]
+fn update_field_and_chained_targets_via_builder() {
+    let field = Expr::FieldAccess {
+        expr: Box::new(Expr::Named("address".into())),
+        field: "city".into(),
+        alias: None,
+    };
+    let chained = Expr::FieldAccess {
+        expr: Box::new(Expr::Subscript {
+            expr: Box::new(Expr::Named("stops".into())),
+            index: Box::new(Expr::Named("slot".into())),
+            alias: None,
+        }),
+        field: "name".into(),
+        alias: None,
+    };
+    let cmd = Qail::set("people")
+        .set_target(field, "Ubud")
+        .set_target(chained, "Gili")
+        .set_value("status", "moved")
+        .eq("id", 1);
+
+    let (sql, params) = native(&cmd);
+    assert_eq!(
+        sql,
+        "UPDATE people SET address.city = $1, stops[slot].name = $2, status = $3 WHERE id = $4"
+    );
+    assert_eq!(text_params(&params), ["Ubud", "Gili", "moved", "1"]);
+    assert_eq!(
+        cmd.to_sql(),
+        "UPDATE people SET address.city = 'Ubud', stops[slot].name = 'Gili', \
+         status = 'moved' WHERE id = 1"
+    );
+}
+
+#[test]
+fn update_targets_outside_the_model_fail_loudly() {
+    let function_target = Expr::FunctionCall {
+        name: "lower".into(),
+        args: vec![Expr::Named("names".into())],
+        alias: None,
+    };
+    let cmd = Qail::set("people").set_target(function_target, "x");
+    assert!(native_err(&cmd).contains("must be a column"));
+    // The preview's shape check refuses the whole statement before rendering.
+    let preview = cmd.to_sql();
+    assert!(
+        preview.starts_with("/* ERROR: update.payload.column must be a column"),

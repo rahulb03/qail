@@ -124,3 +124,129 @@ fn parse_optional_alias(input: &str) -> IResult<&str, Option<String>> {
         let (remaining, alias) = parse_bare_identifier(remaining)?;
         return Ok((remaining, Some(alias.to_string())));
     }
+
+    let trimmed = input.trim_start();
+    let consumed_ws = input.len() - trimmed.len();
+    let Some(first_word) = trimmed.split_whitespace().next() else {
+        return Ok((input, None));
+    };
+    let lower = first_word.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "using" | "on" | "when" | "then" | "matched" | "not" | "by"
+    ) {
+        return Ok((input, None));
+    }
+
+    let (remaining, alias) = parse_bare_identifier(trimmed)?;
+    Ok((
+        &input[consumed_ws + (trimmed.len() - remaining.len())..],
+        Some(alias.to_string()),
+    ))
+}
+
+fn parse_merge_clause(input: &str) -> IResult<&str, MergeClause> {
+    let (input, _) = multispace0(input)?;
+    let (input, _) = tag_no_case("when").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, match_kind) = parse_match_kind(input)?;
+    let (input, condition) = parse_optional_when_condition(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, _) = tag_no_case("then").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, action) = parse_merge_action(input)?;
+    validate_clause_action(&match_kind, &action, input)?;
+
+    Ok((
+        input,
+        MergeClause {
+            match_kind,
+            condition,
+            action,
+        },
+    ))
+}
+
+fn parse_match_kind(input: &str) -> IResult<&str, MergeMatchKind> {
+    alt((
+        value(MergeMatchKind::Matched, tag_no_case("matched")),
+        parse_not_matched,
+    ))
+    .parse(input)
+}
+
+fn parse_not_matched(input: &str) -> IResult<&str, MergeMatchKind> {
+    let (input, _) = tag_no_case("not").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, _) = tag_no_case("matched").parse(input)?;
+    let (input, _) = multispace0(input)?;
+
+    if let Ok((remaining, _)) = tag_no_case::<_, _, nom::error::Error<&str>>("by").parse(input) {
+        let (remaining, _) = multispace1(remaining)?;
+        let (remaining, kind) = alt((
+            value(MergeMatchKind::NotMatchedBySource, tag_no_case("source")),
+            value(MergeMatchKind::NotMatchedByTarget, tag_no_case("target")),
+        ))
+        .parse(remaining)?;
+        return Ok((remaining, kind));
+    }
+
+    Ok((input, MergeMatchKind::NotMatchedByTarget))
+}
+
+fn parse_optional_when_condition(input: &str) -> IResult<&str, Vec<Condition>> {
+    let (input, _) = multispace0(input)?;
+    if let Ok((remaining, _)) = tag_no_case::<_, _, nom::error::Error<&str>>("and").parse(input) {
+        let (remaining, _) = multispace1(remaining)?;
+        parse_and_conditions(remaining)
+    } else {
+        Ok((input, Vec::new()))
+    }
+}
+
+fn parse_and_conditions(input: &str) -> IResult<&str, Vec<Condition>> {
+    let (input, first) = parse_condition(input)?;
+    let (input, rest) = many0((
+        multispace0,
+        tag_no_case("and"),
+        multispace1,
+        parse_condition,
+    ))
+    .parse(input)?;
+
+    let mut conditions = Vec::with_capacity(1 + rest.len());
+    conditions.push(first);
+    conditions.extend(rest.into_iter().map(|(_, _, _, condition)| condition));
+    Ok((input, conditions))
+}
+
+fn parse_merge_action(input: &str) -> IResult<&str, MergeAction> {
+    alt((
+        parse_update_action,
+        parse_insert_action,
+        value(MergeAction::Delete, tag_no_case("delete")),
+        value(
+            MergeAction::DoNothing,
+            (tag_no_case("do"), multispace1, tag_no_case("nothing")),
+        ),
+        value(MergeAction::DoNothing, tag_no_case("nothing")),
+    ))
+    .parse(input)
+}
+
+fn parse_update_action(input: &str) -> IResult<&str, MergeAction> {
+    let (input, _) = tag_no_case("update").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, _) = tag_no_case("set").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, assignments) = separated_list1(
+        (multispace0, char(','), multispace0),
+        parse_merge_assignment,
+    )
+    .parse(input)?;
+    if !assignment_targets_are_unique(&assignments) {
+        return Err(merge_shape_error(input));
+    }
+    Ok((input, MergeAction::Update { assignments }))
+}
+
