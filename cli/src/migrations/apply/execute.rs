@@ -685,3 +685,346 @@ fn obvious_destructive_ops(cmds: &[Qail]) -> Vec<String> {
             Action::DropIndex => {
                 let name = cmd
                     .index_def
+                    .as_ref()
+                    .map(|idx| idx.name.as_str())
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or(cmd.table.as_str());
+                ops.push(format!("DROP INDEX {}", name));
+            }
+            _ => {}
+        }
+    }
+
+    ops
+}
+
+async fn execute_migration_commands(
+    pg: &mut qail_pg::PgDriver,
+    cmds: &[Qail],
+    migration_name: &str,
+    adopt_existing: bool,
+) -> Result<()> {
+    if cmds.is_empty() {
+        return Ok(());
+    }
+
+    for (idx, cmd) in cmds.iter().enumerate() {
+        let savepoint = if adopt_existing {
+            Some(format!("qail_apply_cmd_{}", idx + 1))
+        } else {
+            None
+        };
+
+        if let Some(ref sp) = savepoint {
+            pg.execute(&savepoint_cmd(sp)).await.map_err(|e| {
+                anyhow!(
+                    "Failed to create savepoint '{}' before migration command {} in '{}': {}",
+                    sp,
+                    idx + 1,
+                    migration_name,
+                    e
+                )
+            })?;
+        }
+
+        if let Err(err) = pg.execute(cmd).await {
+            let err_text = err.to_string();
+            if adopt_existing && should_adopt_existing_error(cmd.action, &err_text) {
+                if let Some(ref sp) = savepoint {
+                    pg.execute(&rollback_to_savepoint_cmd(sp))
+                        .await
+                        .map_err(|e| {
+                            anyhow!(
+                                "Failed to rollback to savepoint '{}' after adopting existing object in '{}': {}",
+                                sp,
+                                migration_name,
+                                e
+                            )
+                        })?;
+                    pg.execute(&release_savepoint_cmd(sp)).await.map_err(|e| {
+                        anyhow!(
+                            "Failed to release savepoint '{}' after adopting existing object in '{}': {}",
+                            sp,
+                            migration_name,
+                            e
+                        )
+                    })?;
+                }
+                println!(
+                    "  {} Adopted existing object: action={:?} target='{}' (migration='{}')",
+                    "⚠".yellow(),
+                    cmd.action,
+                    cmd.table.cyan(),
+                    migration_name
+                );
+                continue;
+            }
+            if let Some(ref sp) = savepoint {
+                let _ = pg.execute(&rollback_to_savepoint_cmd(sp)).await;
+            }
+            return Err(anyhow!(
+                "Migration command {} failed in '{}': action={:?} table='{}' error={}",
+                idx + 1,
+                migration_name,
+                cmd.action,
+                cmd.table,
+                err_text
+            ));
+        }
+
+        if let Some(ref sp) = savepoint {
+            pg.execute(&release_savepoint_cmd(sp)).await.map_err(|e| {
+                anyhow!(
+                    "Failed to release savepoint '{}' after migration command {} in '{}': {}",
+                    sp,
+                    idx + 1,
+                    migration_name,
+                    e
+                )
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+fn savepoint_cmd(name: &str) -> Qail {
+    Qail {
+        action: Action::Savepoint,
+        savepoint_name: Some(name.to_string()),
+        ..Default::default()
+    }
+}
+
+fn rollback_to_savepoint_cmd(name: &str) -> Qail {
+    Qail {
+        action: Action::RollbackToSavepoint,
+        savepoint_name: Some(name.to_string()),
+        ..Default::default()
+    }
+}
+
+fn release_savepoint_cmd(name: &str) -> Qail {
+    Qail {
+        action: Action::ReleaseSavepoint,
+        savepoint_name: Some(name.to_string()),
+        ..Default::default()
+    }
+}
+
+fn should_adopt_existing_error(action: Action, error_text: &str) -> bool {
+    if !is_adoptable_create_action(action) {
+        return false;
+    }
+
+    if let Some(code) = extract_sqlstate(error_text)
+        && matches!(code, "42P07" | "42710" | "42701" | "42P06" | "42723")
+    {
+        return true;
+    }
+
+    let lower = error_text.to_ascii_lowercase();
+    lower.contains("already exists")
+        || lower.contains("already has row security enabled")
+        || lower.contains("already has row security forced")
+}
+
+fn is_adoptable_create_action(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Make
+            | Action::Index
+            | Action::CreateMaterializedView
+            | Action::CreateView
+            | Action::CreateFunction
+            | Action::CreateTrigger
+            | Action::CreateExtension
+            | Action::CreateSequence
+            | Action::CreateEnum
+            | Action::CreatePolicy
+            | Action::AlterAddConstraint
+            | Action::AlterEnableRls
+            | Action::AlterForceRls
+    )
+}
+
+fn extract_sqlstate(error_text: &str) -> Option<&str> {
+    let start = error_text.find('[')?;
+    let rest = &error_text[start + 1..];
+    let end = rest.find(']')?;
+    let code = &rest[..end];
+    if code.len() == 5 && code.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+        Some(code)
+    } else {
+        None
+    }
+}
+
+async fn verify_applied_commands_effects(
+    pg: &mut qail_pg::PgDriver,
+    migration_name: &str,
+    cmds: &[Qail],
+) -> Result<()> {
+    if cmds.is_empty() {
+        return Ok(());
+    }
+
+    let mut failures = Vec::<String>::new();
+    let policy_expectations = collect_policy_final_expectations(cmds);
+    let constraint_expectations = collect_constraint_final_expectations(cmds);
+
+    for cmd in cmds {
+        match cmd.action {
+            Action::Make => {
+                if !table_exists(pg, &cmd.table).await? {
+                    failures.push(format!("expected table '{}' to exist", cmd.table));
+                    continue;
+                }
+                verify_created_table_shape(pg, cmd, &mut failures).await?;
+                verify_table_constraints(pg, cmd, &mut failures).await?;
+            }
+            Action::Alter => {
+                for column in extract_column_names(&cmd.columns) {
+                    if !column_exists(pg, &cmd.table, &column).await? {
+                        failures.push(format!(
+                            "expected column '{}.{}' to exist",
+                            cmd.table, column
+                        ));
+                    }
+                }
+                verify_table_constraints(pg, cmd, &mut failures).await?;
+            }
+            Action::AlterAddConstraint => {
+                // Verified in final-state pass below so drop/add replacements in the
+                // same migration are checked by the last command's intent.
+            }
+            Action::Drop if table_exists(pg, &cmd.table).await? => {
+                failures.push(format!("expected table '{}' to be dropped", cmd.table));
+            }
+            Action::Drop => {}
+            Action::Index => {
+                let index_name = cmd
+                    .index_def
+                    .as_ref()
+                    .map(|idx| idx.name.as_str())
+                    .unwrap_or(cmd.table.as_str());
+                let index_name = strip_optional_if_exists_prefix(index_name);
+                if !index_name.is_empty() && !index_exists(pg, &index_name).await? {
+                    failures.push(format!("expected index '{}' to exist", index_name));
+                }
+            }
+            Action::DropIndex => {
+                let index_name = strip_optional_if_exists_prefix(&cmd.table);
+                if !index_name.is_empty() && index_exists(pg, &index_name).await? {
+                    failures.push(format!("expected index '{}' to be dropped", index_name));
+                }
+            }
+            Action::AlterDrop => {
+                for column in extract_column_names(&cmd.columns) {
+                    if column_exists(pg, &cmd.table, &column).await? {
+                        failures.push(format!(
+                            "expected column '{}.{}' to be dropped",
+                            cmd.table, column
+                        ));
+                    }
+                }
+            }
+            Action::AlterDropConstraint => {
+                // Verified in final-state pass below so drop/add replacements in the
+                // same migration are checked by the last command's intent.
+            }
+            Action::Mod => {
+                for rename_expr in cmd.columns.iter().filter_map(|col| match col {
+                    Expr::Named(raw) => Some(raw.as_str()),
+                    _ => None,
+                }) {
+                    let Some((old_col, new_col)) = parse_rename_expr(rename_expr) else {
+                        continue;
+                    };
+
+                    let old_exists = column_exists(pg, &cmd.table, old_col).await?;
+                    let new_exists = column_exists(pg, &cmd.table, new_col).await?;
+                    if old_exists || !new_exists {
+                        failures.push(format!(
+                            "expected rename '{}.{} -> {}' to be applied (old_exists={}, new_exists={})",
+                            cmd.table, old_col, new_col, old_exists, new_exists
+                        ));
+                    }
+                }
+            }
+            Action::AlterEnableRls => match table_rls_flags(pg, &cmd.table).await? {
+                Some((enabled, _)) if enabled => {}
+                Some((enabled, _)) => failures.push(format!(
+                    "expected table '{}' RLS enabled (relrowsecurity={})",
+                    cmd.table, enabled
+                )),
+                None => failures.push(format!(
+                    "expected table '{}' to exist for RLS enable verification",
+                    cmd.table
+                )),
+            },
+            Action::AlterForceRls => match table_rls_flags(pg, &cmd.table).await? {
+                Some((_, forced)) if forced => {}
+                Some((_, forced)) => failures.push(format!(
+                    "expected table '{}' FORCE RLS enabled (relforcerowsecurity={})",
+                    cmd.table, forced
+                )),
+                None => failures.push(format!(
+                    "expected table '{}' to exist for FORCE RLS verification",
+                    cmd.table
+                )),
+            },
+            Action::CreatePolicy => {
+                // Verified in final-state pass below so mixed drop/create sequences in the
+                // same migration are checked by the last command's intent.
+            }
+            Action::DropPolicy => {
+                // Verified in final-state pass below so mixed drop/create sequences in the
+                // same migration are checked by the last command's intent.
+            }
+            _ => {}
+        }
+    }
+
+    for ((table, constraint_name), should_exist) in constraint_expectations {
+        if constraint_name.is_empty() {
+            if should_exist {
+                failures.push(format!(
+                    "expected named constraint on table '{}' to exist",
+                    table
+                ));
+            }
+            continue;
+        }
+        let exists = table_constraint_exists(pg, &table, &constraint_name).await?;
+        if should_exist && !exists {
+            failures.push(format!(
+                "expected constraint '{}.{}' to exist",
+                table, constraint_name
+            ));
+        }
+        if !should_exist && exists {
+            failures.push(format!(
+                "expected constraint '{}.{}' to be dropped",
+                table, constraint_name
+            ));
+        }
+    }
+
+    for ((table, policy_name), should_exist) in policy_expectations {
+        let exists = policy_exists(pg, &table, &policy_name).await?;
+        if should_exist && !exists {
+            failures.push(format!(
+                "expected policy '{}' on table '{}' to exist",
+                policy_name, table
+            ));
+        }
+        if !should_exist && exists {
+            failures.push(format!(
+                "expected policy '{}' on table '{}' to be dropped",
+                policy_name, table
+            ));
+        }
+    }
+
+    if failures.is_empty() {
