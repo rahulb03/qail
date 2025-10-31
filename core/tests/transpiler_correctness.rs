@@ -212,3 +212,110 @@ fn select_with_in_operator() {
 // ============================================================================
 // INSERT
 // ============================================================================
+
+#[test]
+fn insert_via_payload_cage() {
+    let cmd = Qail {
+        action: Action::Add,
+        table: "users".to_string(),
+        cages: vec![payload_cage(vec![
+            cond("name", Operator::Eq, Value::String("Alice".to_string())),
+            cond(
+                "email",
+                Operator::Eq,
+                Value::String("alice@example.com".to_string()),
+            ),
+        ])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.starts_with("INSERT"), "Must start with INSERT: {}", sql);
+    assert!(sql.contains("users"), "Must contain table name: {}", sql);
+    assert!(sql.contains("VALUES"), "Must contain VALUES: {}", sql);
+}
+
+#[test]
+fn insert_with_returning() {
+    let cmd = Qail {
+        action: Action::Add,
+        table: "orders".to_string(),
+        cages: vec![payload_cage(vec![cond(
+            "total",
+            Operator::Eq,
+            Value::Int(500),
+        )])],
+        returning: Some(vec![
+            Expr::Named("id".to_string()),
+            Expr::Named("created_at".to_string()),
+        ]),
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.contains("RETURNING"), "Must contain RETURNING: {}", sql);
+    assert!(sql.contains("id"), "Must contain 'id' column: {}", sql);
+}
+
+#[test]
+fn insert_named_payload_lists_its_columns() {
+    let cmd = Qail::add("orders")
+        .set_value("status", "paid")
+        .returning(["id"]);
+    assert_eq!(
+        cmd.to_sql(),
+        "INSERT INTO orders (status) VALUES ('paid') RETURNING id"
+    );
+}
+
+#[test]
+fn insert_values_come_from_the_payload_cage() {
+    let cmd = Qail::add("orders")
+        .columns(["status"])
+        .filter("id", Operator::Eq, 99)
+        .set_value("status", "paid")
+        .returning(["id"]);
+    assert_eq!(
+        cmd.to_sql(),
+        "INSERT INTO orders (status) VALUES ('paid') RETURNING id"
+    );
+}
+
+#[test]
+fn update_positional_values_pair_with_explicit_columns() {
+    let cmd = Qail::set("orders")
+        .columns(["status"])
+        .values([Value::String("paid".to_string())]);
+    assert_eq!(cmd.to_sql(), "UPDATE orders SET status = 'paid'");
+}
+
+// ============================================================================
+// UPDATE
+// ============================================================================
+
+#[test]
+fn update_with_set_and_where() {
+    let cmd = Qail {
+        action: Action::Set,
+        table: "users".to_string(),
+        cages: vec![
+            payload_cage(vec![cond(
+                "name",
+                Operator::Eq,
+                Value::String("Bob".to_string()),
+            )]),
+            filter_cage(vec![cond("id", Operator::Eq, Value::Int(1))]),
+        ],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.starts_with("UPDATE"), "Must start with UPDATE: {}", sql);
+    assert!(sql.contains("SET"), "Must contain SET: {}", sql);
+    assert!(sql.contains("WHERE"), "Must contain WHERE: {}", sql);
+}
+
+// ============================================================================
+// DELETE
+// ============================================================================
+
+#[test]
+fn delete_with_where() {
+    let cmd = Qail {
