@@ -328,3 +328,113 @@ pub async fn migrate_up(
             MigrationChoice::Proceed => {
                 println!("{}", "Proceeding without backup...".dimmed());
             }
+        }
+    }
+
+    // Begin transaction for atomic migration
+    println!("{}", "Starting transaction...".dimmed());
+    let apply_started_ms = now_epoch_ms();
+    driver
+        .begin()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to start transaction: {}", e))?;
+
+    // Ensure migration table exists (AST-native bootstrap)
+    ensure_migration_table(&mut driver)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to create migration table: {}", e))?;
+
+    let mut applied = 0;
+    let mut sql_up_all = String::new();
+
+    for (i, cmd) in cmds.iter().enumerate() {
+        println!(
+            "  {} {} {}",
+            format!("[{}/{}]", i + 1, cmds.len()).cyan(),
+            format!("{}", cmd.action).yellow(),
+            cmd.table
+        );
+
+        let sql = cmd.to_sql();
+        sql_up_all.push_str(&sql);
+        sql_up_all.push_str(";\n");
+
+        if let Err(e) = driver.execute(cmd).await {
+            println!("{}", "Rolling back transaction...".red());
+            let _ = driver.rollback().await;
+            return Err(anyhow::anyhow!(
+                "Migration failed at step {}/{}: {}\nTransaction rolled back - database unchanged.",
+                i + 1,
+                cmds.len(),
+                e
+            ));
+        }
+        applied += 1;
+    }
+
+    // === PHASE 2: Post-apply Verification Gates ===
+    post_apply_verify(&mut driver, &new_schema, &cmds).await?;
+
+    let apply_finished_ms = now_epoch_ms();
+    let version = crate::time::timestamp_version();
+    let checksum = crate::time::md5_hex(&sql_up_all);
+    let affected_rows_est: i64 = impacts
+        .iter()
+        .map(|i| i64::try_from(i.rows_affected).unwrap_or(i64::MAX))
+        .sum();
+    let destructive_ops = impacts.iter().filter(|i| i.is_destructive).count();
+    let risk_summary = format!(
+        "destructive_ops={};estimated_rows={};allow_destructive_flag={};allow_lock_risk_flag={};shadow_receipt_required={};policy_destructive={:?};policy_lock_risk={:?};policy_lock_risk_max_score={}",
+        destructive_ops,
+        affected_rows_est,
+        allow_destructive,
+        allow_lock_risk,
+        policy.require_shadow_receipt && !allow_no_shadow_receipt,
+        policy.destructive,
+        policy.lock_risk,
+        policy.lock_risk_max_score
+    );
+
+    let receipt = MigrationReceipt {
+        version: version.clone(),
+        name: format!("auto_{}", version),
+        checksum,
+        sql_up: sql_up_all,
+        git_sha: runtime_git_sha(),
+        qail_version: env!("CARGO_PKG_VERSION").to_string(),
+        actor: runtime_actor(),
+        started_at_ms: Some(apply_started_ms),
+        finished_at_ms: Some(apply_finished_ms),
+        duration_ms: Some(apply_finished_ms.saturating_sub(apply_started_ms)),
+        affected_rows_est: Some(affected_rows_est),
+        risk_summary: Some(risk_summary),
+        shadow_checksum: Some(planned_checksum),
+    };
+
+    write_migration_receipt(&mut driver, &receipt)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to record migration: {}", e))?;
+
+    // Commit transaction
+    driver
+        .commit()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to commit transaction: {}", e))?;
+
+    println!(
+        "{}",
+        format!("✓ {} migrations applied successfully (atomic)", applied)
+            .green()
+            .bold()
+    );
+    println!("  Recorded as migration: {}", version.cyan());
+    Ok(())
+}
+
+fn print_impact_warnings(impact: &qail_core::analyzer::MigrationImpact) {
+    if impact.warnings.is_empty() {
+        return;
+    }
+
+    println!();
+    println!("{}", "⚠️  Manual review warnings".yellow().bold());
