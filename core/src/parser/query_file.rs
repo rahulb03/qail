@@ -108,3 +108,114 @@ fn rust_type_expr(input: &str) -> IResult<&str, &str> {
     let mut angle_depth = 0usize;
     let mut end = None;
 
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '<' => {
+                angle_depth += 1;
+            }
+            '>' => {
+                let Some(next) = angle_depth.checked_sub(1) else {
+                    return Err(nom::Err::Error(nom::error::Error::new(
+                        input,
+                        nom::error::ErrorKind::TakeWhile1,
+                    )));
+                };
+                angle_depth = next;
+            }
+            ',' | ')' if angle_depth == 0 => {
+                end = Some(idx);
+                break;
+            }
+            ':' if angle_depth == 0
+                && !input[..idx].ends_with(':')
+                && !input[idx + ch.len_utf8()..].starts_with(':') =>
+            {
+                end = Some(idx);
+                break;
+            }
+            c if c.is_whitespace() && angle_depth == 0 => {
+                end = Some(idx);
+                break;
+            }
+            c if c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '[' | ']' | '.') => {}
+            _ => {
+                return Err(nom::Err::Error(nom::error::Error::new(
+                    input,
+                    nom::error::ErrorKind::TakeWhile1,
+                )));
+            }
+        }
+    }
+
+    let end = end.unwrap_or(input.len());
+    if end == 0 || angle_depth != 0 {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::TakeWhile1,
+        )));
+    }
+    let typ = &input[..end];
+    if !validate_rust_type_expr(typ) {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::TakeWhile1,
+        )));
+    }
+    Ok((&input[end..], typ))
+}
+
+fn validate_rust_type_expr(typ: &str) -> bool {
+    validate_rust_type_generics(typ)
+        && validate_rust_type_paths(typ)
+        && validate_rust_type_group_adjacency(typ)
+}
+
+fn validate_rust_type_generics(typ: &str) -> bool {
+    let mut stack: Vec<Option<char>> = Vec::new();
+
+    for ch in typ.chars() {
+        match ch {
+            '<' => stack.push(None),
+            '>' => {
+                let Some(last_arg) = stack.pop() else {
+                    return false;
+                };
+                if !matches!(last_arg, Some('t')) {
+                    return false;
+                }
+                if let Some(parent) = stack.last_mut() {
+                    *parent = Some('t');
+                }
+            }
+            ',' if !stack.is_empty() => {
+                let Some(current) = stack.last_mut() else {
+                    return false;
+                };
+                if !matches!(current, Some('t')) {
+                    return false;
+                }
+                *current = Some(',');
+            }
+            c if c.is_whitespace() => {}
+            _ if !stack.is_empty() => {
+                if let Some(current) = stack.last_mut() {
+                    *current = Some('t');
+                }
+            }
+            _ => {}
+        }
+    }
+
+    stack.is_empty()
+}
+
+fn validate_rust_type_paths(typ: &str) -> bool {
+    let mut token = String::new();
+
+    for ch in typ.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '.') {
+            token.push(ch);
+            continue;
+        }
+
+        if !token.is_empty() {

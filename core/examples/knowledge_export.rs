@@ -98,3 +98,103 @@ fn main() {
 #[derive(Debug)]
 struct Production {
     name: String,
+    construct: String,
+    file: String,
+    doc: Option<String>,
+    example: Option<String>,
+    keywords: Vec<String>,
+    calls: Vec<String>,
+}
+
+/// Collects `tag_no_case("...")` literals and `parse_*` callees from a fn body.
+#[derive(Default)]
+struct BodyWalker {
+    keywords: BTreeSet<String>,
+    calls: BTreeSet<String>,
+}
+
+impl<'ast> Visit<'ast> for BodyWalker {
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(path) = &*call.func
+            && let Some(last) = path.path.segments.last()
+        {
+            let name = last.ident.to_string();
+
+            if name == "tag_no_case" || name == "tag" {
+                if let Some(syn::Expr::Lit(lit)) = call.args.first()
+                    && let syn::Lit::Str(s) = &lit.lit
+                {
+                    self.keywords.insert(s.value());
+                }
+            } else if name.starts_with("parse_") {
+                self.calls.insert(name);
+            }
+        }
+
+        syn::visit::visit_expr_call(self, call);
+    }
+
+    fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+        // Combinators are often passed by name rather than called directly.
+        if let Some(last) = path.path.segments.last() {
+            let name = last.ident.to_string();
+            if name.starts_with("parse_") {
+                self.calls.insert(name);
+            }
+        }
+        syn::visit::visit_expr_path(self, path);
+    }
+}
+
+fn extract_grammar(root: &Path) -> Vec<Production> {
+    let dir = root.join("core/src/parser/grammar");
+    let mut productions = Vec::new();
+
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+        .expect("read grammar directory")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+        .collect();
+    files.sort();
+
+    for path in files {
+        let src = fs::read_to_string(&path).expect("read grammar file");
+        let file = syn::parse_file(&src).expect("parse grammar file as Rust");
+        let rel = relative(root, &path);
+        let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+
+        for item in &file.items {
+            let syn::Item::Fn(func) = item else { continue };
+            let name = func.sig.ident.to_string();
+            if !name.starts_with("parse_") {
+                continue;
+            }
+
+            let doc = doc_comment(&func.attrs);
+            // `/// Parse: <snippet>` is the established convention for showing
+            // what a production accepts.
+            let example = doc.as_deref().and_then(|d| {
+                d.lines()
+                    .find_map(|line| line.trim().strip_prefix("Parse:"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && s.to_lowercase() != "nothing")
+            });
+
+            let mut walker = BodyWalker::default();
+            walker.visit_block(&func.block);
+
+            productions.push(Production {
+                construct: construct_of(&name, &stem),
+                name,
+                file: rel.clone(),
+                doc,
+                example,
+                keywords: walker.keywords.into_iter().collect(),
+                calls: walker.calls.into_iter().collect(),
+            });
+        }
+    }
+
+    productions
+}
+
