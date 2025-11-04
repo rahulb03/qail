@@ -115,3 +115,121 @@ pub struct Validator {
     /// Column types indexed by table.column.
     column_types: HashMap<String, HashMap<String, String>>,
 }
+
+impl Default for Validator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Validator {
+    /// Create a new Validator with known tables and columns.
+    pub fn new() -> Self {
+        Self {
+            tables: Vec::new(),
+            columns: HashMap::new(),
+            column_types: HashMap::new(),
+        }
+    }
+
+    /// Register a table and its columns.
+    pub fn add_table(&mut self, table: &str, cols: &[&str]) {
+        self.tables.push(table.to_string());
+        self.columns.insert(
+            table.to_string(),
+            cols.iter().map(|s| s.to_string()).collect(),
+        );
+    }
+
+    /// Register a table name only (no column metadata).
+    ///
+    /// Useful for views discovered from schema text where build-time parser
+    /// does not infer projected columns. Table existence is validated, while
+    /// column-level checks are skipped.
+    pub fn add_table_name(&mut self, table: &str) {
+        self.tables.push(table.to_string());
+    }
+
+    /// Register a table with column types (for future type validation).
+    ///
+    /// # Arguments
+    ///
+    /// * `table` — Table name to register.
+    /// * `cols` — Slice of `(column_name, column_type)` pairs.
+    pub fn add_table_with_types(&mut self, table: &str, cols: &[(&str, &str)]) {
+        self.tables.push(table.to_string());
+        let col_names: Vec<String> = cols.iter().map(|(name, _)| name.to_string()).collect();
+        self.columns.insert(table.to_string(), col_names);
+
+        let type_map: HashMap<String, String> = cols
+            .iter()
+            .map(|(name, typ)| (name.to_string(), typ.to_string()))
+            .collect();
+        self.column_types.insert(table.to_string(), type_map);
+    }
+
+    /// Get list of all table names (for autocomplete).
+    pub fn table_names(&self) -> &[String] {
+        &self.tables
+    }
+
+    /// Get column names for a table (for autocomplete).
+    pub fn column_names(&self, table: &str) -> Option<&Vec<String>> {
+        self.columns.get(table)
+    }
+
+    /// Check if a table exists.
+    pub fn table_exists(&self, table: &str) -> bool {
+        self.tables.contains(&table.to_string())
+    }
+
+    /// Check if a table exists. If not, returns structured error with suggestion.
+    pub fn validate_table(&self, table: &str) -> Result<(), ValidationError> {
+        if self.tables.contains(&table.to_string()) {
+            Ok(())
+        } else {
+            let suggestion = self.did_you_mean(table, &self.tables);
+            Err(ValidationError::TableNotFound {
+                table: table.to_string(),
+                suggestion,
+            })
+        }
+    }
+
+    /// Check if a column exists in a table. If not, returns a structured error.
+    ///
+    /// # Arguments
+    ///
+    /// * `table` — Table to look up.
+    /// * `column` — Column name to validate.
+    pub fn validate_column(&self, table: &str, column: &str) -> Result<(), ValidationError> {
+        // If table doesn't exist, skip column validation (table error takes precedence)
+        if !self.tables.contains(&table.to_string()) {
+            return Ok(());
+        }
+
+        // Always allow *
+        if column == "*" {
+            return Ok(());
+        }
+
+        // Skip SQL expressions — these are not plain column names.
+        // Covers: COUNT(*), id::text, leg_ids[1], brand_name AS alias,
+        //         count(distinct x), EXCLUDED.col, NOW(), etc.
+        if column.contains('(')
+            || column.contains('[')
+            || column.contains("::")
+            || column.contains(" AS ")
+            || column.contains(" as ")
+            || column.starts_with("distinct ")
+            || column.starts_with("DISTINCT ")
+        {
+            return Ok(());
+        }
+
+        // Qualified names like "table.column" — validate against the referenced table
+        if column.contains('.') {
+            let parts: Vec<&str> = column.split('.').collect();
+            if parts.len() == 3 && parts[0] == "public" {
+                let public_table = format!("{}.{}", parts[0], parts[1]);
+                if self.tables.contains(&public_table) {
