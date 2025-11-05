@@ -233,3 +233,121 @@ impl Validator {
             if parts.len() == 3 && parts[0] == "public" {
                 let public_table = format!("{}.{}", parts[0], parts[1]);
                 if self.tables.contains(&public_table) {
+                    return self.validate_column(&public_table, parts[2]);
+                }
+                if self.tables.contains(&parts[1].to_string()) {
+                    return self.validate_column(parts[1], parts[2]);
+                }
+            }
+            if parts.len() == 2 {
+                // Only validate if the referenced table is known to the validator
+                if self.tables.contains(&parts[0].to_string()) {
+                    return self.validate_column(parts[0], parts[1]);
+                }
+                let public_table = format!("public.{}", parts[0]);
+                if self.tables.contains(&public_table) {
+                    return self.validate_column(&public_table, parts[1]);
+                }
+            }
+            // Unknown table prefix or complex dotted path — allow (might be JSON)
+            return Ok(());
+        }
+
+        if let Some(cols) = self.columns.get(table) {
+            if cols.contains(&column.to_string()) {
+                Ok(())
+            } else {
+                let suggestion = self.did_you_mean(column, cols);
+                Err(ValidationError::ColumnNotFound {
+                    table: table.to_string(),
+                    column: column.to_string(),
+                    suggestion,
+                })
+            }
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Extract column name from an Expr for validation.
+    fn extract_column_name(expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Named(name) => Some(name.clone()),
+            Expr::Aliased { name, .. } => Some(name.clone()),
+            // Empty when the arguments are expressions in `args`.
+            Expr::Aggregate { col, .. } if !col.is_empty() => Some(col.clone()),
+            Expr::Cast { expr, .. } => Self::extract_column_name(expr),
+            Expr::JsonAccess { column, .. } => Some(column.clone()),
+            _ => None,
+        }
+    }
+
+    /// Get column type for a table.column
+    pub fn get_column_type(&self, table: &str, column: &str) -> Option<&String> {
+        self.column_types.get(table)?.get(column)
+    }
+
+    /// Validate that a Value's type matches the expected column type.
+    /// Returns Ok(()) if compatible, Err with TypeMismatch if not.
+    pub fn validate_value_type(
+        &self,
+        table: &str,
+        column: &str,
+        value: &crate::ast::Value,
+    ) -> Result<(), ValidationError> {
+        use crate::ast::Value;
+
+        // Get the expected type for this column
+        let expected_type = match self.get_column_type(table, column) {
+            Some(t) => t.to_uppercase(),
+            None => return Ok(()), // Column type unknown, skip validation
+        };
+
+        // NULL is always allowed (for nullable columns)
+        if matches!(value, Value::Null | Value::NullUuid) {
+            return Ok(());
+        }
+
+        // Param and NamedParam are runtime values - can't validate at compile time
+        if matches!(
+            value,
+            Value::Param(_)
+                | Value::NamedParam(_)
+                | Value::Function(_)
+                | Value::Subquery(_)
+                | Value::Expr(_)
+        ) {
+            return Ok(());
+        }
+
+        // Value::Array is used with IN/NOT IN operators — the array is a container
+        // of elements whose type should match the column, not the array itself.
+        // Skip type validation for arrays (the element types are checked at runtime).
+        if matches!(value, Value::Array(_)) {
+            return Ok(());
+        }
+
+        // Map Value variant to its type name
+        let value_type = match value {
+            Value::Bool(_) => "BOOLEAN",
+            Value::Int(_) => "INT",
+            Value::Float(_) => "FLOAT",
+            Value::String(_) => "TEXT",
+            Value::Uuid(_) => "UUID",
+            Value::Column(_) => return Ok(()), // Column reference, type checked elsewhere
+            Value::Interval { .. } => "INTERVAL",
+            Value::Timestamp(_) => "TIMESTAMP",
+            Value::Bytes(_) => "BYTEA",
+            Value::Vector(_) => "VECTOR",
+            Value::Json(_) => "JSONB",
+            _ => return Ok(()), // Unknown value type, skip
+        };
+
+        // Check compatibility
+        if !Self::types_compatible(&expected_type, value_type) {
+            return Err(ValidationError::TypeMismatch {
+                table: table.to_string(),
+                column: column.to_string(),
+                expected: expected_type,
+                got: value_type.to_string(),
+            });
