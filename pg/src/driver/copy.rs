@@ -113,3 +113,118 @@ fn decode_copy_text_field(field: &[u8]) -> PgResult<String> {
             b't' => {
                 out.push(b'\t');
                 idx += 2;
+            }
+            b'v' => {
+                out.push(0x0b);
+                idx += 2;
+            }
+            b'\\' => {
+                out.push(b'\\');
+                idx += 2;
+            }
+            b'0'..=b'7' => {
+                let mut value = 0u16;
+                let mut next = idx + 1;
+                for _ in 0..3 {
+                    let Some(&digit) = field.get(next) else {
+                        break;
+                    };
+                    if !(b'0'..=b'7').contains(&digit) {
+                        break;
+                    }
+                    value = (value * 8) + u16::from(digit - b'0');
+                    next += 1;
+                }
+                if value > u16::from(u8::MAX) {
+                    return Err(PgError::Protocol(format!(
+                        "COPY text octal escape is out of byte range: \\{:o}",
+                        value
+                    )));
+                }
+                out.push(value as u8);
+                idx = next;
+            }
+            b'x' => {
+                let mut value = 0u8;
+                let mut next = idx + 2;
+                let mut digits = 0;
+                while digits < 2 {
+                    let Some(&digit) = field.get(next) else {
+                        break;
+                    };
+                    let Some(nibble) = hex_nibble(digit) else {
+                        break;
+                    };
+                    value = (value << 4) | nibble;
+                    next += 1;
+                    digits += 1;
+                }
+                if digits == 0 {
+                    return Err(PgError::Protocol(
+                        "COPY text hex escape requires at least one hex digit".to_string(),
+                    ));
+                } else {
+                    out.push(value);
+                    idx = next;
+                }
+            }
+            other => {
+                out.push(other);
+                idx += 2;
+            }
+        }
+    }
+
+    String::from_utf8(out)
+        .map_err(|e| PgError::Protocol(format!("COPY text field is not valid UTF-8: {}", e)))
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline]
+fn return_with_desync<T>(conn: &mut PgConnection, err: PgError) -> PgResult<T> {
+    if matches!(
+        err,
+        PgError::Protocol(_) | PgError::Connection(_) | PgError::Timeout(_)
+    ) {
+        conn.mark_io_desynced();
+    }
+    Err(err)
+}
+
+fn encode_copy_export_sql(cmd: &Qail) -> PgResult<String> {
+    if cmd.action != Action::Export {
+        return Err(PgError::Query(
+            "copy_export requires Qail::Export action".to_string(),
+        ));
+    }
+
+    let (sql, params) =
+        AstEncoder::encode_cmd_sql(cmd).map_err(|e| PgError::Encode(e.to_string()))?;
+    if !params.is_empty() {
+        return Err(PgError::Encode(format!(
+            "copy_export cannot encode parameterized export with {} bind parameter(s); use an unfiltered export, a prefiltered database view, or a raw COPY statement with trusted SQL",
+            params.len()
+        )));
+    }
+
+    Ok(sql)
+}
+
+/// Maximum bytes a single COPY text row may accumulate across CopyData
+/// frames before a newline. `MAX_MESSAGE_SIZE` caps one frame; this caps the
+/// cross-frame accumulator so a newline-free stream cannot grow memory
+/// without bound.
+const MAX_COPY_TEXT_ROW_BYTES: usize = 16 * 1024 * 1024;
+
+fn drain_copy_text_rows<F>(pending: &mut Vec<u8>, chunk: &[u8], on_row: &mut F) -> PgResult<()>
+where
+    F: FnMut(Vec<String>) -> PgResult<()>,
+{
