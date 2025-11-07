@@ -119,3 +119,124 @@ impl BranchContext {
     pub fn has_branch(&self) -> bool {
         self.branch_id.is_some()
     }
+
+    /// Get the branch name, if any.
+    pub fn branch_name(&self) -> Option<&str> {
+        self.branch_id.as_deref()
+    }
+}
+
+impl std::fmt::Display for BranchContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.branch_id {
+            Some(name) => write!(f, "BranchContext({})", name),
+            None => write!(f, "BranchContext(main)"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_main_branch() {
+        let ctx = BranchContext::main();
+        assert!(ctx.is_main());
+        assert!(!ctx.has_branch());
+        assert_eq!(ctx.branch_name(), None);
+    }
+
+    #[test]
+    fn test_named_branch() {
+        let ctx = BranchContext::branch("feature-auth");
+        assert!(!ctx.is_main());
+        assert!(ctx.has_branch());
+        assert_eq!(ctx.branch_name(), Some("feature-auth"));
+    }
+
+    #[test]
+    fn test_from_header() {
+        assert!(BranchContext::from_header(None).unwrap().is_main());
+        assert!(BranchContext::from_header(Some("")).unwrap().is_main());
+        assert!(BranchContext::from_header(Some("main")).unwrap().is_main());
+        assert!(BranchContext::from_header(Some("MAIN")).unwrap().is_main());
+        assert_eq!(
+            BranchContext::from_header(Some("feat-1"))
+                .unwrap()
+                .branch_name(),
+            Some("feat-1")
+        );
+    }
+
+    #[test]
+    fn test_parse_header_strict_rejects_invalid() {
+        assert!(BranchContext::parse_header(Some("feat-1")).is_ok());
+        assert!(BranchContext::parse_header(Some("main")).is_ok());
+        assert!(BranchContext::parse_header(Some("MAIN")).is_ok());
+        assert!(BranchContext::parse_header(None).is_ok());
+        assert!(BranchContext::parse_header(Some("bad name")).is_err());
+        assert!(BranchContext::parse_header(Some("🚀")).is_err());
+    }
+
+    #[test]
+    fn test_display() {
+        assert_eq!(BranchContext::main().to_string(), "BranchContext(main)");
+        assert_eq!(
+            BranchContext::branch("dev").to_string(),
+            "BranchContext(dev)"
+        );
+    }
+
+    #[test]
+    fn test_equality() {
+        assert_eq!(BranchContext::main(), BranchContext::main());
+        assert_eq!(BranchContext::branch("a"), BranchContext::branch("a"));
+        assert_ne!(BranchContext::main(), BranchContext::branch("a"));
+    }
+
+    // ================================================================
+    // Branch name validation tests
+    // ================================================================
+
+    #[test]
+    fn test_valid_branch_names() {
+        assert!(BranchContext::is_valid_name("feature-auth"));
+        assert!(BranchContext::is_valid_name("dev"));
+        assert!(BranchContext::is_valid_name("release.1.0"));
+        assert!(BranchContext::is_valid_name("my_branch_2"));
+        assert!(BranchContext::is_valid_name("a")); // single char
+    }
+
+    #[test]
+    fn test_invalid_branch_names() {
+        assert!(!BranchContext::is_valid_name("")); // empty
+        assert!(!BranchContext::is_valid_name(".hidden")); // starts with dot
+        assert!(!BranchContext::is_valid_name("-flag")); // starts with hyphen
+        assert!(!BranchContext::is_valid_name("has space")); // space
+        assert!(!BranchContext::is_valid_name("has;semicolon")); // SQL injection char
+        assert!(!BranchContext::is_valid_name("it's bad")); // single quote
+        assert!(!BranchContext::is_valid_name("a/b")); // slash (path traversal)
+        assert!(!BranchContext::is_valid_name(&"x".repeat(65))); // too long
+    }
+
+    #[test]
+    fn test_try_branch() {
+        assert!(BranchContext::try_branch("valid-name").is_some());
+        assert!(BranchContext::try_branch("has;injection").is_none());
+        assert!(BranchContext::try_branch("").is_none());
+    }
+
+    #[test]
+    fn test_from_header_errors_on_invalid() {
+        let err = BranchContext::from_header(Some("has;semicolon"))
+            .expect_err("invalid header should fail");
+        assert!(err.contains("Invalid branch name"));
+    }
+
+    #[test]
+    #[should_panic(expected = "Invalid branch name")]
+    fn test_branch_panics_on_invalid() {
+        let _ = BranchContext::branch("'; DROP TABLE users; --");
+    }
+}

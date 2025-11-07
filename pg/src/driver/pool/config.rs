@@ -110,3 +110,116 @@ impl PoolConfig {
             max_lifetime: None,                     // No limit by default
             leaked_cleanup_queue: 64,               // Bounded cleanup fanout
             test_on_acquire: false,                 // Disabled by default for performance
+            nested_reserve: Vec::new(),
+            tls_mode: TlsMode::Prefer,
+            tls_ca_cert_pem: None,
+            mtls: None,
+            gss_token_provider: None,
+            gss_connect_retries: 2,
+            gss_retry_base_delay: Duration::from_millis(150),
+            gss_circuit_breaker_threshold: 8,
+            gss_circuit_breaker_window: Duration::from_secs(30),
+            gss_circuit_breaker_cooldown: Duration::from_secs(15),
+            auth_settings: AuthSettings::scram_only(),
+            gss_enc_mode: GssEncMode::Disable,
+            io_uring: false,
+        }
+    }
+
+    /// Create a pool configuration with **permissive** defaults for local development.
+    ///
+    /// Defaults: `tls_mode = Disable`, `auth_settings = default()` (accepts any auth).
+    /// Do NOT use in production.
+    pub fn new_dev(host: &str, port: u16, user: &str, database: &str) -> Self {
+        let mut config = Self::new(host, port, user, database);
+        config.tls_mode = TlsMode::Disable;
+        config.auth_settings = AuthSettings::default();
+        config
+    }
+
+    /// Set password for authentication.
+    pub fn password(mut self, password: &str) -> Self {
+        self.password = Some(password.to_string());
+        self
+    }
+
+    /// Set maximum simultaneous connections.
+    pub fn max_connections(mut self, max: usize) -> Self {
+        self.max_connections = max;
+        self
+    }
+
+    /// Set minimum idle connections.
+    pub fn min_connections(mut self, min: usize) -> Self {
+        self.min_connections = min;
+        self
+    }
+
+    /// Set idle timeout (connections idle longer than this are closed).
+    pub fn idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    /// Set acquire timeout (max wait time when getting a connection).
+    pub fn acquire_timeout(mut self, timeout: Duration) -> Self {
+        self.acquire_timeout = timeout;
+        self
+    }
+
+    /// Set connect timeout (max time to establish new connection).
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// Set maximum lifetime of a connection before recycling.
+    pub fn max_lifetime(mut self, lifetime: Duration) -> Self {
+        self.max_lifetime = Some(lifetime);
+        self
+    }
+
+    /// Set max concurrent leaked-connection cleanup tasks.
+    ///
+    /// Values <= 1 force strict fallback-destroy behavior under burst leaks.
+    pub fn leaked_cleanup_queue(mut self, max: usize) -> Self {
+        self.leaked_cleanup_queue = max;
+        self
+    }
+
+    /// Enable connection validation on acquire.
+    pub fn test_on_acquire(mut self, enabled: bool) -> Self {
+        self.test_on_acquire = enabled;
+        self
+    }
+
+    /// Keep slots back for nested acquires, one entry per nesting level.
+    ///
+    /// A task that already holds a connection from this pool and acquires
+    /// another (a nested acquire) waits only on the reserve one level above the
+    /// highest it holds, never on the shared slots. Without it, enough tasks
+    /// each holding one connection while waiting for a second hold every slot
+    /// between them, and none frees until the acquire timeout.
+    ///
+    /// `&[8, 2, 1, 1]` on 40 connections leaves 32 shared slots and serves
+    /// nesting four deep; deeper acquires share the last reserve. Levels are
+    /// tracked per tokio task: a connection moved into another task is not
+    /// counted there, and an acquire with no task id (directly inside
+    /// `block_on`) is always at the shared level.
+    pub fn nested_reserve(mut self, levels: &[usize]) -> Self {
+        self.nested_reserve = levels.to_vec();
+        self
+    }
+
+    /// Set TLS mode for pool connections.
+    pub fn tls_mode(mut self, mode: TlsMode) -> Self {
+        self.tls_mode = mode;
+        self
+    }
+
+    /// Set custom CA bundle (PEM) for TLS validation.
+    pub fn tls_ca_cert_pem(mut self, ca_cert_pem: Vec<u8>) -> Self {
+        self.tls_ca_cert_pem = Some(ca_cert_pem);
+        self
+    }
+
