@@ -219,3 +219,113 @@ fn validate_rust_type_paths(typ: &str) -> bool {
         }
 
         if !token.is_empty() {
+            if !validate_rust_type_path_token(&token) {
+                return false;
+            }
+            token.clear();
+        }
+
+        if !(ch.is_whitespace() || matches!(ch, '<' | '>' | ',' | '[' | ']')) {
+            return false;
+        }
+    }
+
+    token.is_empty() || validate_rust_type_path_token(&token)
+}
+
+fn validate_rust_type_path_token(token: &str) -> bool {
+    if token.is_empty()
+        || token.contains(":::")
+        || token.contains("..")
+        || token.contains(".:")
+        || token.contains(":.")
+        || token.starts_with(':')
+        || token.starts_with('.')
+        || token.ends_with(':')
+        || token.ends_with('.')
+    {
+        return false;
+    }
+
+    token.replace("::", ".").split('.').all(|part| {
+        let mut chars = part.chars();
+        matches!(chars.next(), Some(ch) if ch.is_ascii_alphabetic() || ch == '_')
+            && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    })
+}
+
+fn validate_rust_type_group_adjacency(typ: &str) -> bool {
+    let mut prev_sig: Option<char> = None;
+    let mut depth = 0usize;
+
+    for ch in typ.chars().filter(|ch| !ch.is_whitespace()) {
+        match ch {
+            '<' => {
+                if matches!(prev_sig, Some('<' | '>' | ',')) {
+                    return false;
+                }
+                depth += 1;
+            }
+            '>' => {
+                if matches!(prev_sig, None | Some('<' | ',')) {
+                    return false;
+                }
+                let Some(next) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = next;
+            }
+            ',' if depth == 0 || matches!(prev_sig, None | Some('<' | ',')) => return false,
+            ',' => {}
+            _ => {}
+        }
+        prev_sig = Some(ch);
+    }
+
+    !matches!(prev_sig, Some('<' | ','))
+}
+
+/// Skip whitespace and comments
+fn ws_and_comments(input: &str) -> IResult<&str, ()> {
+    let (input, _) = many0(alt((
+        map(multispace1, |_| ()),
+        map((tag("--"), not_line_ending), |_| ()),
+    )))
+    .parse(input)?;
+    Ok((input, ()))
+}
+
+/// Parse a single parameter: name: Type
+fn parse_param(input: &str) -> IResult<&str, QueryParam> {
+    let (input, _) = multispace0(input)?;
+    let (input, name) = identifier(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, _) = char(':').parse(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, typ) = rust_type_expr(input)?;
+
+    Ok((
+        input,
+        QueryParam {
+            name: name.to_string(),
+            typ: typ.to_string(),
+        },
+    ))
+}
+
+/// Parse parameter list: (param1: Type, param2: Type)
+fn parse_params(input: &str) -> IResult<&str, Vec<QueryParam>> {
+    let (input, _) = char('(').parse(input)?;
+    let (input, params) = separated_list0(char(','), parse_param).parse(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, _) = char(')').parse(input)?;
+
+    Ok((input, params))
+}
+
+/// Parse return type: -> Type, -> Vec<Type>, -> Option<Type>
+fn parse_return_type(input: &str) -> IResult<&str, ReturnType> {
+    let (input, _) = multispace0(input)?;
+    let (input, _) = tag("->").parse(input)?;
+    let (input, _) = multispace0(input)?;
+

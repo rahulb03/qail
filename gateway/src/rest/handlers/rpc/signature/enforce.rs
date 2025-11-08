@@ -131,3 +131,136 @@ async fn probe_rpc_overload_resolution(
     for signature in candidates {
         match probe_rpc_signature_candidate(conn, function_name, args, signature).await {
             Ok(true) => matched.push(signature),
+            Ok(false) => {}
+            Err(err) => return Err(ApiError::from_pg_driver_error(&err, None)),
+        }
+    }
+
+    if matched.is_empty() {
+        crate::metrics::record_rpc_signature_rejection("no_match");
+        return Ok(None);
+    }
+
+    if matched.len() > 1 {
+        crate::metrics::record_rpc_signature_rejection("ambiguous");
+        let matched_overloads = matched
+            .iter()
+            .map(|signature| format_signature_brief(signature))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(ApiError::parse_error(format!(
+            "RPC call is ambiguous for '{}'. Matching overloads: {}",
+            function_name.canonical(),
+            matched_overloads
+        )));
+    }
+
+    crate::metrics::record_rpc_signature_local_mismatch();
+    Ok(matched.into_iter().next().cloned())
+}
+
+pub(in super::super) async fn enforce_rpc_signature_contract(
+    state: &Arc<GatewayState>,
+    conn: &mut qail_pg::PooledConnection,
+    function_name: &RpcFunctionName,
+    args: Option<&Value>,
+) -> Result<RpcSignatureContract, ApiError> {
+    if !state.config.rpc_signature_check {
+        return Ok(RpcSignatureContract {
+            execution_mode: RpcExecutionMode::Unknown,
+            signature: None,
+        });
+    }
+
+    let key = function_name.canonical();
+    let signatures = if let Some(cached) = state.rpc_signature_cache.get(&key) {
+        crate::metrics::record_rpc_signature_cache_hit();
+        cached
+    } else {
+        crate::metrics::record_rpc_signature_cache_miss();
+        let query = rpc_signature_lookup_query(function_name)?;
+        let rows = conn
+            .query_rows_with_params(query.sql, &query.params)
+            .await
+            .map_err(|e| ApiError::from_pg_driver_error(&e, None))?;
+
+        if rows.is_empty() {
+            crate::metrics::record_rpc_signature_rejection("not_found");
+            return Err(ApiError::not_found(&key));
+        }
+
+        let parsed = parse_rpc_signatures(&rows)?;
+        let cached = Arc::new(parsed);
+        state
+            .rpc_signature_cache
+            .insert(key.clone(), Arc::clone(&cached));
+        cached
+    };
+
+    if let Ok(signature) = select_matching_rpc_signature(&key, signatures.as_ref(), args) {
+        return Ok(RpcSignatureContract {
+            execution_mode: RpcExecutionMode::from_signature(signature),
+            signature: Some(signature.clone()),
+        });
+    }
+
+    match probe_rpc_overload_resolution(conn, function_name, args, signatures.as_ref()).await? {
+        Some(signature) => Ok(RpcSignatureContract {
+            execution_mode: RpcExecutionMode::from_signature(&signature),
+            signature: Some(signature),
+        }),
+        None => Err(ApiError::parse_error(format!(
+            "RPC arguments do not match any overload for '{}'. Available overloads: {}",
+            key,
+            available_overloads(signatures.as_ref())
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_rpc_probe_candidate_rejection;
+
+    fn server_error(code: &str, message: &str) -> qail_pg::PgError {
+        qail_pg::PgError::QueryServer(qail_pg::PgServerError {
+            severity: "ERROR".to_string(),
+            code: code.to_string(),
+            message: message.to_string(),
+            detail: None,
+            hint: None,
+        })
+    }
+
+    #[test]
+    fn treats_data_exception_as_candidate_rejection() {
+        let err = server_error("22P02", "invalid input syntax for type uuid");
+        assert!(is_rpc_probe_candidate_rejection(&err));
+    }
+
+    #[test]
+    fn treats_type_resolution_errors_as_candidate_rejection() {
+        let err = server_error("42804", "datatype mismatch");
+        assert!(is_rpc_probe_candidate_rejection(&err));
+    }
+
+    #[test]
+    fn does_not_hide_privilege_errors_as_candidate_rejection() {
+        let err = server_error("42501", "permission denied for function secure_fn");
+        assert!(!is_rpc_probe_candidate_rejection(&err));
+    }
+
+    #[test]
+    fn does_not_hide_aborted_transaction_errors_as_candidate_rejection() {
+        let err = server_error(
+            "25P02",
+            "current transaction is aborted, commands ignored until end of transaction block",
+        );
+        assert!(!is_rpc_probe_candidate_rejection(&err));
+    }
+
+    #[test]
+    fn does_not_hide_non_server_errors_as_candidate_rejection() {
+        let err = qail_pg::PgError::Connection("socket closed".to_string());
+        assert!(!is_rpc_probe_candidate_rejection(&err));
+    }
+}
