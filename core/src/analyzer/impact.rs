@@ -431,3 +431,220 @@ mod tests {
             prefix,
             std::process::id(),
             std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(tmp_name);
+        std::fs::write(&path, source).expect("write temp source");
+        let code_refs = super::super::scanner::CodebaseScanner::new().scan(&path);
+        let _ = std::fs::remove_file(&path);
+        code_refs
+    }
+
+    fn analyze_with_raw_sql_diagnostics(
+        commands: &[Qail],
+        code_refs: &[CodeReference],
+        old_schema: &Schema,
+        new_schema: &Schema,
+    ) -> MigrationImpact {
+        MigrationImpact::analyze_with_options(
+            commands,
+            code_refs,
+            old_schema,
+            new_schema,
+            ImpactAnalysisOptions {
+                raw_sql: RawSqlImpactMode::ExperimentalImpact,
+            },
+        )
+    }
+
+    #[test]
+    fn test_detect_dropped_table() {
+        let cmd = Qail {
+            action: Action::Drop,
+            table: "users".to_string(),
+            ..Default::default()
+        };
+
+        let code_ref = CodeReference {
+            file: PathBuf::from("src/handlers.rs"),
+            line: 42,
+            table: "users".to_string(),
+            columns: vec!["name".to_string()],
+            query_type: super::super::scanner::QueryType::Qail,
+            snippet: "get users fields *".to_string(),
+        };
+
+        let old_schema = Schema::new();
+        let new_schema = Schema::new();
+
+        let impact = MigrationImpact::analyze(&[cmd], &[code_ref], &old_schema, &new_schema);
+
+        assert!(!impact.safe_to_run);
+        assert_eq!(impact.breaking_changes.len(), 1);
+    }
+
+    #[test]
+    fn test_default_raw_sql_reference_warns_without_blocking() {
+        let cmd = Qail {
+            action: Action::AlterDrop,
+            table: "users".to_string(),
+            columns: vec![crate::ast::Expr::Named("email".to_string())],
+            ..Default::default()
+        };
+
+        let code_ref = CodeReference {
+            file: PathBuf::from("src/reporting.ts"),
+            line: 17,
+            table: "users".to_string(),
+            columns: vec!["email".to_string()],
+            query_type: super::super::scanner::QueryType::RawSql,
+            snippet: "SELECT email FROM users".to_string(),
+        };
+
+        let old_schema = Schema::new();
+        let new_schema = Schema::new();
+
+        let impact = MigrationImpact::analyze(&[cmd], &[code_ref], &old_schema, &new_schema);
+
+        assert!(impact.safe_to_run);
+        assert_eq!(impact.breaking_changes.len(), 0);
+        assert_eq!(impact.warnings.len(), 1);
+        assert!(
+            matches!(
+                &impact.warnings[0],
+                Warning::RawSqlUnverified { references } if references.len() == 1
+            ),
+            "{:?}",
+            impact.warnings
+        );
+        assert!(
+            impact
+                .report()
+                .contains("Qail cannot prove migration safety for raw SQL")
+        );
+    }
+
+    #[test]
+    fn test_schema_qualified_drop_matches_bare_raw_sql_reference() {
+        let cmd = Qail {
+            action: Action::AlterDrop,
+            table: "app.users".to_string(),
+            columns: vec![crate::ast::Expr::Named("old_email".to_string())],
+            ..Default::default()
+        };
+
+        let code_ref = CodeReference {
+            file: PathBuf::from("src/reporting.ts"),
+            line: 17,
+            table: "users".to_string(),
+            columns: vec!["old_email".to_string()],
+            query_type: super::super::scanner::QueryType::RawSql,
+            snippet: r#"SELECT old_email FROM "app"."users""#.to_string(),
+        };
+
+        let old_schema = Schema::new();
+        let new_schema = Schema::new();
+
+        let impact =
+            analyze_with_raw_sql_diagnostics(&[cmd], &[code_ref], &old_schema, &new_schema);
+
+        assert!(!impact.safe_to_run);
+        assert_eq!(impact.breaking_changes.len(), 1);
+    }
+
+    #[test]
+    fn test_schema_qualified_drop_ignores_different_schema_reference() {
+        let cmd = Qail {
+            action: Action::Drop,
+            table: r#""app"."users""#.to_string(),
+            ..Default::default()
+        };
+
+        let code_ref = CodeReference {
+            file: PathBuf::from("src/admin.rs"),
+            line: 24,
+            table: "admin.users".to_string(),
+            columns: vec!["id".to_string()],
+            query_type: super::super::scanner::QueryType::RawSql,
+            snippet: r#"SELECT id FROM "admin"."users""#.to_string(),
+        };
+
+        let old_schema = Schema::new();
+        let new_schema = Schema::new();
+
+        let impact =
+            analyze_with_raw_sql_diagnostics(&[cmd], &[code_ref], &old_schema, &new_schema);
+
+        assert!(impact.safe_to_run);
+        assert_eq!(impact.breaking_changes.len(), 0);
+    }
+
+    #[test]
+    fn test_dropped_filter_column_is_breaking() {
+        let cmd = Qail {
+            action: Action::AlterDrop,
+            table: "users".to_string(),
+            columns: vec![crate::ast::Expr::Named("email".to_string())],
+            ..Default::default()
+        };
+
+        let tmp_name = format!(
+            "qail_impact_filter_column_{}_{}.ts",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(tmp_name);
+        std::fs::write(
+            &path,
+            r#"const q = "get users fields id where email = $1";"#,
+        )
+        .expect("write temp source");
+        let code_refs = super::super::scanner::CodebaseScanner::new().scan(&path);
+        let _ = std::fs::remove_file(&path);
+
+        let old_schema = Schema::new();
+        let new_schema = Schema::new();
+
+        let impact = MigrationImpact::analyze(&[cmd], &code_refs, &old_schema, &new_schema);
+
+        assert!(!impact.safe_to_run);
+        assert_eq!(impact.breaking_changes.len(), 1);
+    }
+
+    #[test]
+    fn test_dropped_native_qail_qualified_join_target_column_is_breaking() {
+        let cmd = Qail {
+            action: Action::AlterDrop,
+            table: "users".to_string(),
+            columns: vec![crate::ast::Expr::Named("id".to_string())],
+            ..Default::default()
+        };
+
+        let tmp_name = format!(
+            "qail_impact_native_join_target_column_{}_{}.ts",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(tmp_name);
+        std::fs::write(
+            &path,
+            r#"const q = "get users join posts on users.id = posts.user_id fields users.id";"#,
+        )
+        .expect("write temp source");
+        let code_refs = super::super::scanner::CodebaseScanner::new().scan(&path);
+        let _ = std::fs::remove_file(&path);
+
+        let old_schema = Schema::new();
+        let new_schema = Schema::new();
+
+        let impact = MigrationImpact::analyze(&[cmd], &code_refs, &old_schema, &new_schema);
+
+        assert!(!impact.safe_to_run, "{code_refs:?}");

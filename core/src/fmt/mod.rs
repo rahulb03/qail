@@ -113,3 +113,119 @@ impl Formatter {
                 self.indent()?;
                 writeln!(self.buffer, "fields")?;
                 self.indent_level += 1;
+                for (i, col) in cmd.columns.iter().enumerate() {
+                    self.indent()?;
+                    self.format_column(col)?;
+                    if i < cmd.columns.len() - 1 {
+                        writeln!(self.buffer, ",")?;
+                    } else {
+                        writeln!(self.buffer)?;
+                    }
+                }
+                self.indent_level -= 1;
+            }
+        }
+
+        // Joins
+        for join in &cmd.joins {
+            self.indent()?;
+            self.format_join(join)?;
+            writeln!(self.buffer)?;
+        }
+
+        // Where (Filter Cages)
+        let filters: Vec<&Cage> = cmd
+            .cages
+            .iter()
+            .filter(|c| matches!(c.kind, CageKind::Filter))
+            .collect();
+        if !filters.is_empty() {
+            // We need to merge them or print them?
+            // Proposal says: "where rn = 1"
+            self.indent()?;
+            write!(self.buffer, "where ")?;
+            for (i, cage) in filters.iter().enumerate() {
+                if i > 0 {
+                    write!(self.buffer, " and ")?;
+                }
+                let wrap_or_group = cage.logical_op == LogicalOp::Or && cage.conditions.len() > 1;
+                if wrap_or_group {
+                    write!(self.buffer, "(")?;
+                }
+                self.format_conditions(&cage.conditions, cage.logical_op)?;
+                if wrap_or_group {
+                    write!(self.buffer, ")")?;
+                }
+            }
+            writeln!(self.buffer)?;
+        }
+
+        // Order By (Sort Cages)
+        let sorts: Vec<&Cage> = cmd
+            .cages
+            .iter()
+            .filter(|c| matches!(c.kind, CageKind::Sort(_)))
+            .collect();
+        if !sorts.is_empty() {
+            self.indent()?;
+            writeln!(self.buffer, "order by")?;
+            self.indent_level += 1;
+            for (i, cage) in sorts.iter().enumerate() {
+                if let CageKind::Sort(order) = cage.kind {
+                    for (j, cond) in cage.conditions.iter().enumerate() {
+                        self.indent()?;
+                        write!(self.buffer, "{}", cond.left)?;
+                        self.format_sort_order(order)?;
+                        if i < sorts.len() - 1 || j < cage.conditions.len() - 1 {
+                            writeln!(self.buffer, ",")?;
+                        } else {
+                            writeln!(self.buffer)?;
+                        }
+                    }
+                }
+            }
+            self.indent_level -= 1;
+        }
+
+        for cage in &cmd.cages {
+            match cage.kind {
+                CageKind::Limit(n) => {
+                    self.indent()?;
+                    writeln!(self.buffer, "limit {}", n)?;
+                }
+                CageKind::Offset(n) => {
+                    self.indent()?;
+                    writeln!(self.buffer, "offset {}", n)?;
+                }
+                _ => {}
+            }
+        }
+
+        self.format_lock_clause(cmd)?;
+
+        // self.indent_level -= 1; // Removed matching decrement
+        Ok(())
+    }
+
+    /// `for update [of a, b] [nowait | skip locked]`, read back by the parser.
+    fn format_lock_clause(&mut self, cmd: &Qail) -> Result {
+        let Some(mode) = cmd.lock_mode else {
+            return Ok(());
+        };
+        self.indent()?;
+        write!(
+            self.buffer,
+            "{}",
+            match mode {
+                LockMode::Update => "for update",
+                LockMode::NoKeyUpdate => "for no key update",
+                LockMode::Share => "for share",
+                LockMode::KeyShare => "for key share",
+            }
+        )?;
+        if !cmd.lock_of.is_empty() {
+            write!(self.buffer, " of {}", cmd.lock_of.join(", "))?;
+        }
+        if cmd.lock_nowait {
+            write!(self.buffer, " nowait")?;
+        } else if cmd.skip_locked {
