@@ -111,3 +111,116 @@ impl ScopeModeCoordinator {
     }
 
     fn decode(raw: u8) -> ScopeRegistryState {
+        match raw {
+            MODE_INITIALIZED => ScopeRegistryState::Initialized,
+            MODE_POLICY_ONLY => ScopeRegistryState::PolicyOnly,
+            _ => ScopeRegistryState::Uninitialized,
+        }
+    }
+
+    /// Current mode.
+    pub(crate) fn state(&self) -> ScopeRegistryState {
+        Self::decode(self.state.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Seal as `target`. Idempotent for the same target; refuses the other.
+    fn seal(&self, target: u8) -> Result<(), ScopeModeConflict> {
+        match self.state.compare_exchange(
+            MODE_UNINITIALIZED,
+            target,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(()),
+            Err(current) if current == target => Ok(()),
+            Err(current) => Err(ScopeModeConflict {
+                current: Self::decode(current),
+                requested: Self::decode(target),
+            }),
+        }
+    }
+
+    /// Publish `Initialized`. Call AFTER the registries are populated so a
+    /// reader never observes `Initialized` with an empty registry.
+    ///
+    /// Crate-private on purpose: see the type-level docs.
+    pub(crate) fn declare_initialized(&self) -> Result<(), ScopeModeConflict> {
+        self.seal(MODE_INITIALIZED)
+    }
+
+    /// Publish `PolicyOnly` with an auditable reason. The reason is recorded
+    /// only when the transition succeeds.
+    pub(crate) fn declare_policy_only(
+        &self,
+        reason: &'static str,
+    ) -> Result<(), ScopeModeConflict> {
+        self.seal(MODE_POLICY_ONLY)?;
+        self.policy_only_reason.get_or_init(|| reason);
+        Ok(())
+    }
+
+    /// The reason recorded by a successful [`Self::declare_policy_only`].
+    pub(crate) fn policy_only_reason(&self) -> Option<&'static str> {
+        if self.state() == ScopeRegistryState::PolicyOnly {
+            self.policy_only_reason.get().copied()
+        } else {
+            None
+        }
+    }
+}
+
+impl Default for ScopeModeCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The process-wide isolation mode. Private: reachable only through the
+/// boundary APIs below, never declared `Initialized` without a registration.
+static SCOPE_MODE: ScopeModeCoordinator = ScopeModeCoordinator::new();
+
+/// Current registry state for this process.
+pub fn scope_registry_state() -> ScopeRegistryState {
+    SCOPE_MODE.state()
+}
+
+/// Why a boundary initialization refused to seal `Initialized`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeInitError {
+    /// The process already sealed a conflicting mode.
+    ModeConflict(ScopeModeConflict),
+    /// Nothing was registered. Sealing `Initialized` over empty registries
+    /// would make every `.with_rls()` a silent no-op — the original
+    /// false-green. If the schema genuinely has no scoped tables, say so
+    /// with [`declare_no_scoped_tables`].
+    NoScopedTables,
+    /// A registry could not be populated (poisoned lock). The mode is left
+    /// untouched so a half-filled registry is never published.
+    RegistryUnavailable(String),
+}
+
+impl std::fmt::Display for ScopeInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ModeConflict(conflict) => write!(f, "{conflict}"),
+            Self::NoScopedTables => write!(
+                f,
+                "refusing to seal RLS scope registries: no tenant- or owner-scoped tables were registered (declare_no_scoped_tables(reason) if that is intentional)"
+            ),
+            Self::RegistryUnavailable(why) => {
+                write!(f, "RLS scope registry unavailable: {why}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ScopeInitError {}
+
+impl From<ScopeModeConflict> for ScopeInitError {
+    fn from(conflict: ScopeModeConflict) -> Self {
+        Self::ModeConflict(conflict)
+    }
+}
+
+/// Seal `Initialized` only if the registries hold at least one table.
+///

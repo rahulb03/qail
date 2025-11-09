@@ -229,3 +229,235 @@ fn push_index_column(buf: &mut BytesMut, column: &str) -> Result<(), crate::prot
 
 fn push_index_include_column(
     buf: &mut BytesMut,
+    column: &str,
+) -> Result<(), crate::protocol::EncodeError> {
+    let column = column.trim();
+    if column.is_empty()
+        || column.contains('\0')
+        || contains_unquoted_statement_delimiter(column)
+        || !is_simple_identifier(column)
+    {
+        return Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "invalid index include column: {column:?}"
+        )));
+    }
+    push_identifier(buf, column);
+    Ok(())
+}
+
+fn is_simple_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+fn dollar_quote_block(body: &str) -> String {
+    let body = body.replace('\0', "");
+    for idx in 0..=body.len() {
+        let tag = if idx == 0 {
+            String::new()
+        } else {
+            format!("qail_body_{idx}")
+        };
+        let delimiter = format!("${tag}$");
+        if !body.contains(&delimiter) {
+            return format!("{delimiter} {body} {delimiter}");
+        }
+    }
+
+    format!("'{}'", escape_sql_string_literal(&body))
+}
+
+fn call_target_to_sql(target: &str) -> String {
+    let target = target.trim().trim_end_matches(';').trim();
+    if target.is_empty()
+        || target.contains('\0')
+        || target.contains(';')
+        || target.contains("--")
+        || target.contains("/*")
+        || target.contains("*/")
+    {
+        return escape_identifier(target);
+    }
+
+    match target.split_once('(') {
+        Some((name, args)) if args.ends_with(')') && !args[..args.len() - 1].contains('(') => {
+            format!("{}({}", escape_identifier(name.trim()), args)
+        }
+        None => escape_identifier(target),
+        _ => escape_identifier(target),
+    }
+}
+
+fn is_safe_sql_type_fragment(fragment: &str) -> bool {
+    let fragment = fragment.trim();
+    !fragment.is_empty()
+        && !fragment.contains('\0')
+        && !fragment.contains(';')
+        && !fragment.contains('\'')
+        && !fragment.contains('"')
+        && !fragment.contains("--")
+        && !fragment.contains("/*")
+        && !fragment.contains("*/")
+        && fragment.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'.' | b' ' | b'(' | b')' | b',' | b'[' | b']' | b'%' | b'+' | b'-'
+                )
+        })
+}
+
+fn sql_type_fragment_to_sql(fragment: &str, fallback: &str) -> String {
+    let fragment = fragment.trim();
+    if is_safe_sql_type_fragment(fragment) {
+        fragment.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+fn volatility_to_sql(volatility: &str) -> Option<&'static str> {
+    match volatility.trim().to_ascii_uppercase().as_str() {
+        "VOLATILE" => Some("VOLATILE"),
+        "STABLE" => Some("STABLE"),
+        "IMMUTABLE" => Some("IMMUTABLE"),
+        _ => None,
+    }
+}
+
+fn function_arg_to_sql(arg: &str) -> Option<String> {
+    let arg = arg.trim();
+    if !is_safe_sql_type_fragment(arg) {
+        return None;
+    }
+
+    let mut parts = arg.split_whitespace().collect::<Vec<_>>();
+    if parts.is_empty() {
+        return None;
+    }
+    if parts.len() == 1 {
+        return Some(parts[0].to_string());
+    }
+
+    let mode = match parts[0].to_ascii_uppercase().as_str() {
+        "IN" | "OUT" | "INOUT" | "VARIADIC" => Some(parts.remove(0).to_ascii_uppercase()),
+        _ => None,
+    };
+    if parts.len() < 2 {
+        return None;
+    }
+
+    let name = escape_identifier(parts.remove(0));
+    let type_fragment = parts.join(" ");
+    if !is_safe_sql_type_fragment(&type_fragment) {
+        return None;
+    }
+
+    let mut rendered = String::new();
+    if let Some(mode) = mode {
+        rendered.push_str(&mode);
+        rendered.push(' ');
+    }
+    rendered.push_str(&name);
+    rendered.push(' ');
+    rendered.push_str(type_fragment.trim());
+    Some(rendered)
+}
+
+fn function_args_to_sql(args: &[String]) -> Result<String, crate::protocol::EncodeError> {
+    let mut rendered = Vec::with_capacity(args.len());
+    for arg in args {
+        let Some(sql) = function_arg_to_sql(arg) else {
+            return Err(crate::protocol::EncodeError::InvalidAst(format!(
+                "invalid function argument: {arg:?}"
+            )));
+        };
+        rendered.push(sql);
+    }
+    Ok(rendered.join(", "))
+}
+
+fn split_top_level_args(args: &str) -> Option<Vec<&str>> {
+    let mut result = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    for (idx, ch) in args.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                result.push(args[start..idx].trim());
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let tail = args[start..].trim();
+    if !tail.is_empty() {
+        result.push(tail);
+    }
+    Some(result)
+}
+
+fn function_signature_to_sql(signature: &str) -> String {
+    let signature = signature.trim().trim_end_matches(';').trim();
+    if signature.is_empty()
+        || signature.contains('\0')
+        || signature.contains(';')
+        || signature.contains("--")
+        || signature.contains("/*")
+        || signature.contains("*/")
+    {
+        return escape_identifier(signature);
+    }
+
+    match signature.split_once('(') {
+        Some((name, args)) if args.ends_with(')') => {
+            let args = &args[..args.len() - 1];
+            let Some(parts) = split_top_level_args(args) else {
+                return escape_identifier(signature);
+            };
+            let mut rendered_args = Vec::new();
+            for part in parts {
+                if part.is_empty() {
+                    continue;
+                }
+                if !is_safe_sql_type_fragment(part) {
+                    return escape_identifier(signature);
+                }
+                rendered_args.push(part.trim().to_string());
+            }
+            format!(
+                "{}({})",
+                escape_identifier(name.trim()),
+                rendered_args.join(", ")
+            )
+        }
+        None => escape_identifier(signature),
+        _ => escape_identifier(signature),
+    }
+}
+
+fn contains_statement_delimiter(value: &str) -> bool {
+    value.contains('\0')
+        || value.contains(';')
+        || value.contains("--")
+        || value.contains("/*")
+        || value.contains("*/")
+}
+
+fn contains_unquoted_statement_delimiter(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0 {
+            return true;
+        }
