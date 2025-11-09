@@ -267,3 +267,138 @@ fn required_f64_metadata(
     label: &str,
     table: &str,
 ) -> Result<f64> {
+    let raw = row
+        .get_string(idx)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow!("Missing lock-risk {} metadata for '{}'", label, table))?;
+    raw.parse::<f64>().map_err(|e| {
+        anyhow!(
+            "Invalid lock-risk {} metadata for '{}': {}",
+            label,
+            table,
+            e
+        )
+    })
+}
+
+fn required_i64_metadata(
+    row: &qail_pg::PgRow,
+    idx: usize,
+    label: &str,
+    table: &str,
+) -> Result<i64> {
+    let raw = row
+        .get_string(idx)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow!("Missing lock-risk {} metadata for '{}'", label, table))?;
+    raw.parse::<i64>().map_err(|e| {
+        anyhow!(
+            "Invalid lock-risk {} metadata for '{}': {}",
+            label,
+            table,
+            e
+        )
+    })
+}
+
+fn format_compact_count(n: i64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.1}B", (n as f64) / 1_000_000_000.0)
+    } else if n >= 1_000_000 {
+        format!("{:.1}M", (n as f64) / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}K", (n as f64) / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn format_bytes(n: i64) -> String {
+    if n >= GIB {
+        format!("{:.1}GiB", (n as f64) / (GIB as f64))
+    } else if n >= MIB {
+        format!("{:.1}MiB", (n as f64) / (MIB as f64))
+    } else if n >= 1024 {
+        format!("{:.1}KiB", (n as f64) / 1024.0)
+    } else {
+        format!("{}B", n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        LockLevel, TableStats, lock_level_for_action, lock_risk_stats_cmd, risk_reason, risk_score,
+        table_stats_from_row,
+    };
+    use qail_core::ast::Action;
+
+    #[test]
+    fn lock_level_mapping_for_destructive_alter() {
+        assert_eq!(
+            lock_level_for_action(Action::AlterType),
+            LockLevel::AccessExclusive
+        );
+        assert_eq!(
+            lock_level_for_action(Action::Index),
+            LockLevel::ShareUpdateExclusive
+        );
+        assert_eq!(lock_level_for_action(Action::Get), LockLevel::None);
+    }
+
+    #[test]
+    fn high_row_access_exclusive_is_risky() {
+        let stats = TableStats {
+            est_rows: 500_000,
+            total_bytes: 100 * 1024 * 1024,
+        };
+        let score = risk_score(LockLevel::AccessExclusive, stats);
+        assert!(risk_reason(LockLevel::AccessExclusive, stats, score, 90).is_some());
+    }
+
+    #[test]
+    fn tiny_table_access_exclusive_not_flagged() {
+        let stats = TableStats {
+            est_rows: 200,
+            total_bytes: 16 * 1024,
+        };
+        let score = risk_score(LockLevel::AccessExclusive, stats);
+        assert!(risk_reason(LockLevel::AccessExclusive, stats, score, 90).is_none());
+    }
+
+    #[test]
+    fn lock_risk_stats_metadata_fails_closed_when_malformed() {
+        let valid = qail_pg::PgRow {
+            columns: vec![Some(b"123.7".to_vec()), Some(b"4096".to_vec())],
+            column_info: None,
+        };
+        let stats = table_stats_from_row(&valid, "users").expect("valid stats");
+        assert_eq!(stats.est_rows, 124);
+        assert_eq!(stats.total_bytes, 4096);
+
+        let missing = qail_pg::PgRow {
+            columns: vec![None, Some(b"4096".to_vec())],
+            column_info: None,
+        };
+        assert!(table_stats_from_row(&missing, "users").is_err());
+
+        let malformed = qail_pg::PgRow {
+            columns: vec![Some(b"not-a-float".to_vec()), Some(b"4096".to_vec())],
+            column_info: None,
+        };
+        assert!(table_stats_from_row(&malformed, "users").is_err());
+    }
+
+    #[test]
+    fn lock_risk_stats_query_encodes_function_column_safely() {
+        let cmd = lock_risk_stats_cmd("tickets");
+
+        let (sql, _) =
+            qail_pg::protocol::AstEncoder::encode_cmd_sql(&cmd).expect("stats query encodes");
+
+        assert!(
+            sql.contains("PG_TOTAL_RELATION_SIZE(c.oid)"),
+            "stats query should encode relation-size function as an AST expression, got: {sql}"
+        );
+    }
+}

@@ -111,3 +111,117 @@ pub fn validate_dependencies(migrations: &[MigrationMeta]) -> Result<Vec<String>
         for dep in &mig.depends {
             if !names.contains(dep.as_str()) {
                 return Err(format!(
+                    "Migration '{}' depends on '{}' which doesn't exist",
+                    mig.name, dep
+                ));
+            }
+        }
+    }
+
+    // Topological sort to get execution order
+    let mut order = Vec::new();
+    let mut visited = HashSet::new();
+    let mut in_progress = HashSet::new();
+
+    fn visit<'a>(
+        name: &'a str,
+        migrations: &'a [MigrationMeta],
+        visited: &mut HashSet<&'a str>,
+        in_progress: &mut HashSet<&'a str>,
+        order: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if in_progress.contains(name) {
+            return Err(format!("Circular dependency detected involving '{}'", name));
+        }
+        if visited.contains(name) {
+            return Ok(());
+        }
+
+        in_progress.insert(name);
+
+        if let Some(mig) = migrations.iter().find(|m| m.name == name) {
+            for dep in &mig.depends {
+                visit(dep, migrations, visited, in_progress, order)?;
+            }
+        }
+
+        in_progress.remove(name);
+        visited.insert(name);
+        order.push(name.to_string());
+
+        Ok(())
+    }
+
+    for mig in migrations {
+        visit(
+            &mig.name,
+            migrations,
+            &mut visited,
+            &mut in_progress,
+            &mut order,
+        )?;
+    }
+
+    Ok(order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_migration_meta() {
+        let content = r#"-- migration: 003_add_avatars
+-- depends: 001_init, 002_add_users
+-- author: orion
+
++table avatars {
+  id UUID primary_key
+}
+"#;
+        let meta = parse_migration_meta(content).unwrap();
+        assert_eq!(meta.name, "003_add_avatars");
+        assert_eq!(meta.depends, vec!["001_init", "002_add_users"]);
+        assert_eq!(meta.author, Some("orion".to_string()));
+    }
+
+    #[test]
+    fn test_meta_to_header() {
+        let meta = MigrationMeta::new("test_migration")
+            .with_depends(vec!["dep1".to_string()])
+            .with_author("tester");
+
+        let header = meta.to_header();
+        assert!(header.contains("-- migration: test_migration"));
+        assert!(header.contains("-- depends: dep1"));
+        assert!(header.contains("-- author: tester"));
+    }
+
+    #[test]
+    fn test_dependency_validation() {
+        let migs = vec![
+            MigrationMeta::new("001_init"),
+            MigrationMeta::new("002_users").with_depends(vec!["001_init".to_string()]),
+            MigrationMeta::new("003_posts").with_depends(vec!["002_users".to_string()]),
+        ];
+
+        let order = validate_dependencies(&migs).unwrap();
+        assert_eq!(order, vec!["001_init", "002_users", "003_posts"]);
+    }
+
+    #[test]
+    fn dependency_validation_rejects_duplicate_and_empty_names() {
+        let duplicate = vec![
+            MigrationMeta::new("001_init"),
+            MigrationMeta::new("001_init"),
+        ];
+        let err = validate_dependencies(&duplicate)
+            .expect_err("duplicate migration names must fail closed");
+        assert!(err.contains("Duplicate migration name"));
+
+        let empty = vec![MigrationMeta::new("")];
+        let err =
+            validate_dependencies(&empty).expect_err("empty migration names must fail closed");
+        assert!(err.contains("must not be empty"));
+    }
+}
