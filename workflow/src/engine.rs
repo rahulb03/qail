@@ -1203,3 +1203,605 @@ async fn checkpoint_cursor<E: WorkflowExecutor>(
     }
     let wait = if timeout_fallback && wait.is_none() {
         timeout_fallback_from_context(ctx)?
+    } else {
+        wait
+    };
+    if ctx.current_state == state {
+        ctx.set_cursor(WorkflowCursor {
+            state: state.to_string(),
+            frames,
+            wait,
+        });
+    } else {
+        ctx.clear_cursor();
+        if timeout_fallback {
+            clear_timeout_fallback(ctx);
+        }
+    }
+    executor.save_state(ctx).await
+}
+
+async fn checkpoint_completed_step<E: WorkflowExecutor>(
+    executor: &E,
+    ctx: &mut WorkflowContext,
+    state: &str,
+    path_prefix: &[WorkflowCursorFrame],
+    kind: &StepListCursorKind,
+    next_index: usize,
+    timeout_fallback: bool,
+) -> Result<(), WorkflowError> {
+    let frames = cursor_frames_for_index(path_prefix, kind, next_index);
+    checkpoint_cursor(executor, ctx, state, frames, None, timeout_fallback).await
+}
+
+fn restore_for_each_item(ctx: &mut WorkflowContext, previous_item: Option<Value>) {
+    match previous_item {
+        Some(item) => {
+            ctx.data.insert(FOR_EACH_ITEM_KEY.to_string(), item);
+        }
+        None => {
+            ctx.data.remove(FOR_EACH_ITEM_KEY);
+        }
+    }
+    ctx.updated_at = Utc::now();
+}
+
+fn side_effect_operation(
+    ctx: &WorkflowContext,
+    scope: &StepExecutionScope<'_>,
+    step_index: usize,
+    kind: WorkflowSideEffectKind,
+) -> WorkflowSideEffect {
+    let frames = cursor_frames_for_index(&scope.path_prefix, &scope.list_kind, step_index);
+    let step_path = render_cursor_path(&frames);
+    WorkflowSideEffect {
+        workflow_id: ctx.workflow_id.clone(),
+        state: scope.state.to_string(),
+        step_path: step_path.clone(),
+        kind,
+        operation_id: side_effect_operation_id(
+            &ctx.workflow_id,
+            scope.state,
+            ctx.transition_count(),
+            kind,
+            &step_path,
+        ),
+    }
+}
+
+fn side_effect_operation_id(
+    workflow_id: &str,
+    state: &str,
+    state_generation: usize,
+    kind: WorkflowSideEffectKind,
+    step_path: &str,
+) -> String {
+    serde_json::json!([
+        "qail-workflow-side-effect",
+        2,
+        workflow_id,
+        state,
+        state_generation,
+        kind.as_str(),
+        step_path
+    ])
+    .to_string()
+}
+
+fn render_cursor_path(frames: &[WorkflowCursorFrame]) -> String {
+    frames
+        .iter()
+        .map(render_cursor_frame)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn render_cursor_frame(frame: &WorkflowCursorFrame) -> String {
+    match frame {
+        WorkflowCursorFrame::Steps { index } => format!("steps[{index}]"),
+        WorkflowCursorFrame::Branch { selection, index } => {
+            format!(
+                "branch[{}].steps[{index}]",
+                render_branch_selection(selection)
+            )
+        }
+        WorkflowCursorFrame::ForEach { item_index, index } => {
+            format!("for_each[{item_index}].steps[{index}]")
+        }
+        WorkflowCursorFrame::ForEachItem {
+            item_index, index, ..
+        } => format!("for_each[{item_index}].steps[{index}]"),
+    }
+}
+
+fn render_branch_selection(selection: &WorkflowBranchCursorSelection) -> String {
+    match selection {
+        WorkflowBranchCursorSelection::Branch(index) => index.to_string(),
+        WorkflowBranchCursorSelection::Default => "default".to_string(),
+    }
+}
+
+fn log_value_to_string(value: &Value) -> String {
+    match value {
+        Value::String(value) => value.clone(),
+        _ => value.to_string(),
+    }
+}
+
+fn resolve_log_message(ctx: &WorkflowContext, message: &str) -> String {
+    let mut resolved = String::with_capacity(message.len());
+    let mut rest = message;
+
+    while let Some(start) = rest.find('{') {
+        resolved.push_str(&rest[..start]);
+        let after_open = &rest[start + 1..];
+        let Some(end) = after_open.find('}') else {
+            resolved.push_str(&rest[start..]);
+            return resolved;
+        };
+
+        let key = &after_open[..end];
+        if !key.is_empty()
+            && let Some(value) = ctx.get(key)
+        {
+            resolved.push_str(&log_value_to_string(value));
+        } else {
+            resolved.push('{');
+            resolved.push_str(key);
+            resolved.push('}');
+        }
+        rest = &after_open[end + 1..];
+    }
+
+    resolved.push_str(rest);
+    resolved
+}
+
+fn execute_steps<'a, E: WorkflowExecutor>(
+    executor: &'a E,
+    steps: &'a [WorkflowStep],
+    ctx: &'a mut WorkflowContext,
+    start_index: usize,
+    cursor_frames: &'a [WorkflowCursorFrame],
+    scope: StepExecutionScope<'a>,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Option<StepPause>, WorkflowError>> + Send + 'a>,
+> {
+    Box::pin(async move {
+        if start_index > steps.len() {
+            return Err(invalid_cursor(format!(
+                "step index {start_index} is past step count {}",
+                steps.len()
+            )));
+        }
+        if start_index == steps.len() && !cursor_frames.is_empty() {
+            return Err(invalid_cursor(
+                "cursor contains child frames after the step list ended",
+            ));
+        }
+
+        for (idx, step) in steps.iter().enumerate().skip(start_index) {
+            ensure_step_position(step, idx, steps.len())?;
+            let step_cursor = if idx == start_index {
+                cursor_frames
+            } else {
+                &[]
+            };
+            match execute_step(executor, step, ctx, idx, step_cursor, &scope).await? {
+                StepOutcome::Continue => {
+                    if scope.checkpoint_steps {
+                        checkpoint_completed_step(
+                            executor,
+                            ctx,
+                            scope.state,
+                            &scope.path_prefix,
+                            &scope.list_kind,
+                            idx + 1,
+                            scope.checkpoint_timeout,
+                        )
+                        .await?;
+                    }
+                    if ctx.current_state != scope.state {
+                        return Ok(None);
+                    }
+                }
+                StepOutcome::Paused(pause) => return Ok(Some(pause)),
+            }
+        }
+
+        Ok(None)
+    })
+}
+
+fn selected_branch_steps<'a>(
+    branches: &'a [(String, Vec<WorkflowStep>)],
+    default: &'a [WorkflowStep],
+    selection: &WorkflowBranchCursorSelection,
+) -> Result<&'a [WorkflowStep], WorkflowError> {
+    match selection {
+        WorkflowBranchCursorSelection::Branch(idx) => branches
+            .get(*idx)
+            .map(|(_, steps)| steps.as_slice())
+            .ok_or_else(|| invalid_cursor(format!("branch index {idx} no longer exists"))),
+        WorkflowBranchCursorSelection::Default => Ok(default),
+    }
+}
+
+fn selected_branch_when_steps<'a>(
+    branches: &'a [(WorkflowBranchCondition, Vec<WorkflowStep>)],
+    default: &'a [WorkflowStep],
+    selection: &WorkflowBranchCursorSelection,
+) -> Result<&'a [WorkflowStep], WorkflowError> {
+    match selection {
+        WorkflowBranchCursorSelection::Branch(idx) => branches
+            .get(*idx)
+            .map(|(_, steps)| steps.as_slice())
+            .ok_or_else(|| invalid_cursor(format!("branch index {idx} no longer exists"))),
+        WorkflowBranchCursorSelection::Default => Ok(default),
+    }
+}
+
+fn validate_branch_resume_selection(
+    branches: &[(String, Vec<WorkflowStep>)],
+    selection: &WorkflowBranchCursorSelection,
+    condition_key: &str,
+    condition_value: &str,
+) -> Result<(), WorkflowError> {
+    match selection {
+        WorkflowBranchCursorSelection::Branch(idx) => {
+            let Some((branch_value, _)) = branches.get(*idx) else {
+                return Err(invalid_cursor(format!(
+                    "branch index {idx} no longer exists"
+                )));
+            };
+            if branch_value != condition_value {
+                return Err(invalid_cursor(format!(
+                    "branch cursor selected index {idx} for value '{branch_value}', \
+                     but current condition '{condition_key}' is '{condition_value}'"
+                )));
+            }
+        }
+        WorkflowBranchCursorSelection::Default => {
+            if branches
+                .iter()
+                .any(|(branch_value, _)| branch_value == condition_value)
+            {
+                return Err(invalid_cursor(format!(
+                    "default branch cursor no longer matches condition '{condition_key}' \
+                     value '{condition_value}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_branch_when_resume_selection(
+    branches: &[(WorkflowBranchCondition, Vec<WorkflowStep>)],
+    selection: &WorkflowBranchCursorSelection,
+    condition_key: &str,
+    condition_value: Option<&Value>,
+) -> Result<(), WorkflowError> {
+    match selection {
+        WorkflowBranchCursorSelection::Branch(idx) => {
+            let Some((condition, _)) = branches.get(*idx) else {
+                return Err(invalid_cursor(format!(
+                    "branch index {idx} no longer exists"
+                )));
+            };
+            if !branch_condition_matches(condition, condition_value) {
+                return Err(invalid_cursor(format!(
+                    "branch cursor selected index {idx} for condition '{condition:?}', \
+                     but current condition '{condition_key}' no longer matches"
+                )));
+            }
+        }
+        WorkflowBranchCursorSelection::Default => {
+            if branches
+                .iter()
+                .any(|(condition, _)| branch_condition_matches(condition, condition_value))
+            {
+                return Err(invalid_cursor(format!(
+                    "default branch cursor no longer matches condition '{condition_key}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Execute a single workflow step.
+fn execute_step<'a, E: WorkflowExecutor>(
+    executor: &'a E,
+    step: &'a WorkflowStep,
+    ctx: &'a mut WorkflowContext,
+    step_index: usize,
+    cursor_frames: &'a [WorkflowCursorFrame],
+    scope: &'a StepExecutionScope<'a>,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<StepOutcome, WorkflowError>> + Send + 'a>,
+> {
+    Box::pin(async move {
+        match step {
+            WorkflowStep::Query { cmd_json, store_as } => {
+                ensure_no_child_cursor("Query", cursor_frames)?;
+                ensure_optional_user_context_key(store_as.as_ref(), "Query store_as")?;
+                let cmd_wire = normalize_query_wire_for_execution(cmd_json)?;
+                let operation =
+                    side_effect_operation(ctx, scope, step_index, WorkflowSideEffectKind::Query);
+                let result = executor.execute_query_once(&operation, &cmd_wire).await?;
+                if let Some(key) = store_as {
+                    ctx.set(key, result);
+                }
+            }
+
+            WorkflowStep::Notify {
+                channel,
+                template,
+                recipient_key,
+                payload_key,
+            } => {
+                ensure_no_child_cursor("Notify", cursor_frames)?;
+                let recipient = ctx
+                    .get_str(recipient_key)
+                    .ok_or_else(|| WorkflowError::MissingContextKey(recipient_key.clone()))?
+                    .to_string();
+
+                let params = payload_key
+                    .as_ref()
+                    .map(|key| {
+                        ctx.get(key)
+                            .cloned()
+                            .ok_or_else(|| WorkflowError::MissingContextKey(key.clone()))
+                    })
+                    .transpose()?
+                    .unwrap_or(Value::Object(serde_json::Map::new()));
+
+                let operation =
+                    side_effect_operation(ctx, scope, step_index, WorkflowSideEffectKind::Notify);
+                executor
+                    .send_notification_once(&operation, channel, &recipient, template, &params)
+                    .await?;
+            }
+
+            WorkflowStep::Wait {
+                event,
+                timeout,
+                on_timeout,
+            } => {
+                ensure_no_child_cursor("Wait", cursor_frames)?;
+                ensure_wait_event_name(event)?;
+                // Wait steps are handled by the outer runner so state can be
+                // persisted before returning to the caller.
+                return Ok(StepOutcome::Paused(StepPause {
+                    frames: cursor_frames_for_index(
+                        &scope.path_prefix,
+                        &scope.list_kind,
+                        step_index + 1,
+                    ),
+                    wait: WorkflowPendingWait {
+                        event: event.clone(),
+                        deadline_at: deadline_from_timeout(timeout)?,
+                        on_timeout: on_timeout.clone(),
+                    },
+                }));
+            }
+
+            WorkflowStep::Branch {
+                condition_key,
+                branches,
+                default,
+            } => {
+                ensure_unique_branch_values(condition_key, branches)?;
+                let (selection, selected_steps, start_index, nested_cursor) = match cursor_frames
+                    .first()
+                {
+                    Some(WorkflowCursorFrame::Branch { selection, index }) => {
+                        let condition_value = ctx
+                            .get_str(condition_key)
+                            .ok_or_else(|| WorkflowError::MissingContextKey(condition_key.clone()))?
+                            .to_string();
+                        validate_branch_resume_selection(
+                            branches,
+                            selection,
+                            condition_key,
+                            &condition_value,
+                        )?;
+                        (
+                            selection.clone(),
+                            selected_branch_steps(branches, default, selection)?,
+                            *index,
+                            &cursor_frames[1..],
+                        )
+                    }
+                    Some(_) => {
+                        return Err(invalid_cursor(
+                            "expected Branch frame for nested branch resume",
+                        ));
+                    }
+                    None => {
+                        let value = ctx
+                            .get_str(condition_key)
+                            .ok_or_else(|| WorkflowError::MissingContextKey(condition_key.clone()))?
+                            .to_string();
+                        match branches.iter().enumerate().find(|(_, (k, _))| k == &value) {
+                            Some((idx, (_, steps))) => (
+                                WorkflowBranchCursorSelection::Branch(idx),
+                                steps.as_slice(),
+                                0,
+                                &[][..],
+                            ),
+                            None => (
+                                WorkflowBranchCursorSelection::Default,
+                                default.as_slice(),
+                                0,
+                                &[][..],
+                            ),
+                        }
+                    }
+                };
+
+                if let Some(pause) = execute_steps(
+                    executor,
+                    selected_steps,
+                    ctx,
+                    start_index,
+                    nested_cursor,
+                    scope.child(step_index, StepListCursorKind::Branch { selection }),
+                )
+                .await?
+                {
+                    return Ok(StepOutcome::Paused(pause));
+                }
+            }
+
+            WorkflowStep::BranchWhen {
+                condition_key,
+                branches,
+                default,
+            } => {
+                ensure_unique_branch_conditions(condition_key, branches)?;
+                let condition_value = ctx.get(condition_key).cloned();
+                let (selection, selected_steps, start_index, nested_cursor) =
+                    match cursor_frames.first() {
+                        Some(WorkflowCursorFrame::Branch { selection, index }) => {
+                            validate_branch_when_resume_selection(
+                                branches,
+                                selection,
+                                condition_key,
+                                condition_value.as_ref(),
+                            )?;
+                            (
+                                selection.clone(),
+                                selected_branch_when_steps(branches, default, selection)?,
+                                *index,
+                                &cursor_frames[1..],
+                            )
+                        }
+                        Some(_) => {
+                            return Err(invalid_cursor(
+                                "expected Branch frame for nested branch resume",
+                            ));
+                        }
+                        None => match branches.iter().enumerate().find(|(_, (condition, _))| {
+                            branch_condition_matches(condition, condition_value.as_ref())
+                        }) {
+                            Some((idx, (_, steps))) => (
+                                WorkflowBranchCursorSelection::Branch(idx),
+                                steps.as_slice(),
+                                0,
+                                &[][..],
+                            ),
+                            None => (
+                                WorkflowBranchCursorSelection::Default,
+                                default.as_slice(),
+                                0,
+                                &[][..],
+                            ),
+                        },
+                    };
+
+                if let Some(pause) = execute_steps(
+                    executor,
+                    selected_steps,
+                    ctx,
+                    start_index,
+                    nested_cursor,
+                    scope.child(step_index, StepListCursorKind::Branch { selection }),
+                )
+                .await?
+                {
+                    return Ok(StepOutcome::Paused(pause));
+                }
+            }
+
+            WorkflowStep::ForEach { list_key, steps } => {
+                let list = ctx
+                    .get(list_key)
+                    .cloned()
+                    .ok_or_else(|| WorkflowError::MissingContextKey(list_key.clone()))?;
+
+                let Value::Array(items) = list else {
+                    return Err(WorkflowError::Other(format!(
+                        "Expected JSON array for ForEach list '{}', got {}",
+                        list_key,
+                        json_type_name(&list)
+                    )));
+                };
+
+                let (start_item_index, start_step_index, nested_cursor) = match cursor_frames
+                    .first()
+                {
+                    Some(WorkflowCursorFrame::ForEachItem {
+                        item_index,
+                        index,
+                        item,
+                    }) => {
+                        if *item_index >= items.len() {
+                            return Err(invalid_cursor(format!(
+                                "for_each item index {item_index} is past item count {}",
+                                items.len()
+                            )));
+                        }
+                        if items.get(*item_index) != Some(item) {
+                            return Err(invalid_cursor(format!(
+                                "for_each cursor item at index {item_index} changed while the workflow was paused"
+                            )));
+                        }
+                        (*item_index, *index, &cursor_frames[1..])
+                    }
+                    Some(WorkflowCursorFrame::ForEach { .. }) => {
+                        return Err(invalid_cursor(
+                            "legacy for_each cursor without item snapshot cannot be resumed safely",
+                        ));
+                    }
+                    Some(_) => {
+                        return Err(invalid_cursor(
+                            "expected ForEach frame for nested loop resume",
+                        ));
+                    }
+                    None => (0, 0, &[][..]),
+                };
+
+                for (item_index, item) in items.into_iter().enumerate().skip(start_item_index) {
+                    let item_snapshot = item.clone();
+                    let previous_item = ctx.data.insert(FOR_EACH_ITEM_KEY.to_string(), item);
+                    ctx.updated_at = Utc::now();
+                    let item_step_start = if item_index == start_item_index {
+                        start_step_index
+                    } else {
+                        0
+                    };
+                    let item_cursor = if item_index == start_item_index {
+                        nested_cursor
+                    } else {
+                        &[]
+                    };
+
+                    match execute_steps(
+                        executor,
+                        steps,
+                        ctx,
+                        item_step_start,
+                        item_cursor,
+                        scope.child(
+                            step_index,
+                            StepListCursorKind::ForEach {
+                                item_index,
+                                item: item_snapshot,
+                            },
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Some(pause)) => {
+                            restore_for_each_item(ctx, previous_item);
+                            return Ok(StepOutcome::Paused(pause));
+                        }
+                        Ok(None) => {
+                            restore_for_each_item(ctx, previous_item);
+                        }
+                        Err(err) => {
+                            restore_for_each_item(ctx, previous_item);
+                            return Err(err);
+                        }
