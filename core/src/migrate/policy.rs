@@ -292,3 +292,151 @@ pub fn session_bool_check(session_var: impl Into<String>) -> Expr {
                 name: "current_setting".into(),
                 args: vec![Expr::Literal(Value::String(session_var.into()))],
                 alias: None,
+            }),
+            target_type: "boolean".into(),
+            alias: None,
+        }),
+        op: BinaryOp::Eq,
+        right: Box::new(Expr::Literal(Value::Bool(true))),
+        alias: None,
+    }
+}
+
+/// Helper: combine two expressions with OR.
+///
+/// Useful for: `tenant_check OR super_admin_bypass`
+pub fn or(left: Expr, right: Expr) -> Expr {
+    use crate::ast::BinaryOp;
+
+    Expr::Binary {
+        left: Box::new(left),
+        op: BinaryOp::Or,
+        right: Box::new(right),
+        alias: None,
+    }
+}
+
+/// Helper: combine two expressions with AND.
+pub fn and(left: Expr, right: Expr) -> Expr {
+    use crate::ast::BinaryOp;
+
+    Expr::Binary {
+        left: Box::new(left),
+        op: BinaryOp::And,
+        right: Box::new(right),
+        alias: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::BinaryOp;
+
+    #[test]
+    fn test_policy_builder() {
+        let policy = RlsPolicy::create("orders_isolation", "orders")
+            .for_all()
+            .using(tenant_check("tenant_id", "app.current_tenant_id", "uuid"))
+            .with_check(tenant_check("tenant_id", "app.current_tenant_id", "uuid"));
+
+        assert_eq!(policy.name, "orders_isolation");
+        assert_eq!(policy.table, "orders");
+        assert_eq!(policy.target, PolicyTarget::All);
+        assert!(policy.using.is_some());
+        assert!(policy.with_check.is_some());
+    }
+
+    #[test]
+    fn test_policy_restrictive() {
+        let policy = RlsPolicy::create("admin_only", "secrets")
+            .for_select()
+            .restrictive()
+            .to_role("app_user");
+
+        assert_eq!(policy.target, PolicyTarget::Select);
+        assert_eq!(policy.permissiveness, PolicyPermissiveness::Restrictive);
+        assert_eq!(policy.role.as_deref(), Some("app_user"));
+    }
+
+    #[test]
+    fn test_tenant_check_helper() {
+        let expr = tenant_check("tenant_id", "app.current_tenant_id", "uuid");
+
+        let Expr::Binary {
+            left, op, right, ..
+        } = &expr
+        else {
+            panic!("Expected Binary, got {expr:?}");
+        };
+        assert_eq!(*op, BinaryOp::Eq);
+
+        let Expr::Named(n) = left.as_ref() else {
+            panic!("Expected Named, got {left:?}");
+        };
+        assert_eq!(n, "tenant_id");
+
+        let Expr::Cast {
+            expr: cast_expr,
+            target_type,
+            ..
+        } = right.as_ref()
+        else {
+            panic!("Expected Cast, got {right:?}");
+        };
+        assert_eq!(target_type, "uuid");
+
+        let Expr::FunctionCall { name, args, .. } = cast_expr.as_ref() else {
+            panic!("Expected FunctionCall, got {cast_expr:?}");
+        };
+        assert_eq!(name, "current_setting");
+        assert_eq!(args.len(), 1);
+    }
+
+    #[test]
+    fn test_super_admin_bypass() {
+        let expr = or(
+            tenant_check("tenant_id", "app.current_tenant_id", "uuid"),
+            session_bool_check("app.is_super_admin"),
+        );
+
+        assert!(
+            matches!(
+                &expr,
+                Expr::Binary {
+                    op: BinaryOp::Or,
+                    ..
+                }
+            ),
+            "Expected Binary OR, got {expr:?}"
+        );
+    }
+
+    #[test]
+    fn test_and_combinator() {
+        let expr = and(
+            tenant_check("tenant_id", "app.current_tenant_id", "uuid"),
+            tenant_check("user_id", "app.current_user_id", "uuid"),
+        );
+
+        assert!(
+            matches!(
+                &expr,
+                Expr::Binary {
+                    op: BinaryOp::And,
+                    ..
+                }
+            ),
+            "Expected Binary AND, got {expr:?}"
+        );
+    }
+
+    #[test]
+    fn test_policy_target_display() {
+        assert_eq!(PolicyTarget::All.to_string(), "ALL");
+        assert_eq!(PolicyTarget::Select.to_string(), "SELECT");
+        assert_eq!(PolicyTarget::Insert.to_string(), "INSERT");
+        assert_eq!(PolicyTarget::Update.to_string(), "UPDATE");
+        assert_eq!(PolicyTarget::Delete.to_string(), "DELETE");
+    }
+}
