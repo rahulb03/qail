@@ -224,3 +224,117 @@ impl From<ScopeModeConflict> for ScopeInitError {
 
 /// Seal `Initialized` only if the registries hold at least one table.
 ///
+/// The counts passed in are what THIS call registered; the invariant is
+/// checked against the live registries so a second call that registers
+/// nothing new still seals fine when an earlier call populated them.
+fn seal_initialized_if_populated(
+    counts: ScopeRegistryCounts,
+) -> Result<ScopeRegistryCounts, ScopeInitError> {
+    let live = live_registered_total()?;
+    seal_initialized_if_populated_with(live, counts)
+}
+
+/// Live total across both registries. A poisoned registry is an error, never
+/// zero — "unavailable" and "empty" lead to opposite security decisions.
+fn live_registered_total() -> Result<usize, ScopeInitError> {
+    let tenant = tenant::try_tenant_table_count().map_err(ScopeInitError::RegistryUnavailable)?;
+    let owner = owner::try_owner_table_count().map_err(ScopeInitError::RegistryUnavailable)?;
+    Ok(tenant + owner)
+}
+
+/// The invariant, separated from the globals so it can be tested directly:
+/// seal only when the live registries hold at least one table.
+fn seal_initialized_if_populated_with(
+    live_registered: usize,
+    counts: ScopeRegistryCounts,
+) -> Result<ScopeRegistryCounts, ScopeInitError> {
+    if live_registered == 0 {
+        return Err(ScopeInitError::NoScopedTables);
+    }
+    SCOPE_MODE.declare_initialized()?;
+    Ok(counts)
+}
+
+/// Populate BOTH runtime scope registries from a parsed `schema.qail`, then
+/// publish `Initialized`.
+///
+/// This is the **application boundary** call: the binary that owns the
+/// process decides what the AST layer scopes. Library code (the gateway's
+/// schema loader, drivers) never calls it on your behalf, because activating
+/// AST injection changes what every `.with_rls()` in the process returns.
+/// Until this, [`init_scope_registries_from_tables`],
+/// [`declare_no_scoped_tables`] or [`declare_policy_only_isolation`] runs,
+/// `Qail::with_rls` fails with `RlsRegistryUninitialized`.
+///
+/// Refuses to seal if nothing was registered
+/// ([`ScopeInitError::NoScopedTables`]) or a registry could not be filled
+/// ([`ScopeInitError::RegistryUnavailable`]); refused once the process
+/// sealed `PolicyOnly`. Idempotent otherwise — more tables may be added by
+/// calling again.
+pub fn init_scope_registries(
+    schema: &crate::migrate::Schema,
+) -> Result<ScopeRegistryCounts, ScopeInitError> {
+    if SCOPE_MODE.state() == ScopeRegistryState::PolicyOnly {
+        return Err(ScopeModeConflict {
+            current: ScopeRegistryState::PolicyOnly,
+            requested: ScopeRegistryState::Initialized,
+        }
+        .into());
+    }
+    let tenant = tenant::register_from_migrate_schema(schema)
+        .map_err(ScopeInitError::RegistryUnavailable)?;
+    let owner =
+        owner::register_from_migrate_schema(schema).map_err(ScopeInitError::RegistryUnavailable)?;
+    seal_initialized_if_populated(ScopeRegistryCounts { tenant, owner })
+}
+
+/// Programmatic form of [`init_scope_registries`] for processes without a
+/// `schema.qail` (embedded tools, tests): register the given tenant and
+/// owner tables, then seal `Initialized`. Same refusals as the schema form.
+pub fn init_scope_registries_from_tables(
+    tenant_tables: &[(&str, &str)],
+    owner_tables: &[(&str, &str)],
+) -> Result<ScopeRegistryCounts, ScopeInitError> {
+    if SCOPE_MODE.state() == ScopeRegistryState::PolicyOnly {
+        return Err(ScopeModeConflict {
+            current: ScopeRegistryState::PolicyOnly,
+            requested: ScopeRegistryState::Initialized,
+        }
+        .into());
+    }
+    // Fallible registration: a poisoned registry aborts BEFORE sealing, so a
+    // live total made nonzero by the other registry can never publish
+    // `Initialized` over partial metadata.
+    let tenant = tenant::try_register_tenant_tables(tenant_tables)
+        .map_err(ScopeInitError::RegistryUnavailable)?;
+    let owner = owner::try_register_owner_tables(owner_tables)
+        .map_err(ScopeInitError::RegistryUnavailable)?;
+    seal_initialized_if_populated(ScopeRegistryCounts { tenant, owner })
+}
+
+/// Declare that this schema intentionally has NO tenant- or owner-scoped
+/// tables, and seal `Initialized` with empty registries. Every
+/// `.with_rls()` is then a checked no-op on every table. `reason` is
+/// recorded so the choice is auditable. Refused if a registry already holds
+/// tables (use [`init_scope_registries`]) or the process sealed `PolicyOnly`.
+pub fn declare_no_scoped_tables(reason: &'static str) -> Result<(), ScopeInitError> {
+    // An unavailable registry must not read as "empty": that would seal
+    // `Initialized` over metadata we cannot see, and every later lookup
+    // would return None — an unscoped query.
+    if live_registered_total()? != 0 {
+        return Err(ScopeInitError::RegistryUnavailable(
+            "registries are not empty; use init_scope_registries instead".to_string(),
+        ));
+    }
+    SCOPE_MODE.declare_initialized()?;
+    NO_SCOPED_TABLES_REASON.get_or_init(|| reason);
+    Ok(())
+}
+
+static NO_SCOPED_TABLES_REASON: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// The reason given to a successful [`declare_no_scoped_tables`].
+pub fn no_scoped_tables_reason() -> Option<&'static str> {
+    NO_SCOPED_TABLES_REASON.get().copied()
+}
+

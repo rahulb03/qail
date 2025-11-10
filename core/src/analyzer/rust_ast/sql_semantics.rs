@@ -141,3 +141,147 @@ pub(crate) fn classify_sql_kind(sql: &str) -> Option<SqlStmtKind> {
     }
     if let Some(pos) = find_keyword_top_level_from(&normalized, "DROP", 0) {
         candidates.push((pos, SqlStmtKind::Drop));
+    }
+
+    let (_, kind) = candidates.into_iter().min_by_key(|(pos, _)| *pos)?;
+    match kind {
+        SqlStmtKind::Select => find_keyword_top_level_from(&normalized, "FROM", 0)
+            .is_some()
+            .then_some(SqlStmtKind::Select),
+        SqlStmtKind::Insert => {
+            let insert_pos = find_keyword_top_level_from(&normalized, "INSERT", 0)?;
+            find_keyword_top_level_from(&normalized, "INTO", insert_pos + "INSERT".len())
+                .is_some()
+                .then_some(SqlStmtKind::Insert)
+        }
+        SqlStmtKind::Update => {
+            let update_pos = find_keyword_top_level_from(&normalized, "UPDATE", 0)?;
+            find_keyword_top_level_from(&normalized, "SET", update_pos + "UPDATE".len())
+                .is_some()
+                .then_some(SqlStmtKind::Update)
+        }
+        SqlStmtKind::Delete => {
+            let delete_pos = find_keyword_top_level_from(&normalized, "DELETE", 0)?;
+            find_keyword_top_level_from(&normalized, "FROM", delete_pos + "DELETE".len())
+                .is_some()
+                .then_some(SqlStmtKind::Delete)
+        }
+        SqlStmtKind::Merge => {
+            let merge_pos = find_keyword_top_level_from(&normalized, "MERGE", 0)?;
+            let into_pos =
+                find_keyword_top_level_from(&normalized, "INTO", merge_pos + "MERGE".len())?;
+            find_keyword_top_level_from(&normalized, "USING", into_pos + "INTO".len())
+                .is_some()
+                .then_some(SqlStmtKind::Merge)
+        }
+        SqlStmtKind::Truncate => Some(SqlStmtKind::Truncate),
+        SqlStmtKind::Copy => Some(SqlStmtKind::Copy),
+        SqlStmtKind::Lock => {
+            let lock_pos = find_keyword_top_level_from(&normalized, "LOCK", 0)?;
+            find_keyword_top_level_from(&normalized, "TABLE", lock_pos + "LOCK".len())
+                .is_some()
+                .then_some(SqlStmtKind::Lock)
+        }
+        SqlStmtKind::Create => Some(SqlStmtKind::Create),
+        SqlStmtKind::Alter => [
+            "TABLE",
+            "VIEW",
+            "MATERIALIZED VIEW",
+            "POLICY",
+            "PUBLICATION",
+            "TRIGGER",
+        ]
+        .into_iter()
+        .any(|keyword| find_keyword_top_level_from(&normalized, keyword, 0).is_some())
+        .then_some(SqlStmtKind::Alter),
+        SqlStmtKind::Comment => find_keyword_top_level_from(&normalized, "ON", 0)
+            .is_some()
+            .then_some(SqlStmtKind::Comment),
+        SqlStmtKind::Grant => find_keyword_top_level_from(&normalized, "ON", 0)
+            .is_some()
+            .then_some(SqlStmtKind::Grant),
+        SqlStmtKind::Revoke => find_keyword_top_level_from(&normalized, "ON", 0)
+            .is_some()
+            .then_some(SqlStmtKind::Revoke),
+        SqlStmtKind::Analyze
+        | SqlStmtKind::Vacuum
+        | SqlStmtKind::Reindex
+        | SqlStmtKind::Cluster
+        | SqlStmtKind::Refresh
+        | SqlStmtKind::Drop => Some(kind),
+    }
+}
+
+fn normalize_whitespace(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn statement_starts_with_keyword(sql: &str, keyword: &str) -> bool {
+    find_keyword_top_level_from(sql, keyword, 0) == Some(0)
+}
+
+fn find_keyword_top_level_from(text: &str, keyword: &str, min_idx: usize) -> Option<usize> {
+    if keyword.is_empty() {
+        return None;
+    }
+
+    let bytes = text.as_bytes();
+    let upper = bytes
+        .iter()
+        .map(|b| b.to_ascii_uppercase())
+        .collect::<Vec<_>>();
+    let kw = keyword
+        .as_bytes()
+        .iter()
+        .map(|b| b.to_ascii_uppercase())
+        .collect::<Vec<_>>();
+
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+
+        if let Some(q) = in_quote {
+            if b == q {
+                if matches!(q, b'\'' | b'"') && bytes.get(i + 1).copied() == Some(q) {
+                    i += 2;
+                    continue;
+                }
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' | b'"' | b'`' => {
+                in_quote = Some(b);
+                i += 1;
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+
+        if depth == 0
+            && i >= min_idx
+            && upper
+                .get(i..i.saturating_add(kw.len()))
+                .is_some_and(|slice| slice == kw)
+        {
+            let before_ok = if i == 0 {
+                true
+            } else {
+                !is_ident_byte(upper[i - 1])
+            };
+            let after = i + kw.len();
+            let after_ok = if after >= upper.len() {
+                true
+            } else {
+                !is_ident_byte(upper[after])
+            };
+
+            if before_ok && after_ok {
