@@ -244,3 +244,126 @@ fn validate_cache_env(env_name: &str, raw: &str, warnings: &mut Vec<String>) -> 
                 env_name
             ));
         }
+        if !Path::new(path).is_dir() {
+            return Err(format!(
+                "Kerberos preflight failed: {} points to missing credential cache directory: {}",
+                env_name, path
+            ));
+        }
+        return Ok(());
+    }
+
+    for scheme in ["KEYRING:", "KCM:", "MEMORY:", "API:"] {
+        if raw.starts_with(scheme) {
+            warnings.push(format!(
+                "Kerberos preflight: {} uses {} cache; path validation skipped",
+                env_name,
+                scheme.trim_end_matches(':')
+            ));
+            return Ok(());
+        }
+    }
+
+    if raw.contains(':') {
+        warnings.push(format!(
+            "Kerberos preflight: {} uses unsupported cache spec '{}'; validation skipped",
+            env_name, raw
+        ));
+        return Ok(());
+    }
+
+    if !Path::new(raw).exists() {
+        return Err(format!(
+            "Kerberos preflight failed: {} points to missing credential cache file: {}",
+            env_name, raw
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_keytab_env(env_name: &str, raw: &str) -> Result<(), String> {
+    if let Some(path) = raw.strip_prefix("FILE:") {
+        if path.is_empty() {
+            return Err(format!(
+                "Kerberos preflight failed: {} uses FILE: but path is empty",
+                env_name
+            ));
+        }
+        if !Path::new(path).exists() {
+            return Err(format!(
+                "Kerberos preflight failed: {} points to missing keytab file: {}",
+                env_name, path
+            ));
+        }
+        return Ok(());
+    }
+
+    if raw.contains(':') {
+        return Err(format!(
+            "Kerberos preflight failed: {} has unsupported keytab spec '{}'",
+            env_name, raw
+        ));
+    }
+
+    if !Path::new(raw).exists() {
+        return Err(format!(
+            "Kerberos preflight failed: {} points to missing keytab file: {}",
+            env_name, raw
+        ));
+    }
+
+    Ok(())
+}
+
+type OmUint32 = u32;
+
+#[repr(C)]
+struct GssOidDesc {
+    length: OmUint32,
+    elements: *mut c_void,
+}
+
+#[repr(C)]
+struct GssBufferDesc {
+    length: usize,
+    value: *mut c_void,
+}
+
+type GssOid = *mut GssOidDesc;
+type GssName = *mut c_void;
+type GssContext = *mut c_void;
+type GssCredential = *mut c_void;
+type GssChannelBindings = *mut c_void;
+
+const GSS_S_COMPLETE: OmUint32 = 0;
+const GSS_S_CONTINUE_NEEDED: OmUint32 = 1;
+const GSS_C_GSS_CODE: i32 = 1;
+const GSS_C_MECH_CODE: i32 = 2;
+const GSS_C_MUTUAL_FLAG: OmUint32 = 0x0000_0002;
+const GSS_C_SEQUENCE_FLAG: OmUint32 = 0x0000_0008;
+const GSS_C_CONF_FLAG: OmUint32 = 0x0000_0010;
+
+#[link(name = "gssapi_krb5")]
+unsafe extern "C" {
+    static GSS_C_NT_HOSTBASED_SERVICE: GssOid;
+
+    fn gss_import_name(
+        minor_status: *mut OmUint32,
+        input_name_buffer: *const GssBufferDesc,
+        input_name_type: GssOid,
+        output_name: *mut GssName,
+    ) -> OmUint32;
+
+    fn gss_release_name(minor_status: *mut OmUint32, input_name: *mut GssName) -> OmUint32;
+
+    fn gss_init_sec_context(
+        minor_status: *mut OmUint32,
+        initiator_cred_handle: GssCredential,
+        context_handle: *mut GssContext,
+        target_name: GssName,
+        mech_type: GssOid,
+        req_flags: OmUint32,
+        time_req: OmUint32,
+        input_chan_bindings: GssChannelBindings,
+        input_token: *const GssBufferDesc,
