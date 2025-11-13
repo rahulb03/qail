@@ -90,3 +90,96 @@ impl Table for Operators {
 impl AsRef<str> for Operators {
     fn as_ref(&self) -> &str {
         "operators"
+    }
+}
+impl From<Operators> for String {
+    fn from(_: Operators) -> String {
+        "operators".into()
+    }
+}
+impl DirectBuild for Operators {}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Table: orders (TENANT table — has operator_id → RequiresRls)
+// ──────────────────────────────────────────────────────────────────────────────
+pub struct Orders;
+impl Table for Orders {
+    fn table_name() -> &'static str {
+        "orders"
+    }
+}
+impl AsRef<str> for Orders {
+    fn as_ref(&self) -> &str {
+        "orders"
+    }
+}
+impl From<Orders> for String {
+    fn from(_: Orders) -> String {
+        "orders".into()
+    }
+}
+impl RequiresRls for Orders {} // ← HAS operator_id → MUST prove RLS
+
+#[allow(non_upper_case_globals)]
+pub mod orders {
+    use super::*;
+    pub const id: TypedColumn<uuid::Uuid> = TypedColumn::new("orders", "id");
+    pub const user_id: TypedColumn<uuid::Uuid> = TypedColumn::new("orders", "user_id");
+    pub const status: TypedColumn<String> = TypedColumn::new("orders", "status");
+    pub const total_fare: TypedColumn<i64> = TypedColumn::new("orders", "total_fare");
+    pub const currency: TypedColumn<String> = TypedColumn::new("orders", "currency");
+    pub const operator_id: TypedColumn<uuid::Uuid> = TypedColumn::new("orders", "operator_id");
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Table: bookings (TENANT table — has operator_id → RequiresRls)
+// ──────────────────────────────────────────────────────────────────────────────
+pub struct Bookings;
+impl Table for Bookings {
+    fn table_name() -> &'static str {
+        "bookings"
+    }
+}
+impl AsRef<str> for Bookings {
+    fn as_ref(&self) -> &str {
+        "bookings"
+    }
+}
+impl From<Bookings> for String {
+    fn from(_: Bookings) -> String {
+        "bookings".into()
+    }
+}
+impl RequiresRls for Bookings {} // ← MUST prove RLS
+
+#[allow(non_upper_case_globals)]
+pub mod bookings {
+    use super::*;
+    pub const id: TypedColumn<uuid::Uuid> = TypedColumn::new("bookings", "id");
+    pub const order_id: TypedColumn<uuid::Uuid> = TypedColumn::new("bookings", "order_id");
+    pub const passenger_name: TypedColumn<String> = TypedColumn::new("bookings", "passenger_name");
+    pub const seat_number: TypedColumn<String> = TypedColumn::new("bookings", "seat_number");
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Table: audit_logs (system-level, Restricted columns)
+// ──────────────────────────────────────────────────────────────────────────────
+pub struct AuditLogs;
+impl Table for AuditLogs {
+    fn table_name() -> &'static str {
+        "audit_logs"
+    }
+}
+impl AsRef<str> for AuditLogs {
+    fn as_ref(&self) -> &str {
+        "audit_logs"
+    }
+}
+impl From<AuditLogs> for String {
+    fn from(_: AuditLogs) -> String {
+        "audit_logs".into()
+    }
+}
+impl DirectBuild for AuditLogs {}
+
+#[allow(non_upper_case_globals)]
