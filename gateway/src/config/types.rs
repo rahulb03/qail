@@ -137,3 +137,142 @@ pub struct GatewayConfig {
     pub lock_timeout_ms: u32,
 
     /// Maximum rows returned per query (default: 10000).
+    /// A guardrail against accidental full table scans.
+    #[serde(default = "default_max_result_rows")]
+    pub max_result_rows: usize,
+
+    /// EXPLAIN pre-check mode: "off", "precheck" (default), or "enforce".
+    #[serde(default = "default_explain_mode")]
+    pub explain_mode: String,
+
+    /// EXPLAIN: reject if estimated cost exceeds this (default: 100,000).
+    #[serde(default = "default_explain_max_cost")]
+    pub explain_max_cost: f64,
+
+    /// EXPLAIN: reject if estimated rows exceed this (default: 1,000,000).
+    #[serde(default = "default_explain_max_rows")]
+    pub explain_max_rows: u64,
+
+    /// EXPLAIN: only pre-check queries with expand depth ≥ this (default: 3).
+    #[serde(default = "default_explain_depth_threshold")]
+    pub explain_depth_threshold: usize,
+
+    /// EXPLAIN cache TTL in seconds (default: 300 = 5 min).
+    #[serde(default = "default_explain_cache_ttl")]
+    pub explain_cache_ttl_secs: u64,
+
+    /// Maximum concurrent queries per tenant (default: 10).
+    /// Prevents a single tenant from monopolising the connection pool.
+    #[serde(default = "default_max_concurrent_queries")]
+    pub max_concurrent_queries: usize,
+
+    /// Maximum tracked tenants in the concurrency limiter (default: 10,000).
+    /// Prevents memory exhaustion from forged tenant IDs.
+    #[serde(default = "default_max_tenants")]
+    pub max_tenants: usize,
+
+    /// Maximum global number of requests allowed to wait for a DB connection.
+    /// Requests above this cap are shed immediately with 503.
+    /// Default: 2048.
+    #[serde(default = "default_db_max_waiters_global")]
+    pub db_max_waiters_global: usize,
+
+    /// Maximum number of waiting DB acquires allowed per tenant+user key.
+    /// Requests above this cap are shed immediately with 503.
+    /// Default: 64.
+    #[serde(default = "default_db_max_waiters_per_tenant")]
+    pub db_max_waiters_per_tenant: usize,
+
+    /// Idle timeout for tenant semaphore entries in seconds (default: 300).
+    /// Entries unused for this long are evicted by the background sweeper.
+    #[serde(default = "default_tenant_idle_timeout")]
+    pub tenant_idle_timeout_secs: u64,
+
+    /// Maximum queries per batch request (default: 100).
+    /// Prevents resource exhaustion from oversized /batch payloads.
+    #[serde(default = "default_max_batch_queries")]
+    pub max_batch_queries: usize,
+
+    /// Query complexity guard: maximum nesting depth (CTEs + set ops + source queries).
+    /// Default: 5.
+    #[serde(default = "default_max_query_depth")]
+    pub max_query_depth: usize,
+
+    /// Query complexity guard: maximum number of filter conditions. Default: 20.
+    #[serde(default = "default_max_query_filters")]
+    pub max_query_filters: usize,
+
+    /// Query complexity guard: maximum number of JOIN operations. Default: 10.
+    #[serde(default = "default_max_query_joins")]
+    pub max_query_joins: usize,
+
+    /// Optional Qdrant configuration for vector operations.
+    #[serde(default)]
+    pub qdrant: Option<GatewayQdrantConfig>,
+
+    /// Tenant boundary column name (default: "tenant_id").
+    #[serde(default = "default_tenant_column")]
+    pub tenant_column: String,
+
+    /// Tables exempt from the tenant boundary guard.
+    /// Cross-tenant by design — e.g., resellers see other tenants' pricing
+    /// via active contracts. RLS still applies; the guard simply won't treat
+    /// cross-tenant rows as a violation for these tables.
+    #[serde(default)]
+    pub tenant_guard_exempt_tables: Vec<String>,
+
+    /// Path to query allow-list file (one pattern per line). Optional.
+    /// When set, only pre-approved query patterns are executed.
+    #[serde(default)]
+    pub allow_list_path: Option<String>,
+
+    /// SECURITY: Require the query allow-list to be enabled for `/qail/binary` endpoint.
+    /// When true (default), binary AST requests are rejected unless an allow-list is loaded.
+    /// This prevents untrusted binary AST from bypassing query restrictions.
+    #[serde(default = "default_true")]
+    pub binary_requires_allow_list: bool,
+
+    /// Require schema-qualified RPC function names (`schema.function`).
+    #[serde(default = "default_true")]
+    pub rpc_require_schema_qualified: bool,
+
+    /// Path to RPC allow-list file (one function per line). Optional.
+    /// Entries are matched case-insensitively against normalized function names.
+    #[serde(default)]
+    pub rpc_allowlist_path: Option<String>,
+
+    /// Validate named RPC args against PostgreSQL function signatures.
+    /// Requires schema-qualified function names.
+    #[serde(default = "default_true")]
+    pub rpc_signature_check: bool,
+
+    /// Maximum request body size in bytes (default: 1MB).
+    /// Rejects payloads exceeding this limit with 413 Payload Too Large.
+    #[serde(default = "default_max_request_body_bytes")]
+    pub max_request_body_bytes: usize,
+
+    /// Per-role guard overrides. Roles not listed use global defaults.
+    ///
+    /// Example TOML:
+    /// ```toml
+    /// [gateway.overrides.reporting]
+    /// max_result_rows = 100000
+    /// statement_timeout_ms = 120000
+    /// ```
+    #[serde(default)]
+    pub role_overrides: HashMap<String, GuardOverrides>,
+
+    /// SECURITY: Enforce fail-closed production checks at startup.
+    /// Refuses boot unless JWT/JWKS, explicit CORS origins, admin token,
+    /// and query/RPC allow-lists are all configured.
+    #[serde(default)]
+    pub production_strict: bool,
+
+    /// Allowed JWT algorithms for token validation.
+    /// Empty = auto-detect from token header (legacy/dev mode).
+    /// Recommended production: `["RS256"]` or `["ES256"]`.
+    #[serde(default)]
+    pub jwt_allowed_algorithms: Vec<String>,
+
+    /// Post-auth tenant rate limiter: requests per second per tenant+user.
+    #[serde(default = "default_tenant_rate_limit_rate")]
