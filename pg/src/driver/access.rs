@@ -214,3 +214,112 @@ impl PgDriver {
         check_access(access_policy, access_ctx, cmd)?;
         self.copy_bulk_bytes(cmd, data).await
     }
+
+    /// Export a checked table/column selection using COPY TO STDOUT.
+    pub async fn copy_export_table_checked(
+        &mut self,
+        table: &str,
+        columns: &[String],
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Vec<u8>> {
+        check_access(
+            access_policy,
+            access_ctx,
+            &copy_export_table_command(table, columns),
+        )?;
+        self.copy_export_table(table, columns).await
+    }
+
+    /// Stream a checked table/column selection using COPY TO STDOUT.
+    pub async fn copy_export_table_stream_checked<F, Fut>(
+        &mut self,
+        table: &str,
+        columns: &[String],
+        on_chunk: F,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<()>
+    where
+        F: FnMut(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = PgResult<()>>,
+    {
+        check_access(
+            access_policy,
+            access_ctx,
+            &copy_export_table_command(table, columns),
+        )?;
+        self.copy_export_table_stream(table, columns, on_chunk)
+            .await
+    }
+
+    /// Stream a checked AST-native export command as raw COPY chunks.
+    pub async fn copy_export_cmd_stream_checked<F, Fut>(
+        &mut self,
+        cmd: &Qail,
+        on_chunk: F,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<()>
+    where
+        F: FnMut(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = PgResult<()>>,
+    {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.copy_export_cmd_stream(cmd, on_chunk).await
+    }
+
+    /// Stream a checked AST-native export command as parsed rows.
+    pub async fn copy_export_cmd_stream_rows_checked<F>(
+        &mut self,
+        cmd: &Qail,
+        on_row: F,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<()>
+    where
+        F: FnMut(Vec<String>) -> PgResult<()>,
+    {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.copy_export_cmd_stream_rows(cmd, on_row).await
+    }
+
+    /// Stream checked cursor batches for a QAIL command.
+    pub async fn stream_cmd_checked(
+        &mut self,
+        cmd: &Qail,
+        batch_size: usize,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Vec<Vec<PgRow>>> {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.stream_cmd(cmd, batch_size).await
+    }
+
+    /// Execute a checked query and return a structured query result.
+    pub async fn query_ast_checked(
+        &mut self,
+        cmd: &Qail,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<QueryResult> {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.query_ast(cmd).await
+    }
+
+    /// Execute a checked query and return a structured query result using an explicit format.
+    pub async fn query_ast_with_format_checked(
+        &mut self,
+        cmd: &Qail,
+        result_format: ResultFormat,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<QueryResult> {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.query_ast_with_format(cmd, result_format).await
+    }
+
+    /// Execute checked commands in one transaction.
+    ///
+    /// All commands are checked before `BEGIN`, so a denied later command cannot
+    /// partially execute earlier commands.
