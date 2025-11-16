@@ -120,3 +120,126 @@ async fn predicates_agree_across_where_case_join_and_projection() -> PgResult<()
                 vec![
                     Condition {
                         left: col("o.item_id"),
+                        op: Operator::Eq,
+                        value: Value::Column("i.id".to_string()),
+                        is_array_unnest: false,
+                    },
+                    between("o.amount", 1, 5),
+                    is_in("o.amount", [2, 5]),
+                    condition("o.coupon", Operator::IsNull, Value::Null),
+                ],
+            )
+            .order_by("i.id", SortOrder::Asc),
+    )
+    .await?;
+    assert_eq!(join_rows, [["1", "1"], ["2", "NULL"], ["3", "NULL"]]);
+
+    // D1: CASE JSON_EXISTS uses the SQL/JSON function form.
+    let json_rows = rows(
+        &mut driver,
+        "case json_exists",
+        &qail_core::parser::parse(
+            "get qp_orders fields id, case when payload json_exists '$.a' then 1 else 0 end",
+        )
+        .expect("parse")
+        .order_by("id", SortOrder::Asc),
+    )
+    .await?;
+    assert_eq!(json_rows, [["1", "1"], ["2", "0"], ["3", "0"]]);
+
+    // D3: projected null check is unary.
+    let null_rows = rows(
+        &mut driver,
+        "projected is null",
+        &Qail::get("qp_orders")
+            .columns(["id"])
+            .columns_expr([Expr::Binary {
+                left: Box::new(col("coupon")),
+                op: BinaryOp::IsNull,
+                right: Box::new(Expr::Literal(Value::Null)),
+                alias: Some("no_coupon".to_string()),
+            }])
+            .order_by("id", SortOrder::Asc),
+    )
+    .await?;
+    assert_eq!(null_rows, [["1", "t"], ["2", "f"], ["3", "t"]]);
+
+    driver
+        .execute_simple("DROP TABLE qp_orders; DROP TABLE qp_items")
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a local PostgreSQL; set QAIL_TEST_DB_URL"]
+async fn bound_subqueries_share_parameters_outside_the_projection() -> PgResult<()> {
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    setup(&mut driver).await?;
+
+    // E4: WHERE left side and ORDER BY.
+    let where_rows = rows(
+        &mut driver,
+        "where-left + order-by subquery",
+        &Qail::get("qp_orders")
+            .columns(["id"])
+            .filter("status", Operator::Eq, "paid")
+            .filter_cond(Condition {
+                left: items_with_status("pending"),
+                op: Operator::Eq,
+                value: Value::Column("item_id".to_string()),
+                is_array_unnest: false,
+            })
+            .order_by_expr(items_with_status("done"), SortOrder::Asc),
+    )
+    .await?;
+    assert_eq!(ids(&where_rows), ["1"]);
+
+    // E4: UPDATE RETURNING.
+    let mut update = Qail::set("qp_orders")
+        .set_value("status", "shipped")
+        .filter("id", Operator::Eq, 2);
+    update.returning = Some(vec![col("id"), items_with_status("done")]);
+    let update_rows = rows(&mut driver, "update returning subquery", &update).await?;
+    assert_eq!(update_rows, [["2", "2"]]);
+
+    // E4: ON CONFLICT assignment.
+    let upsert = Qail::add("qp_orders")
+        .set_value("id", 1)
+        .set_value("item_id", 3)
+        .on_conflict_update(&["id"], &[("item_id", items_with_status("done"))])
+        .returning(["id", "item_id"]);
+    let upsert_rows = rows(&mut driver, "on conflict subquery", &upsert).await?;
+    assert_eq!(upsert_rows, [["1", "2"]]);
+
+    // E7: an empty RETURNING list returns no rows; the write still happens.
+    let mut silent = Qail::set("qp_orders")
+        .set_value("coupon", "Y")
+        .filter("id", Operator::Eq, 3);
+    silent.returning = Some(Vec::new());
+    let silent_rows = rows(&mut driver, "empty returning", &silent).await?;
+    assert!(silent_rows.is_empty());
+    let check = driver
+        .simple_query("SELECT coupon FROM qp_orders WHERE id = 3")
+        .await?;
+    assert_eq!(check[0].get_string(0).as_deref(), Some("Y"));
+
+    driver
+        .execute_simple("DROP TABLE qp_orders; DROP TABLE qp_items")
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a local PostgreSQL; set QAIL_TEST_DB_URL"]
+async fn null_safe_and_boolean_predicates_follow_postgres() -> PgResult<()> {
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    setup(&mut driver).await?;
+
+    let by = |op: Operator, column: &str, value: Value| {
+        Qail::get("qp_orders")
+            .columns(["id"])
+            .filter_cond(condition(column, op, value))
+            .order_by("id", SortOrder::Asc)
+    };
+    let paid = || Value::String("paid".to_string());
+
