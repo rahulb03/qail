@@ -231,3 +231,120 @@ impl QailLanguageServer {
     }
 }
 
+fn uri_to_file_path(uri: &str) -> Option<PathBuf> {
+    Url::parse(uri).ok()?.to_file_path().ok()
+}
+
+fn schema_probe_dirs(file_path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut current = file_path.parent();
+
+    while let Some(dir) = current {
+        out.push(dir.to_path_buf());
+        current = dir.parent();
+    }
+
+    out
+}
+
+fn resolve_schema_for_candidate_dir(
+    candidate_dir: &Path,
+) -> Option<std::result::Result<ResolvedSchemaSource, String>> {
+    let schema_file = candidate_dir.join("schema.qail");
+    if schema_file.is_file() {
+        return Some(resolve_schema_source(schema_file));
+    }
+
+    let schema_dir = candidate_dir.join("schema");
+    if schema_dir.is_dir() {
+        return Some(resolve_schema_source(schema_dir));
+    }
+
+    None
+}
+
+fn schema_watch_signature(source: &ResolvedSchemaSource) -> Vec<(PathBuf, Option<SystemTime>)> {
+    let mut paths = source.watch_paths();
+    if let Some(config_path) = nearest_qail_toml(&source.root)
+        && !paths.contains(&config_path)
+    {
+        paths.push(config_path);
+    }
+
+    paths
+        .into_iter()
+        .map(|path| {
+            let mtime = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+            (path, mtime)
+        })
+        .collect()
+}
+
+fn nearest_qail_toml(schema_root: &Path) -> Option<PathBuf> {
+    let start = if schema_root.is_file() {
+        schema_root.parent()?
+    } else {
+        schema_root
+    };
+
+    for dir in start.ancestors() {
+        let candidate = dir.join("qail.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+fn latest_schema_mtime(signature: &[(PathBuf, Option<SystemTime>)]) -> Option<SystemTime> {
+    let mut latest = None;
+    for (_, mtime) in signature {
+        if let Some(mtime) = *mtime
+            && latest.is_none_or(|current| mtime > current)
+        {
+            latest = Some(mtime);
+        }
+    }
+    latest
+}
+
+fn collect_text_qail_diagnostics(text: &str) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    let mut saw_embedded_query = false;
+
+    for literal in extract_text_literals(text) {
+        let Some((kind, query_text, start_line, start_col, end_line, end_col)) =
+            literal_query_span(text, &literal)
+        else {
+            continue;
+        };
+        saw_embedded_query = true;
+
+        if kind == EmbeddedQueryKind::Qail
+            && let Err(e) = parse(query_text)
+        {
+            diagnostics.push(diagnostic_from_parse_error(
+                start_line.saturating_sub(1),
+                start_col.saturating_sub(1),
+                end_line.saturating_sub(1),
+                end_col.saturating_sub(1),
+                e.to_string(),
+            ));
+        }
+    }
+
+    if !saw_embedded_query
+        && let Some((kind, query_text, start_line, start_col, end_line, end_col)) =
+            full_document_query_span(text)
+        && kind == EmbeddedQueryKind::Qail
+        && let Err(e) = parse(query_text)
+    {
+        diagnostics.push(diagnostic_from_parse_error(
+            start_line.saturating_sub(1),
+            start_col.saturating_sub(1),
+            end_line.saturating_sub(1),
+            end_col.saturating_sub(1),
+            e.to_string(),
+        ));
