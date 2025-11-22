@@ -103,3 +103,109 @@ pub(super) async fn subscribe_and_spawn_live_query(
     }
 
     if !send_initial_snapshot(table, state, tx, auth, &prepared).await {
+        if !same_channel_replacement
+            && decrement_channel_refcount(conn_state, &notify_channel)
+            && let Err(e) = listener_rpc(listener_tx, |reply| ListenControl::Unlisten {
+                channel: notify_channel.clone(),
+                reply,
+            })
+            .await
+        {
+            tracing::warn!(
+                table = %table,
+                channel = %notify_channel,
+                "WS LiveQuery initial snapshot cleanup UNLISTEN failed: {}",
+                e
+            );
+        }
+        return;
+    }
+
+    let poll_interval = if interval_ms > 0 {
+        Some(std::time::Duration::from_millis(
+            interval_ms.max(WS_MIN_LIVE_QUERY_INTERVAL_MS),
+        ))
+    } else {
+        None
+    };
+
+    let PreparedLiveQuery {
+        cmd,
+        tenant_guard_plan,
+    } = prepared;
+    let tenant_guard_column = tenant_guard_plan
+        .as_ref()
+        .filter(|plan| plan.verify_rows)
+        .map(|plan| plan.column.clone())
+        .or_else(|| {
+            auth.tenant_id.as_ref().and_then(|_| {
+                crate::tenant_guard::tenant_guard_column_for_table(state.as_ref(), table)
+            })
+        });
+    let strip_tenant_col = tenant_guard_plan
+        .as_ref()
+        .is_some_and(|plan| plan.strip_output_column);
+
+    let (handle, trigger_tx) = spawn_live_query_poller(LiveQueryPollerConfig {
+        poll_interval,
+        tx: tx.clone(),
+        state: Arc::clone(state),
+        table: table.to_string(),
+        cmd,
+        rls_ctx: auth.to_rls_context(),
+        waiter_key: format!(
+            "{}:{}",
+            auth.tenant_id.as_deref().unwrap_or("_"),
+            auth.user_id
+        ),
+        stmt_timeout: state.config.statement_timeout_ms,
+        lock_timeout: state.config.lock_timeout_ms,
+        tenant_id: tenant_guard_column
+            .as_ref()
+            .and_then(|_| auth.tenant_id.clone()),
+        tenant_col: tenant_guard_column.unwrap_or_else(|| state.config.tenant_column.clone()),
+        strip_tenant_col,
+    });
+
+    if let Some(old_handle) = conn_state
+        .live_query_tasks
+        .insert(table.to_string(), handle)
+    {
+        old_handle.abort();
+    }
+    conn_state
+        .live_query_triggers
+        .insert(table.to_string(), trigger_tx);
+    conn_state
+        .live_query_channels
+        .insert(table.to_string(), notify_channel);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limit_check_rejects_new_task_at_cap() {
+        assert!(exceeds_live_query_task_limit(
+            WS_MAX_SUBSCRIPTIONS_PER_CONNECTION,
+            false
+        ));
+    }
+
+    #[test]
+    fn limit_check_allows_replacing_existing_task_at_cap() {
+        assert!(!exceeds_live_query_task_limit(
+            WS_MAX_SUBSCRIPTIONS_PER_CONNECTION,
+            true
+        ));
+    }
+
+    #[test]
+    fn limit_check_allows_new_task_below_cap() {
+        assert!(!exceeds_live_query_task_limit(
+            WS_MAX_SUBSCRIPTIONS_PER_CONNECTION.saturating_sub(1),
+            false
+        ));
+    }
+}
