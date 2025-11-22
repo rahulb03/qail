@@ -461,3 +461,235 @@ fn contains_unquoted_statement_delimiter(value: &str) -> bool {
         if b == 0 {
             return true;
         }
+
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b';' => return true,
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => return true,
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    false
+}
+
+fn checked_sql_expr_fragment(
+    expr: &str,
+    context: &str,
+) -> Result<String, crate::protocol::EncodeError> {
+    let expr = expr.trim();
+    if expr.is_empty() || expr.contains('\0') || contains_unquoted_statement_delimiter(expr) {
+        return Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "invalid {context}: {expr:?}"
+        )));
+    }
+    Ok(expr.to_string())
+}
+
+fn index_method_to_sql(method: &str) -> Option<&'static str> {
+    match method.trim().to_ascii_lowercase().as_str() {
+        "btree" => Some("btree"),
+        "hash" => Some("hash"),
+        "gin" => Some("gin"),
+        "gist" => Some("gist"),
+        "brin" => Some("brin"),
+        "spgist" | "sp-gist" => Some("spgist"),
+        "hnsw" => Some("hnsw"),
+        "ivfflat" | "ivf-flat" => Some("ivfflat"),
+        _ => None,
+    }
+}
+
+fn parse_fk_action(tokens: &[&str], index: usize) -> Option<(String, usize)> {
+    match tokens.get(index)?.to_ascii_uppercase().as_str() {
+        "CASCADE" => Some(("CASCADE".to_string(), index + 1)),
+        "RESTRICT" => Some(("RESTRICT".to_string(), index + 1)),
+        "NO" if tokens.get(index + 1)?.eq_ignore_ascii_case("ACTION") => {
+            Some(("NO ACTION".to_string(), index + 2))
+        }
+        "SET" if tokens.get(index + 1)?.eq_ignore_ascii_case("NULL") => {
+            Some(("SET NULL".to_string(), index + 2))
+        }
+        "SET" if tokens.get(index + 1)?.eq_ignore_ascii_case("DEFAULT") => {
+            Some(("SET DEFAULT".to_string(), index + 2))
+        }
+        _ => None,
+    }
+}
+
+/// `(a, b)` column list that may span several whitespace tokens.
+fn parse_fk_column_subset(tokens: &[&str], index: usize) -> Option<(Vec<String>, usize)> {
+    if !tokens.get(index)?.starts_with('(') {
+        return None;
+    }
+    let mut raw = String::new();
+    let mut i = index;
+    loop {
+        let token = tokens.get(i)?;
+        if !raw.is_empty() {
+            raw.push(' ');
+        }
+        raw.push_str(token);
+        i += 1;
+        if token.ends_with(')') {
+            break;
+        }
+    }
+    let inner = raw.strip_prefix('(')?.strip_suffix(')')?;
+    let columns = inner
+        .split(',')
+        .map(|col| col.trim().to_string())
+        .collect::<Vec<_>>();
+    if columns.iter().any(|col| !is_simple_identifier(col)) {
+        return None;
+    }
+    Some((columns, i))
+}
+
+fn joined_ident_list(cols: &[String]) -> String {
+    cols.iter()
+        .map(|col| escape_identifier(col))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn reference_tail_to_sql(tail: &str) -> Option<String> {
+    let tail = tail.trim();
+    if tail.is_empty() {
+        return Some(String::new());
+    }
+    if contains_statement_delimiter(tail) {
+        return None;
+    }
+
+    let tokens = tail.split_whitespace().collect::<Vec<_>>();
+    let mut rendered = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].eq_ignore_ascii_case("MATCH") {
+            let mode = tokens.get(i + 1)?;
+            if mode.eq_ignore_ascii_case("FULL") {
+                rendered.push("MATCH FULL".to_string());
+            } else if mode.eq_ignore_ascii_case("SIMPLE") {
+                rendered.push("MATCH SIMPLE".to_string());
+            } else {
+                return None;
+            }
+            i += 2;
+        } else if tokens[i].eq_ignore_ascii_case("ON") {
+            let event = tokens.get(i + 1)?;
+            let event_sql = if event.eq_ignore_ascii_case("DELETE") {
+                "DELETE"
+            } else if event.eq_ignore_ascii_case("UPDATE") {
+                "UPDATE"
+            } else {
+                return None;
+            };
+            let (action, next) = parse_fk_action(&tokens, i + 2)?;
+            i = next;
+            // PostgreSQL 15+: ON DELETE SET NULL/SET DEFAULT may name a column subset.
+            if event_sql == "DELETE"
+                && action.starts_with("SET ")
+                && let Some((columns, next)) = parse_fk_column_subset(&tokens, i)
+            {
+                rendered.push(format!(
+                    "ON {event_sql} {action} ({})",
+                    joined_ident_list(&columns)
+                ));
+                i = next;
+            } else {
+                rendered.push(format!("ON {event_sql} {action}"));
+            }
+        } else if tokens[i].eq_ignore_ascii_case("ENFORCED") {
+            rendered.push("ENFORCED".to_string());
+            i += 1;
+        } else if tokens[i].eq_ignore_ascii_case("NOT")
+            && tokens.get(i + 1)?.eq_ignore_ascii_case("ENFORCED")
+        {
+            rendered.push("NOT ENFORCED".to_string());
+            i += 2;
+        } else if tokens[i].eq_ignore_ascii_case("DEFERRABLE") {
+            rendered.push("DEFERRABLE".to_string());
+            i += 1;
+        } else if tokens[i].eq_ignore_ascii_case("NOT")
+            && tokens.get(i + 1)?.eq_ignore_ascii_case("DEFERRABLE")
+        {
+            rendered.push("NOT DEFERRABLE".to_string());
+            i += 2;
+        } else if tokens[i].eq_ignore_ascii_case("INITIALLY") {
+            let mode = tokens.get(i + 1)?;
+            if mode.eq_ignore_ascii_case("DEFERRED") {
+                rendered.push("INITIALLY DEFERRED".to_string());
+            } else if mode.eq_ignore_ascii_case("IMMEDIATE") {
+                rendered.push("INITIALLY IMMEDIATE".to_string());
+            } else {
+                return None;
+            }
+            i += 2;
+        } else {
+            return None;
+        }
+    }
+
+    Some(format!(" {}", rendered.join(" ")))
+}
+
+fn references_target_to_sql(target: &str) -> String {
+    let target = target.trim();
+    if target.is_empty() || contains_statement_delimiter(target) {
+        return escape_identifier(target);
+    }
+
+    let Some((table, rest)) = target.split_once('(') else {
+        return escape_identifier(target);
+    };
+    let Some(close_idx) = rest.find(')') else {
+        return escape_identifier(target);
+    };
+
+    let table = table.trim();
+    let columns = rest[..close_idx]
+        .split(',')
+        .map(str::trim)
+        .collect::<Vec<_>>();
+    if table.is_empty() || columns.is_empty() || columns.iter().any(|col| col.is_empty()) {
+        return escape_identifier(target);
+    }
+
+    let Some(tail) = reference_tail_to_sql(&rest[close_idx + 1..]) else {
+        return escape_identifier(target);
+    };
+
+    format!(
+        "{}({}){}",
+        escape_identifier(table),
+        columns
+            .iter()
+            .map(|col| escape_identifier(col))
