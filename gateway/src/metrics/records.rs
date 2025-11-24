@@ -118,3 +118,124 @@ pub fn record_explain_rejected(estimated_cost: f64, cost_limit: f64) {
     counter!("qail_explain_rejections_total").increment(1);
     gauge!("qail_last_rejected_cost").set(estimated_cost);
     gauge!("qail_explain_cost_limit").set(cost_limit);
+}
+
+/// Record a query complexity guard rejection
+pub fn record_complexity_rejected() {
+    counter!("qail_complexity_rejections_total").increment(1);
+}
+
+/// Record DB-acquire queue wait duration.
+pub fn record_db_acquire_wait(wait_ms: f64, outcome: &str) {
+    let labels = [("outcome", outcome.to_string())];
+    histogram!("qail_db_acquire_wait_ms", &labels).record(wait_ms);
+}
+
+/// Record DB-acquire timeout.
+pub fn record_db_acquire_timeout() {
+    counter!("qail_db_acquire_timeouts_total").increment(1);
+}
+
+/// Record shed decision due to DB backpressure.
+pub fn record_db_acquire_shed(scope: &str) {
+    let labels = [("scope", scope.to_string())];
+    counter!("qail_db_acquire_shed_total", &labels).increment(1);
+}
+
+/// Record current DB waiter depth.
+pub fn record_db_waiters(global_waiters: usize, tracked_tenants: usize) {
+    gauge!("qail_db_waiters_global").set(global_waiters as f64);
+    gauge!("qail_db_waiters_tracked_tenants").set(tracked_tenants as f64);
+}
+
+/// Record an HTTP request (for request rate + latency panels)
+pub fn record_http_request(method: &str, status: u16, duration_secs: f64) {
+    let labels = [
+        ("method", method.to_string()),
+        ("status", status.to_string()),
+    ];
+    counter!("qail_http_requests_total", &labels).increment(1);
+    histogram!("qail_http_request_duration_seconds", &labels).record(duration_secs);
+}
+
+/// Record a PostgreSQL error classified by SQLSTATE.
+pub fn record_db_error(sqlstate: &str, class: &str) {
+    let labels = [
+        ("sqlstate", sqlstate.to_string()),
+        ("class", class.to_string()),
+    ];
+    counter!("qail_db_errors_total", &labels).increment(1);
+}
+
+/// Record an RPC allow-list rejection.
+pub fn record_rpc_allowlist_rejection() {
+    counter!("qail_rpc_allowlist_rejections_total").increment(1);
+}
+
+/// Record an RPC signature cache hit.
+pub fn record_rpc_signature_cache_hit() {
+    counter!("qail_rpc_signature_cache_hits_total").increment(1);
+}
+
+/// Record an RPC signature cache miss.
+pub fn record_rpc_signature_cache_miss() {
+    counter!("qail_rpc_signature_cache_misses_total").increment(1);
+}
+
+/// Record when local signature matcher disagrees with PostgreSQL resolver.
+pub fn record_rpc_signature_local_mismatch() {
+    counter!("qail_rpc_signature_local_mismatch_total").increment(1);
+}
+
+/// Record an RPC signature contract rejection.
+pub fn record_rpc_signature_rejection(reason: &str) {
+    let labels = [("reason", reason.to_string())];
+    counter!("qail_rpc_signature_rejections_total", &labels).increment(1);
+}
+
+/// Record RPC call latency/outcome.
+pub fn record_rpc_call(duration_ms: f64, success: bool, result_format: &str) {
+    let labels = [
+        (
+            "status",
+            if success { "success" } else { "error" }.to_string(),
+        ),
+        ("result_format", result_format.to_string()),
+    ];
+    counter!("qail_rpc_calls_total", &labels).increment(1);
+    histogram!("qail_rpc_duration_ms", &labels).record(duration_ms);
+}
+
+/// Record a fallback when binary RPC output could not be strongly decoded.
+pub fn record_rpc_binary_decode_fallback() {
+    counter!("qail_rpc_binary_decode_fallback_total").increment(1);
+}
+
+/// Timer for measuring query duration
+pub struct QueryTimer {
+    start: Instant,
+    table: String,
+    action: String,
+}
+
+impl QueryTimer {
+    /// Start a new query timer for the given table and action.
+    pub fn new(table: &str, action: &str) -> Self {
+        Self {
+            start: Instant::now(),
+            table: table.to_string(),
+            action: action.to_string(),
+        }
+    }
+
+    /// Get the current elapsed time in milliseconds without finishing the timer.
+    pub fn elapsed_ms(&self) -> f64 {
+        self.start.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// Stop the timer and record the query duration metric.
+    pub fn finish(self, success: bool) {
+        let duration_ms = self.elapsed_ms();
+        record_query(&self.table, &self.action, duration_ms, success);
+    }
+}
