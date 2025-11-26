@@ -115,3 +115,121 @@ impl PgDriver {
     }
 
     /// Execute a precompiled AST query handle with explicit result format.
+    pub async fn fetch_all_prepared_ast_with_format(
+        &mut self,
+        prepared: &PreparedAstQuery,
+        result_format: ResultFormat,
+    ) -> PgResult<Vec<PgRow>> {
+        let mut retried = false;
+        let mut stmt = Cow::Borrowed(&prepared.stmt);
+
+        loop {
+            if !self.connection.records_prepared_statement(&stmt) {
+                stmt = Cow::Owned(prepare_ast_statement(&mut self.connection, prepared).await?);
+            }
+            self.connection.stmt_cache.touch_key(prepared.sql_hash);
+            self.connection.write_buf.clear();
+            if let Err(e) = crate::protocol::PgEncoder::encode_bind_to_with_result_format(
+                &mut self.connection.write_buf,
+                stmt.name(),
+                &prepared.params,
+                result_format.as_wire_code(),
+            ) {
+                return Err(PgError::Encode(e.to_string()));
+            }
+            crate::protocol::PgEncoder::encode_execute_to(&mut self.connection.write_buf);
+            crate::protocol::PgEncoder::encode_sync_to(&mut self.connection.write_buf);
+
+            if let Err(err) = self.connection.flush_write_buf().await {
+                if !retried && err.is_prepared_statement_retryable() {
+                    retried = true;
+                    self.connection.clear_prepared_statement_state();
+                    continue;
+                }
+                return Err(err);
+            }
+
+            let mut rows: Vec<PgRow> = Vec::with_capacity(32);
+            let mut error: Option<PgError> = None;
+            let mut flow = super::extended_flow::ExtendedFlowTracker::new(
+                super::extended_flow::ExtendedFlowConfig::parse_bind_execute(false),
+            );
+
+            loop {
+                let msg = self.connection.recv().await?;
+                if let Err(err) = flow.validate(
+                    &msg,
+                    "driver fetch_all_prepared_ast execute",
+                    error.is_some(),
+                ) {
+                    return return_with_desync(self, err);
+                }
+                match msg {
+                    crate::protocol::BackendMessage::BindComplete => {}
+                    crate::protocol::BackendMessage::RowDescription(_) => {}
+                    crate::protocol::BackendMessage::DataRow(data) => {
+                        if error.is_none() {
+                            rows.push(PgRow {
+                                columns: data,
+                                column_info: None,
+                            });
+                        }
+                    }
+                    crate::protocol::BackendMessage::CommandComplete(_) => {}
+                    crate::protocol::BackendMessage::NoData => {}
+                    crate::protocol::BackendMessage::ReadyForQuery(_) => {
+                        if let Some(err) = error {
+                            if !retried && err.is_prepared_statement_retryable() {
+                                retried = true;
+                                self.connection.clear_prepared_statement_state();
+                                break;
+                            }
+                            return Err(err);
+                        }
+                        return Ok(rows);
+                    }
+                    crate::protocol::BackendMessage::ErrorResponse(err) => {
+                        if error.is_none() {
+                            error = Some(PgError::QueryServer(err.into()));
+                        }
+                    }
+                    msg if is_ignorable_session_message(&msg) => {}
+                    other => {
+                        return return_with_desync(
+                            self,
+                            unexpected_backend_message(
+                                "driver fetch_all_prepared_ast execute",
+                                &other,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Execute a QAIL command and fetch all rows as a typed struct (text format).
+    /// Requires the target type to implement `QailRow` trait.
+    ///
+    /// # Example
+    /// ```ignore
+    /// let users: Vec<User> = driver.fetch_typed::<User>(&query).await?;
+    /// ```
+    pub async fn fetch_typed<T: super::row::QailRow>(&mut self, cmd: &Qail) -> PgResult<Vec<T>> {
+        self.fetch_typed_with_format(cmd, ResultFormat::Text).await
+    }
+
+    /// Execute a QAIL command and fetch all rows as a typed struct with explicit result format.
+    ///
+    /// Use [`ResultFormat::Binary`] to get binary wire values; row decoding should use
+    /// metadata-aware accessors such as `PgRow::try_get()` / `try_get_by_name()`.
+    pub async fn fetch_typed_with_format<T: super::row::QailRow>(
+        &mut self,
+        cmd: &Qail,
+        result_format: ResultFormat,
+    ) -> PgResult<Vec<T>> {
+        let rows = self.fetch_all_with_format(cmd, result_format).await?;
+        Ok(rows.iter().map(T::from_row).collect())
+    }
+
+    /// Execute a QAIL command and fetch a single row as a typed struct (text format).

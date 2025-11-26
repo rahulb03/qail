@@ -104,3 +104,109 @@ pub fn parse_function_or_aggregate(input: &str) -> IResult<&str, Expr> {
         ))
         .parse(remaining)?;
         let alias_str = alias
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| name.to_string());
+
+        // args are already Vec<Expr> from parse_function_arg - use directly (native AST)
+        return Ok((
+            remaining,
+            Expr::Window {
+                name: alias_str,
+                func: name.to_string(),
+                params: args, // Pass Expr args directly for native AST
+                filter: filter_clause,
+                partition,
+                order,
+                frame,
+            },
+        ));
+    }
+
+    // Optional alias: AS alias_name or just alias_name (after space)
+    let (input, alias) = opt(preceded(
+        (multispace0, tag_no_case("as"), multispace1),
+        parse_identifier,
+    ))
+    .parse(input)?;
+    let alias = alias.map(|s| s.to_string());
+
+    let name_lower = name.to_lowercase();
+    let always_aggregate = matches!(name_lower.as_str(), "count" | "sum" | "avg" | "min" | "max");
+    let has_modifier =
+        distinct || filter_clause.is_some() || !order_by.is_empty() || !within_group.is_empty();
+    if !always_aggregate && !has_modifier {
+        return Ok((
+            input,
+            Expr::FunctionCall {
+                name: name.to_string(),
+                args,
+                alias,
+            },
+        ));
+    }
+
+    // Expr::FunctionCall has no DISTINCT/FILTER/ORDER BY/WITHIN GROUP slot:
+    // a modifier on a function Expr::Aggregate does not model is rejected
+    // rather than run without it.
+    let Some(func) = AggregateFunc::from_sql_name(&name_lower) else {
+        return Err(unkept_aggregate_modifier(call_start));
+    };
+
+    // One plain column (or `*`) stays in `col`, the shape callers and
+    // policies already read; any other argument list goes to `args`.
+    let (col, args) = match args.as_slice() {
+        [] if always_aggregate => ("*".to_string(), Vec::new()),
+        [Expr::Star] => ("*".to_string(), Vec::new()),
+        [Expr::Named(column)] => (column.clone(), Vec::new()),
+        _ => (String::new(), args),
+    };
+    if check_aggregate_shape(func, &col, distinct, &args, &order_by, &within_group).is_err() {
+        return Err(unkept_aggregate_modifier(call_start));
+    }
+
+    Ok((
+        input,
+        Expr::Aggregate {
+            col,
+            func,
+            distinct,
+            filter: filter_clause,
+            alias,
+            args,
+            order_by,
+            within_group,
+        },
+    ))
+}
+
+/// Hard parse failure for a call whose DISTINCT, FILTER or arguments no AST
+/// node can keep; `Failure` stops `alt` from re-reading it another way.
+fn unkept_aggregate_modifier(call_start: &str) -> nom::Err<nom::error::Error<&str>> {
+    nom::Err::Failure(nom::error::Error::new(
+        call_start,
+        nom::error::ErrorKind::Verify,
+    ))
+}
+
+/// Aggregate-local `order by key [asc|desc] [nulls first|last], ...`.
+fn parse_aggregate_order_by(input: &str) -> IResult<&str, Vec<Cage>> {
+    let (input, _) = tag_no_case("order").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, _) = tag_no_case("by").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    separated_list1(
+        (multispace0, char(','), multispace0),
+        parse_aggregate_sort_item,
+    )
+    .parse(input)
+}
+
+/// `within group (order by ...)` of an ordered-set aggregate.
+fn parse_within_group(input: &str) -> IResult<&str, Vec<Cage>> {
+    let (input, _) = tag_no_case("within").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, _) = tag_no_case("group").parse(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, _) = char('(').parse(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, keys) = parse_aggregate_order_by(input)?;
