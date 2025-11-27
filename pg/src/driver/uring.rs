@@ -155,3 +155,161 @@ fn worker_loop(mut stream: std::net::TcpStream, rx: Receiver<WorkerCommand>) {
             WorkerCommand::Read { max_bytes, resp } => {
                 let _ = resp.send(uring_read_chunk(&mut ring, &mut stream, max_bytes));
             }
+            WorkerCommand::Write { bytes, resp } => {
+                let _ = resp.send(uring_write_all(&mut ring, &mut stream, &bytes));
+            }
+            WorkerCommand::Flush { resp } => {
+                let _ = resp.send(stream.flush());
+            }
+            WorkerCommand::Shutdown => break,
+        }
+    }
+}
+
+fn submit_single_entry(ring: &mut IoUring) -> io::Result<i32> {
+    ring.submit_and_wait(1)?;
+    let mut cq = ring.completion();
+    let cqe = cq
+        .next()
+        .ok_or_else(|| io::Error::other("io_uring completion queue empty"))?;
+    Ok(cqe.result())
+}
+
+fn uring_read_chunk(
+    ring: &mut Option<IoUring>,
+    stream: &mut std::net::TcpStream,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    let cap = max_bytes.max(1);
+    let mut buf = vec![0u8; cap];
+    let mut disable_ring = false;
+
+    if let Some(ring_ref) = ring.as_mut() {
+        let fd = types::Fd(stream.as_raw_fd());
+        let entry = opcode::Read::new(fd, buf.as_mut_ptr(), buf.len() as _)
+            .build()
+            .user_data(1);
+
+        // SAFETY: entry references `buf`, which is kept alive until completion.
+        let submit = unsafe { ring_ref.submission().push(&entry) };
+        match submit {
+            Ok(()) => match submit_single_entry(ring_ref) {
+                Ok(result) if result >= 0 => {
+                    let n = result as usize;
+                    buf.truncate(n);
+                    return Ok(buf);
+                }
+                Ok(result) => {
+                    let io_err = io::Error::from_raw_os_error(-result);
+                    if !matches!(
+                        io_err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) {
+                        return Err(io_err);
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        "qail-pg io_uring: read submit/wait failed; failing this connection closed"
+                    );
+                    return Err(io::Error::other(format!(
+                        "io_uring read submit/wait failed: {}",
+                        e
+                    )));
+                }
+            },
+            Err(_) => {
+                disable_ring = true;
+                tracing::warn!(
+                    "qail-pg io_uring: submission queue full on read; downgrading this connection to blocking TCP"
+                );
+            }
+        }
+    }
+
+    if disable_ring {
+        *ring = None;
+    }
+
+    let n = stream.read(&mut buf)?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+fn uring_write_all(
+    ring: &mut Option<IoUring>,
+    stream: &mut std::net::TcpStream,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let mut offset = 0usize;
+    let mut disable_ring = false;
+
+    while offset < bytes.len() {
+        let chunk = &bytes[offset..];
+
+        if let Some(ring_ref) = ring.as_mut() {
+            let fd = types::Fd(stream.as_raw_fd());
+            let entry = opcode::Write::new(fd, chunk.as_ptr(), chunk.len() as _)
+                .build()
+                .user_data(2);
+            // SAFETY: entry references `chunk`, which is kept alive until completion.
+            let submit = unsafe { ring_ref.submission().push(&entry) };
+
+            match submit {
+                Ok(()) => match submit_single_entry(ring_ref) {
+                    Ok(result) if result > 0 => {
+                        offset = offset.saturating_add(result as usize);
+                        continue;
+                    }
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "io_uring write returned 0 bytes",
+                        ));
+                    }
+                    Ok(result) => {
+                        let io_err = io::Error::from_raw_os_error(-result);
+                        if !matches!(
+                            io_err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) {
+                            return Err(io_err);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            "qail-pg io_uring: write submit/wait failed; failing this connection closed"
+                        );
+                        return Err(io::Error::other(format!(
+                            "io_uring write submit/wait failed: {}",
+                            e
+                        )));
+                    }
+                },
+                Err(_) => {
+                    disable_ring = true;
+                    tracing::warn!(
+                        "qail-pg io_uring: submission queue full on write; downgrading this connection to blocking TCP"
+                    );
+                }
+            }
+        }
+
+        if disable_ring {
+            *ring = None;
+        }
+
+        let n = stream.write(chunk)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "fallback write returned 0 bytes",
+            ));
+        }
+        offset = offset.saturating_add(n);
+    }
+
+    Ok(())
+}

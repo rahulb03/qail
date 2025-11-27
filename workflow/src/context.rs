@@ -115,3 +115,120 @@ pub enum WorkflowBranchCursorSelection {
 
 /// Record of a state transition for audit trail.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateChange {
+    /// Previous state name.
+    pub from: String,
+    /// New state name.
+    pub to: String,
+    /// When the transition occurred.
+    pub at: DateTime<Utc>,
+    /// Optional human-readable reason for the transition.
+    pub reason: Option<String>,
+}
+
+impl WorkflowContext {
+    /// Create a new context for a workflow instance.
+    pub fn new(workflow_id: impl Into<String>, initial_state: impl Into<String>) -> Self {
+        let now = Utc::now();
+        Self {
+            workflow_id: workflow_id.into(),
+            current_state: initial_state.into(),
+            definition_name: None,
+            definition_version: None,
+            data: HashMap::new(),
+            created_at: now,
+            updated_at: now,
+            history: Vec::new(),
+            cursor: None,
+        }
+    }
+
+    /// Store a value in the context.
+    pub fn set(&mut self, key: impl Into<String>, value: Value) {
+        self.data.insert(key.into(), value);
+        self.updated_at = Utc::now();
+    }
+
+    /// Get a value from the context.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        // Support dot-notation: "item.phone" → data["item"]["phone"]
+        if key.contains('.') {
+            let parts: Vec<&str> = key.splitn(2, '.').collect();
+            if let Some(parent) = self.data.get(parts[0]) {
+                return get_nested(parent, parts[1]);
+            }
+            return None;
+        }
+        self.data.get(key)
+    }
+
+    /// Get a string value from the context.
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.get(key).and_then(|v| v.as_str())
+    }
+
+    /// Transition to a new state, recording the change.
+    pub fn transition_to(&mut self, new_state: impl Into<String>, reason: Option<String>) {
+        let new = new_state.into();
+        self.history.push(StateChange {
+            from: self.current_state.clone(),
+            to: new.clone(),
+            at: Utc::now(),
+            reason,
+        });
+        self.current_state = new;
+        self.cursor = None;
+        self.updated_at = Utc::now();
+    }
+
+    /// Store a resume cursor for the next run.
+    pub fn set_cursor(&mut self, cursor: WorkflowCursor) {
+        self.cursor = Some(cursor);
+        self.updated_at = Utc::now();
+    }
+
+    /// Remove and return the current resume cursor.
+    pub fn take_cursor(&mut self) -> Option<WorkflowCursor> {
+        let cursor = self.cursor.take();
+        if cursor.is_some() {
+            self.updated_at = Utc::now();
+        }
+        cursor
+    }
+
+    /// Clear any saved resume cursor.
+    pub fn clear_cursor(&mut self) {
+        if self.cursor.take().is_some() {
+            self.updated_at = Utc::now();
+        }
+    }
+
+    /// Get the number of state transitions that have occurred.
+    pub fn transition_count(&self) -> usize {
+        self.history.len()
+    }
+}
+
+/// Resolve a dot-notation path within a JSON value.
+fn get_nested<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    if path.contains('.') {
+        let parts: Vec<&str> = path.splitn(2, '.').collect();
+        match value {
+            Value::Object(map) => map.get(parts[0]).and_then(|v| get_nested(v, parts[1])),
+            _ => None,
+        }
+    } else {
+        match value {
+            Value::Object(map) => map.get(path),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_new_context() {
+        let ctx = WorkflowContext::new("wf-001", "created");
