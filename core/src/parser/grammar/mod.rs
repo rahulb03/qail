@@ -204,3 +204,106 @@ pub fn parse_root(input: &str) -> IResult<&str, Qail> {
     if matches!(action, Action::Make) {
         return parse_create_table(input, table);
     }
+
+    if matches!(action, Action::Merge) {
+        let (input, mut cmd) = merge::parse_merge_after_target(input, table, ctes)?;
+        cmd.only_table = merge_only;
+        return Ok((input, cmd));
+    }
+
+    let (input, joins) = many0(parse_join_clause).parse(input)?;
+    let (input, _) = multispace0(input)?;
+
+    // For SET/UPDATE: parse "values col = val, col2 = val2" before fields
+    let (input, set_cages) = if matches!(action, Action::Set) {
+        opt(parse_values_clause).parse(input)?
+    } else {
+        (input, None)
+    };
+    let (input, _) = multispace0(input)?;
+
+    let (input, columns) = opt(parse_fields_clause).parse(input)?;
+    let (input, _) = multispace0(input)?;
+
+    // For ADD/INSERT: try "from (get ...)" first, then fall back to "values val1, val2"
+    let (input, source_query) = if matches!(action, Action::Add) {
+        opt(dml::parse_source_query).parse(input)?
+    } else {
+        (input, None)
+    };
+    let (input, _) = multispace0(input)?;
+
+    // Only parse values if no source_query (INSERT...SELECT takes precedence)
+    let (input, add_cages) = if source_query.is_none() && matches!(action, Action::Add) {
+        opt(dml::parse_insert_values).parse(input)?
+    } else {
+        (input, None)
+    };
+    let (input, _) = multispace0(input)?;
+
+    let (input, where_cages) = opt(parse_where_clause).parse(input)?;
+    let (input, _) = multispace0(input)?;
+
+    let (input, having) = opt(parse_having_clause).parse(input)?;
+    let (input, _) = multispace0(input)?;
+
+    let (input, on_conflict) = if matches!(action, Action::Add) {
+        opt(dml::parse_on_conflict).parse(input)?
+    } else {
+        (input, None)
+    };
+    let (input, _) = multispace0(input)?;
+
+    let (input, order_cages) = opt(parse_order_by_clause).parse(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, limit_cage) = opt(parse_limit_clause).parse(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, offset_cage) = opt(parse_offset_clause).parse(input)?;
+    let (input, _) = multispace0(input)?;
+
+    // Row locks only exist on SELECT; other actions leave the text unparsed.
+    let (input, lock) = if matches!(action, Action::Get) {
+        opt(parse_lock_clause).parse(input)?
+    } else {
+        (input, None)
+    };
+
+    let mut cages = Vec::new();
+
+    // For SET, values come first (as Payload cage)
+    if let Some(sc) = set_cages {
+        cages.push(sc);
+    }
+
+    // For ADD, values come as Payload cage too
+    if let Some(ac) = add_cages {
+        cages.push(ac);
+    }
+
+    if let Some(wc) = where_cages {
+        cages.extend(wc);
+    }
+    if let Some(oc) = order_cages {
+        cages.extend(oc);
+    }
+    if let Some(lc) = limit_cage {
+        cages.push(lc);
+    }
+    if let Some(oc) = offset_cage {
+        cages.push(oc);
+    }
+
+    let lock = lock.unwrap_or_default();
+
+    Ok((
+        input,
+        Qail {
+            action,
+            table: table.to_string(),
+            columns: columns.unwrap_or_else(|| vec![Expr::Star]),
+            joins,
+            cages,
+            distinct,
+            distinct_on,
+            index_def: None,
+            table_constraints: vec![],

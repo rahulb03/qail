@@ -226,3 +226,117 @@ fn default_connect_timeout() -> u64 {
 pub struct RlsConfig {
     /// Postgres role used for application connections.
     pub default_role: Option<String>,
+
+    /// Role name that bypasses RLS.
+    pub super_admin_role: Option<String>,
+}
+
+/// `[qdrant]` — Qdrant connection settings.
+#[derive(Debug, Clone)]
+pub struct QdrantConfig {
+    /// Qdrant HTTP URL.
+    pub url: String,
+
+    /// gRPC endpoint (defaults to port 6334).
+    pub grpc: Option<String>,
+
+    /// Max connections.
+    pub max_connections: usize,
+
+    /// Use TLS for gRPC connections.
+    /// - `None` (default) → auto-detect from URL scheme (`https://` = TLS)
+    /// - `Some(true)` → force TLS
+    /// - `Some(false)` → force plain TCP
+    pub tls: Option<bool>,
+}
+
+impl Default for QdrantConfig {
+    fn default() -> Self {
+        Self {
+            url: default_qdrant_url(),
+            grpc: None,
+            max_connections: default_max_connections(),
+            tls: None,
+        }
+    }
+}
+
+fn default_qdrant_url() -> String {
+    "http://localhost:6334".to_string()
+}
+
+/// `[gateway]` — Gateway server settings.
+#[derive(Debug, Clone)]
+pub struct GatewayConfig {
+    /// Bind address.
+    pub bind: String,
+
+    /// Enable CORS.
+    pub cors: bool,
+
+    /// Allowed CORS origins. Empty = fail-closed (no origins allowed).
+    pub cors_allowed_origins: Option<Vec<String>>,
+
+    /// Path to policy file.
+    pub policy: Option<String>,
+
+    /// Query cache settings.
+    pub cache: Option<CacheConfig>,
+
+    /// Maximum number of relations in `?expand=` (default: 4).
+    /// Prevents query explosion from unbounded LEFT JOINs.
+    pub max_expand_depth: usize,
+
+    /// Tables to block from auto-REST endpoint generation.
+    /// Blocked tables will not have any CRUD routes, cannot be referenced
+    /// via `?expand=`, and cannot appear as nested route targets.
+    /// Use this to hide sensitive tables (e.g., `users`) from the HTTP API.
+    pub blocked_tables: Option<Vec<String>>,
+
+    /// Tables to allow for auto-REST endpoint generation (whitelist mode).
+    /// When set, ONLY these tables are exposed — all others are blocked.
+    /// This is a fail-closed approach: new tables must be explicitly allowed.
+    /// Takes precedence over `blocked_tables` if both are set.
+    pub allowed_tables: Option<Vec<String>>,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            bind: default_bind(),
+            cors: default_true(),
+            cors_allowed_origins: None,
+            policy: None,
+            cache: None,
+            max_expand_depth: default_max_expand_depth(),
+            blocked_tables: None,
+            allowed_tables: None,
+        }
+    }
+}
+
+/// `[access]` — native vertical access policy settings.
+#[derive(Debug, Clone)]
+pub struct AccessPolicyConfig {
+    /// Enable loading and enforcing the native access policy.
+    pub enabled: bool,
+
+    /// Path to a TOML or JSON access policy file.
+    pub path: Option<String>,
+}
+
+impl Default for AccessPolicyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            path: None,
+        }
+    }
+}
+
+fn default_bind() -> String {
+    "0.0.0.0:8080".to_string()
+}
+
+fn default_true() -> bool {
+    true
