@@ -250,3 +250,129 @@ fn parse_update_action(input: &str) -> IResult<&str, MergeAction> {
     Ok((input, MergeAction::Update { assignments }))
 }
 
+fn parse_merge_assignment(input: &str) -> IResult<&str, (String, Expr)> {
+    let (input, column) = parse_bare_identifier(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, _) = char('=').parse(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, expr) = parse_merge_value(input)?;
+    Ok((input, (column.to_string(), expr)))
+}
+
+/// An assignment or INSERT value: bare `DEFAULT` is the column default, not
+/// a column named "default". Anything trailing it fails the clause parse.
+fn parse_merge_value(input: &str) -> IResult<&str, Expr> {
+    if let Ok((remaining, _)) = tag_no_case::<_, _, nom::error::Error<&str>>("default").parse(input)
+        && !remaining.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return Ok((remaining, Expr::Default));
+    }
+    parse_expression(input)
+}
+
+fn parse_insert_action(input: &str) -> IResult<&str, MergeAction> {
+    let (input, _) = tag_no_case("insert").parse(input)?;
+    let (input, _) = multispace0(input)?;
+    if let Ok((remaining, _)) = (
+        tag_no_case::<_, _, nom::error::Error<&str>>("default"),
+        multispace1,
+        tag_no_case("values"),
+    )
+        .parse(input)
+    {
+        return Ok((
+            remaining,
+            MergeAction::Insert {
+                columns: Vec::new(),
+                values: Vec::new(),
+                overriding: None,
+                default_values: true,
+            },
+        ));
+    }
+    let (input, columns) = opt(delimited(
+        (char('('), multispace0),
+        separated_list1((multispace0, char(','), multispace0), parse_bare_identifier),
+        (multispace0, char(')')),
+    ))
+    .parse(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, overriding) = opt(parse_overriding).parse(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, _) = tag_no_case("values").parse(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, values) = delimited(
+        (char('('), multispace0),
+        separated_list1((multispace0, char(','), multispace0), parse_merge_value),
+        (multispace0, char(')')),
+    )
+    .parse(input)?;
+
+    if let Some(columns) = &columns
+        && (!identifier_targets_are_unique(columns) || columns.len() != values.len())
+    {
+        return Err(merge_shape_error(input));
+    }
+
+    Ok((
+        input,
+        MergeAction::Insert {
+            columns: columns
+                .unwrap_or_default()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            values,
+            overriding,
+            default_values: false,
+        },
+    ))
+}
+
+fn parse_overriding(input: &str) -> IResult<&str, OverridingKind> {
+    let (input, _) = tag_no_case("overriding").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, kind) = alt((
+        value(OverridingKind::SystemValue, tag_no_case("system")),
+        value(OverridingKind::UserValue, tag_no_case("user")),
+    ))
+    .parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, _) = tag_no_case("value").parse(input)?;
+    Ok((input, kind))
+}
+
+fn validate_clause_action<'a>(
+    match_kind: &MergeMatchKind,
+    action: &MergeAction,
+    error_input: &'a str,
+) -> IResult<&'a str, ()> {
+    match (match_kind, action) {
+        (MergeMatchKind::Matched, MergeAction::Insert { .. }) => {
+            Err(merge_shape_error(error_input))
+        }
+        (MergeMatchKind::NotMatchedByTarget, MergeAction::Update { .. } | MergeAction::Delete) => {
+            Err(merge_shape_error(error_input))
+        }
+        (MergeMatchKind::NotMatchedBySource, MergeAction::Insert { .. }) => {
+            Err(merge_shape_error(error_input))
+        }
+        _ => Ok((error_input, ())),
+    }
+}
+
+fn assignment_targets_are_unique(assignments: &[(String, Expr)]) -> bool {
+    let mut seen = HashSet::new();
+    assignments
+        .iter()
+        .all(|(column, _)| seen.insert(column.as_str()))
+}
+
+fn identifier_targets_are_unique(columns: &[&str]) -> bool {
+    let mut seen = HashSet::new();
+    columns.iter().all(|column| seen.insert(*column))
+}
+
+fn merge_shape_error(input: &str) -> nom::Err<nom::error::Error<&str>> {
+    nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Verify))
+}
