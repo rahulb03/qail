@@ -113,3 +113,119 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .order_by("created_at", SortOrder::Desc)
         .limit(1);
 
+    let inbound_name = driver
+        .fetch_all(&inbound_query)
+        .await?
+        .pop()
+        .and_then(|r| r.get_string(0));
+    println!("Inbound name: {:?}", inbound_name);
+
+    // 3c: Try order info
+    let order_query = Qail::get("orders")
+        .column_expr(json("contact_info", "name").alias("name"))
+        .column_expr(json("contact_info", "email").alias("email"))
+        .column("user_id")
+        .filter_cond(cond(
+            json("contact_info", "phone").into(),
+            Operator::Eq,
+            Value::String(test_phone.to_string()),
+        ))
+        .order_by("created_at", SortOrder::Desc)
+        .limit(1);
+
+    println!("SQL: {}\n", order_query.to_sql());
+
+    let order_info = driver.fetch_all(&order_query).await?.pop();
+    let (order_name, customer_email, user_id) = match &order_info {
+        Some(row) => (row.get_string(0), row.get_string(1), row.get_uuid(2)),
+        None => (None, None, None),
+    };
+    println!(
+        "Order name: {:?}, Email: {:?}, User ID: {:?}",
+        order_name, customer_email, user_id
+    );
+
+    // Final customer name: COALESCE priority
+    let customer_name = contact_name.or(inbound_name).or(order_name);
+    println!("\nFinal customer name: {:?}", customer_name);
+    println!();
+
+    // ============================================================
+    // Query 4: Orders with nested JSON paths (complex version)
+    // metadata->'vessel_bookings'->0->>'depart_departure_loc'
+    // ============================================================
+    println!("=== Query 4: Orders (Complex Nested JSON) ===");
+
+    // Build the route expression: departure + ' → ' + arrival
+    // Using json_path for: metadata->'vessel_bookings'->0->>'field'
+    let departure_loc = json_path("metadata", ["vessel_bookings", "0", "depart_departure_loc"]);
+    let arrival_loc = json_path("metadata", ["vessel_bookings", "0", "depart_arrival_loc"]);
+    let travel_date = json_path("metadata", ["vessel_bookings", "0", "depart_travel_date"]);
+
+    // Build route expression: departure || ' → ' || arrival using Binary concat
+    // ConcatBuilder.build() creates a chain of Expr::Binary with BinaryOp::Concat
+    let route_expr = Expr::Binary {
+        left: Box::new(Expr::Binary {
+            left: Box::new(departure_loc.build()),
+            op: BinaryOp::Concat,
+            right: Box::new(text(" → ")),
+            alias: None,
+        }),
+        op: BinaryOp::Concat,
+        right: Box::new(arrival_loc.build()),
+        alias: None,
+    };
+
+    let orders_query = Qail::get("orders")
+        .column("id")
+        .column_expr(coalesce([col("booking_number"), text("N/A")]).alias("booking_number"))
+        .column("status")
+        // Route: COALESCE(departure || ' → ' || arrival, 'Route')
+        .column_expr(coalesce([route_expr, text("Route")]).alias("route"))
+        // Travel date
+        .column_expr(coalesce([travel_date.build(), text("TBD")]).alias("travel_date"))
+        // Total amount: (total_fare::float / 100.0) - we need to use raw for this or expression
+        .column("total_fare")
+        .column_expr(coalesce([col("currency"), text("IDR")]).alias("currency"))
+        .filter_cond(cond(
+            json("contact_info", "phone").into(),
+            Operator::Eq,
+            Value::String(test_phone.to_string()),
+        ))
+        .order_by("created_at", SortOrder::Desc)
+        .limit(10);
+
+    println!("SQL: {}\n", orders_query.to_sql());
+
+    let orders = driver.fetch_all(&orders_query).await?;
+    println!("Found {} orders\n", orders.len());
+
+    for (i, order) in orders.iter().take(3).enumerate() {
+        println!("{}. ID: {}", i + 1, order.get_uuid(0).unwrap_or_default());
+        println!("   Booking: {}", order.get_string(1).unwrap_or_default());
+        println!("   Status: {}", order.get_string(2).unwrap_or_default());
+        println!("   Route: {}", order.get_string(3).unwrap_or_default());
+        println!("   Date: {}", order.get_string(4).unwrap_or_default());
+        println!("   Fare: {}", order.get_i64(5).unwrap_or(0));
+        println!("   Currency: {}", order.get_string(6).unwrap_or_default());
+        println!();
+    }
+    println!();
+
+    // ============================================================
+    // Query 5: Mark messages as read (UPDATE)
+    // ============================================================
+    println!("=== Query 5: Mark Messages Read (DRY RUN) ===");
+    let mark_read_query = Qail::set("whatsapp_messages")
+        .set_value("status", "read")
+        .eq("phone_number", test_phone)
+        .eq("direction", "inbound")
+        .eq("status", "received");
+
+    println!("SQL: {}", mark_read_query.to_sql());
+    println!("(Not executing - this is already in production)");
+    println!();
+
+    println!("✓ Battle test complete!");
+    Ok(())
+}
