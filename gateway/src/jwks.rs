@@ -108,3 +108,113 @@ impl JwksKeyStore {
                         tracing::debug!(keys = n, "JWKS refreshed");
                     }
                     Err(e) => {
+                        tracing::warn!(error = %e, "JWKS refresh failed — using stale keys");
+                    }
+                }
+            }
+        });
+    }
+
+    /// Fetch JWKS and update cached keys.
+    async fn refresh_keys(&self) -> Result<usize, String> {
+        let client = reqwest::Client::builder()
+            .timeout(JWKS_FETCH_TIMEOUT)
+            .build()
+            .map_err(|e| format!("JWKS HTTP client build failed: {}", e))?;
+
+        let response = client
+            .get(&self.url)
+            .send()
+            .await
+            .map_err(|e| format!("JWKS fetch failed: {}", e))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("JWKS endpoint returned status {}", status));
+        }
+
+        let body = read_limited_response_body(response).await?;
+        let jwks = parse_jwks_body(&body)?;
+
+        let mut new_keys = HashMap::new();
+        for jwk in &jwks.keys {
+            if let Some(ref kid) = jwk.common.key_id {
+                match DecodingKey::from_jwk(jwk) {
+                    Ok(key) => {
+                        new_keys.insert(kid.clone(), key);
+                    }
+                    Err(e) => {
+                        tracing::warn!(kid = %kid, error = %e, "Skipping invalid JWK");
+                    }
+                }
+            }
+        }
+
+        let count = new_keys.len();
+        {
+            let mut keys = self.keys.write().await;
+            *keys = new_keys;
+        }
+
+        Ok(count)
+    }
+}
+
+async fn read_limited_response_body(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+    if let Some(content_length) = response.content_length()
+        && content_length > MAX_JWKS_BODY_BYTES as u64
+    {
+        return Err(format!(
+            "JWKS body too large: {} bytes exceeds {} byte limit",
+            content_length, MAX_JWKS_BODY_BYTES
+        ));
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("JWKS body read failed: {}", e))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_JWKS_BODY_BYTES {
+            return Err(format!(
+                "JWKS body too large: exceeds {} byte limit",
+                MAX_JWKS_BODY_BYTES
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    Ok(body)
+}
+
+fn parse_jwks_body(body: &[u8]) -> Result<JwkSet, String> {
+    if body.len() > MAX_JWKS_BODY_BYTES {
+        return Err(format!(
+            "JWKS body too large: {} bytes exceeds {} byte limit",
+            body.len(),
+            MAX_JWKS_BODY_BYTES
+        ));
+    }
+
+    serde_json::from_slice(body).map_err(|e| format!("JWKS parse failed: {}", e))
+}
+
+/// Parse `kid` from a JWT header without full validation.
+///
+/// Used to select the correct JWKS key before validation.
+pub fn extract_kid_from_jwt(token: &str) -> Option<String> {
+    let header_b64 = token.split('.').next()?;
+    if header_b64.len() > MAX_JWT_HEADER_B64_BYTES {
+        return None;
+    }
+
+    // JWT base64url decode (no padding)
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let header_json = URL_SAFE_NO_PAD.decode(header_b64).ok()?;
+    let header: serde_json::Value = serde_json::from_slice(&header_json).ok()?;
+    header.get("kid")?.as_str().map(String::from)
+}
+
+#[cfg(test)]
+mod tests;
