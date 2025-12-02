@@ -112,3 +112,118 @@ func (m statementMode) String() string {
 	switch m {
 	case statementModePrepared:
 		return "prepared"
+	case statementModeUnprepared:
+		return "unprepared"
+	default:
+		return "unknown"
+	}
+}
+
+type batchStats struct {
+	completed int
+	rows      int
+	bytes     int
+	checksum  uint64
+}
+
+func (s *batchStats) add(other batchStats) {
+	s.completed += other.completed
+	s.rows += other.rows
+	s.bytes += other.bytes
+	s.checksum += other.checksum
+}
+
+type benchmarkResult struct {
+	qps        float64
+	rowsPerSec float64
+	mibPerSec  float64
+	hasRows    bool
+	hasMiB     bool
+	checksum   uint64
+}
+
+type latencyResult struct {
+	avgMs float64
+	p50Ms float64
+	p95Ms float64
+	p99Ms float64
+}
+
+func usage() {
+	fmt.Fprintf(os.Stderr, "Usage: pgx_benchmark [--mode strict|once|single|pipeline|pool10|latency] [--workload literal|param|point|wide_rows|large_rows|many_params|aggregate] [--stmt-mode prepared|unprepared] [--plain]\n")
+	flag.PrintDefaults()
+}
+
+func envOverride(primary, fallback, defaultValue string) string {
+	if value := os.Getenv(primary); value != "" {
+		return value
+	}
+	if value := os.Getenv(fallback); value != "" {
+		return value
+	}
+	return defaultValue
+}
+
+func benchmarkConnString() string {
+	if url := os.Getenv("QAIL_BENCH_DATABASE_URL"); url != "" {
+		return url
+	}
+	if url := os.Getenv("DATABASE_URL"); url != "" {
+		return url
+	}
+
+	host := envOverride("QAIL_BENCH_HOST", "PGHOST", "127.0.0.1")
+	port := envOverride("QAIL_BENCH_PORT", "PGPORT", "5432")
+	user := envOverride("QAIL_BENCH_USER", "PGUSER", "orion")
+	database := envOverride("QAIL_BENCH_DB", "PGDATABASE", "example_staging")
+	password := envOverride("QAIL_BENCH_PASSWORD", "PGPASSWORD", "")
+	sslmode := envOverride("QAIL_BENCH_SSLMODE", "PGSSLMODE", "disable")
+
+	parts := []string{
+		fmt.Sprintf("host=%s", host),
+		fmt.Sprintf("port=%s", port),
+		fmt.Sprintf("user=%s", user),
+		fmt.Sprintf("dbname=%s", database),
+		fmt.Sprintf("sslmode=%s", sslmode),
+	}
+	if password != "" {
+		parts = append(parts, fmt.Sprintf("password=%s", password))
+	}
+	return strings.Join(parts, " ")
+}
+
+func median(values []float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	sorted := append([]float64(nil), values...)
+	sort.Float64s(sorted)
+	mid := len(sorted) / 2
+	if len(sorted)%2 == 1 {
+		return sorted[mid]
+	}
+	return (sorted[mid-1] + sorted[mid]) / 2
+}
+
+func percentile(values []float64, p float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	sorted := append([]float64(nil), values...)
+	sort.Float64s(sorted)
+	rank := int(float64(len(sorted))*p + 0.999999999)
+	if rank < 1 {
+		rank = 1
+	}
+	if rank > len(sorted) {
+		rank = len(sorted)
+	}
+	return sorted[rank-1]
+}
+
+func manyParamColumnName(idx int) string {
+	return fmt.Sprintf("p%02d", idx+1)
+}
+
+func buildManyParamsCreateSQL() string {
+	var b strings.Builder

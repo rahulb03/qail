@@ -112,3 +112,118 @@ fn contains_unquoted_statement_delimiter(value: &str) -> bool {
     while i < bytes.len() {
         let b = bytes[i];
         if b == 0 {
+            return true;
+        }
+
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b';' => return true,
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => return true,
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    false
+}
+
+fn check_sql_expr_fragment(field: &str, value: &str) -> Result<(), SanitizeError> {
+    let expr = value.trim();
+    if !expr.is_empty() && !contains_unquoted_statement_delimiter(expr) {
+        Ok(())
+    } else {
+        Err(SanitizeError {
+            field: field.to_string(),
+            value: value.chars().take(40).collect(),
+            reason: "SQL expression fragments cannot be empty or contain unquoted NUL, statement separators, or comments".to_string(),
+        })
+    }
+}
+
+fn table_ref_error(field: &str, value: &str) -> SanitizeError {
+    SanitizeError {
+        field: field.to_string(),
+        value: value.chars().take(40).collect(),
+        reason: "table references must be identifier or identifier [AS] alias".to_string(),
+    }
+}
+
+fn check_table_ref(field: &str, value: &str) -> Result<(), SanitizeError> {
+    let parts = value.split_whitespace().collect::<Vec<_>>();
+    match parts.as_slice() {
+        [table] => check_ident(field, table),
+        [table, alias] => {
+            check_ident(field, table)?;
+            check_ident(field, alias)
+        }
+        [table, as_keyword, alias] if as_keyword.eq_ignore_ascii_case("as") => {
+            check_ident(field, table)?;
+            check_ident(field, alias)
+        }
+        _ => Err(table_ref_error(field, value)),
+    }
+}
+
+fn action_allows_table_alias(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Get
+            | Action::Cnt
+            | Action::Set
+            | Action::Del
+            | Action::Export
+            | Action::Explain
+            | Action::ExplainAnalyze
+            | Action::Over
+    )
+}
+
+fn check_fk_action(field: &str, value: &str) -> Result<(), SanitizeError> {
+    let normalized = value.trim().to_ascii_lowercase().replace('_', " ");
+    if matches!(
+        normalized.as_str(),
+        "cascade" | "restrict" | "no action" | "set null" | "set default"
+    ) {
+        Ok(())
+    } else {
+        Err(SanitizeError {
+            field: field.to_string(),
+            value: value.chars().take(40).collect(),
+            reason:
+                "foreign key action must be cascade, restrict, no_action, set_null, or set_default"
+                    .to_string(),
+        })
+    }
+}
+
+fn check_fk_deferrable(field: &str, value: &str) -> Result<(), SanitizeError> {
+    let normalized = value.trim().to_ascii_lowercase().replace('_', " ");
+    if matches!(
+        normalized.as_str(),
+        "deferrable"
