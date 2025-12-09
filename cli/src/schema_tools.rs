@@ -221,3 +221,114 @@ pub fn split_schema(input: &str, out_dir: &str, force: bool) -> Result<()> {
         module.indexes = schema
             .indexes
             .iter()
+            .filter(|idx| idx.table == table_name)
+            .cloned()
+            .collect();
+        module.policies = schema
+            .policies
+            .iter()
+            .filter(|p| p.table == table_name)
+            .cloned()
+            .collect();
+        module.comments = schema
+            .comments
+            .iter()
+            .filter(|c| comment_targets_table(c, &table_name))
+            .cloned()
+            .collect();
+        module.triggers = schema
+            .triggers
+            .iter()
+            .filter(|t| t.table == table_name)
+            .cloned()
+            .collect();
+
+        let filename = schema_module_filename(&table_name);
+        let path = out.join(&filename);
+        write_text(&path, &canonical_schema_text(&module))?;
+        order_entries.push(filename);
+        written += 1;
+    }
+
+    let mut order_content = String::new();
+    order_content.push_str("# QAIL module order\n");
+    order_content.push_str("# Modules listed first are loaded first.\n");
+    for entry in &order_entries {
+        order_content.push_str(entry);
+        order_content.push('\n');
+    }
+    write_text(&out.join(ORDER_FILE), &order_content)?;
+
+    println!(
+        "{} split '{}' -> '{}' ({} module files)",
+        "✓".green(),
+        input,
+        out_dir,
+        written
+    );
+    Ok(())
+}
+
+/// Merge modular schema source into one canonical `.qail` file.
+pub fn merge_schema(input: &str, output: &str) -> Result<()> {
+    let schema = parse_qail_file(input).map_err(|e| anyhow!("Failed to parse schema: {}", e))?;
+    write_text(Path::new(output), &canonical_schema_text(&schema))?;
+    println!("{} merged '{}' -> '{}'", "✓".green(), input, output);
+    Ok(())
+}
+
+/// Format schema file or schema directory modules in-place.
+pub fn format_schema_source(path: &str) -> Result<()> {
+    let resolved = qail_core::schema_source::resolve_schema_source(path)
+        .map_err(|e| anyhow!("Failed to resolve schema source '{}': {}", path, e))?;
+
+    let files = if resolved.is_directory() {
+        resolved.files
+    } else {
+        vec![resolved.root]
+    };
+
+    let mut changed = 0usize;
+    for file in &files {
+        let before = fs::read_to_string(file)
+            .with_context(|| format!("Failed to read '{}'", file.display()))?;
+        let parsed = parse_qail(&before)
+            .map_err(|e| anyhow!("Failed to parse '{}': {}", file.display(), e))?;
+        let after = canonical_schema_text(&parsed);
+        if before != after {
+            write_text(file, &after)?;
+            changed += 1;
+        }
+    }
+
+    println!(
+        "{} formatted {} schema module(s), {} changed",
+        "✓".green(),
+        files.len(),
+        changed
+    );
+    Ok(())
+}
+
+fn resolve_schema_root(input: &Path) -> Result<PathBuf> {
+    if input.exists() {
+        return Ok(input.to_path_buf());
+    }
+    if input.file_name().is_some_and(|n| n == "schema.qail") {
+        let parent = input.parent().unwrap_or_else(|| Path::new("."));
+        let dir = parent.join("schema");
+        if dir.is_dir() {
+            return Ok(dir);
+        }
+    }
+    bail!(
+        "Schema source '{}' not found (expected file or schema directory)",
+        input.display()
+    )
+}
+
+fn inspect_order_file(root: &Path, modules: &[PathBuf]) -> Result<OrderReport> {
+    let order_path = root.join(ORDER_FILE);
+    let mut report = OrderReport {
+        strict_manifest: strict_manifest_default_enabled(root),
+        ..OrderReport::default()

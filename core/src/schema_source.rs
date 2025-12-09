@@ -114,3 +114,119 @@ pub fn resolve_schema_source(path: impl AsRef<Path>) -> Result<ResolvedSchemaSou
                 "Failed to canonicalize schema root '{}': {}",
                 root.display(),
                 e
+            )
+        })?;
+        let mut visited_dirs = HashSet::new();
+        visited_dirs.insert(root_canonical.clone());
+        collect_qail_files(
+            &root,
+            &root_canonical,
+            &mut visited_dirs,
+            &mut discovered_files,
+        )?;
+        sort_paths_by_relative_path(&root, &mut discovered_files);
+
+        if discovered_files.is_empty() {
+            return Err(format!(
+                "Schema directory '{}' contains no .qail files",
+                root.display()
+            ));
+        }
+
+        let files = apply_module_order(&root, discovered_files)?;
+
+        return Ok(ResolvedSchemaSource {
+            requested: requested.to_path_buf(),
+            root,
+            files,
+        });
+    }
+
+    Err(format!(
+        "Schema path '{}' is neither a file nor a directory",
+        root.display()
+    ))
+}
+
+/// Read schema source (file or directory modules) as merged QAIL text.
+pub fn read_qail_schema_source(path: impl AsRef<Path>) -> Result<String, String> {
+    resolve_schema_source(path)?.read_merged()
+}
+
+fn resolve_root_path(requested: &Path) -> Result<PathBuf, String> {
+    if requested.exists() {
+        return Ok(requested.to_path_buf());
+    }
+
+    Err(format!(
+        "Schema source '{}' not found (expected file or directory)",
+        requested.display()
+    ))
+}
+
+fn collect_qail_files(
+    dir: &Path,
+    root_canonical: &Path,
+    visited_dirs: &mut HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Failed to read schema directory '{}': {}", dir.display(), e))?;
+
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!(
+                "Failed to read entry in schema directory '{}': {}",
+                dir.display(),
+                e
+            )
+        })?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|e| {
+            format!(
+                "Failed to read file type in schema directory '{}': {}",
+                dir.display(),
+                e
+            )
+        })?;
+
+        let hidden = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'));
+        if hidden {
+            continue;
+        }
+
+        if file_type.is_dir() {
+            let canonical = path.canonicalize().map_err(|e| {
+                format!(
+                    "Failed to canonicalize schema directory '{}': {}",
+                    path.display(),
+                    e
+                )
+            })?;
+            if !canonical.starts_with(root_canonical) {
+                continue;
+            }
+            if !visited_dirs.insert(canonical) {
+                continue;
+            }
+            collect_qail_files(&path, root_canonical, visited_dirs, out)?;
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("qail"))
+            && path.file_name() != Some(OsStr::new(MODULE_ORDER_FILE))
+        {
+            let canonical = path.canonicalize().map_err(|e| {
+                format!(
+                    "Failed to canonicalize schema module '{}': {}",
+                    path.display(),
+                    e
+                )
+            })?;
+            if !canonical.starts_with(root_canonical) {
+                continue;
+            }
+            out.push(path);
