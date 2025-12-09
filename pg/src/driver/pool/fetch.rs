@@ -112,3 +112,117 @@ async fn drain_extended_responses_after_rls_setup_error(conn: &mut PgConnection)
             msg if is_ignorable_session_message(&msg) => {}
             // Best-effort drain: consume everything until Sync's ReadyForQuery.
             _ => {}
+        }
+    }
+}
+
+fn copy_export_table_sql(table: &str, columns: &[String]) -> PgResult<String> {
+    let cols: Vec<String> = columns
+        .iter()
+        .map(|c| crate::driver::copy::quote_copy_column_ident(c))
+        .collect::<PgResult<_>>()?;
+
+    Ok(format!(
+        "COPY {} ({}) TO STDOUT",
+        crate::driver::copy::quote_copy_table_ref(table)?,
+        cols.join(", ")
+    ))
+}
+
+impl PooledConnection {
+    /// Execute a QAIL command and fetch all rows (UNCACHED).
+    /// Returns rows with column metadata for JSON serialization.
+    pub async fn fetch_all_uncached(
+        &mut self,
+        cmd: &qail_core::ast::Qail,
+    ) -> PgResult<Vec<crate::driver::PgRow>> {
+        self.fetch_all_uncached_with_format(cmd, ResultFormat::Text)
+            .await
+    }
+
+    /// Execute raw SQL with bind parameters and return raw row data.
+    ///
+    /// Uses the Extended Query Protocol so parameters are never interpolated
+    /// into the SQL string. Intended for EXPLAIN or other SQL that can't be
+    /// represented as a `Qail` AST but still needs parameterized execution.
+    ///
+    /// Returns raw column bytes; callers must decode as needed.
+    pub async fn query_raw_with_params(
+        &mut self,
+        sql: &str,
+        params: &[Option<Vec<u8>>],
+    ) -> PgResult<Vec<Vec<Option<Vec<u8>>>>> {
+        let conn = self.conn_mut()?;
+        conn.query(sql, params).await
+    }
+
+    /// Execute raw SQL with bind parameters and return rows with column metadata.
+    ///
+    /// Uses the Extended Query Protocol so parameters are never interpolated
+    /// into the SQL string. Intended for compatibility paths that need
+    /// `PgRow` decoding and stable column names, not just raw bytes.
+    pub async fn query_rows_with_params(
+        &mut self,
+        sql: &str,
+        params: &[Option<Vec<u8>>],
+    ) -> PgResult<Vec<crate::driver::PgRow>> {
+        self.query_rows_with_params_with_format(sql, params, ResultFormat::Text)
+            .await
+    }
+
+    /// Execute raw SQL with bind parameters and explicit result format,
+    /// returning rows with column metadata.
+    pub async fn query_rows_with_params_with_format(
+        &mut self,
+        sql: &str,
+        params: &[Option<Vec<u8>>],
+        result_format: ResultFormat,
+    ) -> PgResult<Vec<crate::driver::PgRow>> {
+        let conn = self.conn_mut()?;
+        conn.query_rows_with_result_format(sql, params, result_format.as_wire_code())
+            .await
+    }
+
+    /// Execute raw SQL with explicit PostgreSQL parameter type OIDs and return
+    /// rows with column metadata.
+    pub async fn query_rows_with_param_types_with_format(
+        &mut self,
+        sql: &str,
+        param_types: &[u32],
+        params: &[Option<Vec<u8>>],
+        result_format: ResultFormat,
+    ) -> PgResult<Vec<crate::driver::PgRow>> {
+        let conn = self.conn_mut()?;
+        conn.query_rows_with_param_types_and_result_format(
+            sql,
+            param_types,
+            params,
+            result_format.as_wire_code(),
+        )
+        .await
+    }
+
+    /// Validate raw SQL with explicit PostgreSQL parameter type OIDs without
+    /// executing it.
+    pub async fn probe_query_with_param_types(
+        &mut self,
+        sql: &str,
+        param_types: &[u32],
+        params: &[Option<Vec<u8>>],
+    ) -> PgResult<()> {
+        let conn = self.conn_mut()?;
+        conn.probe_query_with_param_types(sql, param_types, params)
+            .await
+    }
+
+    /// Export data using AST-native COPY TO STDOUT and collect parsed rows.
+    pub async fn copy_export(&mut self, cmd: &qail_core::ast::Qail) -> PgResult<Vec<Vec<String>>> {
+        self.conn_mut()?.copy_export(cmd).await
+    }
+
+    /// Stream AST-native COPY TO STDOUT chunks with bounded memory usage.
+    pub async fn copy_export_stream_raw<F, Fut>(
+        &mut self,
+        cmd: &qail_core::ast::Qail,
+        on_chunk: F,
+    ) -> PgResult<()>
