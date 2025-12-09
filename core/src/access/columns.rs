@@ -158,3 +158,164 @@ fn merge_insert_columns(cmd: &Qail) -> Result<Vec<String>, AccessError> {
                 columns.push(merge_write_column(column, "merge insert target")?);
             }
         }
+    }
+    Ok(columns)
+}
+
+fn merge_update_columns(cmd: &Qail) -> Result<Vec<String>, AccessError> {
+    let mut columns = Vec::new();
+    if let Some(merge) = &cmd.merge {
+        for clause in &merge.clauses {
+            if let MergeAction::Update { assignments } = &clause.action {
+                for (column, _) in assignments {
+                    columns.push(merge_write_column(column, "merge update target")?);
+                }
+            }
+        }
+    }
+    Ok(columns)
+}
+
+fn merge_write_column(column: &str, context: &'static str) -> Result<String, AccessError> {
+    if !is_bare_write_column(column) {
+        return Err(AccessError::new(
+            String::new(),
+            None,
+            AccessErrorKind::UnsupportedColumnExpression { context },
+        ));
+    }
+    Ok(normalize_column_name(column))
+}
+
+fn is_bare_write_column(column: &str) -> bool {
+    let mut chars = column.chars();
+    matches!(chars.next(), Some(ch) if ch.is_ascii_alphabetic() || ch == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+pub(super) fn expr_projects_all_columns(expr: &Expr) -> bool {
+    match expr {
+        Expr::Star => true,
+        Expr::Named(name) => {
+            let trimmed = name.trim();
+            trimmed == "*" || trimmed.ends_with(".*")
+        }
+        _ => false,
+    }
+}
+
+fn projection_column_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Named(name) => simple_column_name(name),
+        Expr::Aliased { name, .. } => simple_column_name(name),
+        Expr::JsonAccess { column, .. } => simple_column_name(column),
+        Expr::Aggregate { col, .. } if col != "*" => simple_column_name(col),
+        _ => None,
+    }
+}
+
+fn simple_column_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "*"
+        || trimmed.ends_with(".*")
+        || trimmed.contains('(')
+        || trimmed.contains(')')
+        || trimmed.split_whitespace().count() != 1
+    {
+        return None;
+    }
+    Some(normalize_column_name(trimmed))
+}
+
+pub(super) fn check_named_read_column(
+    table: &str,
+    rule: &ColumnRule,
+    target_refs: &BTreeSet<String>,
+    name: &str,
+    context: &'static str,
+) -> Result<(), AccessError> {
+    let Some(column_ref) = parse_column_ref(name) else {
+        return Err(AccessError::new(
+            table.to_string(),
+            Some(AccessOperation::Read),
+            AccessErrorKind::UnsupportedColumnExpression { context },
+        ));
+    };
+    if !column_ref_matches_target(&column_ref, target_refs) {
+        return Ok(());
+    }
+    if !rule.allows(&column_ref.column) {
+        return Err(AccessError::new(
+            table.to_string(),
+            Some(AccessOperation::Read),
+            AccessErrorKind::ColumnDenied {
+                column: column_ref.column,
+            },
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_qualified_read_column(
+    table: &str,
+    rule: &ColumnRule,
+    target_refs: &BTreeSet<String>,
+    name: &str,
+) -> Result<(), AccessError> {
+    let Some(column_ref) = parse_column_ref(name) else {
+        return Ok(());
+    };
+    if column_ref
+        .qualifier
+        .as_ref()
+        .is_none_or(|qualifier| !target_refs.contains(qualifier))
+    {
+        return Ok(());
+    }
+    if !rule.allows(&column_ref.column) {
+        return Err(AccessError::new(
+            table.to_string(),
+            Some(AccessOperation::Read),
+            AccessErrorKind::ColumnDenied {
+                column: column_ref.column,
+            },
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ColumnRef {
+    qualifier: Option<String>,
+    column: String,
+}
+
+fn parse_column_ref(name: &str) -> Option<ColumnRef> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "*"
+        || trimmed.ends_with(".*")
+        || trimmed.contains('(')
+        || trimmed.contains(')')
+        || trimmed.split_whitespace().count() != 1
+    {
+        return None;
+    }
+
+    let parts: Vec<String> = trimmed
+        .split('.')
+        .map(normalize_identifier_part)
+        .filter(|part| !part.is_empty())
+        .collect();
+    let column = parts.last()?.clone();
+    let qualifier = (parts.len() > 1).then(|| parts[..parts.len() - 1].join("."));
+    Some(ColumnRef { qualifier, column })
+}
+
+fn column_ref_matches_target(column_ref: &ColumnRef, target_refs: &BTreeSet<String>) -> bool {
+    let Some(qualifier) = &column_ref.qualifier else {
+        return true;
+    };
+    target_refs.contains(qualifier)
+}
