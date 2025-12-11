@@ -209,3 +209,108 @@ fn ensure_tenant_column_projected_leaves_star_projection() {
 }
 
 #[test]
+fn ensure_tenant_column_projected_qualifies_joined_queries() {
+    let mut cmd = qail_core::ast::Qail::get("orders")
+        .columns(["id"])
+        .left_join("customers", "customer_id", "id");
+    let injected = ensure_tenant_column_projected(&mut cmd, "operator_id").unwrap();
+
+    assert!(injected);
+    assert!(cmd.columns.iter().any(|expr| {
+        matches!(expr, qail_core::ast::Expr::Named(name) if name == "orders.operator_id")
+    }));
+}
+
+#[test]
+fn ensure_tenant_column_projected_rejects_spoofed_alias() {
+    let mut cmd = qail_core::ast::Qail::get("orders");
+    cmd.columns.push(qail_core::ast::Expr::FunctionCall {
+        name: "current_setting".to_string(),
+        args: vec![qail_core::ast::Expr::Literal(
+            qail_core::ast::Value::String("app.current_tenant_id".to_string()),
+        )],
+        alias: Some("operator_id".to_string()),
+    });
+
+    assert!(ensure_tenant_column_projected(&mut cmd, "operator_id").is_err());
+}
+
+#[test]
+fn strip_tenant_column_from_json_rows_removes_hidden_guard_column() {
+    let mut rows = vec![json!({"id": 1, "total": 42, "operator_id": "op-123"})];
+
+    strip_tenant_column_from_json_rows(&mut rows, "operator_id");
+
+    assert_eq!(rows, vec![json!({"id": 1, "total": 42})]);
+}
+
+#[test]
+fn inject_tenant_payload_overrides_named_insert_scope() {
+    let mut cmd = qail_core::ast::Qail::add("orders")
+        .set_value("id", qail_core::ast::Value::Int(1))
+        .set_value(
+            "tenant_id",
+            qail_core::ast::Value::String("attacker".into()),
+        );
+
+    inject_tenant_payload(&mut cmd, "tenant_id", "tenant-1").unwrap();
+
+    let payload = cmd
+        .cages
+        .iter()
+        .find(|cage| matches!(cage.kind, qail_core::ast::CageKind::Payload))
+        .expect("payload cage");
+    assert!(payload.conditions.iter().any(|condition| {
+        matches!(&condition.left, qail_core::ast::Expr::Named(name) if name == "tenant_id")
+            && matches!(&condition.value, qail_core::ast::Value::String(value) if value == "tenant-1")
+    }));
+    assert!(!payload.conditions.iter().any(|condition| {
+        matches!(&condition.value, qail_core::ast::Value::String(value) if value == "attacker")
+    }));
+}
+
+#[test]
+fn inject_tenant_payload_extends_positional_insert_columns() {
+    let mut cmd = qail_core::ast::Qail::add("orders")
+        .columns(["id", "total"])
+        .values([
+            qail_core::ast::Value::Int(1),
+            qail_core::ast::Value::Int(42),
+        ]);
+
+    inject_tenant_payload(&mut cmd, "tenant_id", "tenant-1").unwrap();
+
+    assert!(
+        cmd.columns.iter().any(|expr| {
+            matches!(expr, qail_core::ast::Expr::Named(name) if name == "tenant_id")
+        })
+    );
+    let payload = cmd
+        .cages
+        .iter()
+        .find(|cage| matches!(cage.kind, qail_core::ast::CageKind::Payload))
+        .expect("payload cage");
+    assert!(payload.conditions.iter().any(|condition| {
+        matches!(&condition.left, qail_core::ast::Expr::Named(name) if name == "$3")
+            && matches!(&condition.value, qail_core::ast::Value::String(value) if value == "tenant-1")
+    }));
+}
+
+#[test]
+fn inject_tenant_payload_from_source_query_overrides_target_tenant_column() {
+    let mut cmd = qail_core::ast::Qail::add("orders").columns(["id", "tenant_id", "total"]);
+    cmd.source_query = Some(Box::new(
+        qail_core::ast::Qail::get("source_orders").columns(["id", "attacker_tenant_id", "total"]),
+    ));
+
+    inject_tenant_payload_from_source_query(&mut cmd, "tenant_id", "tenant-1").unwrap();
+
+    let source_query = cmd.source_query.as_ref().expect("source query");
+    assert!(matches!(
+        &source_query.columns[1],
+        qail_core::ast::Expr::Literal(qail_core::ast::Value::String(value)) if value == "tenant-1"
+    ));
+    assert!(
+        !source_query.columns.iter().any(|expr| {
+            matches!(expr, qail_core::ast::Expr::Named(name) if name == "attacker_tenant_id")
+        }),
