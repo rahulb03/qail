@@ -214,3 +214,112 @@ async fn intersect_all_and_except_all_keep_duplicates() -> PgResult<()> {
         ids.sort_unstable();
         ids
     };
+    let combine = |op: SetOp| {
+        let mut cmd = Qail::get("qail_sx_left").columns(["id"]);
+        cmd.set_ops
+            .push((op, Box::new(Qail::get("qail_sx_right").columns(["id"]))));
+        cmd
+    };
+
+    let intersect_all = fetch(&mut driver, &combine(SetOp::IntersectAll)).await?;
+    let intersect = fetch(&mut driver, &combine(SetOp::Intersect)).await?;
+    let except_all = fetch(&mut driver, &combine(SetOp::ExceptAll)).await?;
+    let except = fetch(&mut driver, &combine(SetOp::Except)).await?;
+    println!(
+        "INTERSECT ALL {:?} INTERSECT {:?} EXCEPT ALL {:?} EXCEPT {:?}",
+        ids(&intersect_all),
+        ids(&intersect),
+        ids(&except_all),
+        ids(&except)
+    );
+    assert_eq!(ids(&intersect_all), vec![1, 1]);
+    assert_eq!(ids(&intersect), vec![1]);
+    assert_eq!(ids(&except_all), vec![1, 2]);
+    assert_eq!(ids(&except), vec![2]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires PostgreSQL via QAIL_TEST_DB_URL"]
+async fn cte_materialization_search_and_cycle() -> PgResult<()> {
+    let mut driver = connect().await?;
+    driver
+        .execute_simple(
+            "CREATE TEMP TABLE qail_sx_edges (src integer, dst integer);
+             INSERT INTO qail_sx_edges VALUES (1, 2), (2, 3), (3, 1), (2, 4);",
+        )
+        .await?;
+
+    for cmd in [
+        Qail::get("picked")
+            .columns(["src"])
+            .with(
+                "picked",
+                Qail::get("qail_sx_edges").columns(["src"]).eq("src", 2),
+            )
+            .cte_materialized(),
+        Qail::get("picked")
+            .columns(["src"])
+            .with(
+                "picked",
+                Qail::get("qail_sx_edges").columns(["src"]).eq("src", 2),
+            )
+            .cte_not_materialized(),
+    ] {
+        let rows = fetch(&mut driver, &cmd).await?;
+        assert_eq!(rows.len(), 2);
+    }
+
+    // A 1 -> 2 -> 3 -> 1 loop: UNION ALL without CYCLE would never end.
+    let base = Qail::get("qail_sx_edges")
+        .columns(["src", "dst"])
+        .eq("src", 1);
+    let step = Qail::get("qail_sx_edges e")
+        .columns(["e.src", "e.dst"])
+        .inner_join_conds(
+            "walk w",
+            vec![Condition {
+                left: Expr::Named("e.src".to_string()),
+                op: Operator::Eq,
+                value: Value::Column("w.dst".to_string()),
+                is_array_unnest: false,
+            }],
+        );
+    let cmd = Qail::get("walk")
+        .columns(["src", "dst", "is_cycle", "ord"])
+        .with("walk", base)
+        .recursive(step)
+        .cte_search(CteSearch {
+            order: CteSearchOrder::BreadthFirst,
+            by: vec!["dst".to_string()],
+            set_column: "ord".to_string(),
+        })
+        .cte_cycle(CteCycle {
+            columns: vec!["dst".to_string()],
+            set_column: "is_cycle".to_string(),
+            using_column: "path".to_string(),
+        })
+        .order_asc("ord");
+    let rows = fetch(&mut driver, &cmd).await?;
+    let walked: Vec<(i32, i32, bool)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.get_i32(0).unwrap(),
+                row.get_i32(1).unwrap(),
+                row.get_bool(2).unwrap(),
+            )
+        })
+        .collect();
+    println!("walk (src, dst, is_cycle) in BREADTH FIRST order: {walked:?}");
+    assert_eq!(
+        walked,
+        vec![
+            (1, 2, false),
+            (2, 3, false),
+            (2, 4, false),
+            (3, 1, false),
+            (1, 2, true),
+        ]
+    );
+    Ok(())
