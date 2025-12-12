@@ -116,3 +116,122 @@ pub enum Action {
     /// DROP SEQUENCE.
     DropSequence,
     /// ALTER SEQUENCE (options in `columns`, e.g. `owned_by table.column`).
+    AlterSequence,
+    /// CREATE TYPE … AS ENUM.
+    CreateEnum,
+    /// DROP TYPE.
+    DropEnum,
+    /// ALTER TYPE … ADD VALUE.
+    AlterEnumAddValue,
+    /// ALTER COLUMN SET NOT NULL.
+    AlterSetNotNull,
+    /// ALTER COLUMN DROP NOT NULL.
+    AlterDropNotNull,
+    /// ALTER COLUMN SET DEFAULT.
+    AlterSetDefault,
+    /// ALTER COLUMN DROP DEFAULT.
+    AlterDropDefault,
+    /// ALTER TABLE ENABLE ROW LEVEL SECURITY.
+    AlterEnableRls,
+    /// ALTER TABLE DISABLE ROW LEVEL SECURITY.
+    AlterDisableRls,
+    /// ALTER TABLE FORCE ROW LEVEL SECURITY.
+    AlterForceRls,
+    /// ALTER TABLE NO FORCE ROW LEVEL SECURITY.
+    AlterNoForceRls,
+    // Session & procedural commands
+    /// CALL procedure.
+    Call,
+    /// DO anonymous block.
+    Do,
+    /// SET session variable.
+    SessionSet,
+    /// SHOW session variable.
+    SessionShow,
+    /// RESET session variable.
+    SessionReset,
+    /// CREATE DATABASE.
+    CreateDatabase,
+    /// DROP DATABASE.
+    DropDatabase,
+    /// GRANT privileges.
+    Grant,
+    /// REVOKE privileges.
+    Revoke,
+    /// CREATE POLICY.
+    CreatePolicy,
+    /// DROP POLICY.
+    DropPolicy,
+}
+
+impl std::fmt::Display for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Action::Get => write!(f, "GET"),
+            Action::Cnt => write!(f, "CNT"),
+            Action::Set => write!(f, "SET"),
+            Action::Del => write!(f, "DEL"),
+            Action::Add => write!(f, "ADD"),
+            Action::Gen => write!(f, "GEN"),
+            Action::Make => write!(f, "MAKE"),
+            Action::Drop => write!(f, "DROP"),
+            Action::Mod => write!(f, "MOD"),
+            Action::Over => write!(f, "OVER"),
+            Action::With => write!(f, "WITH"),
+            Action::Index => write!(f, "INDEX"),
+            Action::DropIndex => write!(f, "DROP_INDEX"),
+            Action::Alter => write!(f, "ALTER"),
+            Action::AlterAddConstraint => write!(f, "ALTER_ADD_CONSTRAINT"),
+            Action::AlterDropConstraint => write!(f, "ALTER_DROP_CONSTRAINT"),
+            Action::AlterDrop => write!(f, "ALTER_DROP"),
+            Action::AlterType => write!(f, "ALTER_TYPE"),
+            Action::TxnStart => write!(f, "TXN_START"),
+            Action::TxnCommit => write!(f, "TXN_COMMIT"),
+            Action::TxnRollback => write!(f, "TXN_ROLLBACK"),
+            Action::Put => write!(f, "PUT"),
+            Action::DropCol => write!(f, "DROP_COL"),
+            Action::RenameCol => write!(f, "RENAME_COL"),
+            Action::JsonTable => write!(f, "JSON_TABLE"),
+            Action::Export => write!(f, "EXPORT"),
+            Action::Truncate => write!(f, "TRUNCATE"),
+            Action::Explain => write!(f, "EXPLAIN"),
+            Action::ExplainAnalyze => write!(f, "EXPLAIN_ANALYZE"),
+            Action::Lock => write!(f, "LOCK"),
+            Action::CreateMaterializedView => write!(f, "CREATE_MATERIALIZED_VIEW"),
+            Action::RefreshMaterializedView => write!(f, "REFRESH_MATERIALIZED_VIEW"),
+            Action::DropMaterializedView => write!(f, "DROP_MATERIALIZED_VIEW"),
+            Action::Listen => write!(f, "LISTEN"),
+            Action::Notify => write!(f, "NOTIFY"),
+            Action::Unlisten => write!(f, "UNLISTEN"),
+            Action::Savepoint => write!(f, "SAVEPOINT"),
+            Action::ReleaseSavepoint => write!(f, "RELEASE_SAVEPOINT"),
+            Action::RollbackToSavepoint => write!(f, "ROLLBACK_TO_SAVEPOINT"),
+            Action::CreateView => write!(f, "CREATE_VIEW"),
+            Action::DropView => write!(f, "DROP_VIEW"),
+            Action::Search => write!(f, "SEARCH"),
+            Action::Upsert => write!(f, "UPSERT"),
+            Action::Merge => write!(f, "MERGE"),
+            Action::Scroll => write!(f, "SCROLL"),
+            Action::CreateCollection => write!(f, "CREATE_COLLECTION"),
+            Action::DeleteCollection => write!(f, "DELETE_COLLECTION"),
+            Action::CreateFunction => write!(f, "CREATE_FUNCTION"),
+            Action::DropFunction => write!(f, "DROP_FUNCTION"),
+            Action::CreateTrigger => write!(f, "CREATE_TRIGGER"),
+            Action::DropTrigger => write!(f, "DROP_TRIGGER"),
+            Action::CreateExtension => write!(f, "CREATE_EXTENSION"),
+            Action::DropExtension => write!(f, "DROP_EXTENSION"),
+            Action::CommentOn => write!(f, "COMMENT_ON"),
+            Action::CreateSequence => write!(f, "CREATE_SEQUENCE"),
+            Action::DropSequence => write!(f, "DROP_SEQUENCE"),
+            Action::AlterSequence => write!(f, "ALTER_SEQUENCE"),
+            Action::CreateEnum => write!(f, "CREATE_ENUM"),
+            Action::DropEnum => write!(f, "DROP_ENUM"),
+            Action::AlterEnumAddValue => write!(f, "ALTER_ENUM_ADD_VALUE"),
+            Action::AlterSetNotNull => write!(f, "ALTER_SET_NOT_NULL"),
+            Action::AlterDropNotNull => write!(f, "ALTER_DROP_NOT_NULL"),
+            Action::AlterSetDefault => write!(f, "ALTER_SET_DEFAULT"),
+            Action::AlterDropDefault => write!(f, "ALTER_DROP_DEFAULT"),
+            Action::AlterEnableRls => write!(f, "ALTER_ENABLE_RLS"),
+            Action::AlterDisableRls => write!(f, "ALTER_DISABLE_RLS"),
+            Action::AlterForceRls => write!(f, "ALTER_FORCE_RLS"),
+            Action::AlterNoForceRls => write!(f, "ALTER_NO_FORCE_RLS"),
