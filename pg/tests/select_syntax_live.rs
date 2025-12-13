@@ -323,3 +323,111 @@ async fn cte_materialization_search_and_cycle() -> PgResult<()> {
         ]
     );
     Ok(())
+}
+
+fn summed(frame: WindowFrame) -> Qail {
+    Qail::get("qail_sx_sales")
+        .columns(["day"])
+        .column_expr(Expr::Window {
+            name: "running".to_string(),
+            func: "sum".to_string(),
+            params: vec![Expr::Named("amount".to_string())],
+            filter: None,
+            partition: vec![],
+            order: vec![qail_core::ast::Cage {
+                kind: qail_core::ast::CageKind::Sort(SortOrder::Asc),
+                conditions: vec![Condition {
+                    left: Expr::Named("day".to_string()),
+                    op: Operator::Eq,
+                    value: Value::Null,
+                    is_array_unnest: false,
+                }],
+                logical_op: qail_core::ast::LogicalOp::And,
+            }],
+            frame: Some(frame),
+        })
+        .order_asc("day")
+        .order_asc("amount")
+}
+
+#[tokio::test]
+#[ignore = "Requires PostgreSQL via QAIL_TEST_DB_URL"]
+async fn window_groups_exclusion_and_interval_range() -> PgResult<()> {
+    let mut driver = connect().await?;
+    driver
+        .execute_simple(
+            "CREATE TEMP TABLE qail_sx_sales (day date, amount integer);
+             INSERT INTO qail_sx_sales VALUES
+               ('2026-10-01', 10), ('2026-10-01', 20), ('2026-10-02', 5), ('2026-10-04', 1);",
+        )
+        .await?;
+
+    let sums = |rows: &[PgRow]| -> Vec<i64> {
+        rows.iter()
+            .map(|row| row.get_i64(1).unwrap_or(-1))
+            .collect()
+    };
+
+    // GROUPS counts peer groups: 10-04 still reaches back to 10-02.
+    let groups = fetch(
+        &mut driver,
+        &summed(WindowFrame::Groups {
+            start: FrameBound::Preceding(1),
+            end: FrameBound::CurrentRow,
+            exclude: FrameExclusion::NoOthers,
+        }),
+    )
+    .await?;
+    // RANGE '1 day' measures distance: 10-04 has no row within one day before it.
+    let range = fetch(
+        &mut driver,
+        &summed(WindowFrame::Range {
+            start: FrameBound::IntervalPreceding {
+                amount: 1,
+                unit: IntervalUnit::Day,
+            },
+            end: FrameBound::CurrentRow,
+            exclude: FrameExclusion::NoOthers,
+        }),
+    )
+    .await?;
+    // EXCLUDE TIES drops the other 10-01 row from each 10-01 frame.
+    let ties = fetch(
+        &mut driver,
+        &summed(WindowFrame::Rows {
+            start: FrameBound::UnboundedPreceding,
+            end: FrameBound::UnboundedFollowing,
+            exclude: FrameExclusion::Ties,
+        }),
+    )
+    .await?;
+    println!(
+        "GROUPS {:?} RANGE {:?} EXCLUDE TIES {:?}",
+        sums(&groups),
+        sums(&range),
+        sums(&ties)
+    );
+    assert_eq!(sums(&groups), vec![30, 30, 35, 6]);
+    assert_eq!(sums(&range), vec![30, 30, 35, 1]);
+    assert_eq!(sums(&ties), vec![16, 26, 36, 36]);
+
+    let dsl = qail_core::parse(
+        "get qail_sx_sales fields day, sum(amount) over (order by day range between 1d preceding and current row exclude current row) as s",
+    )
+    .expect("DSL frame parses");
+    let rows = fetch(&mut driver, &dsl).await?;
+    let mut excluded = sums(&rows);
+    excluded.sort_unstable();
+    // Each row's own amount is excluded from its frame; 10-04 has nothing left.
+    assert_eq!(excluded, vec![-1, 10, 20, 30]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires PostgreSQL via QAIL_TEST_DB_URL"]
+async fn dsl_expression_parity_executes() -> PgResult<()> {
+    let mut driver = connect().await?;
+    driver
+        .execute_simple(
+            "CREATE TEMP TABLE qail_sx_orders (amount numeric, active boolean, status text, placed timestamptz);
+             INSERT INTO qail_sx_orders VALUES (12.345, true, 'paid', '2026-10-03 10:00:00+00');",

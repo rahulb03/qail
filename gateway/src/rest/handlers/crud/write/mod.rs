@@ -138,3 +138,144 @@ mod tests {
     fn test_table(columns: &[&str]) -> GatewayTable {
         GatewayTable {
             name: "users".to_string(),
+            columns: columns
+                .iter()
+                .map(|name| GatewayColumn {
+                    name: (*name).to_string(),
+                    col_type: "string".to_string(),
+                    pg_type: "text".to_string(),
+                    nullable: true,
+                    primary_key: *name == "id",
+                    unique: false,
+                    has_default: false,
+                    foreign_key: None,
+                })
+                .collect(),
+            primary_key: Some("id".to_string()),
+        }
+    }
+
+    #[test]
+    fn mutation_needs_full_returning_when_event_payload_needs_full_row() {
+        assert!(mutation_needs_full_returning(false, Some("id"), true));
+        assert!(mutation_needs_full_returning(true, None, false));
+        assert!(!mutation_needs_full_returning(true, Some("id"), false));
+        assert!(!mutation_needs_full_returning(false, None, false));
+    }
+
+    #[test]
+    fn apply_table_returning_uses_explicit_schema_columns() {
+        let table = test_table(&["id", "email", "password_hash"]);
+
+        let cmd = apply_table_returning(Qail::set("users"), &table);
+
+        assert_eq!(
+            cmd.returning,
+            Some(vec![
+                Expr::Named("id".to_string()),
+                Expr::Named("email".to_string()),
+                Expr::Named("password_hash".to_string())
+            ])
+        );
+    }
+
+    #[test]
+    fn apply_mutation_returning_expands_wildcard_to_schema_columns() {
+        let table = test_table(&["id", "email"]);
+
+        let cmd = apply_mutation_returning(Qail::add("users"), &table, Some(" * ")).unwrap();
+
+        assert_eq!(
+            cmd.returning,
+            Some(vec![
+                Expr::Named("id".to_string()),
+                Expr::Named("email".to_string())
+            ])
+        );
+    }
+
+    #[test]
+    fn project_mutation_returning_rows_preserves_event_fetch_and_shapes_response() {
+        let rows = vec![json!({
+            "id": 7,
+            "email": "a@example.test",
+            "tenant_id": "tenant-a"
+        })];
+
+        let projected = project_mutation_returning_rows(rows, Some("id,email")).unwrap();
+
+        assert_eq!(projected, vec![json!({"id": 7, "email": "a@example.test"})]);
+    }
+
+    #[test]
+    fn project_mutation_returning_rows_keeps_wildcard_rows() {
+        let rows = vec![json!({"id": 7, "email": "a@example.test"})];
+
+        let projected = project_mutation_returning_rows(rows.clone(), Some("*")).unwrap();
+
+        assert_eq!(projected, rows);
+    }
+
+    #[test]
+    fn ensure_path_mutation_affected_rejects_zero_rows() {
+        let err = ensure_path_mutation_affected(0, "missing-row").unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::NOT_FOUND);
+        assert!(err.message.contains("missing-row"));
+    }
+
+    #[test]
+    fn ensure_path_mutation_affected_allows_nonzero_rows() {
+        ensure_path_mutation_affected(1, "row-1").unwrap();
+    }
+
+    #[test]
+    fn validate_mutation_payload_keys_rejects_qualified_fields() {
+        let mut obj = serde_json::Map::new();
+        obj.insert("orders.id".to_string(), json!("order-1"));
+
+        let err = validate_mutation_payload_keys(&obj, "update").unwrap_err();
+        assert!(err.details.as_deref().unwrap_or("").contains("Qualified"));
+    }
+
+    #[test]
+    fn validate_mutation_payload_keys_rejects_case_folded_duplicates() {
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".to_string(), json!("order-1"));
+        obj.insert("ID".to_string(), json!("order-2"));
+
+        let err = validate_mutation_payload_keys(&obj, "create").unwrap_err();
+        assert!(err.details.as_deref().unwrap_or("").contains("Duplicate"));
+    }
+
+    #[test]
+    fn validate_mutation_payload_keys_accepts_simple_columns() {
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".to_string(), json!("order-1"));
+        obj.insert("status".to_string(), json!("paid"));
+
+        validate_mutation_payload_keys(&obj, "create").unwrap();
+    }
+
+    #[test]
+    fn branch_overlay_write_needs_base_lookup_for_absent_rows_only() {
+        assert!(
+            !branch_overlay_write_needs_base_lookup(BranchOverlayRowState::Visible, "row-1")
+                .unwrap()
+        );
+        assert!(
+            branch_overlay_write_needs_base_lookup(BranchOverlayRowState::Absent, "row-1").unwrap()
+        );
+
+        let err = branch_overlay_write_needs_base_lookup(BranchOverlayRowState::Deleted, "row-1")
+            .unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn identifier_matching_follows_postgres_unquoted_case_folding() {
+        assert!(identifier_matches_column("Tenant_ID", "tenant_id"));
+        assert!(identifier_matches_column("orders.Tenant_ID", "tenant_id"));
+        assert!(!identifier_matches_column("tenant_id_shadow", "tenant_id"));
+    }
+}
