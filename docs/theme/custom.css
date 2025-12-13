@@ -1,0 +1,107 @@
+/* QAIL mdBook Theme - Astro navbar parity + flat docs palette */
+
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;700&display=swap');
+
+:root {
+    /* Override mdBook general.css font-size: 62.5% so 1rem = 16px (matching Astro) */
+    font-size: initial !important;
+
+    /* Override menu-bar-height since we hide the toolbar */
+    --menu-bar-height: 0px;
+    --nav-height: 68px;
+
+    --qail-bg: #0a0a0f;
+    --qail-surface: #111b29;
+    --qail-surface-2: #0f172a;
+    --qail-text: #e2e8f0;
+    --qail-muted: #94a3b8;
+    --qail-accent: #60a5fa;
+    --qail-accent-2: #67e8f9;
+    --qail-ok: #4ade80;
+    --qail-border: rgba(148, 163, 184, 0.22);
+    --qail-transition: all 0.3s ease;
+    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-display: 'Space Grotesk', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: 'JetBrains Mono', monospace;
+}
+
+html {
+    background: var(--qail-bg) !important;
+    /* Override mdBook Open Sans with Inter to match Astro global */
+    font-family: var(--font-sans) !important;
+}
+
+.coal,
+.navy,
+.ayu,
+.rust {
+    --bg: var(--qail-bg);
+    --fg: var(--qail-text);
+    --sidebar-bg: #0d1117;
+    --sidebar-fg: #cbd5e1;
+    --sidebar-active: var(--qail-accent);
+    --links: var(--qail-accent);
+    --inline-code-color: #22c55e;
+    --theme-popup-bg: var(--qail-surface);
+    --theme-popup-border: var(--qail-border);
+    --quote-bg: rgba(96, 165, 250, 0.08);
+    --quote-border: var(--qail-accent);
+    --table-border-color: var(--qail-border);
+    --table-header-bg: #1b2435;
+    --searchbar-border-color: var(--qail-border);
+    --searchbar-bg: var(--qail-surface-2);
+}
+
+/* Astro-like navigation */
+.nav {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 100;
+    background: rgba(10, 10, 15, 0.8);
+    backdrop-filter: blur(20px);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.nav-container {
+    display: flex;
+    align-items: center;
+    max-width: 100%;
+    margin: 0;
+    padding: 16px 32px;
+}
+
+.nav-logo {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    text-decoration: none !important;
+    font-weight: 700;
+    font-size: 1.25rem;
+    color: var(--qail-text) !important;
+    margin-right: 32px;
+}
+
+.logo-icon {
+    display: block;
+    width: 28px;
+    height: auto;
+    object-fit: contain;
+    flex-shrink: 0;
+}
+
+.logo-text {
+    color: var(--qail-text);
+    letter-spacing: 0.01em;
+}
+
+.nav-links {
+    display: flex;
+    align-items: center;
+    gap: 32px;
+}
+
+.nav-links a {
+    color: var(--qail-muted) !important;
+    text-decoration: none !important;
