@@ -243,3 +243,126 @@ async fn null_safe_and_boolean_predicates_follow_postgres() -> PgResult<()> {
     };
     let paid = || Value::String("paid".to_string());
 
+    let ne = rows(
+        &mut driver,
+        "status != 'paid'",
+        &by(Operator::Ne, "status", paid()),
+    )
+    .await?;
+    assert_eq!(ids(&ne), ["2"], "<> drops the NULL row");
+    let distinct = rows(
+        &mut driver,
+        "status IS DISTINCT FROM 'paid'",
+        &by(Operator::IsDistinctFrom, "status", paid()),
+    )
+    .await?;
+    assert_eq!(ids(&distinct), ["2", "3"], "NULL is distinct from 'paid'");
+
+    let same_null = rows(
+        &mut driver,
+        "coupon IS NOT DISTINCT FROM NULL",
+        &by(Operator::IsNotDistinctFrom, "coupon", Value::Null),
+    )
+    .await?;
+    assert_eq!(ids(&same_null), ["1", "3"]);
+
+    for (op, expected) in [
+        (Operator::IsTrue, vec!["1"]),
+        (Operator::IsNotTrue, vec!["2", "3"]),
+        (Operator::IsFalse, vec!["2"]),
+        (Operator::IsNotFalse, vec!["1", "3"]),
+        (Operator::IsUnknown, vec!["3"]),
+        (Operator::IsNotUnknown, vec!["1", "2"]),
+    ] {
+        let got = rows(
+            &mut driver,
+            &format!("flag {op:?}"),
+            &by(op, "flag", Value::Null),
+        )
+        .await?;
+        assert_eq!(ids(&got), expected, "{op:?}");
+    }
+
+    let reversed = || Value::Array(vec![Value::Int(9), Value::Int(1)]);
+    let plain = rows(
+        &mut driver,
+        "amount BETWEEN 9 AND 1",
+        &by(Operator::Between, "amount", reversed()),
+    )
+    .await?;
+    assert!(plain.is_empty());
+    let symmetric = rows(
+        &mut driver,
+        "amount BETWEEN SYMMETRIC 9 AND 1",
+        &by(Operator::BetweenSymmetric, "amount", reversed()),
+    )
+    .await?;
+    assert_eq!(ids(&symmetric), ["1", "2", "3"]);
+    let not_symmetric = rows(
+        &mut driver,
+        "amount NOT BETWEEN SYMMETRIC 9 AND 3",
+        &by(
+            Operator::NotBetweenSymmetric,
+            "amount",
+            Value::Array(vec![Value::Int(9), Value::Int(3)]),
+        ),
+    )
+    .await?;
+    assert_eq!(ids(&not_symmetric), ["1"]);
+
+    // Projection, CASE and JOIN forms.
+    let projected = rows(
+        &mut driver,
+        "projected distinct / case",
+        &Qail::get("qp_orders")
+            .columns(["id"])
+            .columns_expr([
+                Expr::Binary {
+                    left: Box::new(col("status")),
+                    op: BinaryOp::IsDistinctFrom,
+                    right: Box::new(col("prev_status")),
+                    alias: Some("changed".to_string()),
+                },
+                case_when(
+                    condition("flag", Operator::IsUnknown, Value::Null),
+                    Expr::Literal(Value::Int(0)),
+                )
+                .when(
+                    condition("status", Operator::IsNotDistinctFrom, paid()),
+                    Expr::Literal(Value::Int(1)),
+                )
+                .otherwise(Expr::Literal(Value::Int(2)))
+                .alias("bucket"),
+            ])
+            .order_by("id", SortOrder::Asc),
+    )
+    .await?;
+    assert_eq!(
+        projected,
+        [["1", "f", "1"], ["2", "t", "2"], ["3", "f", "0"]]
+    );
+
+    let joined = rows(
+        &mut driver,
+        "join is not distinct from",
+        &Qail::get("qp_items i")
+            .columns(["i.id", "o.id"])
+            .left_join_conds(
+                "qp_orders o",
+                vec![Condition {
+                    left: col("o.item_id"),
+                    op: Operator::IsNotDistinctFrom,
+                    value: Value::Column("i.id".to_string()),
+                    is_array_unnest: false,
+                }],
+            )
+            .order_by("i.id", SortOrder::Asc),
+    )
+    .await?;
+    assert_eq!(joined, [["1", "1"], ["2", "2"], ["3", "NULL"]]);
+
+    driver
+        .execute_simple("DROP TABLE qp_orders; DROP TABLE qp_items")
+        .await?;
+    Ok(())
+}
