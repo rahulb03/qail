@@ -206,3 +206,107 @@ fn extract_idempotency_key_rejects_invalid_keys() {
     let req = Request::builder()
         .method(Method::POST)
         .uri("/test")
+        .header("idempotency-key", long_key)
+        .body(Body::empty())
+        .unwrap();
+    assert!(extract_idempotency_key(&req).unwrap_err().contains("255"));
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/test")
+        .header("idempotency-key", "abc def")
+        .body(Body::empty())
+        .unwrap();
+    assert!(
+        extract_idempotency_key(&req)
+            .unwrap_err()
+            .contains("visible ASCII")
+    );
+}
+
+#[test]
+fn cached_response_serde_roundtrip() {
+    let original = CachedResponse {
+        status: 201,
+        body: b"{\"id\":1}".to_vec(),
+        content_type: "application/json".to_string(),
+        replay_headers: vec![],
+        request_fingerprint: "POST:/test".to_string(),
+    };
+    let json = serde_json::to_string(&original).unwrap();
+    let deserialized: CachedResponse = serde_json::from_str(&json).unwrap();
+    assert_eq!(deserialized.status, 201);
+    assert_eq!(deserialized.content_type, "application/json");
+}
+
+#[test]
+fn build_response_includes_replay_header() {
+    let cached = CachedResponse {
+        status: 200,
+        body: b"ok".to_vec(),
+        content_type: "application/json".to_string(),
+        replay_headers: vec![],
+        request_fingerprint: "POST:/test".to_string(),
+    };
+    let response = build_response_from_cache(cached);
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("x-idempotency-replayed")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "true"
+    );
+}
+
+#[test]
+fn capture_replay_headers_preserves_safe_subset_only() {
+    let mut headers = HeaderMap::new();
+    headers.insert("location", "/v1/orders/1".parse().unwrap());
+    headers.insert("etag", "\"v1\"".parse().unwrap());
+    headers.insert("set-cookie", "session=abc".parse().unwrap());
+
+    let captured = capture_replay_headers(&headers);
+    assert!(
+        captured
+            .iter()
+            .any(|(k, v)| k == "location" && v == "/v1/orders/1")
+    );
+    assert!(captured.iter().any(|(k, v)| k == "etag" && v == "\"v1\""));
+    assert!(!captured.iter().any(|(k, _)| k == "set-cookie"));
+}
+
+#[test]
+fn build_response_replays_safe_headers() {
+    let response = build_response_from_cache(CachedResponse {
+        status: 201,
+        body: b"created".to_vec(),
+        content_type: "application/json".to_string(),
+        replay_headers: vec![
+            ("location".to_string(), "/v1/orders/1".to_string()),
+            ("etag".to_string(), "\"v1\"".to_string()),
+        ],
+        request_fingerprint: "POST:/v1/orders".to_string(),
+    });
+
+    assert_eq!(
+        response
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok()),
+        Some("/v1/orders/1")
+    );
+    assert_eq!(
+        response.headers().get("etag").and_then(|v| v.to_str().ok()),
+        Some("\"v1\"")
+    );
+}
+
+#[test]
+fn fingerprint_changes_with_body() {
+    let headers = HeaderMap::new();
+    let a = request_fingerprint(
+        &Method::POST,
+        &"/v1/orders?limit=10".parse::<Uri>().expect("valid uri"),
