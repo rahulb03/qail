@@ -103,3 +103,109 @@ fn test_parse_filters_checked_rejects_invalid_percent_encoding() {
 }
 
 #[test]
+fn test_parse_filters_checked_rejects_malformed_pairs() {
+    let err = parse_filters_checked("status.eq").unwrap_err();
+    assert!(err.contains("Malformed filter parameter"));
+}
+
+#[test]
+fn test_parse_filters_checked_rejects_empty_in_lists() {
+    let err = parse_filters_checked("status.in=").unwrap_err();
+    assert!(err.contains("requires at least one value"));
+
+    let err = parse_filters_checked("status=in.()").unwrap_err();
+    assert!(err.contains("requires at least one value"));
+
+    let err = parse_filters_checked("status.not_in=()").unwrap_err();
+    assert!(err.contains("requires at least one value"));
+}
+
+#[test]
+fn test_parse_filters_checked_rejects_oversized_in_lists() {
+    let values = (0..257)
+        .map(|i| format!("v{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let err = parse_filters_checked(&format!("status.in={values}")).unwrap_err();
+
+    assert!(err.contains("more than 256 values"));
+}
+
+#[test]
+fn test_parse_filters_checked_accepts_in_list_limit_boundary() {
+    let values = (0..256)
+        .map(|i| format!("v{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let filters = parse_filters_checked(&format!("status.in={values}")).unwrap();
+
+    match &filters[0].2 {
+        QailValue::Array(vals) => assert_eq!(vals.len(), 256),
+        _ => panic!("Expected Array value for IN filter"),
+    }
+}
+
+#[test]
+fn test_parse_filters_checked_rejects_oversized_filter_clause_count() {
+    let query = (0..129)
+        .map(|i| format!("col_{i}.eq=v{i}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let err = parse_filters_checked(&query).unwrap_err();
+
+    assert!(err.contains("more than 128 clauses"));
+}
+
+#[test]
+fn test_parse_filters_checked_accepts_filter_clause_limit_boundary() {
+    let query = (0..128)
+        .map(|i| format!("col_{i}.eq=v{i}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let filters = parse_filters_checked(&query).unwrap();
+
+    assert_eq!(filters.len(), 128);
+}
+
+#[test]
+fn test_parse_filters_checked_rejects_non_finite_numbers() {
+    let err = parse_filters_checked("score.gt=NaN").unwrap_err();
+    assert!(err.contains("non-finite numeric value"));
+
+    let err = parse_filters_checked("score=in.(1,inf)").unwrap_err();
+    assert!(err.contains("non-finite numeric value"));
+}
+
+#[test]
+fn test_parse_cursor_value_rejects_non_finite_numbers() {
+    let err = parse_cursor_value("NaN").unwrap_err();
+    assert!(err.contains("non-finite numeric value"));
+
+    assert!(parse_cursor_value("42").is_ok());
+}
+
+#[test]
+fn test_qualify_base_filter_columns_for_join_handles_text_search_csv() {
+    let mut cmd = qail_core::ast::Qail::get("orders")
+        .filter("status", Operator::Eq, "open")
+        .filter(
+            "name,description,products.title",
+            Operator::TextSearch,
+            "fast ferry",
+        );
+
+    qualify_base_filter_columns_for_join(&mut cmd, "orders");
+
+    let filters: Vec<_> = cmd
+        .cages
+        .iter()
+        .flat_map(|cage| cage.conditions.iter())
+        .collect();
+    assert!(filters.iter().any(|condition| {
+        condition.left == qail_core::ast::Expr::Named("orders.status".to_string())
+    }));
+    assert!(filters.iter().any(|condition| {
+        condition.left
+            == qail_core::ast::Expr::Named(
+                "orders.name,orders.description,products.title".to_string(),
+            )
