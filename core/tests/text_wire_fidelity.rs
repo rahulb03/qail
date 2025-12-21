@@ -223,3 +223,116 @@ fn corpus() -> Vec<(&'static str, Qail)> {
             Qail::get("recent").with_cte(cte).columns(["id"])
         }),
         (
+            "joins",
+            base()
+                .left_join("customers", "orders.customer_id", "customers.id")
+                .join(JoinKind::Inner, "items", "items.order_id", "orders.id"),
+        ),
+        (
+            "aliased join",
+            base().left_join_as("customers", "c", "orders.customer_id", "c.id"),
+        ),
+        (
+            "scalar subquery",
+            base().column_expr(Expr::Subquery {
+                query: Box::new(
+                    Qail::get("items")
+                        .column("price")
+                        .where_eq("id", 1)
+                        .limit(1),
+                ),
+                alias: Some("price".to_string()),
+            }),
+        ),
+        (
+            "exists",
+            base().filter_cond(cond(
+                exists(Qail::get("items").where_eq("order_id", 1)),
+                Operator::Eq,
+                true,
+            )),
+        ),
+        (
+            "in subquery",
+            base().filter(
+                "id",
+                Operator::In,
+                Value::Subquery(Box::new(Qail::get("items").column("order_id"))),
+            ),
+        ),
+        (
+            "json paths",
+            base()
+                .column_expr(json("meta", "phone").alias("phone"))
+                .column_expr(json_path("meta", ["a", "0", "b"]).build())
+                .column_expr(json_obj("meta", "tags").get("x").get_text("y").build())
+                .filter_cond(cond(json("meta", "status").build(), Operator::Eq, "ok")),
+        ),
+        (
+            "or filter + offset + order",
+            base()
+                .where_eq("a", 1)
+                .or_filter("b", Operator::Eq, 2)
+                .order_by("id", SortOrder::Asc)
+                .offset(20)
+                .limit(10),
+        ),
+        (
+            "expressions",
+            base()
+                .column_expr(coalesce([col("name"), text("n/a")]).alias("name"))
+                .column_expr(cast(col("amount"), "text").alias("amount_text"))
+                .column_expr(binary(col("a"), BinaryOp::Add, int(1)).alias("a1"))
+                .column_expr(
+                    case_when(eq("status", "paid"), text("y"))
+                        .otherwise(text("n"))
+                        .alias("p"),
+                ),
+        ),
+        (
+            "aggregate filter + distinct",
+            Qail::get("orders")
+                .column_expr(count_distinct("customer_id").alias("c"))
+                .column_expr(sum("amount").filter(vec![eq("status", "paid")]).alias("s")),
+        ),
+        (
+            "fetch with ties",
+            base().order_desc("id").fetch_with_ties(3),
+        ),
+        ("tablesample", base().tablesample_bernoulli(12.5)),
+        ("only", base().only()),
+        (
+            "returning update",
+            Qail::set("rows")
+                .set_value("status", "c")
+                .where_eq("id", 1)
+                .returning_all(),
+        ),
+        (
+            "make table",
+            Qail::make("things").columns_expr([
+                Expr::Def {
+                    name: "id".to_string(),
+                    data_type: "uuid".to_string(),
+                    constraints: vec![Constraint::PrimaryKey],
+                },
+                Expr::Def {
+                    name: "name".to_string(),
+                    data_type: "text".to_string(),
+                    constraints: vec![Constraint::Nullable, Constraint::Unique],
+                },
+            ]),
+        ),
+        (
+            "index",
+            Qail {
+                action: Action::Index,
+                table: "things".to_string(),
+                index_def: Some(Box::new(IndexDef {
+                    name: "things_name_idx".to_string(),
+                    table: "things".to_string(),
+                    columns: vec!["name".to_string()],
+                    unique: true,
+                    index_type: None,
+                    include: vec![],
+                    concurrently: false,
