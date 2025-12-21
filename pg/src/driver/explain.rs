@@ -100,3 +100,106 @@ impl ExplainCache {
     }
 
     /// Get a cached estimate if it exists, hasn't expired, and row-estimate
+    /// hasn't drifted beyond 50%.
+    ///
+    /// `current_reltuples` is the current `pg_class.reltuples` for the primary
+    /// table. If provided and the cached plan_rows have drifted >50% from
+    /// the current estimate, the entry is considered stale (data skew).
+    pub fn get(&self, shape_hash: u64, current_reltuples: Option<u64>) -> Option<ExplainEstimate> {
+        let entries = self.entries.lock().ok()?;
+        let entry = entries.get(&shape_hash)?;
+        if entry.cached_at.elapsed() < self.ttl {
+            // Row-estimate drift check: invalidate if BOTH conditions met:
+            // 1. Relative change > 50% (data skew)
+            // 2. Absolute delta > 10,000 rows (prevents small table thrash)
+            if let Some(current) = current_reltuples
+                && entry.plan_rows > 0
+            {
+                let cached = entry.plan_rows as f64;
+                let drift = ((current as f64) - cached).abs() / cached;
+                let abs_delta = (current as i64 - entry.plan_rows as i64).unsigned_abs();
+                if drift > 0.5 && abs_delta > 10_000 {
+                    return None; // Stale — significant data skew detected
+                }
+            }
+            Some(entry.estimate.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Store an estimate in the cache.
+    pub fn insert(&self, shape_hash: u64, estimate: ExplainEstimate) {
+        if let Ok(mut entries) = self.entries.lock() {
+            // Evict expired entries when approaching capacity
+            if entries.len() >= self.max_entries / 2 {
+                let ttl = self.ttl;
+                entries.retain(|_, v| v.cached_at.elapsed() < ttl);
+            }
+            // Hard cap: if still at capacity after eviction, skip insert
+            if entries.len() >= self.max_entries {
+                return;
+            }
+            entries.insert(
+                shape_hash,
+                CachedEstimate {
+                    plan_rows: estimate.plan_rows,
+                    estimate,
+                    cached_at: Instant::now(),
+                },
+            );
+        }
+    }
+
+    /// Number of cached entries (for metrics).
+    pub fn len(&self) -> usize {
+        self.entries.lock().map(|e| e.len()).unwrap_or(0)
+    }
+
+    /// Whether the cache is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Parse `EXPLAIN (FORMAT JSON)` output to extract cost estimates.
+///
+/// Uses lightweight string parsing to avoid adding serde_json as a
+/// dependency to the pg driver crate. The EXPLAIN JSON format is stable:
+/// ```json
+/// [{"Plan": {"Total Cost": 1234.56, "Plan Rows": 5000, ...}}]
+/// ```
+pub fn parse_explain_json(json_str: &str) -> Option<ExplainEstimate> {
+    let total_cost = extract_json_number(json_str, "Total Cost")?;
+    if !total_cost.is_finite() || total_cost < 0.0 {
+        return None;
+    }
+
+    let plan_rows = extract_json_number(json_str, "Plan Rows")?;
+    if !plan_rows.is_finite() || plan_rows < 0.0 || plan_rows > u64::MAX as f64 {
+        return None;
+    }
+    let plan_rows = plan_rows as u64;
+
+    Some(ExplainEstimate {
+        total_cost,
+        plan_rows,
+    })
+}
+
+/// Extract a numeric value after `"key":` from a JSON string.
+fn extract_json_number(json: &str, key: &str) -> Option<f64> {
+    let pattern = format!("\"{}\":", key);
+    let start = json.find(&pattern)?;
+    let after_key = &json[start + pattern.len()..];
+
+    // Skip whitespace
+    let trimmed = after_key.trim_start();
+
+    // Parse the number (may be integer or float)
+    let end = trimmed.find(|c: char| {
+        !c.is_ascii_digit() && c != '.' && c != '-' && c != 'e' && c != 'E' && c != '+'
+    })?;
+    let num_str = &trimmed[..end];
+    num_str.parse::<f64>().ok()
+}
