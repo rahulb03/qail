@@ -202,3 +202,106 @@ fn compute_receipt_hmac_for_material(material: &str, key: &str) -> Option<String
     Some(digest.iter().map(|b| format!("{:02x}", b)).collect())
 }
 
+fn push_receipt_str_field(material: &mut String, name: &str, value: Option<&str>) {
+    material.push_str(name);
+    material.push(':');
+    match value {
+        Some(value) => {
+            material.push_str("str:");
+            material.push_str(&value.len().to_string());
+            material.push('\n');
+            material.push_str(value);
+        }
+        None => material.push_str("null"),
+    }
+    material.push('\n');
+}
+
+fn push_receipt_i64_field(material: &mut String, name: &str, value: Option<i64>) {
+    material.push_str(name);
+    material.push(':');
+    match value {
+        Some(value) => {
+            material.push_str("i64:");
+            material.push_str(&value.to_string());
+        }
+        None => material.push_str("null"),
+    }
+    material.push('\n');
+}
+
+fn canonical_receipt_material(receipt: &MigrationReceipt) -> String {
+    let mut material = String::new();
+    material.push_str("qail-receipt-v2\n");
+    push_receipt_str_field(&mut material, "version", Some(&receipt.version));
+    push_receipt_str_field(&mut material, "name", Some(&receipt.name));
+    push_receipt_str_field(&mut material, "checksum", Some(&receipt.checksum));
+    push_receipt_str_field(&mut material, "sql_up", Some(&receipt.sql_up));
+    push_receipt_str_field(&mut material, "git_sha", receipt.git_sha.as_deref());
+    push_receipt_str_field(&mut material, "qail_version", Some(&receipt.qail_version));
+    push_receipt_str_field(&mut material, "actor", receipt.actor.as_deref());
+    push_receipt_i64_field(&mut material, "started_at_ms", receipt.started_at_ms);
+    push_receipt_i64_field(&mut material, "finished_at_ms", receipt.finished_at_ms);
+    push_receipt_i64_field(&mut material, "duration_ms", receipt.duration_ms);
+    push_receipt_i64_field(
+        &mut material,
+        "affected_rows_est",
+        receipt.affected_rows_est,
+    );
+    push_receipt_str_field(
+        &mut material,
+        "risk_summary",
+        receipt.risk_summary.as_deref(),
+    );
+    push_receipt_str_field(
+        &mut material,
+        "shadow_checksum",
+        receipt.shadow_checksum.as_deref(),
+    );
+    material
+}
+
+fn legacy_receipt_material(receipt: &MigrationReceipt) -> String {
+    let mut material = String::new();
+    material.push_str("version=");
+    material.push_str(&receipt.version);
+    material.push('\n');
+    material.push_str("name=");
+    material.push_str(&receipt.name);
+    material.push('\n');
+    material.push_str("checksum=");
+    material.push_str(&receipt.checksum);
+    material.push('\n');
+    material.push_str("sql_up=");
+    material.push_str(&receipt.sql_up);
+    material.push('\n');
+    material.push_str("git_sha=");
+    material.push_str(receipt.git_sha.as_deref().unwrap_or(""));
+    material.push('\n');
+    material.push_str("qail_version=");
+    material.push_str(&receipt.qail_version);
+    material.push('\n');
+    material.push_str("actor=");
+    material.push_str(receipt.actor.as_deref().unwrap_or(""));
+    material.push('\n');
+    material.push_str("started_at_ms=");
+    material.push_str(&receipt.started_at_ms.unwrap_or_default().to_string());
+    material.push('\n');
+    material.push_str("finished_at_ms=");
+    material.push_str(&receipt.finished_at_ms.unwrap_or_default().to_string());
+    material.push('\n');
+    material.push_str("duration_ms=");
+    material.push_str(&receipt.duration_ms.unwrap_or_default().to_string());
+    material.push('\n');
+    material.push_str("affected_rows_est=");
+    material.push_str(&receipt.affected_rows_est.unwrap_or_default().to_string());
+    material.push('\n');
+    material.push_str("risk_summary=");
+    material.push_str(receipt.risk_summary.as_deref().unwrap_or(""));
+    material.push('\n');
+    material.push_str("shadow_checksum=");
+    material.push_str(receipt.shadow_checksum.as_deref().unwrap_or(""));
+    material
+}
+
+pub fn now_epoch_ms() -> i64 {

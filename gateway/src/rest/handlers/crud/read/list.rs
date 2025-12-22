@@ -211,3 +211,217 @@ fn branch_replay_base_column_name(column: &str, table_name: &str) -> Result<Stri
 
     if qualifier != table_name {
         return Err(ApiError::forbidden(format!(
+            "Branch overlay replay cannot safely enforce related-table column '{}'",
+            column
+        )));
+    }
+
+    if column_name.is_empty() {
+        return Err(ApiError::forbidden(
+            "Branch overlay replay cannot safely project an empty column",
+        ));
+    }
+    Ok(column_name.to_string())
+}
+
+fn branch_replay_projection_expr(column: &str, input: &BranchReplayProjectionInput<'_>) -> String {
+    if input.has_joins && !column.contains('.') {
+        format!("{}.{}", input.table_name, column)
+    } else {
+        column.to_string()
+    }
+}
+
+fn ensure_branch_replay_columns_projected(
+    cmd: &mut qail_core::ast::Qail,
+    input: BranchReplayProjectionInput<'_>,
+) -> Result<(), ApiError> {
+    if cmd.columns.is_empty() {
+        return Ok(());
+    }
+
+    let mut existing = std::collections::HashSet::new();
+    for expr in &cmd.columns {
+        let Some(column) = projection_json_column_name(expr)? else {
+            return Ok(());
+        };
+        existing.insert(column);
+    }
+
+    let mut required = Vec::new();
+    let mut seen_required = std::collections::HashSet::new();
+    let mut push_required = |column: &str| -> Result<(), ApiError> {
+        let base_column = branch_replay_base_column_name(column, input.table_name)?;
+        if seen_required.insert(base_column.clone()) {
+            required.push((base_column, column.to_string()));
+        }
+        Ok(())
+    };
+
+    push_required(input.pk_column)?;
+
+    for (column, _, _) in input.filters {
+        push_required(column)?;
+    }
+
+    for cage in input.policy_filter_cages {
+        for condition in &cage.conditions {
+            push_required(policy_filter_column_name(condition)?)?;
+        }
+    }
+
+    if input.search.is_some() {
+        let cols_input = input.search_columns.unwrap_or("name");
+        for column in parse_identifier_csv(cols_input).map_err(ApiError::parse_error)? {
+            push_required(&column)?;
+        }
+    }
+
+    for sort_key in branch_sort_keys(input.sort, input.default_sort_column)? {
+        push_required(&sort_key.column)?;
+    }
+
+    for column in input.distinct_columns {
+        push_required(column)?;
+    }
+
+    let mut to_append = Vec::new();
+    for (base_column, source_column) in required {
+        if existing.insert(base_column) {
+            to_append.push(Expr::Named(branch_replay_projection_expr(
+                &source_column,
+                &input,
+            )));
+        }
+    }
+
+    cmd.columns.extend(to_append);
+    Ok(())
+}
+
+fn apply_list_distinct(
+    mut cmd: qail_core::ast::Qail,
+    distinct: Option<&str>,
+    has_branch: bool,
+) -> Result<(qail_core::ast::Qail, Vec<String>), String> {
+    let Some(distinct) = distinct else {
+        return Ok((cmd, Vec::new()));
+    };
+
+    let cols = parse_identifier_csv(distinct)?;
+    if has_branch {
+        return Ok((cmd, cols));
+    }
+
+    cmd = cmd.distinct_on(cols);
+    Ok((cmd, Vec::new()))
+}
+
+fn nested_parent_key_column_for_relation(
+    schema: &crate::schema::SchemaRegistry,
+    table_name: &str,
+    rel: &str,
+) -> Result<String, ApiError> {
+    if let Some((fk_col, _)) = schema.relation_for(table_name, rel) {
+        return Ok(fk_col.to_string());
+    }
+    if let Some((_, ref_col)) = schema.relation_for(rel, table_name) {
+        return Ok(ref_col.to_string());
+    }
+    Err(ApiError::parse_error(format!(
+        "No relation between '{}' and '{}' for nested expansion",
+        table_name, rel
+    )))
+}
+
+fn projection_includes_json_column(
+    cmd: &qail_core::ast::Qail,
+    column: &str,
+) -> Result<bool, ApiError> {
+    if cmd.columns.is_empty() {
+        return Ok(true);
+    }
+
+    for expr in &cmd.columns {
+        let Some(projected) = projection_json_column_name(expr)? else {
+            return Ok(true);
+        };
+        if projected == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_nested_parent_key_columns_projected(
+    cmd: &mut qail_core::ast::Qail,
+    schema: &crate::schema::SchemaRegistry,
+    table_name: &str,
+    nested_rels: &[&str],
+) -> Result<Vec<String>, ApiError> {
+    let mut strip_after_expand = Vec::new();
+
+    for rel in nested_rels {
+        let column = nested_parent_key_column_for_relation(schema, table_name, rel)?;
+        if projection_includes_json_column(cmd, &column)? {
+            continue;
+        }
+
+        let projection = if cmd.joins.is_empty() {
+            column.clone()
+        } else {
+            format!("{}.{}", table_name, column)
+        };
+        cmd.columns.push(Expr::Named(projection));
+        strip_after_expand.push(column);
+    }
+
+    Ok(strip_after_expand)
+}
+
+fn split_expand_relations(
+    expand: &str,
+    max_expand_depth: usize,
+) -> Result<(Vec<&str>, Vec<&str>), ApiError> {
+    parse_expand_relations(expand, max_expand_depth).map_err(ApiError::parse_error)
+}
+
+pub(crate) async fn list_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(params): Query<ListParams>,
+    request: axum::extract::Request,
+) -> Result<Response, ApiError> {
+    let table_name =
+        extract_table_name(request.uri()).ok_or_else(|| ApiError::not_found("table"))?;
+    check_table_not_blocked(&state, &table_name)?;
+
+    let table = state
+        .schema
+        .table(&table_name)
+        .ok_or_else(|| ApiError::not_found(&table_name))?;
+
+    let auth = authenticate_request(state.as_ref(), &headers).await?;
+    let tenant_scope =
+        crate::rest::tenant_scope_filter_for_table(state.as_ref(), &auth, &table_name);
+    let tenant_scope_column = tenant_scope.as_ref().map(|(col, _)| col.as_str());
+    let branch_ctx = extract_branch_from_headers(&headers)?;
+    if branch_ctx.branch_name().is_some() && !auth.can_use_branching() {
+        return Err(ApiError::forbidden(
+            "Platform administrator role required for branch overlay reads",
+        ));
+    }
+    let has_branch = branch_ctx.branch_name().is_some();
+    let mut strip_nested_parent_key_columns = Vec::new();
+
+    // Build Qail AST
+    let (limit, offset) = params
+        .bounded_limit_offset(state.config.max_result_rows)
+        .map_err(ApiError::parse_error)?;
+
+    let mut cmd = qail_core::ast::Qail::get(&table_name);
+    let mut strip_tenant_scope_column = false;
+
+    // Column selection
+    if let Some(ref select) = params.select {
+        let mut cols =
