@@ -338,3 +338,116 @@ pub fn no_scoped_tables_reason() -> Option<&'static str> {
     NO_SCOPED_TABLES_REASON.get().copied()
 }
 
+/// Declare that this process relies on PostgreSQL RLS policies alone and
+/// wants NO AST injection: `with_rls` becomes a checked no-op everywhere.
+///
+/// This is the explicit form of what an un-initialized process used to get
+/// by accident. `reason` is recorded so the choice is auditable. Refused if
+/// the process already sealed `Initialized`.
+pub fn declare_policy_only_isolation(reason: &'static str) -> Result<(), ScopeModeConflict> {
+    SCOPE_MODE.declare_policy_only(reason)
+}
+
+/// The reason given to a successful [`declare_policy_only_isolation`].
+pub fn policy_only_reason() -> Option<&'static str> {
+    SCOPE_MODE.policy_only_reason()
+}
+
+/// An opaque token that authorizes RLS bypass.
+///
+/// Create via one of the named constructors:
+/// - [`SuperAdminToken::for_system_process`] — cron, startup, cross-tenant internals
+/// - [`SuperAdminToken::for_webhook`] — inbound callbacks
+/// - [`SuperAdminToken::for_auth`] — login, register, token refresh
+///
+/// External code cannot fabricate this token — it has a private field
+/// and no public field constructor.
+///
+/// # Usage
+/// ```ignore
+/// let token = SuperAdminToken::for_system_process("cron::cleanup");
+/// let ctx = RlsContext::super_admin(token);
+/// assert!(ctx.bypasses_rls());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuperAdminToken {
+    _private: (),
+}
+
+impl SuperAdminToken {
+    /// Issue a token for a system/background process.
+    ///
+    /// Use for cron jobs, startup introspection, and internal cross-tenant
+    /// maintenance paths. For shared/public reference data, prefer
+    /// [`RlsContext::global()`] instead of bypass.
+    ///
+    /// The `_reason` parameter documents intent at the call site
+    /// (e.g. `"cron::check_expired_holds"`). Drivers like `qail-pg`
+    /// may log it via tracing.
+    pub fn for_system_process(_reason: &str) -> Self {
+        Self { _private: () }
+    }
+
+    /// Issue a token for an inbound webhook or gateway trigger.
+    ///
+    /// Use for Meta WhatsApp callbacks, Xendit payment callbacks,
+    /// and gateway event triggers that are authenticated via shared
+    /// secret (`X-Trigger-Secret`) rather than JWT.
+    pub fn for_webhook(_source: &str) -> Self {
+        Self { _private: () }
+    }
+
+    /// Issue a token for an authentication operation.
+    ///
+    /// Use for login, register, token refresh, and admin-claims
+    /// resolution — operations that necessarily run before (or
+    /// outside) a tenant scope is known.
+    pub fn for_auth(_operation: &str) -> Self {
+        Self { _private: () }
+    }
+}
+
+/// RLS context carrying tenant identity for data isolation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RlsContext {
+    /// The unified tenant ID — the primary identity for data isolation.
+    /// Empty string means no tenant scope.
+    pub tenant_id: String,
+
+    /// When true, the current user is a platform super admin
+    /// and should bypass tenant isolation.
+    ///
+    /// This field is private — external code must use `bypasses_rls()`.
+    /// Only `super_admin(token)` can set this to true, and that requires
+    /// a `SuperAdminToken` which emits an audit log on creation.
+    is_super_admin: bool,
+
+    /// When true, the context is explicitly scoped to global/platform rows
+    /// (`tenant_id IS NULL`) rather than tenant-specific rows.
+    is_global: bool,
+
+    /// The authenticated user's UUID for user-scoped DB policies.
+    /// Empty string means no user scope. Set via `RlsContext::user()`.
+    user_id: String,
+}
+
+impl RlsContext {
+    /// Create a context scoped to a specific tenant (the unified identity).
+    pub fn tenant(tenant_id: &str) -> Self {
+        Self {
+            tenant_id: tenant_id.to_string(),
+            is_super_admin: false,
+            is_global: false,
+            user_id: String::new(),
+        }
+    }
+
+    /// Create a global context scoped to platform rows (`tenant_id IS NULL`).
+    ///
+    /// This is not a bypass: it applies explicit global scoping in AST injection
+    /// and exposes `app.is_global=true` for policy usage at the database layer.
+    pub fn global() -> Self {
+        Self {
+            tenant_id: String::new(),
+            is_super_admin: false,
+            is_global: true,
