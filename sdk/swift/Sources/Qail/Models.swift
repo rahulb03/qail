@@ -234,3 +234,122 @@ public final class WebSocketSubscription: QailSubscription, @unchecked Sendable 
         }
     }
 }
+
+// MARK: - Error
+
+/// Structured error from the Qail Gateway.
+///
+/// Matches the gateway `ApiError` JSON shape including enriched
+/// `hint`, `table`, and `column` fields for developer-friendly diagnostics.
+public struct QailError: Error, Decodable, Sendable, CustomStringConvertible, LocalizedError {
+    public let code: String
+    public let message: String
+    public let details: String?
+    public let requestId: String?
+    public let hint: String?
+    public let table: String?
+    public let column: String?
+
+    /// HTTP status code (populated client-side, not from JSON).
+    public var status: Int = 0
+
+    enum CodingKeys: String, CodingKey {
+        case code, message, details
+        case requestId = "request_id"
+        case hint, table, column
+    }
+
+    public var description: String {
+        var parts = ["[\(code)] \(message)"]
+        if let hint { parts.append("Hint: \(hint)") }
+        if let table { parts.append("Table: \(table)") }
+        if let column { parts.append("Column: \(column)") }
+        if let details { parts.append("Details: \(details)") }
+        return parts.joined(separator: " | ")
+    }
+
+    public var errorDescription: String? {
+        description
+    }
+}
+
+/// Internal wrapper to decode error responses from the gateway.
+/// Falls back gracefully when the response isn't structured JSON.
+extension QailError {
+    static func from(data: Data, status: Int) -> QailError {
+        let decoder = JSONDecoder()
+        if var err = try? decoder.decode(QailError.self, from: data) {
+            err.status = status
+            return err
+        }
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let code = (json["code"] as? String)
+                ?? (json["error"] as? String)
+                ?? "HTTP_\(status)"
+            let message = (json["message"] as? String)
+                ?? (json["error_description"] as? String)
+                ?? (json["error"] as? String)
+                ?? HTTPURLResponse.localizedString(forStatusCode: status)
+            let details = (json["details"] as? String)
+                ?? (json["detail"] as? String)
+            let requestId = (json["request_id"] as? String)
+                ?? (json["requestId"] as? String)
+            var err = QailError(
+                code: code,
+                message: message,
+                details: details,
+                requestId: requestId,
+                hint: json["hint"] as? String,
+                table: json["table"] as? String,
+                column: json["column"] as? String
+            )
+            err.status = status
+            return err
+        }
+        // Fallback: raw text
+        let rawText = String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = rawText?.isEmpty == false
+            ? rawText!
+            : HTTPURLResponse.localizedString(forStatusCode: status)
+        var err = QailError(
+            code: "HTTP_\(status)",
+            message: text,
+            details: nil,
+            requestId: nil,
+            hint: nil,
+            table: nil,
+            column: nil
+        )
+        err.status = status
+        return err
+    }
+}
+
+// MARK: - Transactions
+
+/// Transaction session start response.
+public struct TxnBeginResponse: Decodable, Sendable {
+    public let txnId: String
+
+    enum CodingKeys: String, CodingKey {
+        case txnId
+    }
+}
+
+/// Transaction session end response.
+public struct TxnEndResponse: Decodable, Sendable {
+    public let status: String
+}
+
+/// Savepoint request.
+public struct SavepointRequest: Encodable, Sendable {
+    public let action: String
+    public let name: String
+}
+
+/// Savepoint response.
+public struct SavepointResponse: Decodable, Sendable {
+    public let action: String
+    public let name: String
+}
