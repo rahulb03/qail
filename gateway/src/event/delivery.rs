@@ -148,3 +148,153 @@ pub(super) async fn deliver_webhook(
                 capped_retries + 1,
             );
         }
+    }
+
+    tracing::error!(
+        "Event trigger '{}' exhausted retries: {} -> {}",
+        trigger_name,
+        payload.table,
+        url,
+    );
+    last
+}
+
+pub(super) async fn deliver_webhook_once(
+    mut client: Arc<reqwest::Client>,
+    url: &str,
+    headers: &HashMap<String, String>,
+    payload: &WebhookPayload,
+    trigger_name: &str,
+) -> WebhookDeliveryResult {
+    if let Err(reason) = validate_webhook_url(url) {
+        tracing::error!(
+            trigger = %trigger_name,
+            url = %url,
+            reason = %reason,
+            "Webhook URL rejected (SSRF protection)"
+        );
+        return WebhookDeliveryResult::failure(
+            None,
+            format!("Webhook URL rejected: {}", reason),
+            1,
+        );
+    }
+
+    if let Ok(parsed) = url::Url::parse(url)
+        && let Some(host) = parsed.host_str()
+        && host.parse::<std::net::IpAddr>().is_err()
+    {
+        let port = parsed
+            .port()
+            .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+        let addr_str = format!("{}:{}", host, port);
+        match tokio::net::lookup_host(&addr_str).await {
+            Ok(addrs) => {
+                let addrs_vec: Vec<std::net::SocketAddr> = addrs.collect();
+                if addrs_vec.is_empty() {
+                    tracing::error!(
+                        trigger = %trigger_name,
+                        url = %url,
+                        "Webhook DNS returned no addresses"
+                    );
+                    return WebhookDeliveryResult::failure(
+                        None,
+                        "Webhook DNS returned no addresses".to_string(),
+                        1,
+                    );
+                }
+                for addr in &addrs_vec {
+                    if let Err(reason) = reject_private_ip(addr.ip()) {
+                        tracing::error!(
+                            trigger = %trigger_name,
+                            url = %url,
+                            resolved_ip = %addr.ip(),
+                            reason = %reason,
+                            "Webhook DNS resolves to private IP (SSRF protection)"
+                        );
+                        return WebhookDeliveryResult::failure(
+                            None,
+                            format!("Webhook DNS resolves to private IP: {}", reason),
+                            1,
+                        );
+                    }
+                }
+                let pinned_addr = addrs_vec[0];
+                let pinned_client = match reqwest::Client::builder()
+                    .timeout(Duration::from_secs(30))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .resolve(host, pinned_addr)
+                    .build()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            url = %url,
+                            "Webhook SSRF-pinned client build failed; aborting delivery"
+                        );
+                        return WebhookDeliveryResult::failure(
+                            None,
+                            format!("Webhook pinned client build failed: {}", e),
+                            1,
+                        );
+                    }
+                };
+                client = Arc::new(pinned_client);
+            }
+            Err(e) => {
+                tracing::error!(
+                    trigger = %trigger_name,
+                    url = %url,
+                    error = %e,
+                    "Webhook DNS resolution failed"
+                );
+                return WebhookDeliveryResult::failure(
+                    None,
+                    format!("Webhook DNS resolution failed: {}", e),
+                    1,
+                );
+            }
+        }
+    }
+
+    let mut req = client
+        .post(url)
+        .header("content-type", "application/json")
+        .header("x-qail-trigger", trigger_name);
+
+    let validated_headers = match validate_delivery_headers(headers) {
+        Ok(headers) => headers,
+        Err(reason) => {
+            tracing::error!(
+                trigger = %trigger_name,
+                reason = %reason,
+                "Webhook headers rejected"
+            );
+            return WebhookDeliveryResult::failure(
+                None,
+                format!("Webhook headers rejected: {}", reason),
+                1,
+            );
+        }
+    };
+    for (header_name, header_value) in validated_headers {
+        req = req.header(header_name, header_value);
+    }
+
+    match req.json(payload).send().await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            if (200..300).contains(&(status as usize)) {
+                WebhookDeliveryResult::success(status, 1)
+            } else {
+                WebhookDeliveryResult::failure(
+                    Some(status),
+                    format!("Webhook HTTP status {}", status),
+                    1,
+                )
+            }
+        }
+        Err(e) => WebhookDeliveryResult::failure(None, e.to_string(), 1),
+    }
+}

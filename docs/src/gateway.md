@@ -116,3 +116,121 @@ curl -X POST /api/orders -d '[{"total": 100}, {"total": 200}]'
 curl -X PATCH /api/orders/:id -d '{"status": "shipped"}'
 ```
 
+### Upsert
+
+```bash
+curl -X POST /api/orders -H "X-Upsert: true" \
+  -H "X-On-Conflict: order_number" \
+  -d '{"order_number": "ORD-001", "total": 150}'
+```
+
+### Delete
+
+```bash
+curl -X DELETE /api/orders/:id
+```
+
+### Returning Clause
+
+All mutations support `?returning=id,status` to get back specific columns after the operation.
+
+## Aggregations
+
+```
+GET /api/orders/aggregate?fn=count                        # COUNT(*)
+GET /api/orders/aggregate?fn=sum&column=total             # SUM(total)
+GET /api/orders/aggregate?fn=avg&column=total             # AVG
+GET /api/orders/aggregate?fn=min&column=created_at        # MIN
+GET /api/orders/aggregate?fn=max&column=total             # MAX
+GET /api/orders/aggregate?fn=count&status=paid            # Filtered aggregation
+```
+
+## Function RPC
+
+```
+POST /api/rpc/search_orders
+Body: { "tenant_id": "acme", "limit": 25 }               # Named args
+
+POST /api/rpc/rebuild_index
+Body: ["orders", true]                                     # Positional args
+```
+
+## Authentication & Security
+
+### JWT Authentication
+
+The gateway validates `Authorization: Bearer <jwt>` tokens and extracts tenant context for RLS.
+Set `JWT_SECRET` in the environment:
+
+```bash
+export JWT_SECRET="your-hs256-secret"
+```
+
+### Header-Based Dev Auth
+
+For development, pass claims directly as headers:
+
+```bash
+curl \
+  -H "x-user-id: user-123" \
+  -H "x-user-role: operator" \
+  -H "x-tenant-id: tenant-abc" \
+  /api/orders
+```
+
+### Row-Level Security (RLS)
+
+Every query is scoped to the authenticated tenant via PostgreSQL's native RLS.
+The gateway sets transaction-local session variables
+(`app.current_tenant_id`, `app.current_user_id`, `app.is_super_admin`)
+before each query.
+
+### Native Access Policy
+
+Fine-grained access control per table, operation, role, scope, and column:
+
+```toml
+[access]
+enabled = true
+path = "access-policy.toml"
+```
+
+```toml
+# access-policy.toml
+default_decision = "deny"
+
+[tables.orders]
+operations = ["read", "update"]
+read_columns = { only = ["id", "status", "total", "created_at"] }
+write_columns = { only = ["status"] }
+require_any_role = ["operator", "administrator"]
+require_scopes = ["orders:read"]
+```
+
+The gateway still supports the older YAML route policy engine for compatibility,
+but new deployments should prefer native access policy because it checks the
+QAIL AST directly.
+
+> `tenant_id` is the primary runtime scope. Since 2.0 an `agent_id` claim is an
+> ordinary claim with no effect on the RLS context.
+
+### Query Allow-Listing
+
+Lock down which queries can run in production:
+
+```toml
+# qail.toml
+[gateway]
+allow_list_path = "allow_list.txt"
+```
+
+## Real-Time
+
+### WebSocket Subscriptions
+
+Subscribe to table changes via WebSocket (PostgreSQL LISTEN/NOTIFY):
+
+```javascript
+const ws = new WebSocket('ws://localhost:8080/ws');
+ws.send(JSON.stringify({
+  type: 'subscribe',
