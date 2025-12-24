@@ -209,3 +209,108 @@ fn test_qualify_base_filter_columns_for_join_handles_text_search_csv() {
             == qail_core::ast::Expr::Named(
                 "orders.name,orders.description,products.title".to_string(),
             )
+    }));
+}
+
+#[test]
+fn test_parse_filters_in() {
+    let filters = parse_filters("status.in=active,pending,closed");
+    assert_eq!(filters.len(), 1);
+    assert!(matches!(filters[0].1, Operator::In));
+    if let QailValue::Array(vals) = &filters[0].2 {
+        assert_eq!(vals.len(), 3);
+    } else {
+        panic!("Expected Array value for IN filter");
+    }
+}
+
+#[test]
+fn test_identifier_guard_strict_segments() {
+    assert!(is_safe_identifier("users"));
+    assert!(is_safe_identifier("public.users"));
+    assert!(is_safe_identifier("_meta.v1_table"));
+
+    assert!(!is_safe_identifier(""));
+    assert!(!is_safe_identifier("1users"));
+    assert!(!is_safe_identifier("users-name"));
+    assert!(!is_safe_identifier("users--name"));
+    assert!(!is_safe_identifier("users..name"));
+    assert!(!is_safe_identifier(".users"));
+    assert!(!is_safe_identifier("users."));
+    assert!(!is_safe_identifier("users;drop"));
+}
+
+#[test]
+fn test_parse_filters_is_null() {
+    let filters = parse_filters("deleted_at.is_null=true");
+    assert_eq!(filters.len(), 1);
+    assert!(matches!(filters[0].1, Operator::IsNull));
+}
+
+#[test]
+fn test_parse_filters_no_operator() {
+    let filters = parse_filters("name=John");
+    assert_eq!(filters.len(), 1);
+    assert_eq!(filters[0].0, "name");
+    assert!(matches!(filters[0].1, Operator::Eq));
+}
+
+#[test]
+fn test_parse_filters_skips_reserved() {
+    let filters = parse_filters("limit=10&offset=0&name.eq=John&sort=id:asc");
+    assert_eq!(filters.len(), 1);
+    assert_eq!(filters[0].0, "name");
+}
+
+#[test]
+fn test_parse_scalar_value() {
+    assert!(matches!(parse_scalar_value("42"), QailValue::Int(42)));
+    assert!(matches!(parse_scalar_value("3.14"), QailValue::Float(_)));
+    assert!(matches!(parse_scalar_value("true"), QailValue::Bool(true)));
+    assert!(matches!(parse_scalar_value("null"), QailValue::Null));
+    assert!(matches!(parse_scalar_value("hello"), QailValue::String(_)));
+}
+
+#[test]
+fn parse_scalar_value_preserves_oversized_integer_literals() {
+    assert_eq!(
+        parse_scalar_value("9223372036854775808"),
+        QailValue::String("9223372036854775808".to_string())
+    );
+    assert_eq!(
+        parse_scalar_value("-9223372036854775809"),
+        QailValue::String("-9223372036854775809".to_string())
+    );
+}
+
+#[test]
+fn json_to_qail_value_preserves_oversized_unsigned_integer() {
+    let max_i64_as_u64 = serde_json::json!(i64::MAX as u64);
+    assert_eq!(
+        json_to_qail_value(&max_i64_as_u64),
+        QailValue::Int(i64::MAX)
+    );
+
+    let oversized = serde_json::json!(u64::MAX);
+    assert_eq!(
+        json_to_qail_value(&oversized),
+        QailValue::String(u64::MAX.to_string())
+    );
+
+    let nested = serde_json::json!([u64::MAX]);
+    assert_eq!(
+        json_to_qail_value(&nested),
+        QailValue::Array(vec![QailValue::String(u64::MAX.to_string())])
+    );
+}
+
+#[test]
+fn test_sql_injection_in_filter_value() {
+    let payloads = vec![
+        "'; DROP TABLE users; --",
+        "1 OR 1=1",
+        "1; SELECT * FROM pg_shadow",
+        "' UNION SELECT password FROM users --",
+        "Robert'); DROP TABLE students;--",
+        "1' AND '1'='1",
+        "admin'--",
