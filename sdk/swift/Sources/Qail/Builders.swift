@@ -119,3 +119,124 @@ public final class SelectBuilder<T: Decodable> {
     /// Full-text search.
     @discardableResult
     public func search(_ term: String, columns: [String]? = nil) -> Self {
+        _search = term
+        if let columns { _searchColumns = columns.joined(separator: ",") }
+        return self
+    }
+
+    /// Execute and return the full paginated response.
+    public func exec() async throws -> ListResponse<T> {
+        let path = "/api/\(qailEncodePathSegment(table))\(buildQueryString())"
+        return try await client.request(method: "GET", path: path)
+    }
+
+    /// Execute and return just the data array.
+    public func all() async throws -> [T] {
+        let res = try await exec()
+        return res.data
+    }
+
+    /// Get the first matching row, or nil.
+    public func first() async throws -> T? {
+        let saved = _limit
+        _limit = 1
+        let res = try await exec()
+        _limit = saved
+        return res.data.first
+    }
+
+    /// Get exactly one row (throws if none found).
+    public func single() async throws -> T {
+        guard let row = try await first() else {
+            throw QailError(code: "NOT_FOUND", message: "No rows found in \(table)", details: nil, requestId: nil, hint: nil, table: table, column: nil)
+        }
+        return row
+    }
+
+    /// Get the total count of matching rows.
+    public func count() async throws -> Int {
+        let res = try await exec()
+        return res.total ?? res.count
+    }
+
+    /// Get a single row by primary key.
+    public func get(id: CustomStringConvertible) async throws -> T {
+        let res: SingleResponse<T> = try await client.request(
+            method: "GET",
+            path: "/api/\(qailEncodePathSegment(table))/\(qailEncodePathSegment(id))"
+        )
+        return res.data
+    }
+
+    /// Enable NDJSON streaming.
+    @discardableResult
+    public func stream() -> Self {
+        _stream = true
+        return self
+    }
+
+    /// Aggregate query (count, sum, avg, min, max).
+    ///
+    /// ```swift
+    /// let agg = try await qail.from<User>("orders")
+    ///     .where("status", .eq, "completed")
+    ///     .aggregate(.count, groupBy: ["region"])
+    /// ```
+    public func aggregate(
+        _ func_: AggregateFunc,
+        column: String? = nil,
+        groupBy: [String]? = nil
+    ) async throws -> AggregateResponse {
+        var components = URLComponents()
+        var items: [URLQueryItem] = [URLQueryItem(name: "func", value: func_.rawValue)]
+        if let column { items.append(URLQueryItem(name: "column", value: column)) }
+        if let groupBy { items.append(URLQueryItem(name: "group_by", value: groupBy.joined(separator: ","))) }
+        for filter in filters {
+            items.append(URLQueryItem(name: "\(filter.column).\(filter.op.rawValue)", value: filter.value))
+        }
+        components.queryItems = items
+
+        return try await client.request(
+            method: "GET",
+            path: "/api/\(qailEncodePathSegment(table))/aggregate" + (components.percentEncodedQuery.map { "?\($0)" } ?? "")
+        )
+    }
+
+    // MARK: - Internal
+
+    private func buildQueryString() -> String {
+        var components = URLComponents()
+        var items: [URLQueryItem] = []
+
+        if let columns { items.append(URLQueryItem(name: "select", value: columns)) }
+        if !sorts.isEmpty { items.append(URLQueryItem(name: "sort", value: sorts.joined(separator: ","))) }
+        if let _limit { items.append(URLQueryItem(name: "limit", value: String(_limit))) }
+        if let _offset { items.append(URLQueryItem(name: "offset", value: String(_offset))) }
+        if !expands.isEmpty { items.append(URLQueryItem(name: "expand", value: expands.joined(separator: ","))) }
+        if let _distinct { items.append(URLQueryItem(name: "distinct", value: _distinct)) }
+        if let _search { items.append(URLQueryItem(name: "search", value: _search)) }
+        if let _searchColumns { items.append(URLQueryItem(name: "search_columns", value: _searchColumns)) }
+        if _stream { items.append(URLQueryItem(name: "stream", value: "true")) }
+        for filter in filters {
+            items.append(URLQueryItem(name: "\(filter.column).\(filter.op.rawValue)", value: filter.value))
+        }
+
+        components.queryItems = items.isEmpty ? nil : items
+        return components.percentEncodedQuery.map { "?\($0)" } ?? ""
+    }
+}
+
+// MARK: - Insert Builder
+
+/// Fluent builder for `POST /api/{table}`.
+///
+/// ```swift
+/// let user: MutationResponse<User> = try await qail.into("users")
+///     .values(["name": "Alice", "email": "alice@test.com"])
+///     .returning("*")
+///     .exec()
+/// ```
+public final class InsertBuilder<T: Decodable> {
+    private let client: QailClient
+    private let table: String
+    private var data: Any = [String: Any]()
