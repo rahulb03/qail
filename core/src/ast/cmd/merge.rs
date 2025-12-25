@@ -140,3 +140,145 @@ impl Qail {
             MergeAction::Insert {
                 columns: columns.iter().map(|col| col.as_ref().to_string()).collect(),
                 values: values.to_vec(),
+                overriding: None,
+                default_values: false,
+            },
+        );
+        self
+    }
+
+    /// Add `WHEN NOT MATCHED [BY TARGET] THEN INSERT (...) OVERRIDING ... VALUE VALUES (...)`.
+    pub fn when_not_matched_insert_overriding<S>(
+        mut self,
+        overriding: OverridingKind,
+        columns: &[S],
+        values: &[Expr],
+    ) -> Self
+    where
+        S: AsRef<str>,
+    {
+        self.push_merge_clause(
+            MergeMatchKind::NotMatchedByTarget,
+            Vec::new(),
+            MergeAction::Insert {
+                columns: columns.iter().map(|col| col.as_ref().to_string()).collect(),
+                values: values.to_vec(),
+                overriding: Some(overriding),
+                default_values: false,
+            },
+        );
+        self
+    }
+
+    /// Add `WHEN NOT MATCHED [BY TARGET] THEN INSERT DEFAULT VALUES`.
+    pub fn when_not_matched_insert_default_values(mut self) -> Self {
+        self.push_merge_clause(
+            MergeMatchKind::NotMatchedByTarget,
+            Vec::new(),
+            MergeAction::Insert {
+                columns: Vec::new(),
+                values: Vec::new(),
+                overriding: None,
+                default_values: true,
+            },
+        );
+        self
+    }
+
+    /// Add `WHEN NOT MATCHED [BY TARGET] AND ... THEN INSERT (...) VALUES (...)`.
+    pub fn when_not_matched_insert_if<S>(
+        mut self,
+        condition: Vec<Condition>,
+        columns: &[S],
+        values: &[Expr],
+    ) -> Self
+    where
+        S: AsRef<str>,
+    {
+        self.push_merge_clause(
+            MergeMatchKind::NotMatchedByTarget,
+            condition,
+            MergeAction::Insert {
+                columns: columns.iter().map(|col| col.as_ref().to_string()).collect(),
+                values: values.to_vec(),
+                overriding: None,
+                default_values: false,
+            },
+        );
+        self
+    }
+
+    /// Add `WHEN NOT MATCHED [BY TARGET] THEN DO NOTHING`.
+    pub fn when_not_matched_do_nothing(mut self) -> Self {
+        self.push_merge_clause(
+            MergeMatchKind::NotMatchedByTarget,
+            Vec::new(),
+            MergeAction::DoNothing,
+        );
+        self
+    }
+
+    /// Add `WHEN NOT MATCHED BY SOURCE THEN DELETE`.
+    pub fn when_not_matched_by_source_delete(mut self) -> Self {
+        self.push_merge_clause(
+            MergeMatchKind::NotMatchedBySource,
+            Vec::new(),
+            MergeAction::Delete,
+        );
+        self
+    }
+
+    /// Add `WHEN NOT MATCHED BY SOURCE THEN UPDATE SET ...`.
+    pub fn when_not_matched_by_source_update<S>(mut self, assignments: &[(S, Expr)]) -> Self
+    where
+        S: AsRef<str>,
+    {
+        self.push_merge_clause(
+            MergeMatchKind::NotMatchedBySource,
+            Vec::new(),
+            MergeAction::Update {
+                assignments: assignments
+                    .iter()
+                    .map(|(col, expr)| (col.as_ref().to_string(), expr.clone()))
+                    .collect(),
+            },
+        );
+        self
+    }
+
+    /// Add `WHEN NOT MATCHED BY SOURCE THEN DO NOTHING`.
+    pub fn when_not_matched_by_source_do_nothing(mut self) -> Self {
+        self.push_merge_clause(
+            MergeMatchKind::NotMatchedBySource,
+            Vec::new(),
+            MergeAction::DoNothing,
+        );
+        self
+    }
+
+    fn push_merge_clause(
+        &mut self,
+        match_kind: MergeMatchKind,
+        condition: Vec<Condition>,
+        action: MergeAction,
+    ) {
+        self.ensure_merge().clauses.push(MergeClause {
+            match_kind,
+            condition,
+            action,
+        });
+    }
+
+    fn ensure_merge(&mut self) -> &mut Merge {
+        self.merge.get_or_insert_with(|| Merge {
+            target_alias: None,
+            source: MergeSource::Table {
+                name: String::new(),
+                alias: None,
+                only: false,
+            },
+            on: Vec::new(),
+            clauses: Vec::new(),
+        })
+    }
+}
