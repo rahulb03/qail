@@ -148,3 +148,154 @@ fn contains_unquoted_statement_delimiter(value: &str) -> bool {
 
     while i < bytes.len() {
         let b = bytes[i];
+        if b == 0 {
+            return true;
+        }
+
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b';' => return true,
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => return true,
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    false
+}
+
+fn checked_sql_expr_fragment(expr: &str, context: &str) -> Result<String, String> {
+    let expr = expr.trim();
+    if expr.is_empty() || expr.contains('\0') || contains_unquoted_statement_delimiter(expr) {
+        return Err(format!("/* ERROR: Invalid {context} */"));
+    }
+    Ok(expr.to_string())
+}
+
+fn index_method_to_sql(method: &str) -> Option<&'static str> {
+    match method.trim().to_ascii_lowercase().as_str() {
+        "btree" => Some("btree"),
+        "hash" => Some("hash"),
+        "gin" => Some("gin"),
+        "gist" => Some("gist"),
+        "brin" => Some("brin"),
+        "spgist" | "sp-gist" => Some("spgist"),
+        "hnsw" => Some("hnsw"),
+        "ivfflat" | "ivf-flat" => Some("ivfflat"),
+        _ => None,
+    }
+}
+
+fn index_column_to_sql(column: &str, generator: &dyn SqlGenerator) -> Result<String, String> {
+    let column = column.trim();
+    if column.is_empty() || column.contains('\0') {
+        return Err("/* ERROR: Invalid index column */".to_string());
+    }
+    if is_simple_identifier(column) || contains_unquoted_statement_delimiter(column) {
+        Ok(generator.quote_identifier(column))
+    } else {
+        Ok(column.to_string())
+    }
+}
+
+fn parse_fk_action(tokens: &[&str], index: usize) -> Option<(String, usize)> {
+    match tokens.get(index)?.to_ascii_uppercase().as_str() {
+        "CASCADE" => Some(("CASCADE".to_string(), index + 1)),
+        "RESTRICT" => Some(("RESTRICT".to_string(), index + 1)),
+        "NO" if tokens.get(index + 1)?.eq_ignore_ascii_case("ACTION") => {
+            Some(("NO ACTION".to_string(), index + 2))
+        }
+        "SET" if tokens.get(index + 1)?.eq_ignore_ascii_case("NULL") => {
+            Some(("SET NULL".to_string(), index + 2))
+        }
+        "SET" if tokens.get(index + 1)?.eq_ignore_ascii_case("DEFAULT") => {
+            Some(("SET DEFAULT".to_string(), index + 2))
+        }
+        _ => None,
+    }
+}
+
+/// `(a, b)` column list that may span several whitespace tokens.
+fn parse_fk_column_subset(tokens: &[&str], index: usize) -> Option<(Vec<String>, usize)> {
+    if !tokens.get(index)?.starts_with('(') {
+        return None;
+    }
+    let mut raw = String::new();
+    let mut i = index;
+    loop {
+        let token = tokens.get(i)?;
+        if !raw.is_empty() {
+            raw.push(' ');
+        }
+        raw.push_str(token);
+        i += 1;
+        if token.ends_with(')') {
+            break;
+        }
+    }
+    let inner = raw.strip_prefix('(')?.strip_suffix(')')?;
+    let columns = inner
+        .split(',')
+        .map(|col| col.trim().to_string())
+        .collect::<Vec<_>>();
+    if columns.iter().any(|col| !is_simple_identifier(col)) {
+        return None;
+    }
+    Some((columns, i))
+}
+
+fn reference_tail_to_sql(tail: &str, generator: &dyn SqlGenerator) -> Option<String> {
+    let tail = tail.trim();
+    if tail.is_empty() {
+        return Some(String::new());
+    }
+    if contains_statement_delimiter(tail) {
+        return None;
+    }
+
+    let tokens = tail.split_whitespace().collect::<Vec<_>>();
+    let mut rendered = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].eq_ignore_ascii_case("MATCH") {
+            let mode = tokens.get(i + 1)?;
+            if mode.eq_ignore_ascii_case("FULL") {
+                rendered.push("MATCH FULL".to_string());
+            } else if mode.eq_ignore_ascii_case("SIMPLE") {
+                rendered.push("MATCH SIMPLE".to_string());
+            } else {
+                return None;
+            }
+            i += 2;
+        } else if tokens[i].eq_ignore_ascii_case("ON") {
+            let event = tokens.get(i + 1)?;
+            let event_sql = if event.eq_ignore_ascii_case("DELETE") {
+                "DELETE"
+            } else if event.eq_ignore_ascii_case("UPDATE") {
+                "UPDATE"
