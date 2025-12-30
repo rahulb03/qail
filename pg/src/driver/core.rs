@@ -138,3 +138,144 @@ impl PgDriver {
     ///
     /// Parses the URL format: `postgresql://user:password@host:port/database?params`
     /// or `postgres://user:password@host:port/database?params`
+    ///
+    /// Supports all enterprise query params (sslmode, auth_mode, gss_provider,
+    /// channel_binding, etc.) — same set as `PoolConfig::from_qail_config`.
+    ///
+    /// # Example
+    /// ```ignore
+    /// let driver = PgDriver::connect_url("postgresql://user:pass@localhost:5432/mydb?sslmode=require").await?;
+    /// ```
+    pub async fn connect_url(url: &str) -> PgResult<Self> {
+        let (host, port, user, database, password) = Self::parse_database_url(url)?;
+
+        // Parse enterprise query params using the shared helper from pool.rs.
+        let mut pool_cfg = pool::PoolConfig::new(&host, port, &user, &database);
+        if let Some(pw) = &password {
+            pool_cfg = pool_cfg.password(pw);
+        }
+        if let Some((_, query)) = url.split_once('?') {
+            pool::apply_url_query_params(&mut pool_cfg, query, &host)?;
+        }
+
+        let mut opts = ConnectOptions {
+            tls_mode: pool_cfg.tls_mode,
+            gss_enc_mode: pool_cfg.gss_enc_mode,
+            tls_ca_cert_pem: pool_cfg.tls_ca_cert_pem,
+            mtls: pool_cfg.mtls,
+            gss_token_provider: pool_cfg.gss_token_provider,
+            auth: pool_cfg.auth_settings,
+            io_uring: pool_cfg.io_uring,
+            startup_params: Vec::new(),
+        };
+
+        // Startup parameters not owned by PoolConfig parser.
+        if let Some((_, query)) = url.split_once('?') {
+            for pair in query.split('&') {
+                let mut kv = pair.splitn(2, '=');
+                let key = kv.next().unwrap_or_default().trim();
+                let value = kv.next().unwrap_or_default().trim();
+                if key.eq_ignore_ascii_case("replication") {
+                    let replication_mode = if value.eq_ignore_ascii_case("database") {
+                        "database"
+                    } else if value.eq_ignore_ascii_case("true")
+                        || value.eq_ignore_ascii_case("on")
+                        || value == "1"
+                    {
+                        // Canonicalize legacy truthy values to PostgreSQL's
+                        // logical-replication mode value.
+                        "database"
+                    } else {
+                        return Err(PgError::Connection(format!(
+                            "Invalid replication startup mode '{}': expected database|true|on|1",
+                            value
+                        )));
+                    };
+                    opts = opts.with_startup_param("replication", replication_mode);
+                }
+            }
+        }
+
+        Self::connect_with_options(&host, port, &user, &database, password.as_deref(), opts).await
+    }
+
+    /// Parse a PostgreSQL connection URL into components.
+    ///
+    /// Format: `postgresql://user:password@host:port/database`
+    /// or `postgres://user:password@host:port/database`
+    ///
+    /// URL percent-encoding is automatically decoded for user and password.
+    pub(crate) fn parse_database_url(
+        url: &str,
+    ) -> PgResult<(String, u16, String, String, Option<String>)> {
+        let after_scheme = if let Some(rest) = url.strip_prefix("postgres://") {
+            rest
+        } else if let Some(rest) = url.strip_prefix("postgresql://") {
+            rest
+        } else {
+            return Err(PgError::Connection(
+                "Invalid DATABASE_URL: expected postgres:// or postgresql://".to_string(),
+            ));
+        };
+
+        // Split into auth@host parts
+        let (auth_part, host_db_part) = if let Some(at_pos) = after_scheme.rfind('@') {
+            (Some(&after_scheme[..at_pos]), &after_scheme[at_pos + 1..])
+        } else {
+            (None, after_scheme)
+        };
+
+        // Parse auth (user:password)
+        let (user, password) = if let Some(auth) = auth_part {
+            if auth.is_empty() {
+                return Err(PgError::Connection(
+                    "Invalid DATABASE_URL: missing user".to_string(),
+                ));
+            }
+            let parts: Vec<&str> = auth.splitn(2, ':').collect();
+            if parts.len() == 2 {
+                // URL-decode both user and password
+                let user = Self::percent_decode(parts[0])?;
+                if user.is_empty() {
+                    return Err(PgError::Connection(
+                        "Invalid DATABASE_URL: missing user".to_string(),
+                    ));
+                }
+                (user, Some(Self::percent_decode(parts[1])?))
+            } else {
+                let user = Self::percent_decode(parts[0])?;
+                if user.is_empty() {
+                    return Err(PgError::Connection(
+                        "Invalid DATABASE_URL: missing user".to_string(),
+                    ));
+                }
+                (user, None)
+            }
+        } else {
+            ("postgres".to_string(), None)
+        };
+
+        // Parse host:port/database (strip query string if present)
+        let (host_port, database) = if let Some(slash_pos) = host_db_part.find('/') {
+            let raw_db = &host_db_part[slash_pos + 1..];
+            // Strip ?query params — they're handled separately by connect_url
+            let db = Self::percent_decode(raw_db.split('?').next().unwrap_or(raw_db))?;
+            if db.is_empty() {
+                return Err(PgError::Connection(
+                    "Invalid DATABASE_URL: missing database name".to_string(),
+                ));
+            }
+            (&host_db_part[..slash_pos], db)
+        } else {
+            return Err(PgError::Connection(
+                "Invalid DATABASE_URL: missing database name".to_string(),
+            ));
+        };
+
+        // Parse host:port
+        let (host, port) = if host_port.starts_with('[') {
+            let end = host_port.find(']').ok_or_else(|| {
+                PgError::Connection("Invalid DATABASE_URL: malformed IPv6 host".to_string())
+            })?;
+            let host = &host_port[..=end];
+            if host == "[]" {
