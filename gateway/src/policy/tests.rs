@@ -438,3 +438,223 @@ fn test_create_policy_rejects_multiple_filtered_policies() {
 fn test_create_policy_rewrites_insert_select_projection() {
     let mut engine = PolicyEngine::new();
     engine.add_policy(PolicyDef {
+        name: "source_read".to_string(),
+        table: "source_orders".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+    engine.add_policy(PolicyDef {
+        name: "create_west_orders".to_string(),
+        table: "orders".to_string(),
+        filter: Some("region = 'west'".to_string()),
+        role: None,
+        operations: vec![OperationType::Create],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "operator-1".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::add("orders").columns(["id", "total"]);
+    cmd.source_query = Some(Box::new(
+        Qail::get("source_orders").columns(["id", "total"]),
+    ));
+
+    engine.apply_policies(&auth, &mut cmd).unwrap();
+
+    assert_eq!(
+        cmd.columns,
+        vec![
+            Expr::Named("id".to_string()),
+            Expr::Named("total".to_string()),
+            Expr::Named("region".to_string())
+        ]
+    );
+    let source_query = cmd.source_query.as_ref().expect("source query");
+    assert!(matches!(
+        source_query.columns.last(),
+        Some(Expr::Literal(Value::String(value))) if value == "west"
+    ));
+
+    let (sql, params) = qail_pg::protocol::ast_encoder::AstEncoder::encode_cmd_sql(&cmd).unwrap();
+    assert_eq!(
+        sql,
+        "INSERT INTO orders (id, total, region) SELECT id, total, 'west' FROM source_orders"
+    );
+    assert!(params.is_empty());
+}
+
+#[test]
+fn test_create_policy_replaces_insert_select_policy_column_projection() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "source_read".to_string(),
+        table: "source_orders".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+    engine.add_policy(PolicyDef {
+        name: "create_west_orders".to_string(),
+        table: "orders".to_string(),
+        filter: Some("region = 'west'".to_string()),
+        role: None,
+        operations: vec![OperationType::Create],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "operator-1".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::add("orders").columns(["id", "region", "total"]);
+    cmd.source_query = Some(Box::new(Qail::get("source_orders").columns([
+        "id",
+        "attacker_region",
+        "total",
+    ])));
+
+    engine.apply_policies(&auth, &mut cmd).unwrap();
+
+    assert_eq!(
+        cmd.columns,
+        vec![
+            Expr::Named("id".to_string()),
+            Expr::Named("region".to_string()),
+            Expr::Named("total".to_string())
+        ]
+    );
+    let source_query = cmd.source_query.as_ref().expect("source query");
+    assert!(matches!(
+        &source_query.columns[1],
+        Expr::Literal(Value::String(value)) if value == "west"
+    ));
+    assert!(
+        !source_query
+            .columns
+            .iter()
+            .any(|expr| { matches!(expr, Expr::Named(name) if name == "attacker_region") }),
+        "policy column projection should be replaced by policy literal"
+    );
+}
+
+#[test]
+fn test_create_policy_rejects_insert_select_source_projection_mismatch() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "source_read".to_string(),
+        table: "source_orders".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+    engine.add_policy(PolicyDef {
+        name: "create_west_orders".to_string(),
+        table: "orders".to_string(),
+        filter: Some("region = 'west'".to_string()),
+        role: None,
+        operations: vec![OperationType::Create],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "operator-1".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::add("orders").columns(["id", "total"]);
+    cmd.source_query = Some(Box::new(Qail::get("source_orders").columns(["id"])));
+
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("target/source column count mismatch")
+    );
+}
+
+#[test]
+fn test_create_policy_rejects_insert_select_implicit_source_projection() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "source_read".to_string(),
+        table: "source_orders".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+    engine.add_policy(PolicyDef {
+        name: "create_west_orders".to_string(),
+        table: "orders".to_string(),
+        filter: Some("region = 'west'".to_string()),
+        role: None,
+        operations: vec![OperationType::Create],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "operator-1".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::add("orders").columns(["id", "total"]);
+    cmd.source_query = Some(Box::new(Qail::get("source_orders")));
+
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("explicit non-star source projection")
+    );
+}
+
+#[test]
+fn test_upsert_conflict_update_requires_update_policy() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "create_only".to_string(),
+        table: "orders".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Create],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "operator-1".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::add("orders")
+        .set_value("id", "order-1")
+        .set_value("status", "paid")
+        .on_conflict_update(
+            &["id"],
+            &[("status", Expr::Named("EXCLUDED.status".to_string()))],
+        );
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
