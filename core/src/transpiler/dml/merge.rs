@@ -107,3 +107,113 @@ fn push_cte_prefix(sql: &mut String, cmd: &Qail, dialect: Dialect) {
         sql.push_str("WITH ");
     }
 
+    let cte_parts = cmd
+        .ctes
+        .iter()
+        .map(|cte| super::cte::build_single_cte(cte, dialect))
+        .collect::<Vec<_>>();
+    sql.push_str(&cte_parts.join(", "));
+    sql.push(' ');
+}
+
+fn merge_reference_context(cmd: &Qail, merge: &Merge) -> Qail {
+    let mut context = Qail::get(&cmd.table);
+    if let Some(alias) = &merge.target_alias {
+        context.table = format!("{} {}", cmd.table, alias);
+    }
+
+    match &merge.source {
+        MergeSource::Table { name, alias, .. } => {
+            let source_ref = if let Some(alias) = alias {
+                format!("{} {}", name, alias)
+            } else {
+                name.clone()
+            };
+            context.from_tables.push(source_ref);
+        }
+        MergeSource::Query { alias, .. } => {
+            if let Some(alias) = alias {
+                context.from_tables.push(alias.clone());
+            }
+        }
+    }
+
+    context
+}
+
+fn merge_source_sql(
+    source: &MergeSource,
+    dialect: Dialect,
+    generator: &dyn SqlGenerator,
+) -> String {
+    match source {
+        MergeSource::Table { name, alias, only } => {
+            let mut sql = String::new();
+            if *only {
+                sql.push_str("ONLY ");
+            }
+            if alias.is_some() {
+                sql.push_str(&generator.quote_identifier(name));
+            } else {
+                sql.push_str(&render_table_reference(name, generator));
+            }
+            if let Some(alias) = alias {
+                sql.push_str(" AS ");
+                sql.push_str(&generator.quote_identifier(alias));
+            }
+            sql
+        }
+        MergeSource::Query { query, alias } => {
+            let mut sql = format!("({})", query.to_sql_with_dialect(dialect));
+            if let Some(alias) = alias {
+                sql.push_str(" AS ");
+                sql.push_str(&generator.quote_identifier(alias));
+            }
+            sql
+        }
+    }
+}
+
+fn conditions_sql(
+    conditions: &[Condition],
+    generator: &dyn SqlGenerator,
+    context: &Qail,
+) -> String {
+    conditions
+        .iter()
+        .map(|condition| condition_sql(condition, generator, context))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+fn condition_sql(condition: &Condition, generator: &dyn SqlGenerator, context: &Qail) -> String {
+    if condition.is_array_unnest {
+        return condition.to_sql(generator, Some(context));
+    }
+
+    let left = expr_sql(&condition.left, generator, context);
+    match condition.op {
+        Operator::Fuzzy => {
+            let value = fuzzy_pattern_sql(&condition.value, generator, context);
+            format!("{left} {} {value}", generator.fuzzy_operator())
+        }
+        Operator::IsNull => format!("{left} IS NULL"),
+        Operator::IsNotNull => format!("{left} IS NOT NULL"),
+        Operator::In | Operator::NotIn => in_condition_sql(condition, &left, generator, context),
+        Operator::Contains => {
+            generator.json_contains(&left, &value_sql(&condition.value, generator, context))
+        }
+        Operator::KeyExists => {
+            generator.json_key_exists(&left, &value_sql(&condition.value, generator, context))
+        }
+        Operator::JsonExists => {
+            let path = json_path_arg(condition, generator, context);
+            generator.json_exists(&left, &path)
+        }
+        Operator::JsonQuery => {
+            let path = json_path_arg(condition, generator, context);
+            format!("{} IS NOT NULL", generator.json_query(&left, &path))
+        }
+        Operator::JsonValue => {
+            let path = json_path_arg(condition, generator, context);
+            format!("{} IS NOT NULL", generator.json_value(&left, &path))
