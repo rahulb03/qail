@@ -332,3 +332,115 @@ fn inspect_order_file(root: &Path, modules: &[PathBuf]) -> Result<OrderReport> {
     let mut report = OrderReport {
         strict_manifest: strict_manifest_default_enabled(root),
         ..OrderReport::default()
+    };
+    if !order_path.exists() {
+        return Ok(report);
+    }
+
+    let mut module_set = HashSet::new();
+    for m in modules {
+        module_set.insert(canonical(m)?);
+    }
+    let mut referenced = HashSet::new();
+
+    let content = fs::read_to_string(&order_path)
+        .with_context(|| format!("Failed to read '{}'", order_path.display()))?;
+    for (line_no, raw) in content.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(comment) = line.strip_prefix("--") {
+            if comment.trim().eq_ignore_ascii_case(STRICT_DIRECTIVE) {
+                report.strict_manifest = true;
+            }
+            continue;
+        }
+        if line.eq_ignore_ascii_case(STRICT_SHORTHAND) {
+            report.strict_manifest = true;
+            continue;
+        }
+
+        let entry = root.join(line);
+        if !entry.exists() {
+            report.unresolved_entries.push(format!(
+                "line {} '{}': path does not exist",
+                line_no + 1,
+                line
+            ));
+            continue;
+        }
+
+        if entry.is_dir() {
+            let mut nested = Vec::new();
+            collect_module_files(&entry, &mut nested)?;
+            sort_paths_lexical(root, &mut nested);
+            if nested.is_empty() {
+                report.unresolved_entries.push(format!(
+                    "line {} '{}': directory has no .qail files",
+                    line_no + 1,
+                    line
+                ));
+                continue;
+            }
+            for module in nested {
+                let c = canonical(&module)?;
+                if !module_set.contains(&c) {
+                    report.unresolved_entries.push(format!(
+                        "line {} '{}': not a loadable module",
+                        line_no + 1,
+                        line
+                    ));
+                    continue;
+                }
+                if !referenced.insert(c) {
+                    report.duplicate_entries.push(rel_path(root, &module));
+                }
+            }
+            continue;
+        }
+
+        if entry.file_name().is_some_and(|n| n == ORDER_FILE) {
+            report.unresolved_entries.push(format!(
+                "line {} '{}': cannot include {} recursively",
+                line_no + 1,
+                line,
+                ORDER_FILE
+            ));
+            continue;
+        }
+        if entry.extension().is_none_or(|e| e != "qail") {
+            report.unresolved_entries.push(format!(
+                "line {} '{}': expected .qail file or directory",
+                line_no + 1,
+                line
+            ));
+            continue;
+        }
+
+        let c = canonical(&entry)?;
+        if !module_set.contains(&c) {
+            report.unresolved_entries.push(format!(
+                "line {} '{}': not a loadable module",
+                line_no + 1,
+                line
+            ));
+            continue;
+        }
+        if !referenced.insert(c) {
+            report.duplicate_entries.push(rel_path(root, &entry));
+        }
+    }
+
+    let mut unlisted = BTreeSet::new();
+    for module in modules {
+        let c = canonical(module)?;
+        if !referenced.contains(&c) {
+            unlisted.insert(rel_path(root, module));
+        }
+    }
+    report.unlisted_modules = unlisted.into_iter().collect();
+    Ok(report)
+}
+
+fn collect_module_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {

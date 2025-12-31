@@ -307,3 +307,106 @@ fn find_qail_start(line: &str) -> Option<usize> {
     for (idx, _) in line.char_indices() {
         let before_ok = if idx == 0 {
             true
+        } else {
+            let ch = line[..idx].chars().next_back().unwrap_or(' ');
+            !is_ident_char(ch)
+        };
+        if !before_ok {
+            continue;
+        }
+
+        for action in QAIL_ACTION_PREFIXES {
+            let Some(tail) = line.get(idx..) else {
+                continue;
+            };
+            if !tail.starts_with(action) {
+                continue;
+            }
+
+            let after = idx + action.len();
+            let Some(next) = line[after..].chars().next() else {
+                continue;
+            };
+            if next.is_whitespace() {
+                return Some(idx);
+            }
+        }
+    }
+
+    None
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_hash_comment_marker(bytes: &[u8], idx: usize) -> bool {
+    if bytes.get(idx).copied() != Some(b'#') {
+        return false;
+    }
+
+    bytes
+        .get(idx + 1)
+        .copied()
+        .is_none_or(|b| !is_ident_byte(b))
+}
+
+fn is_dash_comment_marker(bytes: &[u8], idx: usize) -> bool {
+    if !starts_with_bytes(bytes, idx, b"--") {
+        return false;
+    }
+
+    idx.checked_sub(1)
+        .and_then(|prev| bytes.get(prev).copied())
+        .is_none_or(|b| b.is_ascii_whitespace())
+}
+
+fn find_quote_terminator(input: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+
+        if ch == quote {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn starts_with_bytes(haystack: &[u8], idx: usize, needle: &[u8]) -> bool {
+    haystack
+        .get(idx..idx.saturating_add(needle.len()))
+        .is_some_and(|s| s == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_candidate_in_quotes() {
+        let line = r#"const q = "get users fields id";"#;
+        let (col, query) = extract_qail_candidate_from_line(line).expect("candidate");
+        assert_eq!(col, 11);
+        assert_eq!(query, "get users fields id");
+    }
+
+    #[test]
+    fn classifier_matches_qail_actions_only() {
+        assert!(looks_like_qail_query("get users fields id"));
+        assert!(looks_like_qail_query(
+            "  with a as (get users fields id) get a fields id"
+        ));
+        assert!(looks_like_qail_query("export users fields id"));
