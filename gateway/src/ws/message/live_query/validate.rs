@@ -114,3 +114,120 @@ pub(super) async fn prepare_live_query(
                 message: e.to_string(),
             })
             .await;
+        return None;
+    }
+
+    crate::handler::clamp_query_limit(&mut cmd, state.config.max_result_rows);
+    state.optimize_qail_for_execution(&mut cmd);
+    if let Err(e) = crate::access::check_access_policy(state.as_ref(), auth, &cmd) {
+        let _ = tx
+            .send(WsServerMessage::Error {
+                message: e.message.clone(),
+            })
+            .await;
+        return None;
+    }
+
+    let (depth, filters, joins) = crate::handler::query::query_complexity(&cmd);
+    if let Err(_api_err) = state.complexity_guard.check(depth, filters, joins) {
+        tracing::warn!(
+            table = %cmd.table,
+            depth, filters, joins,
+            "WS LiveQuery rejected by complexity guard"
+        );
+        crate::metrics::record_complexity_rejected();
+        let _ = tx
+            .send(WsServerMessage::Error {
+                message: "Query too complex".to_string(),
+            })
+            .await;
+        return None;
+    }
+
+    Some(PreparedLiveQuery {
+        cmd,
+        tenant_guard_plan,
+    })
+}
+
+pub(super) async fn send_initial_snapshot(
+    table: &str,
+    state: &Arc<GatewayState>,
+    tx: &mpsc::Sender<WsServerMessage>,
+    auth: &AuthContext,
+    prepared: &PreparedLiveQuery,
+) -> bool {
+    if let Ok(mut conn) = state
+        .acquire_with_auth_rls_guarded(auth, Some(&prepared.cmd.table))
+        .await
+    {
+        match conn.fetch_all_uncached(&prepared.cmd).await {
+            Ok(rows) => {
+                let mut json_rows: Vec<serde_json::Value> =
+                    rows.iter().map(crate::handler::row_to_json).collect();
+
+                if let (Some(tenant_id), Some(plan)) = (
+                    auth.tenant_id.as_deref(),
+                    prepared.tenant_guard_plan.as_ref(),
+                ) && plan.verify_rows
+                    && let Err(v) = crate::tenant_guard::verify_tenant_boundary(
+                        &json_rows,
+                        tenant_id,
+                        &plan.column,
+                        &prepared.cmd.table,
+                        "ws_live_query",
+                    )
+                {
+                    tracing::error!("{}", v);
+                    conn.release().await;
+                    let _ = tx
+                        .send(WsServerMessage::Error {
+                            message: "Data integrity error".to_string(),
+                        })
+                        .await;
+                    return false;
+                }
+
+                if let Some(plan) = prepared.tenant_guard_plan.as_ref()
+                    && plan.strip_output_column
+                {
+                    crate::tenant_guard::strip_tenant_column_from_json_rows(
+                        &mut json_rows,
+                        &plan.column,
+                    );
+                }
+
+                let count = json_rows.len();
+                conn.release().await;
+                let _ = tx
+                    .send(WsServerMessage::LiveQueryUpdate {
+                        table: table.to_string(),
+                        rows: json_rows,
+                        count,
+                        seq: 1,
+                    })
+                    .await;
+            }
+            Err(e) => {
+                tracing::error!("Live query initial exec failed: {}", e);
+                conn.release().await;
+                let _ = tx
+                    .send(WsServerMessage::Error {
+                        message: "Live query execution failed".to_string(),
+                    })
+                    .await;
+                return false;
+            }
+        }
+    } else {
+        tracing::warn!("WS LiveQuery: pool acquire failed");
+        let _ = tx
+            .send(WsServerMessage::Error {
+                message: WS_ERR_DB_UNAVAILABLE.to_string(),
+            })
+            .await;
+        return false;
+    }
+
+    true
+}
