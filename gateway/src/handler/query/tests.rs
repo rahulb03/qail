@@ -118,3 +118,124 @@ fn parse_error_code(bytes: &[u8]) -> String {
 }
 
 fn parse_error_message(bytes: &[u8]) -> String {
+    let value: serde_json::Value = serde_json::from_slice(bytes).expect("valid JSON error");
+    value
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .expect("error message")
+        .to_string()
+}
+
+#[test]
+fn cache_key_includes_filter_values() {
+    let a = qail_core::ast::Qail::get("users").eq("age", 25);
+    let b = qail_core::ast::Qail::get("users").eq("age", 30);
+    assert_ne!(
+        exact_cache_key(&a),
+        exact_cache_key(&b),
+        "cache key must differ when filter values differ"
+    );
+}
+
+/// Clauses the QAIL text form (`Display` / wire text v1) does not print.
+fn clause_variants_text_form_drops() -> Vec<(&'static str, qail_core::ast::Qail)> {
+    use qail_core::ast::{Qail, SetOp};
+
+    let base = Qail::get("users").columns(["id"]).eq("active", true);
+    let mut distinct = base.clone();
+    distinct.distinct = true;
+    let mut union = base.clone();
+    union
+        .set_ops
+        .push((SetOp::Union, Box::new(Qail::get("admins").columns(["id"]))));
+    let mut only = base.clone();
+    only.only_table = true;
+    let mut fetch = base.clone();
+    fetch.fetch = Some((5, true));
+
+    vec![
+        ("base", base.clone()),
+        ("for_update", base.clone().for_update()),
+        (
+            "for_update_skip_locked",
+            base.clone().for_update_skip_locked(),
+        ),
+        ("for_share", base.for_share()),
+        ("distinct", distinct),
+        ("union", union),
+        ("only", only),
+        ("fetch_with_ties", fetch),
+        ("add_a", Qail::add("users").set_value("name", "a")),
+        ("add_b", Qail::add("users").set_value("name", "b")),
+        (
+            "add_a_on_conflict",
+            Qail::add("users")
+                .set_value("name", "a")
+                .on_conflict_nothing(&["name"]),
+        ),
+        (
+            "set_x",
+            Qail::set("users").set_value("name", "x").eq("id", 1),
+        ),
+        (
+            "set_y",
+            Qail::set("users").set_value("name", "y").eq("id", 1),
+        ),
+        ("float_nan", Qail::get("t").eq("x", f64::NAN)),
+        ("float_inf", Qail::get("t").eq("x", f64::INFINITY)),
+        ("float_neg_inf", Qail::get("t").eq("x", f64::NEG_INFINITY)),
+    ]
+}
+
+#[test]
+fn cache_key_distinguishes_clauses_text_form_drops() {
+    let variants = clause_variants_text_form_drops();
+    let auth = crate::auth::AuthContext {
+        user_id: "user-1".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-a".to_string()),
+        claims: HashMap::new(),
+    };
+    let mut collisions = Vec::new();
+    for (i, (left_name, left)) in variants.iter().enumerate() {
+        for (right_name, right) in variants.iter().skip(i + 1) {
+            if exact_cache_key(left) == exact_cache_key(right)
+                || auth_scoped_cache_key(&auth, left) == auth_scoped_cache_key(&auth, right)
+            {
+                collisions.push(format!("{left_name} == {right_name}"));
+            }
+        }
+    }
+    assert!(
+        collisions.is_empty(),
+        "distinct queries share a cache key: {collisions:?}"
+    );
+
+    let (_, base) = &variants[0];
+    assert_eq!(
+        exact_cache_key(base),
+        exact_cache_key(&base.clone()),
+        "cache key must be deterministic"
+    );
+}
+
+#[test]
+fn allow_list_entry_for_simple_query_does_not_admit_extended_query() {
+    use qail_core::transpiler::ToSql;
+
+    let variants = clause_variants_text_form_drops();
+    let (_, base) = &variants[0];
+    let base_text = base.to_string();
+
+    let mut allow_list = QueryAllowList::new();
+    allow_list.allow(&base_text);
+    allow_list.allow("get users fields id where active = true");
+    allow_list.allow(&base.to_sql());
+    assert!(is_query_allowed(&allow_list, base));
+
+    let mut admitted = Vec::new();
+    for (name, cmd) in variants.iter().skip(1) {
+        if is_query_allowed(&allow_list, cmd) {
+            admitted.push(*name);
+        }
+    }
