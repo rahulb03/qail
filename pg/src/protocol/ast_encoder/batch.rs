@@ -118,3 +118,124 @@ pub fn build_extended_query_with_result_format(
 /// * `params` — Bind parameter values; `None` entries encode as SQL NULL.
 pub fn build_extended_query_into(
     buf: &mut BytesMut,
+    sql: &[u8],
+    params: &[Option<Vec<u8>>],
+) -> Result<(), EncodeError> {
+    build_extended_query_into_with_result_format(buf, sql, params, 0)
+}
+
+/// Build Extended Query protocol into caller buffer with explicit result format.
+/// `result_format`: 0 = text, 1 = binary.
+pub fn build_extended_query_into_with_result_format(
+    buf: &mut BytesMut,
+    sql: &[u8],
+    params: &[Option<Vec<u8>>],
+    result_format: i16,
+) -> Result<(), EncodeError> {
+    if params.len() > i16::MAX as usize {
+        return Err(EncodeError::TooManyParameters(params.len()));
+    }
+    validate_sql_bytes(sql)?;
+
+    let params_size = params_wire_size(params)?;
+    let result_formats_size = result_format_wire_len(result_format);
+    // Extra 6 bytes for Describe message ('D' + len + 'P' + null)
+    let total_size = 9usize
+        .checked_add(sql.len())
+        .and_then(|v| v.checked_add(11))
+        .and_then(|v| v.checked_add(params_size))
+        .and_then(|v| v.checked_add(result_formats_size))
+        .and_then(|v| v.checked_add(6))
+        .and_then(|v| v.checked_add(10))
+        .and_then(|v| v.checked_add(5))
+        .ok_or(EncodeError::MessageTooLarge(usize::MAX))?;
+    let param_count = checked_i16_count(params.len())?;
+
+    buf.clear();
+    buf.reserve(total_size);
+
+    // ===== PARSE =====
+    buf.extend_from_slice(b"P");
+    let parse_content_len = 1usize
+        .checked_add(sql.len())
+        .and_then(|v| v.checked_add(1))
+        .and_then(|v| v.checked_add(2))
+        .ok_or(EncodeError::MessageTooLarge(usize::MAX))?;
+    let parse_len = checked_wire_len(parse_content_len)?;
+    buf.extend_from_slice(&parse_len.to_be_bytes());
+    buf.extend_from_slice(&[0]); // Unnamed statement
+    buf.extend_from_slice(sql);
+    buf.extend_from_slice(&[0]); // Null terminator
+    buf.extend_from_slice(&0i16.to_be_bytes()); // No param types
+
+    // ===== BIND =====
+    buf.extend_from_slice(b"B");
+    let bind_content_len = 1usize
+        .checked_add(1)
+        .and_then(|v| v.checked_add(2))
+        .and_then(|v| v.checked_add(2))
+        .and_then(|v| v.checked_add(params_size))
+        .and_then(|v| v.checked_add(result_formats_size))
+        .ok_or(EncodeError::MessageTooLarge(usize::MAX))?;
+    let bind_len = checked_wire_len(bind_content_len)?;
+    buf.extend_from_slice(&bind_len.to_be_bytes());
+    buf.extend_from_slice(&[0]); // Unnamed portal
+    buf.extend_from_slice(&[0]); // Unnamed statement
+    buf.extend_from_slice(&0i16.to_be_bytes()); // Format codes
+    buf.extend_from_slice(&param_count.to_be_bytes());
+    for param in params {
+        match param {
+            None => buf.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(data) => {
+                let data_len = checked_i32_len(data.len())?;
+                buf.extend_from_slice(&data_len.to_be_bytes());
+                buf.extend_from_slice(data);
+            }
+        }
+    }
+    write_result_formats(buf, result_format);
+
+    // ===== DESCRIBE (Portal) =====
+    // Send Describe to get RowDescription with column names
+    buf.extend_from_slice(b"D");
+    buf.extend_from_slice(&6i32.to_be_bytes()); // Length: 4 + 1 + 1
+    buf.extend_from_slice(b"P"); // Describe Portal (not Statement)
+    buf.extend_from_slice(&[0]); // Unnamed portal
+
+    // ===== EXECUTE =====
+    buf.extend_from_slice(b"E");
+    buf.extend_from_slice(&9i32.to_be_bytes());
+    buf.extend_from_slice(&[0]); // Unnamed portal
+    buf.extend_from_slice(&0i32.to_be_bytes()); // Unlimited rows
+
+    // ===== SYNC =====
+    buf.extend_from_slice(&[b'S', 0, 0, 0, 4]);
+
+    Ok(())
+}
+
+/// Encode multiple Qails as a pipeline batch.
+///
+/// DML actions (Get/Add/Set/Del/Cnt/Export) use dedicated encoders.
+/// DDL actions (Make/Drop/Index/Alter/etc.) fall through to `encode_cmd_sql_to`,
+/// which already supports 24 DDL actions.
+pub fn encode_batch(cmds: &[Qail]) -> Result<BytesMut, EncodeError> {
+    encode_batch_with_result_format(cmds, 0)
+}
+
+/// Encode multiple Qails as a pipeline batch with explicit result-column format.
+/// `result_format`: 0 = text, 1 = binary.
+pub fn encode_batch_with_result_format(
+    cmds: &[Qail],
+    result_format: i16,
+) -> Result<BytesMut, EncodeError> {
+    let mut total_buf = BytesMut::with_capacity(cmds.len() * 256);
+    let result_formats_size = result_format_wire_len(result_format);
+
+    for cmd in cmds {
+        let mut sql_buf = BytesMut::with_capacity(256);
+        let mut params: Vec<Option<Vec<u8>>> = Vec::new();
+
+        match cmd.action {
+            Action::Get => encode_select_statement(cmd, &mut sql_buf, &mut params),
+            Action::Add => encode_insert(cmd, &mut sql_buf, &mut params),
