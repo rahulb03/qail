@@ -96,3 +96,101 @@ fn usage_to_snippet(action: &str, table: &str) -> String {
 /// A raw SQL statement detected in Rust source code.
 #[derive(Debug, Clone)]
 pub struct RawSqlMatch {
+    /// Line number (1-indexed)
+    pub line: usize,
+    pub column: usize,
+    /// End line number (1-indexed)
+    pub end_line: usize,
+    /// End column number (0-indexed, exclusive)
+    pub end_column: usize,
+    /// Type of SQL statement
+    pub sql_type: String,
+    /// The raw SQL content
+    pub raw_sql: String,
+    /// Suggested QAIL equivalent
+    pub suggested_qail: String,
+}
+
+#[derive(Debug, Clone)]
+struct StringLiteralMatch {
+    start_offset: usize,
+    end_offset: usize,
+    value: String,
+}
+
+/// Detect raw SQL strings in Rust source code.
+pub fn detect_raw_sql(source: &str) -> Vec<RawSqlMatch> {
+    let line_starts = compute_line_starts(source);
+    let literals = scan_rust_string_literals(source);
+
+    let mut out = Vec::new();
+    for lit in literals {
+        let Some(sql_type) = classify_sql_type(&lit.value) else {
+            continue;
+        };
+
+        let (line, column) = offset_to_line_col(&line_starts, lit.start_offset);
+        let (end_line, end_column) = offset_to_line_col(&line_starts, lit.end_offset);
+
+        out.push(RawSqlMatch {
+            line,
+            column,
+            end_line,
+            end_column,
+            sql_type: sql_type.to_string(),
+            raw_sql: lit.value.clone(),
+            suggested_qail: super::transformer::sql_to_qail(&lit.value)
+                .unwrap_or_else(|_| "// Could not parse SQL".to_string()),
+        });
+    }
+
+    out
+}
+
+/// Detect raw SQL strings in a file by path.
+pub fn detect_raw_sql_in_file(path: &Path) -> Vec<RawSqlMatch> {
+    match fs::read_to_string(path) {
+        Ok(source) => detect_raw_sql(&source),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn compute_line_starts(source: &str) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(source.lines().count() + 1);
+    starts.push(0);
+    for (idx, b) in source.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+fn offset_to_line_col(line_starts: &[usize], offset: usize) -> (usize, usize) {
+    let idx = line_starts.partition_point(|&start| start <= offset);
+    let line_idx = idx.saturating_sub(1);
+    let line_start = line_starts.get(line_idx).copied().unwrap_or(0);
+    (line_idx + 1, offset.saturating_sub(line_start))
+}
+
+fn classify_sql_type(value: &str) -> Option<&'static str> {
+    classify_sql_kind(value).map(|kind| kind.as_str())
+}
+
+fn scan_rust_string_literals(source: &str) -> Vec<StringLiteralMatch> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if starts_with(bytes, i, b"//") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if starts_with(bytes, i, b"/*") {
+            i += 2;
+            let mut depth = 1usize;

@@ -193,3 +193,101 @@ public final class QailClient: Sendable {
     /// ```swift
     /// let sub = qail.subscribe("orders") { payload in
     ///     print("Got: \(payload)")
+    /// }
+    /// // Later...
+    /// sub.unsubscribe()
+    /// ```
+    public func subscribe(channel: String, onMessage: @escaping @Sendable (String) -> Void) -> QailSubscription {
+        let subscription = WebSocketSubscription(channel: channel, onMessage: onMessage)
+
+        Task { [weak self] in
+            guard let self else {
+                subscription.markFailed()
+                return
+            }
+            do {
+                let token = try await resolveWebSocketToken()
+                let request = try makeWebSocketRequest(token: token)
+                let task = session.webSocketTask(with: request)
+                subscription.attach(task: task)
+            } catch {
+                subscription.markFailed()
+            }
+        }
+
+        return subscription
+    }
+
+    // MARK: - Raw HTTP (for Workers endpoints)
+
+    /// Make a typed request to any path (e.g. Workers endpoints).
+    ///
+    /// ```swift
+    /// struct LoginResponse: Decodable { let token: String }
+    /// let res: LoginResponse = try await qail.post("/public/auth/login", body: creds)
+    /// ```
+    public func get<T: Decodable>(_ path: String) async throws -> T {
+        try await request(method: "GET", path: path)
+    }
+
+    public func post<T: Decodable, B: Encodable>(_ path: String, body: B) async throws -> T {
+        let data = try encoder.encode(body)
+        return try await request(method: "POST", path: path, body: data)
+    }
+
+    public func patch<T: Decodable, B: Encodable>(_ path: String, body: B) async throws -> T {
+        let data = try encoder.encode(body)
+        return try await request(method: "PATCH", path: path, body: data)
+    }
+
+    public func post<T: Decodable>(_ path: String) async throws -> T {
+        try await request(method: "POST", path: path)
+    }
+
+    public func put<T: Decodable, B: Encodable>(_ path: String, body: B) async throws -> T {
+        let data = try encoder.encode(body)
+        return try await request(method: "PUT", path: path, body: data)
+    }
+
+    public func put<T: Decodable>(_ path: String) async throws -> T {
+        try await request(method: "PUT", path: path)
+    }
+
+    public func delete<T: Decodable>(_ path: String) async throws -> T {
+        try await request(method: "DELETE", path: path)
+    }
+
+    public func delete<T: Decodable, B: Encodable>(_ path: String, body: B) async throws -> T {
+        let data = try encoder.encode(body)
+        return try await request(method: "DELETE", path: path, body: data)
+    }
+
+    /// PUT with no response body expected.
+    public func put(_ path: String) async throws {
+        _ = try await performRequest(method: "PUT", path: path)
+    }
+
+    /// PUT with body, no response body expected.
+    public func put<B: Encodable>(_ path: String, body: B) async throws {
+        let data = try encoder.encode(body)
+        _ = try await performRequest(method: "PUT", path: path, body: data)
+    }
+
+    /// DELETE with no response body expected.
+    public func delete(_ path: String) async throws {
+        _ = try await performRequest(method: "DELETE", path: path)
+    }
+
+    // MARK: - Internal HTTP
+
+    /// Internal JSON request that returns a Decodable type.
+    internal func request<T: Decodable>(
+        method: String,
+        path: String,
+        body: Data? = nil,
+        contentType: String = "application/json"
+    ) async throws -> T {
+        let data = try await performRequest(method: method, path: path, body: body, contentType: contentType)
+        return try decoder.decode(T.self, from: data)
+    }
+
