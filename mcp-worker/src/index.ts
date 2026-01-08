@@ -105,3 +105,111 @@ function corsHeaders(origin: string | null): Record<string, string> {
             "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Authorization",
         // Exposed even though this server never sets Mcp-Session-Id: some
         // clients probe for it, and a missing expose-header reads as a CORS
+        // failure rather than an absent header.
+        "Access-Control-Expose-Headers": "Mcp-Session-Id, MCP-Protocol-Version",
+        "Access-Control-Max-Age": "86400",
+    };
+}
+
+function baseHeaders(
+    origin: string | null = null,
+    extra: Record<string, string> = {},
+): Record<string, string> {
+    return {
+        ...corsHeaders(origin),
+        "MCP-Protocol-Version": PROTOCOL_VERSION,
+        // Responses embed the request id, so nothing here is cacheable whole.
+        "Cache-Control": "no-store",
+        ...extra,
+    };
+}
+
+/** A JSON-RPC error envelope for failures that occur outside the WASM dispatch. */
+function rpcError(
+    code: number,
+    message: string,
+    status: number,
+    origin: string | null = null,
+): Response {
+    return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: null, error: { code, message } }),
+        { status, headers: baseHeaders(origin, { "Content-Type": "application/json" }) },
+    );
+}
+
+/**
+ * Some clients speak Streamable HTTP but only parse `text/event-stream`.
+ * Emitting the single response as one SSE frame satisfies them without making
+ * the server stateful or introducing a real stream.
+ */
+function sseResponse(body: string, origin: string | null): Response {
+    return new Response(`event: message\ndata: ${body}\n\n`, {
+        status: 200,
+        headers: baseHeaders(origin, {
+            "Content-Type": "text/event-stream",
+            Connection: "keep-alive",
+        }),
+    });
+}
+
+function wantsSse(request: Request): boolean {
+    const accept = request.headers.get("Accept") ?? "";
+    return accept.includes("text/event-stream") && !accept.includes("application/json");
+}
+
+/**
+ * Instructions returned from `initialize` over HTTP.
+ *
+ * The WASM crate carries its own instructions (mcp/src/lib.rs), but that string
+ * is written for the stdio server, which serves ONLY the six WASM tools — so it
+ * names qail://guide/* and qail_parse_query and nothing else. This Worker serves
+ * the knowledge half too, and a first-contact agent that never hears about
+ * qail_map or the qail://core resources misses the entire learning path. The
+ * HTTP `initialize` below therefore replaces just this one field; every other
+ * field of the WASM result is passed through untouched, and the stdio server's
+ * own instructions are left alone.
+ *
+ * Only the 11 real tools and the real resources are named — nothing else exists
+ * to call.
+ */
+const HTTP_INSTRUCTIONS =
+    "QAIL is a typed query AST with its own surface syntax that transpiles to SQL. " +
+    "Start with qail_map for a map of the repository and which tool answers which question. " +
+    "Learn the language from the qail://core/orientation and qail://core/cheatsheet resources. " +
+    "Use qail_syntax for a construct's grammar, qail_examples for verified working queries, and qail_search (then qail_doc) to find documentation. " +
+    "Validate any QAIL you write with qail_parse_query — it returns the parsed AST and the real SQL, or a parse error.";
+
+/**
+ * WASM query tools whose failure is a bare parser error. On isError these get a
+ * corpus-derived teaching block appended (see augmentQueryError). Deliberately
+ * excludes qail_schema_summary, which already teaches the brace dialect on
+ * failure, and qail_builder_cookbook, which never parses a query.
+ */
+const QUERY_TOOLS = new Set([
+    "qail_parse_query",
+    "qail_transpile_query",
+    "qail_explain_query",
+    "qail_format_query",
+]);
+
+/**
+ * Route one JSON-RPC message between the two halves of this server.
+ *
+ * The compute tools (parse, transpile, explain, schema summary, cookbook) live
+ * in WebAssembly and are answered by `handle_rpc`. The knowledge tools (search,
+ * doc, syntax, examples, map) are pure TypeScript over an in-bundle corpus.
+ * Neither half knows about the other, so this function merges their `tools/list`
+ * and `resources/list` output and routes calls to whichever half owns the name.
+ *
+ * Anything not explicitly handled here — ping, prompts, the compute tools —
+ * falls through to WASM unchanged, so the stdio server and this one stay
+ * behaviourally identical for everything they share. `initialize` is a near
+ * pass-through: it reuses the WASM result and rewrites only the instructions.
+ */
+function dispatch(body: string): string | undefined {
+    let message: { id?: unknown; method?: unknown; params?: any };
+    try {
+        message = JSON.parse(body);
+    } catch {
+        // Let the WASM side produce the canonical -32700 envelope rather than
+        // duplicating its error shape here.

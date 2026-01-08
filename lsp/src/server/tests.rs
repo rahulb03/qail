@@ -105,3 +105,111 @@ where active = true
 fn text_query_extraction_marks_sql_literals() {
     let src = r#"const sql = "
 SELECT id, email
+FROM users
+WHERE active = true
+";"#;
+
+    let query = extract_text_query_at_line(src, 2).expect("sql query expected");
+    assert_eq!(query.kind, EmbeddedQueryKind::Sql);
+    assert_eq!(
+        query.text,
+        "SELECT id, email\nFROM users\nWHERE active = true"
+    );
+}
+
+#[test]
+fn text_query_extraction_marks_sql_cte_literals() {
+    let src = r#"const sql = "
+WITH x AS (SELECT id FROM users)
+SELECT id FROM x
+";"#;
+
+    let query = extract_text_query_at_line(src, 2).expect("sql query expected");
+    assert_eq!(query.kind, EmbeddedQueryKind::Sql);
+
+    let diags = collect_text_qail_diagnostics(src);
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn text_diagnostics_ignore_comment_literals() {
+    let src = r#"
+// "get users fields id where"
+const msg = "hello";
+"#;
+
+    let diags = collect_text_qail_diagnostics(src);
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn text_diagnostics_cover_raw_qail_documents() {
+    let src = "get users fields id where";
+    let diags = collect_text_qail_diagnostics(src);
+    assert!(!diags.is_empty(), "raw qail file should be validated");
+}
+
+#[test]
+fn text_query_extraction_supports_raw_qail_document() {
+    let src = "get users fields id where active = true";
+    let query = extract_text_query_at_line(src, 0).expect("raw query expected");
+    assert_eq!(query.kind, EmbeddedQueryKind::Qail);
+    assert_eq!(query.text, "get users fields id where active = true");
+}
+
+#[test]
+fn rust_semantic_usages_include_qail_builder_chain() {
+    let src = r#"fn demo(ctx: &RlsContext) {
+    let _q = Qail::get("orders")
+        .columns(["id"])
+        .with_rls(&ctx);
+}"#;
+
+    let (usages, ranges) = collect_rust_document_usages("test.rs", src, false);
+    assert_eq!(usages.len(), 1);
+    assert_eq!(usages[0].table, "orders");
+    assert_eq!(usages[0].action, "GET");
+    assert!(usages[0].has_rls);
+    assert_eq!(ranges.len(), 1);
+}
+
+#[test]
+fn rust_semantic_usages_include_typed_builder_chain() {
+    let src = r#"fn demo(ctx: &RlsContext) {
+    let _q = Qail::typed(users::table)
+        .column("id")
+        .with_rls(&ctx);
+}"#;
+
+    let (usages, _) = collect_rust_document_usages("test.rs", src, false);
+    assert_eq!(usages.len(), 1);
+    assert_eq!(usages[0].table, "users");
+    assert_eq!(usages[0].action, "TYPED");
+    assert!(usages[0].columns.iter().any(|c| c == "id"));
+}
+
+#[test]
+fn parsed_merge_usage_preserves_ir_columns_and_source_table() {
+    let cmd = Qail::merge_into("orders")
+        .using_table("staging_orders")
+        .merge_on_column("id", qail_core::ast::Operator::Eq, "staging.order_id")
+        .when_matched_update(&[("status", Expr::Named("staging.status".to_string()))]);
+
+    assert_eq!(action_to_usage_tag(&cmd), "MERGE");
+
+    let columns = collect_usage_columns(&cmd);
+    assert!(columns.iter().any(|column| column == "id"));
+    assert!(columns.iter().any(|column| column == "status"));
+
+    let related_tables = collect_usage_related_tables(&cmd);
+    assert_eq!(related_tables, vec!["staging_orders".to_string()]);
+}
+
+#[test]
+fn rust_semantic_diagnostics_cover_qail_builder_chain() {
+    let schema = BuildSchema::parse(
+        r#"
+table orders {
+  id UUID
+  tenant_id UUID
+}
