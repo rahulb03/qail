@@ -218,3 +218,113 @@ impl FromPg for f64 {
 
 impl ToPg for f64 {
     fn to_pg(&self) -> (Vec<u8>, u32, i16) {
+        (self.to_be_bytes().to_vec(), oid::FLOAT8, 1)
+    }
+}
+
+// ==================== Boolean ====================
+
+impl FromPg for bool {
+    fn from_pg(bytes: &[u8], _oid: u32, format: i16) -> Result<Self, TypeError> {
+        if format == 1 {
+            if bytes.len() != 1 {
+                return Err(TypeError::InvalidData(
+                    "Expected 1 byte for boolean".to_string(),
+                ));
+            }
+            match bytes[0] {
+                0 => Ok(false),
+                1 => Ok(true),
+                value => Err(TypeError::InvalidData(format!(
+                    "Invalid binary boolean: {}",
+                    value
+                ))),
+            }
+        } else {
+            // Text: 't' or 'f'
+            match std::str::from_utf8(bytes)
+                .map_err(|e| TypeError::InvalidData(e.to_string()))?
+                .trim()
+            {
+                "t" | "T" | "true" | "TRUE" | "1" => Ok(true),
+                "f" | "F" | "false" | "FALSE" | "0" => Ok(false),
+                _ => Err(TypeError::InvalidData("Invalid boolean".to_string())),
+            }
+        }
+    }
+}
+
+impl ToPg for bool {
+    fn to_pg(&self) -> (Vec<u8>, u32, i16) {
+        (vec![if *self { 1 } else { 0 }], oid::BOOL, 1)
+    }
+}
+
+// ==================== UUID ====================
+
+/// UUID type (uses String internally for simplicity)
+#[derive(Debug, Clone, PartialEq)]
+pub struct Uuid(pub String);
+
+impl FromPg for Uuid {
+    fn from_pg(bytes: &[u8], oid_val: u32, format: i16) -> Result<Self, TypeError> {
+        if oid_val != oid::UUID {
+            return Err(TypeError::UnexpectedOid {
+                expected: "uuid",
+                got: oid_val,
+            });
+        }
+
+        if format == 1 {
+            if bytes.len() != 16 {
+                return Err(TypeError::InvalidData(
+                    "Expected 16 bytes for UUID".to_string(),
+                ));
+            }
+            decode_uuid(bytes).map(Uuid).map_err(TypeError::InvalidData)
+        } else {
+            // Text format
+            std::str::from_utf8(bytes)
+                .map(str::to_owned)
+                .map(Uuid)
+                .map_err(|e| TypeError::InvalidData(e.to_string()))
+        }
+    }
+}
+
+impl ToPg for Uuid {
+    fn to_pg(&self) -> (Vec<u8>, u32, i16) {
+        // Send as text for simplicity
+        (self.0.as_bytes().to_vec(), oid::UUID, 0)
+    }
+}
+
+#[cfg(feature = "uuid")]
+impl FromPg for uuid::Uuid {
+    fn from_pg(bytes: &[u8], oid_val: u32, format: i16) -> Result<Self, TypeError> {
+        let wrapped = Uuid::from_pg(bytes, oid_val, format)?;
+        uuid::Uuid::parse_str(&wrapped.0)
+            .map_err(|e| TypeError::InvalidData(format!("Invalid UUID: {}", e)))
+    }
+}
+
+#[cfg(feature = "uuid")]
+impl ToPg for uuid::Uuid {
+    fn to_pg(&self) -> (Vec<u8>, u32, i16) {
+        (self.as_bytes().to_vec(), oid::UUID, 1)
+    }
+}
+
+// ==================== Network Types ====================
+
+fn from_utf8_string(bytes: &[u8]) -> Result<String, TypeError> {
+    std::str::from_utf8(bytes)
+        .map(|s| s.to_string())
+        .map_err(|e| TypeError::InvalidData(e.to_string()))
+}
+
+fn decode_inet_like_binary(bytes: &[u8], force_prefix: bool) -> Result<String, TypeError> {
+    // inet/cidr binary format:
+    // 1 byte family (2 = IPv4, 3 = IPv6)
+    // 1 byte bits (netmask length)
+    // 1 byte is_cidr (0 = inet, 1 = cidr)
