@@ -112,3 +112,118 @@ impl TryFrom<&Qail> for NormalizedMutation {
                         "INSERT with FROM/USING/ONLY",
                     ));
                 }
+
+                if !filters.is_empty() {
+                    return Err(NormalizeMutationError::UnsupportedFeature(
+                        "INSERT filter cages",
+                    ));
+                }
+
+                let inserts_from_non_payload =
+                    qail.default_values || qail.source_query.is_some() || qail.columns.is_empty();
+
+                if inserts_from_non_payload {
+                    if !payload.is_empty() {
+                        return Err(NormalizeMutationError::InvalidShape(
+                            "payload cages with DEFAULT VALUES or INSERT ... SELECT",
+                        ));
+                    }
+                } else if payload.len() != 1 {
+                    return Err(NormalizeMutationError::InvalidShape(
+                        "INSERT requires exactly one payload cage",
+                    ));
+                }
+            }
+            Action::Set => {
+                if !qail.using_tables.is_empty() {
+                    return Err(NormalizeMutationError::UnsupportedFeature("UPDATE USING"));
+                }
+                if qail.on_conflict.is_some() {
+                    return Err(NormalizeMutationError::UnsupportedFeature(
+                        "UPDATE ON CONFLICT",
+                    ));
+                }
+                if qail.source_query.is_some() {
+                    return Err(NormalizeMutationError::UnsupportedFeature(
+                        "UPDATE source query",
+                    ));
+                }
+                if qail.default_values {
+                    return Err(NormalizeMutationError::UnsupportedFeature(
+                        "UPDATE DEFAULT VALUES",
+                    ));
+                }
+                if qail.overriding.is_some() {
+                    return Err(NormalizeMutationError::UnsupportedFeature(
+                        "UPDATE OVERRIDING",
+                    ));
+                }
+            }
+            Action::Del => {
+                if !qail.from_tables.is_empty() {
+                    return Err(NormalizeMutationError::UnsupportedFeature("DELETE FROM"));
+                }
+                if !payload.is_empty() {
+                    return Err(NormalizeMutationError::UnsupportedFeature(
+                        "DELETE payload cages",
+                    ));
+                }
+                if qail.on_conflict.is_some() {
+                    return Err(NormalizeMutationError::UnsupportedFeature(
+                        "DELETE ON CONFLICT",
+                    ));
+                }
+                if qail.source_query.is_some() {
+                    return Err(NormalizeMutationError::UnsupportedFeature(
+                        "DELETE source query",
+                    ));
+                }
+                if qail.default_values {
+                    return Err(NormalizeMutationError::UnsupportedFeature(
+                        "DELETE DEFAULT VALUES",
+                    ));
+                }
+                if qail.overriding.is_some() {
+                    return Err(NormalizeMutationError::UnsupportedFeature(
+                        "DELETE OVERRIDING",
+                    ));
+                }
+            }
+            _ => return Err(NormalizeMutationError::UnsupportedAction(qail.action)),
+        }
+
+        Ok(Self {
+            action: qail.action,
+            table: qail.table.clone(),
+            columns: qail.columns.clone(),
+            payload,
+            filters,
+            returning: qail.returning.clone(),
+            on_conflict: qail.on_conflict.clone(),
+            source_query: qail.source_query.clone(),
+            default_values: qail.default_values,
+            overriding: qail.overriding,
+            from_tables: qail.from_tables.clone(),
+            using_tables: qail.using_tables.clone(),
+            only_table: qail.only_table,
+        })
+    }
+}
+
+impl NormalizedMutation {
+    /// Apply deterministic cleanup on supported mutation shapes.
+    ///
+    /// Cleanup rules:
+    /// - merge multiple `SET` payload cages into one (preserving assignment order)
+    /// - merge all `AND` filter clauses into one clause
+    /// - merge all `OR` filter clauses into one clause
+    /// - remove empty filter clauses
+    /// - sort and dedupe filter conditions
+    pub fn cleaned(&self) -> Self {
+        let mut cleaned = self.clone();
+
+        if cleaned.action == Action::Set {
+            let mut merged_payload = Vec::new();
+            for clause in &cleaned.payload {
+                merged_payload.extend(clause.conditions.clone());
+            }
