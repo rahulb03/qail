@@ -119,3 +119,125 @@ fn transform_select(sql: &str) -> String {
     }
 
     if let Some(limit) = limit {
+        result.push_str(&format!("\n    .limit({})", limit));
+    }
+
+    result.push_str(";\n\n");
+    result.push_str("// Execute with qail-pg driver:\n");
+    result.push_str(&format!(
+        "let rows: Vec<{}Row> = driver.query_as(&cmd).await?;",
+        to_pascal_case(&table)
+    ));
+
+    result
+}
+
+fn transform_insert(sql: &str) -> String {
+    let normalized = normalize_whitespace(sql);
+    let (table, columns) = parse_insert_table_columns(&normalized)
+        .unwrap_or_else(|| ("table".to_string(), Vec::new()));
+
+    let mut set_values = String::new();
+    for col in &columns {
+        set_values.push_str(&format!("    .set_value(\"{}\", {}_value)\n", col, col));
+    }
+    if set_values.is_empty() {
+        set_values = "    // Add .set_value(col, val) for each column\n".to_string();
+    }
+
+    format!(
+        "use qail_core::ast::Qail;\n\n
+         let cmd = Qail::add(\"{}\")\n{};\n\n
+         let result = driver.execute(&cmd).await?;",
+        table,
+        set_values.trim_end()
+    )
+}
+
+fn transform_update(sql: &str) -> String {
+    let normalized = normalize_whitespace(sql);
+    let (table, assignments) = parse_update_set_assignments(&normalized)
+        .unwrap_or_else(|| ("table".to_string(), Vec::new()));
+
+    let mut set_values = String::new();
+    for (col, val) in assignments {
+        set_values.push_str(&format!(
+            "    .set_value(\"{}\", {})\n",
+            col,
+            rewrite_param_literal(&val)
+        ));
+    }
+    if set_values.is_empty() {
+        set_values = "    // Add .set_value(col, val) for each column\n".to_string();
+    }
+
+    format!(
+        "use qail_core::ast::{{Qail, Operator}};\n\n
+         let cmd = Qail::set(\"{}\")\n{}    .filter(\"id\", Operator::Eq, id);\n\n
+         let result = driver.execute(&cmd).await?;",
+        table, set_values
+    )
+}
+
+fn transform_delete(sql: &str) -> String {
+    let normalized = normalize_whitespace(sql);
+    let table = parse_delete_table(&normalized).unwrap_or_else(|| "table".to_string());
+
+    format!(
+        "use qail_core::ast::{{Qail, Operator}};\n\n
+         let cmd = Qail::del(\"{}\")\n    .filter(\"id\", Operator::Eq, id);\n\n
+         let result = driver.execute(&cmd).await?;",
+        table
+    )
+}
+
+fn transform_create_table(sql: &str) -> String {
+    let normalized = normalize_whitespace(sql);
+    let table = parse_create_table_name(&normalized).unwrap_or_else(|| "table".to_string());
+
+    format!(
+        "use qail_core::ast::Qail;\n\n
+         let cmd = Qail::make(\"{}\")\n    // Add column definitions with .column_def(name, type, constraints)\n;\n\n
+         let result = driver.execute(&cmd).await?;",
+        table
+    )
+}
+
+fn transform_drop(sql: &str) -> String {
+    let normalized = normalize_whitespace(sql);
+
+    if let Some((kind, name)) = parse_drop_object(&normalized) {
+        if kind == "INDEX" {
+            return format!(
+                "use qail_core::ast::{{Qail, Action}};\n\n
+                 let cmd = Qail {{ action: Action::DropIndex, table: \"{}\".into(), ..Default::default() }};\n\n
+                 let result = driver.execute(&cmd).await?;",
+                name
+            );
+        }
+
+        return format!(
+            "use qail_core::ast::{{Qail, Action}};\n\n
+             let cmd = Qail {{ action: Action::Drop, table: \"{}\".into(), ..Default::default() }};\n\n
+             let result = driver.execute(&cmd).await?;",
+            name
+        );
+    }
+
+    "// DROP object not yet mapped to QAIL".to_string()
+}
+
+fn transform_truncate(sql: &str) -> String {
+    let normalized = normalize_whitespace(sql);
+    let table = parse_truncate_table(&normalized).unwrap_or_else(|| "table".to_string());
+
+    format!(
+        "use qail_core::ast::Qail;\n\n
+         let cmd = Qail::truncate(\"{}\");\n\n
+         let result = driver.execute(&cmd).await?;",
+        table
+    )
+}
+
+fn transform_explain(sql: &str) -> String {
+    let normalized = normalize_whitespace(sql);
