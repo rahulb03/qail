@@ -141,3 +141,146 @@ fn lock_idle_connections(idle: &Mutex<Vec<QdrantDriver>>) -> MutexGuard<'_, Vec<
 pub struct QdrantPool {
     inner: Arc<PoolInner>,
 }
+
+impl QdrantPool {
+    /// Create a new connection pool.
+    pub async fn new(config: PoolConfig) -> QdrantResult<Self> {
+        let max = config.max_connections;
+        if max == 0 {
+            return Err(QdrantError::Connection(
+                "Qdrant pool max_connections must be greater than zero".to_string(),
+            ));
+        }
+        Ok(Self {
+            inner: Arc::new(PoolInner {
+                config,
+                idle: Mutex::new(Vec::with_capacity(max)),
+                semaphore: Semaphore::new(max),
+            }),
+        })
+    }
+
+    /// Get a connection from the pool.
+    ///
+    /// Returns an idle connection if available, otherwise creates a new one.
+    /// The semaphore limits total connections to `max_connections`.
+    pub async fn get(&self) -> QdrantResult<PooledConnection> {
+        let permit = self
+            .inner
+            .semaphore
+            .acquire()
+            .await
+            .map_err(|e| QdrantError::Connection(format!("Semaphore closed: {}", e)))?;
+
+        // Try to take an idle connection
+        let driver = {
+            let mut idle = lock_idle_connections(&self.inner.idle);
+            idle.pop()
+        };
+
+        let driver = match driver {
+            Some(d) => d,
+            None => {
+                // No idle connection — create a new one
+                if self.inner.config.tls {
+                    QdrantDriver::connect_tls(&self.inner.config.host, self.inner.config.port)
+                        .await?
+                } else {
+                    QdrantDriver::connect(&self.inner.config.host, self.inner.config.port).await?
+                }
+            }
+        };
+
+        // Forget the permit — we'll manually add it back in PooledConnection::drop
+        permit.forget();
+
+        Ok(PooledConnection {
+            driver: Some(driver),
+            pool: Arc::clone(&self.inner),
+        })
+    }
+
+    /// Number of idle connections waiting for reuse.
+    pub async fn idle_count(&self) -> usize {
+        lock_idle_connections(&self.inner.idle).len()
+    }
+
+    /// Number of available permits (connections not in use).
+    pub fn available(&self) -> usize {
+        self.inner.semaphore.available_permits()
+    }
+
+    /// Maximum number of connections.
+    pub fn max_connections(&self) -> usize {
+        self.inner.config.max_connections
+    }
+}
+
+/// A pooled connection that returns itself to the idle queue on drop.
+pub struct PooledConnection {
+    driver: Option<QdrantDriver>,
+    pool: Arc<PoolInner>,
+}
+
+impl std::ops::Deref for PooledConnection {
+    type Target = QdrantDriver;
+
+    fn deref(&self) -> &Self::Target {
+        match self.driver.as_ref() {
+            Some(driver) => driver,
+            None => unreachable!("driver taken after drop"),
+        }
+    }
+}
+
+impl std::ops::DerefMut for PooledConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self.driver.as_mut() {
+            Some(driver) => driver,
+            None => unreachable!("driver taken after drop"),
+        }
+    }
+}
+
+impl Drop for PooledConnection {
+    fn drop(&mut self) {
+        if let Some(driver) = self.driver.take() {
+            let mut idle = lock_idle_connections(&self.pool.idle);
+            if idle.len() < self.pool.config.max_connections {
+                idle.push(driver);
+            }
+            drop(idle);
+            // Always release a permit, even if we couldn't return to idle.
+            self.pool.semaphore.add_permits(1);
+        }
+    }
+}
+
+fn parse_endpoint_host_port(input: &str, default_port: u16) -> (String, u16) {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return ("localhost".to_string(), default_port);
+    }
+
+    if raw.contains("://")
+        && let Ok(uri) = raw.parse::<Uri>()
+    {
+        if let Some(host) = uri.host().filter(|host| !host.is_empty()) {
+            let port = uri.port_u16().unwrap_or(default_port);
+            return (host.to_string(), port);
+        }
+        return (raw.to_string(), default_port);
+    }
+
+    if raw.starts_with('[')
+        && let Some(end) = raw.find(']')
+    {
+        let host = &raw[1..end];
+        if host.is_empty() {
+            return (raw.to_string(), default_port);
+        }
+        let suffix = &raw[end + 1..];
+        let port = if suffix.is_empty() {
+            default_port
+        } else if let Some(port_str) = suffix.strip_prefix(':') {
+            match port_str.parse::<u16>() {
