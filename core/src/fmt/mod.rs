@@ -229,3 +229,118 @@ impl Formatter {
         if cmd.lock_nowait {
             write!(self.buffer, " nowait")?;
         } else if cmd.skip_locked {
+            write!(self.buffer, " skip locked")?;
+        }
+        writeln!(self.buffer)
+    }
+
+    fn format_merge(&mut self, cmd: &Qail) -> Result {
+        let Some(merge) = &cmd.merge else {
+            write!(self.buffer, "merge {}", cmd.table)?;
+            writeln!(self.buffer)?;
+            return Ok(());
+        };
+
+        write!(self.buffer, "merge ")?;
+        if cmd.only_table {
+            write!(self.buffer, "only ")?;
+        }
+        write!(self.buffer, "{}", cmd.table)?;
+        if let Some(alias) = &merge.target_alias {
+            write!(self.buffer, " as {}", alias)?;
+        }
+        write!(self.buffer, " using ")?;
+        match &merge.source {
+            MergeSource::Table { name, alias, only } => {
+                if *only {
+                    write!(self.buffer, "only ")?;
+                }
+                write!(self.buffer, "{}", name)?;
+                if let Some(alias) = alias {
+                    write!(self.buffer, " as {}", alias)?;
+                }
+            }
+            MergeSource::Query { query, alias } => {
+                write!(self.buffer, "(")?;
+                self.visit_cmd(query)?;
+                write!(self.buffer, ")")?;
+                if let Some(alias) = alias {
+                    write!(self.buffer, " as {}", alias)?;
+                }
+            }
+        }
+        write!(self.buffer, " on ")?;
+        self.format_conditions(&merge.on, LogicalOp::And)?;
+
+        for clause in &merge.clauses {
+            write!(self.buffer, " when ")?;
+            match clause.match_kind {
+                MergeMatchKind::Matched => write!(self.buffer, "matched")?,
+                MergeMatchKind::NotMatchedByTarget => write!(self.buffer, "not matched by target")?,
+                MergeMatchKind::NotMatchedBySource => write!(self.buffer, "not matched by source")?,
+            }
+            if !clause.condition.is_empty() {
+                write!(self.buffer, " and ")?;
+                self.format_conditions(&clause.condition, LogicalOp::And)?;
+            }
+            write!(self.buffer, " then ")?;
+            self.format_merge_action(&clause.action)?;
+        }
+        if let Some(returning) = &cmd.returning
+            && !returning.is_empty()
+        {
+            write!(self.buffer, " returning ")?;
+            for (i, expr) in returning.iter().enumerate() {
+                if i > 0 {
+                    write!(self.buffer, ", ")?;
+                }
+                self.format_column(expr)?;
+            }
+        }
+        writeln!(self.buffer)?;
+        Ok(())
+    }
+
+    fn format_merge_action(&mut self, action: &MergeAction) -> Result {
+        match action {
+            MergeAction::Update { assignments } => {
+                write!(self.buffer, "update set ")?;
+                for (i, (col, expr)) in assignments.iter().enumerate() {
+                    if i > 0 {
+                        write!(self.buffer, ", ")?;
+                    }
+                    write!(self.buffer, "{} = {}", col, expr)?;
+                }
+            }
+            MergeAction::Insert {
+                columns,
+                values,
+                overriding,
+                default_values,
+            } => {
+                write!(self.buffer, "insert")?;
+                if !columns.is_empty() {
+                    write!(self.buffer, " ({})", columns.join(", "))?;
+                }
+                match overriding {
+                    Some(crate::ast::OverridingKind::SystemValue) => {
+                        write!(self.buffer, " overriding system value")?
+                    }
+                    Some(crate::ast::OverridingKind::UserValue) => {
+                        write!(self.buffer, " overriding user value")?
+                    }
+                    None => {}
+                }
+                if *default_values {
+                    write!(self.buffer, " default values")?;
+                    return Ok(());
+                }
+                write!(self.buffer, " values (")?;
+                for (i, value) in values.iter().enumerate() {
+                    if i > 0 {
+                        write!(self.buffer, ", ")?;
+                    }
+                    write!(self.buffer, "{}", value)?;
+                }
+                write!(self.buffer, ")")?;
+            }

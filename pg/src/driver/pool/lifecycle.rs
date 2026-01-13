@@ -119,3 +119,125 @@ impl PgPoolInner {
                 host = %self.config.host,
                 port = self.config.port,
                 user = %self.config.user,
+                db = %self.config.database,
+                "pool_return_desynced: dropping connection due to prior I/O/protocol desync"
+            );
+            record_pool_connection_destroy("pool_desynced_drop");
+            pool_churn_record_destroy(&self.config, "return_desynced");
+            return;
+        }
+
+        if self.closed.load(Ordering::Relaxed) {
+            record_pool_connection_destroy("pool_closed_drop");
+            return;
+        }
+
+        let mut connections = self.connections.lock().await;
+        if connections.len() < self.config.max_connections {
+            connections.push(PooledConn {
+                conn,
+                created_at,
+                last_used: Instant::now(),
+            });
+        } else {
+            record_pool_connection_destroy("pool_overflow_drop");
+        }
+    }
+
+    /// Get a healthy connection from the pool, or None if pool is empty.
+    async fn get_healthy_connection(&self) -> Option<PooledConn> {
+        let mut connections = self.connections.lock().await;
+
+        while let Some(pooled) = connections.pop() {
+            if pooled.last_used.elapsed() > self.config.idle_timeout {
+                tracing::debug!(
+                    idle_secs = pooled.last_used.elapsed().as_secs(),
+                    timeout_secs = self.config.idle_timeout.as_secs(),
+                    "pool_checkout_evict: connection exceeded idle timeout"
+                );
+                record_pool_connection_destroy("idle_timeout_evict");
+                continue;
+            }
+
+            if let Some(max_life) = self.config.max_lifetime
+                && pooled.created_at.elapsed() > max_life
+            {
+                tracing::debug!(
+                    age_secs = pooled.created_at.elapsed().as_secs(),
+                    max_lifetime_secs = max_life.as_secs(),
+                    "pool_checkout_evict: connection exceeded max lifetime"
+                );
+                record_pool_connection_destroy("max_lifetime_evict");
+                continue;
+            }
+
+            return Some(pooled);
+        }
+
+        None
+    }
+}
+
+/// # Example
+/// ```ignore
+/// let config = PoolConfig::new("localhost", 5432, "user", "db")
+///     .password("secret")
+///     .max_connections(20);
+/// let pool = PgPool::connect(config).await?;
+/// // Get a connection from the pool
+/// let mut conn = pool.acquire_raw().await?;
+/// conn.simple_query("SELECT 1").await?;
+/// ```
+#[derive(Clone)]
+pub struct PgPool {
+    pub(super) inner: Arc<PgPoolInner>,
+}
+
+impl PgPool {
+    /// Create a pool from `qail.toml` (loads and parses automatically).
+    ///
+    /// # Example
+    /// ```ignore
+    /// let pool = PgPool::from_config().await?;
+    /// ```
+    pub async fn from_config() -> PgResult<Self> {
+        let qail = qail_core::config::QailConfig::load()
+            .map_err(|e| PgError::Connection(format!("Config error: {}", e)))?;
+        let config = PoolConfig::from_qail_config(&qail)?;
+        Self::connect(config).await
+    }
+
+    /// Create a new connection pool.
+    pub async fn connect(config: PoolConfig) -> PgResult<Self> {
+        validate_pool_config(&config)?;
+
+        // validate_pool_config leaves at least one shared slot.
+        let reserved: usize = config.nested_reserve.iter().sum();
+        let semaphore = Semaphore::new(config.max_connections - reserved);
+        let nested_semaphores = config
+            .nested_reserve
+            .iter()
+            .map(|&slots| Semaphore::new(slots))
+            .collect();
+
+        let mut initial_connections = Vec::new();
+        for _ in 0..config.min_connections {
+            let conn = Self::create_connection(&config).await?;
+            initial_connections.push(PooledConn {
+                conn,
+                created_at: Instant::now(),
+                last_used: Instant::now(),
+            });
+        }
+
+        let initial_count = initial_connections.len();
+
+        let inner = Arc::new(PgPoolInner {
+            config,
+            connections: Mutex::new(initial_connections),
+            semaphore,
+            nested_semaphores,
+            level_holders: LevelHolders::default(),
+            closed: AtomicBool::new(false),
+            active_count: AtomicUsize::new(0),
+            total_created: AtomicUsize::new(initial_count),
