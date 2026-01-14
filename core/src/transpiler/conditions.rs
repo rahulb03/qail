@@ -115,3 +115,120 @@ fn resolve_col_syntax(col: &str, cmd: &Qail, generator: &dyn SqlGenerator) -> St
     let col_name = parts[0];
     let path = &parts[1..];
     generator.json_access(col_name, path)
+}
+
+fn render_qualified_column(
+    qualifier: &str,
+    column_parts: &[&str],
+    generator: &dyn SqlGenerator,
+) -> String {
+    if column_parts == ["*"] {
+        return format!("{}.*", generator.quote_identifier(qualifier));
+    }
+    format!(
+        "{}.{}",
+        generator.quote_identifier(qualifier),
+        generator.quote_identifier(&column_parts.join("."))
+    )
+}
+
+/// `base[inner]`, with the base parenthesized when PostgreSQL cannot subscript
+/// it directly (function results, constructors, literals).
+pub(crate) fn subscript_sql(base: &Expr, base_sql: String, inner: &str) -> String {
+    if base.needs_parens_for_subscript() {
+        format!("({base_sql})[{inner}]")
+    } else {
+        format!("{base_sql}[{inner}]")
+    }
+}
+
+/// Slice bounds `lower:upper`; an omitted bound renders empty.
+pub(crate) fn slice_bounds_sql(
+    lower: &Option<Box<Expr>>,
+    upper: &Option<Box<Expr>>,
+    mut render: impl FnMut(&Expr) -> String,
+) -> String {
+    let lower = lower.as_deref().map(&mut render).unwrap_or_default();
+    let upper = upper.as_deref().map(&mut render).unwrap_or_default();
+    format!("{lower}:{upper}")
+}
+
+fn resolve_text_search_vector(
+    expr: &Expr,
+    generator: &dyn SqlGenerator,
+    context: Option<&Qail>,
+) -> Option<String> {
+    let Expr::Named(columns) = expr else {
+        return None;
+    };
+
+    let parts: Vec<String> = columns
+        .split(',')
+        .map(str::trim)
+        .filter(|column| !column.is_empty())
+        .map(|column| {
+            let rendered = if let Some(cmd) = context {
+                resolve_col_syntax(column, cmd, generator)
+            } else {
+                generator.quote_identifier(column)
+            };
+            format!("coalesce({}, '')", rendered)
+        })
+        .collect();
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" || ' ' || "))
+    }
+}
+
+fn condition_left_sql(expr: &Expr, generator: &dyn SqlGenerator, context: Option<&Qail>) -> String {
+    match expr {
+        Expr::Named(name) | Expr::Aliased { name, .. } => {
+            if name.starts_with('{') && name.ends_with('}') {
+                name[1..name.len() - 1].to_string()
+            } else if let Some(cmd) = context {
+                resolve_col_syntax(name, cmd, generator)
+            } else {
+                generator.quote_identifier(name)
+            }
+        }
+        Expr::JsonAccess {
+            column,
+            path_segments,
+            ..
+        } => render_json_access(column, path_segments, generator),
+        Expr::Literal(value) => condition_value_sql_with_context(value, generator, context),
+        Expr::Aggregate { .. } => crate::transpiler::aggregate::aggregate_call_sql(
+            expr,
+            &|col| match context {
+                Some(cmd) => resolve_col_syntax(col, cmd, generator),
+                None => generator.quote_identifier(col),
+            },
+            &|arg| condition_left_sql(arg, generator, context),
+            &|conditions| {
+                conditions
+                    .iter()
+                    .map(|condition| condition.to_sql(generator, context))
+                    .collect::<Vec<_>>()
+                    .join(" AND ")
+            },
+        ),
+        Expr::Case {
+            when_clauses,
+            else_value,
+            ..
+        } => {
+            let mut sql = String::from("CASE");
+            for (condition, value) in when_clauses {
+                sql.push_str(&format!(
+                    " WHEN {} THEN {}",
+                    condition.to_sql(generator, context),
+                    condition_left_sql(value, generator, context)
+                ));
+            }
+            if let Some(value) = else_value {
+                sql.push_str(&format!(
+                    " ELSE {}",
+                    condition_left_sql(value, generator, context)

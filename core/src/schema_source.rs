@@ -230,3 +230,120 @@ fn collect_qail_files(
                 continue;
             }
             out.push(path);
+        }
+    }
+
+    Ok(())
+}
+
+fn sort_paths_by_relative_path(root: &Path, files: &mut [PathBuf]) {
+    files.sort_by(|a, b| {
+        let ar = a.strip_prefix(root).ok().unwrap_or(a);
+        let br = b.strip_prefix(root).ok().unwrap_or(b);
+        ar.to_string_lossy().cmp(&br.to_string_lossy())
+    });
+}
+
+fn apply_module_order(root: &Path, all_files: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+    let order_path = root.join(MODULE_ORDER_FILE);
+    if !order_path.exists() {
+        return Ok(all_files);
+    }
+
+    let order_text = fs::read_to_string(&order_path).map_err(|e| {
+        format!(
+            "Failed to read schema module order file '{}': {}",
+            order_path.display(),
+            e
+        )
+    })?;
+
+    let root_canonical = root.canonicalize().map_err(|e| {
+        format!(
+            "Failed to canonicalize schema root '{}': {}",
+            root.display(),
+            e
+        )
+    })?;
+
+    let mut known_modules: HashMap<PathBuf, PathBuf> = HashMap::new();
+    for module in &all_files {
+        let canonical = module.canonicalize().map_err(|e| {
+            format!(
+                "Failed to canonicalize schema module '{}': {}",
+                module.display(),
+                e
+            )
+        })?;
+        known_modules.insert(canonical, module.clone());
+    }
+
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
+    let mut strict_manifest_from_order = false;
+
+    let mut push_module = |canonical: PathBuf, source_entry: &str| -> Result<(), String> {
+        if let Some(original) = known_modules.get(&canonical) {
+            if seen.insert(canonical) {
+                ordered.push(original.clone());
+            }
+            Ok(())
+        } else {
+            Err(format!(
+                "Order file '{}' references '{}' but it is not a loadable .qail module",
+                order_path.display(),
+                source_entry
+            ))
+        }
+    };
+
+    for (line_no, raw) in order_text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        if let Some(comment) = line.strip_prefix("--") {
+            let comment = comment.trim();
+            if comment.eq_ignore_ascii_case(ORDER_STRICT_DIRECTIVE) {
+                strict_manifest_from_order = true;
+            }
+            continue;
+        }
+
+        if line.eq_ignore_ascii_case(ORDER_STRICT_SHORTHAND) {
+            strict_manifest_from_order = true;
+            continue;
+        }
+
+        let requested = root.join(line);
+        let canonical = requested.canonicalize().map_err(|e| {
+            format!(
+                "Order file '{}': line {} references '{}' which cannot be resolved: {}",
+                order_path.display(),
+                line_no + 1,
+                line,
+                e
+            )
+        })?;
+
+        if !canonical.starts_with(&root_canonical) {
+            return Err(format!(
+                "Order file '{}': line {} escapes schema root with '{}'",
+                order_path.display(),
+                line_no + 1,
+                line
+            ));
+        }
+
+        if canonical.is_dir() {
+            let mut nested = Vec::new();
+            let mut nested_visited = HashSet::new();
+            nested_visited.insert(canonical);
+            collect_qail_files(
+                &requested,
+                &root_canonical,
+                &mut nested_visited,
+                &mut nested,
+            )?;
+            sort_paths_by_relative_path(root, &mut nested);
