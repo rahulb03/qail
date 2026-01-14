@@ -227,3 +227,118 @@ func manyParamColumnName(idx int) string {
 
 func buildManyParamsCreateSQL() string {
 	var b strings.Builder
+	b.WriteString("CREATE TABLE IF NOT EXISTS qail_bench_many_params (slot INTEGER PRIMARY KEY, total BIGINT NOT NULL")
+	for idx := 0; idx < manyParamsParamCount; idx++ {
+		b.WriteString(", ")
+		b.WriteString(manyParamColumnName(idx))
+		b.WriteString(" INTEGER NOT NULL")
+	}
+	b.WriteByte(')')
+	return b.String()
+}
+
+func buildManyParamsIndexSQL() string {
+	var b strings.Builder
+	b.WriteString("CREATE UNIQUE INDEX IF NOT EXISTS qail_bench_many_params_lookup_idx ON qail_bench_many_params (")
+	for idx := 0; idx < manyParamsParamCount; idx++ {
+		if idx > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(manyParamColumnName(idx))
+	}
+	b.WriteByte(')')
+	return b.String()
+}
+
+func buildManyParamsInsertSQL(startSlot, endSlot int) string {
+	sumCoeff := 0
+	for idx := 0; idx < manyParamsParamCount; idx++ {
+		sumCoeff += idx + 1
+	}
+
+	var b strings.Builder
+	b.WriteString("INSERT INTO qail_bench_many_params (slot, total")
+	for idx := 0; idx < manyParamsParamCount; idx++ {
+		b.WriteString(", ")
+		b.WriteString(manyParamColumnName(idx))
+	}
+	b.WriteString(") SELECT gs, ")
+	b.WriteString(fmt.Sprintf("(gs * %d)::bigint", sumCoeff))
+	for idx := 0; idx < manyParamsParamCount; idx++ {
+		b.WriteString(fmt.Sprintf(", gs * %d", idx+1))
+	}
+	b.WriteString(fmt.Sprintf(" FROM generate_series(%d, %d) AS gs ON CONFLICT (slot) DO NOTHING", startSlot, endSlot))
+	return b.String()
+}
+
+func buildManyParamsSelectSQL() string {
+	var b strings.Builder
+	b.WriteString("SELECT total FROM qail_bench_many_params WHERE ")
+	for idx := 0; idx < manyParamsParamCount; idx++ {
+		if idx > 0 {
+			b.WriteString(" AND ")
+		}
+		b.WriteString(manyParamColumnName(idx))
+		b.WriteString(fmt.Sprintf(" = $%d::int", idx+1))
+	}
+	b.WriteString(" LIMIT 1")
+	return b.String()
+}
+
+func modeWorkloadFromName(name string) (modeWorkload, error) {
+	switch name {
+	case "point", "lookup":
+		return modeWorkload{
+			name:                    "point",
+			sql:                     sqlByID,
+			batchSize:               pointBatchSize,
+			iterations:              pointIterations,
+			latencySamples:          2000,
+			mode:                    resultModePointRows,
+			requiresBenchPayload:    false,
+			requiresBenchManyParams: false,
+		}, nil
+	case "wide_rows", "wide":
+		return modeWorkload{
+			name:                    "wide_rows",
+			sql:                     payloadRowsSQL,
+			batchSize:               wideRowsBatchSize,
+			iterations:              wideRowsIterations,
+			latencySamples:          120,
+			mode:                    resultModeWideRows,
+			requiresBenchPayload:    true,
+			requiresBenchManyParams: false,
+		}, nil
+	case "large_rows", "large":
+		return modeWorkload{
+			name:                    "large_rows",
+			sql:                     payloadRowsSQL,
+			batchSize:               largeRowsBatchSize,
+			iterations:              largeRowsIterations,
+			latencySamples:          40,
+			mode:                    resultModeWideRows,
+			requiresBenchPayload:    true,
+			requiresBenchManyParams: false,
+		}, nil
+	case "many_params", "params":
+		return modeWorkload{
+			name:                    "many_params",
+			sql:                     buildManyParamsSelectSQL(),
+			batchSize:               manyParamsBatchSize,
+			iterations:              manyParamsIterations,
+			latencySamples:          2000,
+			mode:                    resultModeScalarInt,
+			requiresBenchPayload:    false,
+			requiresBenchManyParams: true,
+		}, nil
+	case "aggregate", "agg", "server_heavy":
+		return modeWorkload{
+			name:                    "aggregate",
+			sql:                     aggregateSQL,
+			batchSize:               aggregateBatchSize,
+			iterations:              aggregateIterations,
+			latencySamples:          40,
+			mode:                    resultModeAggregateScalars,
+			requiresBenchPayload:    true,
+			requiresBenchManyParams: false,
+		}, nil
