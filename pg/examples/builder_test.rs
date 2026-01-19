@@ -218,3 +218,113 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             failed += 1;
             println!("❌ eq(): {}", e);
         }
+    }
+
+    // Test 9: ne()
+    let q = Qail::get("harbors")
+        .column("id")
+        .filter_cond(ne("id", 1))
+        .limit(3);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ ne() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ ne(): {}", e);
+        }
+    }
+
+    // Test 10: gt()
+    let q = Qail::get("harbors")
+        .column("id")
+        .filter_cond(gt("id", 5))
+        .limit(3);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ gt() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ gt(): {}", e);
+        }
+    }
+
+    // Test 11: gte()
+    let q = Qail::get("harbors")
+        .column("id")
+        .filter_cond(gte("id", 5))
+        .limit(3);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ gte() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ gte(): {}", e);
+        }
+    }
+
+    // Test 12: lt()
+    let q = Qail::get("harbors")
+        .column("id")
+        .filter_cond(lt("id", 5))
+        .limit(3);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ lt() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ lt(): {}", e);
+        }
+    }
+
+    // Test 13: lte()
+    let q = Qail::get("harbors")
+        .column("id")
+        .filter_cond(lte("id", 5))
+        .limit(3);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ lte() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ lte(): {}", e);
+        }
+    }
+
+    // ========================================================================
+    // PATTERN MATCHING
+    // ========================================================================
+    println!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    println!("PATTERN MATCHING");
+    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+    // Test 14: like()
+    let q = Qail::get("harbors")
+        .column("name")
+        .filter_cond(like("name", "Harbor%"))
+        .limit(3);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ like() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ like(): {}", e);
+        }
+    }
+
+    // Test 15: not_like()
+    let q = Qail::get("harbors")
+        .column("name")
+        .filter_cond(not_like("name", "Harbor 1%"))
+        .limit(3);
