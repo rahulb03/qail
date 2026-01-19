@@ -104,3 +104,109 @@ impl ColumnType {
     /// Container/blob-like types (JSONB, BYTEA, ARRAY, RANGE, INTERVAL) are rejected.
     pub const fn can_be_primary_key(&self) -> bool {
         matches!(
+            self,
+            Self::Uuid
+                | Self::Text
+                | Self::Varchar(_)
+                | Self::Int
+                | Self::BigInt
+                | Self::Serial
+                | Self::BigSerial
+                | Self::Bool
+                | Self::Float
+                | Self::Decimal(_)
+                | Self::Timestamp
+                | Self::Timestamptz
+                | Self::Date
+                | Self::Time
+                | Self::Enum { .. }
+                | Self::Cidr
+                | Self::Inet
+                | Self::MacAddr
+        )
+    }
+
+    /// Native variant whose value mapping (Rust type, decoder) also fits this
+    /// exact raw type, e.g. `JSON` → `Jsonb`, `TIMESTAMP(3)` → `Timestamp`.
+    /// Returns `self` unchanged when there is no closer native variant.
+    pub fn native_family(&self) -> Self {
+        let Self::Range(raw) = self else {
+            return self.clone();
+        };
+        let upper = raw.to_ascii_uppercase();
+        let base = upper.split('(').next().unwrap_or(&upper).trim();
+        match base {
+            "JSON" => Self::Jsonb,
+            "REAL" => Self::Float,
+            "TIMESTAMP" => Self::Timestamp,
+            "TIMESTAMPTZ" => Self::Timestamptz,
+            "TIME" => Self::Time,
+            "CHARACTER" | "BPCHAR" => Self::Varchar(None),
+            _ if base.starts_with("INTERVAL") => Self::Interval,
+            _ => self.clone(),
+        }
+    }
+
+    /// Check if this type supports indexing.
+    /// Most types support indexing except large binary/JSON types.
+    pub const fn supports_indexing(&self) -> bool {
+        !matches!(self, Self::Jsonb | Self::Bytea)
+    }
+
+    /// Check if this type requires a default value when NOT NULL.
+    pub const fn requires_default_when_not_null(&self) -> bool {
+        matches!(self, Self::Serial | Self::BigSerial)
+    }
+
+    /// Get a human-readable name for error messages.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Uuid => "UUID",
+            Self::Text => "TEXT",
+            Self::Varchar(_) => "VARCHAR",
+            Self::Int => "INT",
+            Self::BigInt => "BIGINT",
+            Self::Serial => "SERIAL",
+            Self::BigSerial => "BIGSERIAL",
+            Self::Bool => "BOOLEAN",
+            Self::Float => "FLOAT",
+            Self::Decimal(_) => "DECIMAL",
+            Self::Jsonb => "JSONB",
+            Self::Timestamp => "TIMESTAMP",
+            Self::Timestamptz => "TIMESTAMPTZ",
+            Self::Date => "DATE",
+            Self::Time => "TIME",
+            Self::Bytea => "BYTEA",
+            Self::Array(_) => "ARRAY",
+            Self::Enum { .. } => "ENUM",
+            Self::Range(_) => "RANGE",
+            Self::Interval => "INTERVAL",
+            Self::Cidr => "CIDR",
+            Self::Inet => "INET",
+            Self::MacAddr => "MACADDR",
+        }
+    }
+}
+
+impl fmt::Display for ColumnType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.to_pg_type())
+    }
+}
+
+/// Parse a string into ColumnType (for backward compatibility with .qail files).
+/// This is ONLY used when parsing .qail text files, not in the builder API.
+impl std::str::FromStr for ColumnType {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let raw = s.trim();
+        let lower = raw.to_lowercase();
+
+        if let Some(inner) = lower.strip_suffix("[]") {
+            let inner = inner.trim();
+            if inner.is_empty() {
+                return Err(());
+            }
+            let inner_ty = match inner.parse::<ColumnType>() {
+                Ok(ty) => ty,
