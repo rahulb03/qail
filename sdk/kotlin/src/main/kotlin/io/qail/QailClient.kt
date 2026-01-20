@@ -130,3 +130,135 @@ class QailClient(@PublishedApi internal val config: QailConfig) {
         request(HttpMethod.Post, "/qail") {
             setBody(dsl)
             contentType(ContentType.Text.Plain)
+        }
+
+    /** Execute raw Qail DSL via fast protocol (array-of-arrays). */
+    suspend fun queryFast(dsl: String): FastQueryResponse =
+        request(HttpMethod.Post, "/qail/fast") {
+            setBody(dsl)
+            contentType(ContentType.Text.Plain)
+        }
+
+    /** Execute a batch of Qail DSL queries. */
+    suspend inline fun <reified T> batch(queries: List<String>): BatchResponse<T> =
+        request(HttpMethod.Post, "/qail/batch") {
+            setBody(mapOf("queries" to queries))
+            contentType(ContentType.Application.Json)
+        }
+
+    // ── Utilities ───────────────────────────────────────────────────
+
+    /** Health check. */
+    suspend fun health(): HealthResponse = request(HttpMethod.Get, "/health")
+
+    /** Get OpenAPI spec. */
+    suspend fun openapi(): JsonObject = request(HttpMethod.Get, "/api/_openapi")
+
+    /** Get schema introspection. */
+    suspend fun schema(): JsonObject = request(HttpMethod.Get, "/api/_schema")
+
+    /** Generate TypeScript interfaces from the gateway schema. */
+    suspend fun generateTypes(): String = requestText(HttpMethod.Get, "/api/_schema/typescript")
+
+    // ── Transactions ────────────────────────────────────────────────
+
+    /** Start a new transaction session. */
+    suspend fun beginTxn(): QailTxnSession {
+        val res: TxnBeginResponse = request(HttpMethod.Post, "/txn/begin")
+        return QailTxnSession(this, res.txnId)
+    }
+
+    // ── Realtime (WebSocket) ────────────────────────────────────────
+
+    /**
+     * Subscribe to a Postgres LISTEN channel via WebSocket.
+     *
+     * ```kotlin
+     * val sub = qail.subscribe("orders") { payload ->
+     *     println("Got: $payload")
+     * }
+     * // Later...
+     * sub.unsubscribe()
+     * ```
+     */
+    fun subscribe(
+        channel: String,
+        scope: CoroutineScope = CoroutineScope(Dispatchers.IO),
+        onMessage: (String) -> Unit,
+    ): QailSubscription {
+        val sub = WebSocketSubscriptionImpl()
+
+        sub.job = scope.launch {
+            val token = config.token ?: config.tokenProvider?.invoke()
+            val wsUrl = buildWebSocketUrl(token)
+
+            try {
+                client.webSocket({
+                    url(wsUrl)
+                    config.headers.forEach { (k, v) -> header(k, v) }
+                    if (config.wsAuthMode == WebSocketAuthMode.HEADER && token != null) {
+                        header(HttpHeaders.Authorization, "Bearer $token")
+                    }
+                }) {
+                    // Send the gateway's canonical subscribe message.
+                    val cmd = kotlinx.serialization.json.buildJsonObject {
+                        put("type", kotlinx.serialization.json.JsonPrimitive("subscribe"))
+                        put("channel", kotlinx.serialization.json.JsonPrimitive(channel))
+                    }
+                    send(Frame.Text(json.encodeToString(kotlinx.serialization.json.JsonObject.serializer(), cmd)))
+
+                    for (frame in incoming) {
+                        if (!sub.active) break
+                        if (frame is Frame.Text) {
+                            try {
+                                val msg = json.decodeFromString<JsonObject>(frame.readText())
+                                val ch = msg["channel"]?.jsonPrimitive?.contentOrNull
+                                val payloadElement = msg["payload"]
+                                val payload = payloadElement?.jsonPrimitive?.contentOrNull ?: payloadElement?.toString()
+                                if (ch == channel && payload != null) {
+                                    onMessage(payload)
+                                }
+                            } catch (_: Exception) { }
+                        }
+                    }
+                }
+            } finally {
+                sub.markClosed()
+            }
+        }
+
+        return sub
+    }
+
+    // ── Raw HTTP (for Workers endpoints) ────────────────────────────
+    // Mirrors the Swift SDK's public raw-HTTP surface so app code can reach
+    // arbitrary Worker routes (/search, /destinations, /locations, /booking/*)
+    // that are not gateway auto-REST tables. Bodies are any @Serializable value;
+    // Ktor's ContentNegotiation serializes them with the configured Json.
+
+    /** GET an arbitrary path, decoding the JSON response into [T]. */
+    suspend inline fun <reified T> get(path: String): T =
+        request(HttpMethod.Get, path)
+
+    /** POST an arbitrary path with an optional JSON body. */
+    suspend inline fun <reified T> post(path: String, body: Any? = null): T =
+        request(HttpMethod.Post, path) {
+            if (body != null) {
+                contentType(ContentType.Application.Json)
+                setBody(body)
+            }
+        }
+
+    /** PATCH an arbitrary path with an optional JSON body. */
+    suspend inline fun <reified T> patch(path: String, body: Any? = null): T =
+        request(HttpMethod.Patch, path) {
+            if (body != null) {
+                contentType(ContentType.Application.Json)
+                setBody(body)
+            }
+        }
+
+    /** PUT an arbitrary path with an optional JSON body. */
+    suspend inline fun <reified T> put(path: String, body: Any? = null): T =
+        request(HttpMethod.Put, path) {
+            if (body != null) {
