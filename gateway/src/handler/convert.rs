@@ -91,3 +91,96 @@ pub(crate) fn row_to_array(row: &qail_pg::PgRow) -> Vec<serde_json::Value> {
 /// Convert raw PostgreSQL bytes to JSON using OID + format (text/binary).
 #[inline]
 fn bytes_to_json_typed(bytes: &[u8], oid: u32, format: i16) -> serde_json::Value {
+    use qail_pg::protocol::types::oid as pg_oid;
+    use qail_pg::{Cidr, Date, FromPg, Inet, Json, MacAddr, Numeric, Time, Timestamp, Uuid};
+
+    if format == 0 {
+        // Text format.
+        return match std::str::from_utf8(bytes) {
+            Ok(s) => text_to_json_typed(s, oid),
+            Err(_) => serde_json::Value::String(format!("\\x{}", hex_encode(bytes))),
+        };
+    }
+
+    // Binary format.
+    match oid {
+        pg_oid::BOOL => match bool::from_pg(bytes, oid, format) {
+            Ok(b) => serde_json::Value::Bool(b),
+            Err(_) => serde_json::Value::Null,
+        },
+        pg_oid::INT2 | pg_oid::INT4 => match i32::from_pg(bytes, oid, format) {
+            Ok(n) => serde_json::Value::Number(n.into()),
+            Err(_) => serde_json::Value::Null,
+        },
+        pg_oid::INT8 | pg_oid::OID => match i64::from_pg(bytes, oid, format) {
+            Ok(n) => serde_json::Value::Number(n.into()),
+            Err(_) => serde_json::Value::Null,
+        },
+        pg_oid::FLOAT4 | pg_oid::FLOAT8 => match f64::from_pg(bytes, oid, format) {
+            Ok(f) => match serde_json::Number::from_f64(f) {
+                Some(num) => serde_json::Value::Number(num),
+                None => serde_json::Value::Null,
+            },
+            Err(_) => serde_json::Value::Null,
+        },
+        pg_oid::NUMERIC => match Numeric::from_pg(bytes, oid, format) {
+            Ok(n) => numeric_to_json(n.as_str()),
+            Err(_) => serde_json::Value::String(format!("\\x{}", hex_encode(bytes))),
+        },
+        pg_oid::JSON | pg_oid::JSONB => match Json::from_pg(bytes, oid, format) {
+            Ok(j) => match serde_json::from_str(&j.0) {
+                Ok(v) => v,
+                Err(_) => serde_json::Value::String(j.0),
+            },
+            Err(_) => serde_json::Value::String(format!("\\x{}", hex_encode(bytes))),
+        },
+        pg_oid::UUID => match Uuid::from_pg(bytes, oid, format) {
+            Ok(u) => serde_json::Value::String(u.0),
+            Err(_) => serde_json::Value::String(format!("\\x{}", hex_encode(bytes))),
+        },
+        pg_oid::INET => match Inet::from_pg(bytes, oid, format) {
+            Ok(v) => serde_json::Value::String(v.0),
+            Err(_) => serde_json::Value::String(format!("\\x{}", hex_encode(bytes))),
+        },
+        pg_oid::CIDR => match Cidr::from_pg(bytes, oid, format) {
+            Ok(v) => serde_json::Value::String(v.0),
+            Err(_) => serde_json::Value::String(format!("\\x{}", hex_encode(bytes))),
+        },
+        pg_oid::MACADDR => match MacAddr::from_pg(bytes, oid, format) {
+            Ok(v) => serde_json::Value::String(v.0),
+            Err(_) => serde_json::Value::String(format!("\\x{}", hex_encode(bytes))),
+        },
+        // Infinity keeps the text-format spelling; a saturated epoch number
+        // would read as a real instant.
+        pg_oid::TIMESTAMP | pg_oid::TIMESTAMPTZ => match Timestamp::from_pg(bytes, oid, format) {
+            Ok(ts) if ts.is_infinity() => serde_json::Value::String("infinity".to_string()),
+            Ok(ts) if ts.is_neg_infinity() => serde_json::Value::String("-infinity".to_string()),
+            Ok(ts) => serde_json::Value::Number(ts.to_unix_secs().into()),
+            Err(_) => serde_json::Value::String(format!("\\x{}", hex_encode(bytes))),
+        },
+        pg_oid::DATE => match Date::from_pg(bytes, oid, format) {
+            Ok(d) if d.is_infinity() => serde_json::Value::String("infinity".to_string()),
+            Ok(d) if d.is_neg_infinity() => serde_json::Value::String("-infinity".to_string()),
+            Ok(d) => serde_json::Value::Number(d.days.into()),
+            Err(_) => serde_json::Value::String(format!("\\x{}", hex_encode(bytes))),
+        },
+        pg_oid::TIME => match Time::from_pg(bytes, oid, format) {
+            Ok(t) => serde_json::Value::Number(t.usec.into()),
+            Err(_) => serde_json::Value::String(format!("\\x{}", hex_encode(bytes))),
+        },
+        _ => {
+            crate::metrics::record_rpc_binary_decode_fallback();
+            serde_json::Value::String(format!("\\x{}", hex_encode(bytes)))
+        }
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}

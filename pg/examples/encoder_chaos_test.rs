@@ -107,3 +107,112 @@ fn main() {
         (
             "GET filter Lt",
             Qail::get("t").filter("a", Operator::Lt, Value::Int(1)),
+        ),
+        (
+            "GET filter Lte",
+            Qail::get("t").filter("a", Operator::Lte, Value::Int(1)),
+        ),
+        (
+            "GET filter IsNull",
+            Qail::get("t").filter("a", Operator::IsNull, Value::Null),
+        ),
+        (
+            "GET filter IsNotNull",
+            Qail::get("t").filter("a", Operator::IsNotNull, Value::Null),
+        ),
+        (
+            "GET filter Like",
+            Qail::get("t").filter("a", Operator::Like, Value::String("%test%".into())),
+        ),
+        (
+            "GET filter ILike",
+            Qail::get("t").filter("a", Operator::ILike, Value::String("%test%".into())),
+        ),
+        (
+            "GET filter In",
+            Qail::get("t").filter("a", Operator::In, Value::String("1,2,3".into())),
+        ),
+        (
+            "GET filter NotIn",
+            Qail::get("t").filter("a", Operator::NotIn, Value::String("1,2,3".into())),
+        ),
+        // Edge: value types
+        ("ADD with null", Qail::add("t").set_value("a", Value::Null)),
+        (
+            "ADD with bool true",
+            Qail::add("t").set_value("a", Value::Bool(true)),
+        ),
+        (
+            "ADD with bool false",
+            Qail::add("t").set_value("a", Value::Bool(false)),
+        ),
+        (
+            "ADD with float",
+            Qail::add("t").set_value("a", Value::Float(9.87654)),
+        ),
+        (
+            "ADD with negative int",
+            Qail::add("t").set_value("a", Value::Int(-42)),
+        ),
+        (
+            "ADD with i64 max",
+            Qail::add("t").set_value("a", Value::Int(i64::MAX)),
+        ),
+        (
+            "ADD with i64 min",
+            Qail::add("t").set_value("a", Value::Int(i64::MIN)),
+        ),
+        (
+            "ADD with empty string",
+            Qail::add("t").set_value("a", Value::String("".into())),
+        ),
+        (
+            "ADD with long string",
+            Qail::add("t").set_value("a", Value::String("x".repeat(10000))),
+        ),
+        (
+            "ADD with unicode",
+            Qail::add("t").set_value("a", Value::String("中文🚀مرحبا".into())),
+        ),
+        (
+            "ADD with single quotes",
+            Qail::add("t").set_value("a", Value::String("it's a test".into())),
+        ),
+        (
+            "ADD with backslash",
+            Qail::add("t").set_value("a", Value::String("path\\to\\file".into())),
+        ),
+        // Edge: positional params
+        (
+            "GET with $1",
+            Qail::get("t").filter("id", Operator::Eq, Value::Param(1)),
+        ),
+        (
+            "GET with $0",
+            Qail::get("t").filter("id", Operator::Eq, Value::Param(0)),
+        ),
+        (
+            "GET with $9999",
+            Qail::get("t").filter("id", Operator::Eq, Value::Param(9999)),
+        ),
+        // Edge: named params
+        (
+            "GET with :name",
+            Qail::get("t").filter("id", Operator::Eq, Value::NamedParam("name".into())),
+        ),
+        // Edge: joins
+        (
+            "GET with INNER JOIN",
+            Qail::get("users").join(JoinKind::Inner, "orders", "users.id", "orders.user_id"),
+        ),
+        (
+            "GET with LEFT JOIN",
+            Qail::get("users").join(JoinKind::Left, "orders", "users.id", "orders.user_id"),
+        ),
+        (
+            "GET with RIGHT JOIN",
+            Qail::get("users").join(JoinKind::Right, "orders", "users.id", "orders.user_id"),
+        ),
+        (
+            "GET with FULL JOIN",
+            Qail::get("users").join(JoinKind::Full, "orders", "users.id", "orders.user_id"),
