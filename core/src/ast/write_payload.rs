@@ -231,3 +231,120 @@ pub fn check_insert_shape<E>(
     invalid: impl Fn(String) -> E,
 ) -> Result<(), E> {
     let payload = payload_cage(cmd);
+    let payload_len = payload.map_or(0, |cage| cage.conditions.len());
+    let shape = payload.map_or(PayloadShape::Empty, |cage| payload_shape(&cage.conditions));
+
+    if shape == PayloadShape::Mixed {
+        return Err(invalid(
+            "INSERT payload cannot mix positional values with named column assignments".to_string(),
+        ));
+    }
+
+    if cmd.default_values {
+        if cmd.source_query.is_some() || payload_len > 0 {
+            return Err(invalid(
+                "INSERT DEFAULT VALUES cannot combine source query or VALUES payload".to_string(),
+            ));
+        }
+    } else if cmd.source_query.is_some() {
+        if payload_len > 0 {
+            return Err(invalid(
+                "INSERT cannot combine source query with VALUES payload".to_string(),
+            ));
+        }
+    } else if payload_len == 0 {
+        return Err(invalid(
+            "INSERT requires VALUES, source query, or DEFAULT VALUES".to_string(),
+        ));
+    }
+
+    let explicit = explicit_write_columns(cmd);
+    if !explicit.is_empty() {
+        let columns = explicit
+            .iter()
+            .map(|expr| column("insert.column", expr))
+            .collect::<Result<Vec<_>, _>>()?;
+        check_unique_columns("INSERT", columns.clone(), &invalid)?;
+
+        if !cmd.default_values && cmd.source_query.is_none() && explicit.len() != payload_len {
+            return Err(invalid(
+                "INSERT column count must match value count".to_string(),
+            ));
+        }
+        if let Some(payload) = payload {
+            check_named_payload_order(
+                "INSERT",
+                &columns,
+                &payload.conditions,
+                &mut column,
+                &invalid,
+            )?;
+        }
+    } else if let Some(payload) = payload
+        && shape == PayloadShape::Named
+    {
+        let columns = payload
+            .conditions
+            .iter()
+            .map(|condition| column("insert.payload.column", &condition.left))
+            .collect::<Result<Vec<_>, _>>()?;
+        check_unique_columns("INSERT", columns, &invalid)?;
+    }
+
+    Ok(())
+}
+
+/// Validate UPDATE payload shape; arguments as in [`check_insert_shape`].
+pub fn check_update_shape<E>(
+    cmd: &Qail,
+    mut column: impl FnMut(&str, &Expr) -> Result<String, E>,
+    invalid: impl Fn(String) -> E,
+) -> Result<(), E> {
+    let Some(payload) = payload_cage(cmd).filter(|cage| !cage.conditions.is_empty()) else {
+        return Err(invalid(
+            "UPDATE requires at least one assignment".to_string(),
+        ));
+    };
+
+    let shape = payload_shape(&payload.conditions);
+    if shape == PayloadShape::Mixed {
+        return Err(invalid(
+            "UPDATE payload cannot mix positional values with named column assignments".to_string(),
+        ));
+    }
+
+    let explicit = explicit_write_columns(cmd);
+    if !explicit.is_empty() {
+        let columns = explicit
+            .iter()
+            .map(|expr| column("update.column", expr))
+            .collect::<Result<Vec<_>, _>>()?;
+        check_unique_columns("UPDATE", columns.clone(), &invalid)?;
+        if explicit.len() != payload.conditions.len() {
+            return Err(invalid(
+                "UPDATE column count must match value count".to_string(),
+            ));
+        }
+        check_named_payload_order(
+            "UPDATE",
+            &columns,
+            &payload.conditions,
+            &mut column,
+            &invalid,
+        )?;
+    } else {
+        if shape == PayloadShape::Positional {
+            return Err(invalid(
+                "UPDATE positional values require explicit target columns".to_string(),
+            ));
+        }
+        let columns = payload
+            .conditions
+            .iter()
+            .map(|condition| column("update.payload.column", &condition.left))
+            .collect::<Result<Vec<_>, _>>()?;
+        check_unique_columns("UPDATE", columns, &invalid)?;
+    }
+
+    Ok(())
+}

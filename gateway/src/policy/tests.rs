@@ -658,3 +658,224 @@ fn test_upsert_conflict_update_requires_update_policy() {
             &[("status", Expr::Named("EXCLUDED.status".to_string()))],
         );
     let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+    assert!(err.to_string().contains("Update"));
+}
+
+#[test]
+fn test_upsert_conflict_update_injects_update_policy_filter() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "create_orders".to_string(),
+        table: "orders".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Create],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+    engine.add_policy(PolicyDef {
+        name: "update_own_orders".to_string(),
+        table: "orders".to_string(),
+        filter: Some("operator_id = $user_id".to_string()),
+        role: None,
+        operations: vec![OperationType::Update],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "operator-1".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::add("orders")
+        .set_value("id", "order-1")
+        .set_value("status", "paid")
+        .on_conflict_update(
+            &["id"],
+            &[("status", Expr::Named("EXCLUDED.status".to_string()))],
+        );
+    engine.apply_policies(&auth, &mut cmd).unwrap();
+
+    assert!(cmd.cages.iter().any(|cage| {
+        matches!(cage.kind, CageKind::Filter)
+            && cage.conditions.iter().any(|condition| {
+                condition.left == Expr::Named("operator_id".to_string())
+                    && condition.value == Value::String("operator-1".to_string())
+            })
+    }));
+}
+
+#[test]
+fn test_vector_upsert_requires_create_policy() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "update_vectors".to_string(),
+        table: "embeddings".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Update],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "operator-1".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::upsert("embeddings");
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+    assert!(err.to_string().contains("Create"));
+}
+
+#[test]
+fn test_vector_upsert_requires_update_policy() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "create_vectors".to_string(),
+        table: "embeddings".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Create],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "operator-1".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::upsert("embeddings");
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+    assert!(err.to_string().contains("Update"));
+}
+
+#[test]
+fn test_vector_upsert_allows_create_and_update_policies() {
+    let mut engine = PolicyEngine::new();
+    for (name, operation) in [
+        ("create_vectors", OperationType::Create),
+        ("update_vectors", OperationType::Update),
+    ] {
+        engine.add_policy(PolicyDef {
+            name: name.to_string(),
+            table: "embeddings".to_string(),
+            filter: None,
+            role: None,
+            operations: vec![operation],
+            allowed_columns: vec![],
+            denied_columns: vec![],
+        });
+    }
+
+    let auth = AuthContext {
+        user_id: "operator-1".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::upsert("embeddings");
+    engine.apply_policies(&auth, &mut cmd).unwrap();
+}
+
+fn test_merge_command() -> Qail {
+    Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update(&[("name", Expr::Named("s.name".to_string()))])
+        .when_not_matched_insert(
+            &["id", "name"],
+            &[
+                Expr::Named("s.id".to_string()),
+                Expr::Named("s.name".to_string()),
+            ],
+        )
+}
+
+fn merge_policy_auth() -> AuthContext {
+    AuthContext {
+        user_id: "operator-1".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    }
+}
+
+fn add_unrestricted_merge_source_read_policy(engine: &mut PolicyEngine) {
+    engine.add_policy(PolicyDef {
+        name: "staging_users_read".to_string(),
+        table: "staging_users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+}
+
+#[test]
+fn test_merge_requires_create_and_update_policies_for_insert_update_merge() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "users_create".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Create],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+    add_unrestricted_merge_source_read_policy(&mut engine);
+
+    let mut cmd = test_merge_command();
+    let err = engine
+        .apply_policies(&merge_policy_auth(), &mut cmd)
+        .unwrap_err();
+
+    assert!(err.to_string().contains("Update"));
+}
+
+#[test]
+fn test_merge_rejects_filtered_policy_that_cannot_be_injected() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "users_create".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Create],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+    engine.add_policy(PolicyDef {
+        name: "users_update_tenant".to_string(),
+        table: "users".to_string(),
+        filter: Some("tenant_id = $tenant_id".to_string()),
+        role: None,
+        operations: vec![OperationType::Update],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+    add_unrestricted_merge_source_read_policy(&mut engine);
+
+    let mut cmd = test_merge_command();
+    let err = engine
+        .apply_policies(&merge_policy_auth(), &mut cmd)
+        .unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("cannot be safely enforced on MERGE")
+    );
+}
+
+#[test]
