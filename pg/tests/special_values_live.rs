@@ -290,3 +290,150 @@ async fn vec_array_decoders_match_binary_and_refuse_shapes_they_cannot_hold() ->
 async fn pg_array_keeps_shape_nulls_and_bounds_in_both_formats() -> PgResult<()> {
     let pool = pool().await?;
     let mut conn = pool.acquire_system().await?;
+    let pg = conn.get_mut()?;
+
+    let (text, binary) = text_and_binary(
+        pg,
+        "SELECT '{{1,2,3},{4,NULL,6}}'::int4[], \
+                '[0:1][-2:-1]={{a,b},{c,NULL}}'::text[], \
+                '{}'::int8[], \
+                ARRAY[[[1]],[[2]]]::int8[]",
+    )
+    .await?;
+    let ints = assert_text_matches_binary::<PgArray<i64>>("int4[][]", &text, &binary, 0)
+        .expect("int4[][] text");
+    assert_eq!(
+        ints.dimensions(),
+        &[
+            ArrayDimension {
+                len: 2,
+                lower_bound: 1
+            },
+            ArrayDimension {
+                len: 3,
+                lower_bound: 1
+            }
+        ]
+    );
+    assert_eq!(
+        ints.elements(),
+        &[Some(1), Some(2), Some(3), Some(4), None, Some(6)]
+    );
+    let texts = assert_text_matches_binary::<PgArray<String>>("text[][] bounds", &text, &binary, 1)
+        .expect("text[][] text");
+    assert_eq!(
+        texts.dimensions(),
+        &[
+            ArrayDimension {
+                len: 2,
+                lower_bound: 0
+            },
+            ArrayDimension {
+                len: 2,
+                lower_bound: -2
+            }
+        ]
+    );
+    assert_eq!(texts.elements()[3], None);
+    let empty = assert_text_matches_binary::<PgArray<i64>>("empty int8[]", &text, &binary, 2)
+        .expect("empty text");
+    assert_eq!(empty.ndim(), 0);
+    let cube = assert_text_matches_binary::<PgArray<i64>>("int8[][][]", &text, &binary, 3)
+        .expect("3-D text");
+    assert_eq!(cube.ndim(), 3);
+
+    let (text, binary) = text_and_binary(
+        pg,
+        "SELECT '{1.5,NaN,Infinity,-Infinity,NULL}'::numeric[], \
+                '{2026-09-30,infinity,\"0044-03-15 BC\"}'::date[], \
+                '{24:00,12:30:00.5}'::time[], \
+                ARRAY['2026-09-30 14:05:06.5+02'::timestamptz, 'infinity', NULL]",
+    )
+    .await?;
+    assert_text_matches_binary::<PgArray<Numeric>>("numeric[]", &text, &binary, 0)
+        .expect("numeric[] text");
+    assert_text_matches_binary::<PgArray<Date>>("date[]", &text, &binary, 1).expect("date[] text");
+    assert_text_matches_binary::<PgArray<Time>>("time[]", &text, &binary, 2).expect("time[] text");
+    assert_text_matches_binary::<PgArray<Timestamp>>("timestamptz[]", &text, &binary, 3)
+        .expect("timestamptz[] text");
+
+    for output in ["hex", "escape"] {
+        pg.execute_simple(&format!("SET LOCAL bytea_output = '{output}'"))
+            .await?;
+        let (text, binary) = text_and_binary(
+            pg,
+            r"SELECT ARRAY['\x015c22'::bytea, NULL, '\x'::bytea, 'a,b{}'::bytea]",
+        )
+        .await?;
+        assert_text_matches_binary::<PgArray<Vec<u8>>>(
+            &format!("bytea[] ({output})"),
+            &text,
+            &binary,
+            0,
+        )
+        .expect("bytea[] text");
+    }
+    conn.release_checked().await
+}
+
+#[tokio::test]
+#[ignore = "Requires local PostgreSQL via QAIL_TEST_DB_URL"]
+async fn non_finite_float_preview_does_not_compare_against_a_column() -> PgResult<()> {
+    let pool = pool().await?;
+    let mut conn = pool.acquire_system().await?;
+    let pg = conn.get_mut()?;
+    pg.execute_simple(
+        "CREATE TEMP TABLE qail_float_preview (x float8, inf float8, nan float8) ON COMMIT DROP; \
+         INSERT INTO qail_float_preview VALUES (2, 2, 2), ('Infinity', 0, 0)",
+    )
+    .await?;
+
+    // The documented spelling for a special value: a cast text literal.
+    let special = Qail::get("qail_float_preview").filter(
+        "x",
+        Operator::Eq,
+        Value::Expr(Box::new(cast(text("Infinity"), "float8").build())),
+    );
+    let (special_sql, special_params) = AstEncoder::encode_cmd_sql(&special)?;
+    let native_rows = pg.query_rows(&special_sql, &special_params).await?;
+    let preview_sql = special.to_sql();
+    let preview_rows = pg.query_rows(&preview_sql, &[]).await?;
+    println!(
+        "cast literal: native {special_sql:?} -> {} row(s); preview {preview_sql:?} -> {} row(s)",
+        native_rows.len(),
+        preview_rows.len()
+    );
+    assert_eq!(native_rows.len(), 1);
+    assert_eq!(preview_rows.len(), 1);
+    let finite = Qail::get("qail_float_preview").filter("x", Operator::Eq, Value::Float(2.0));
+    let (finite_sql, finite_params) = AstEncoder::encode_cmd_sql(&finite)?;
+    let finite_rows = pg.query_rows(&finite_sql, &finite_params).await?;
+    println!(
+        "native finite {finite_sql:?} -> {} row(s)",
+        finite_rows.len()
+    );
+    assert_eq!(finite_rows.len(), 1);
+
+    let cmd =
+        Qail::get("qail_float_preview").filter("x", Operator::Eq, Value::Float(f64::INFINITY));
+    let native = AstEncoder::encode_cmd_sql(&cmd);
+    println!(
+        "native non-finite -> {:?}",
+        native.as_ref().map(|(sql, _)| sql)
+    );
+    assert!(native.is_err(), "native encoder must reject +infinity");
+
+    let sql = cmd.to_sql();
+    let outcome = pg.query_rows_with_result_format(&sql, &[], 0).await;
+    println!(
+        "preview {sql:?} -> {:?}",
+        outcome.as_ref().map(|rows| rows.len())
+    );
+    assert!(
+        outcome.is_err(),
+        "x = +infinity matched a row through column `inf`"
+    );
+    // The failed statement aborted the transaction; drop the checkout.
+    drop(conn);
+    Ok(())
+}

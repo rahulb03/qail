@@ -206,3 +206,108 @@ void main() {
           '{"data":[{"id":1,"name":"Alice"}],"count":1,"limit":50,"offset":0}');
     });
     await qail
+        .from('users', User.fromJson)
+        .where('name', FilterOp.eq, 'A&B=1 C')
+        .all();
+  });
+
+  test('in filter joins list values', () async {
+    final qail = mockClient((request) async {
+      expect(request.url.toString(), contains('id.in=1%2C2%2C3'));
+      return jsonResponse('{"data":[],"count":0,"limit":50,"offset":0}');
+    });
+    await qail
+        .from('users', User.fromJson)
+        .where('id', FilterOp.inList, [1, 2, 3]).all();
+  });
+
+  test('first returns null on empty and restores limit', () async {
+    var requestCount = 0;
+    final qail = mockClient((request) async {
+      requestCount++;
+      if (requestCount == 1) {
+        expect(request.url.queryParameters['limit'], '1');
+        return jsonResponse('{"data":[],"count":0,"limit":1,"offset":0}');
+      }
+      expect(request.url.queryParameters.containsKey('limit'), isFalse);
+      return jsonResponse('{"data":[],"count":0,"limit":50,"offset":0}');
+    });
+    final builder = qail.from('users', User.fromJson);
+    expect(await builder.first(), isNull);
+    await builder.all();
+  });
+
+  test('single throws NOT_FOUND on empty', () async {
+    final qail = mockClient((request) async {
+      return jsonResponse('{"data":[],"count":0,"limit":1,"offset":0}');
+    });
+    await expectLater(
+      qail.from('users', User.fromJson).single(),
+      throwsA(isA<QailError>()
+          .having((e) => e.code, 'code', 'NOT_FOUND')
+          .having((e) => e.table, 'table', 'users')),
+    );
+  });
+
+  test('count prefers total', () async {
+    final qail = mockClient((request) async {
+      return jsonResponse('{"data":[{"id":1,"name":"A"}],"count":1,"total":99,'
+          '"limit":50,"offset":0}');
+    });
+    expect(await qail.from('users', User.fromJson).count(), 99);
+  });
+
+  // ── Insert Builder ──────────────────────────────────────────────
+
+  test('insert', () async {
+    final qail = mockClient((request) async {
+      expect(request.url.path, '/api/users');
+      expect(request.url.queryParameters['returning'], '*');
+      expect(request.method, 'POST');
+      expect(
+          jsonDecode(request.body), {'name': 'New', 'email': 'new@test.com'});
+      return jsonResponse('{"data":{"id":1,"name":"New"},"count":1}');
+    });
+    final res = await qail
+        .into('users', User.fromJson)
+        .values({'name': 'New', 'email': 'new@test.com'})
+        .returning('*')
+        .exec();
+    expect(res.data.name, 'New');
+    expect(res.count, 1);
+  });
+
+  test('upsert', () async {
+    final qail = mockClient((request) async {
+      expect(request.url.queryParameters['on_conflict'], 'id');
+      expect(request.url.queryParameters['on_conflict_action'], 'update');
+      return jsonResponse('{"data":{"id":1,"name":"Updated"},"count":1}');
+    });
+    await qail
+        .into('users', User.fromJson)
+        .values({'name': 'Updated'})
+        .onConflict('id')
+        .exec();
+  });
+
+  // ── Update Builder ──────────────────────────────────────────────
+
+  test('update', () async {
+    final qail = mockClient((request) async {
+      expect(request.url.path, '/api/users/1');
+      expect(request.url.queryParameters['returning'], '*');
+      expect(request.method, 'PATCH');
+      return jsonResponse('{"data":{"id":1,"name":"Updated"},"count":1}');
+    });
+    final res = await qail
+        .update('users', User.fromJson)
+        .set({'name': 'Updated'})
+        .returning('*')
+        .exec(1);
+    expect(res.data.name, 'Updated');
+  });
+
+  test('update encodes path separators', () async {
+    final qail = mockClient((request) async {
+      expect(request.url.toString(),
+          'http://localhost:8080/api/users/tenant%2Fa%3Fb%23c');

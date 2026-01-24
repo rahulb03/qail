@@ -210,3 +210,109 @@ fn parse_within_group(input: &str) -> IResult<&str, Vec<Cage>> {
     let (input, _) = char('(').parse(input)?;
     let (input, _) = multispace0(input)?;
     let (input, keys) = parse_aggregate_order_by(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, _) = char(')').parse(input)?;
+    Ok((input, keys))
+}
+
+fn parse_aggregate_sort_item(input: &str) -> IResult<&str, Cage> {
+    use nom::combinator::value;
+
+    let (input, key) = parse_expression(input)?;
+    let (input, direction) = opt(preceded(
+        multispace1,
+        alt((
+            value(false, tag_no_case("desc")),
+            value(true, tag_no_case("asc")),
+        )),
+    ))
+    .parse(input)?;
+    let (input, nulls) = opt(preceded(
+        (multispace1, tag_no_case("nulls"), multispace1),
+        alt((
+            value(true, tag_no_case("first")),
+            value(false, tag_no_case("last")),
+        )),
+    ))
+    .parse(input)?;
+    let ascending = direction.unwrap_or(true);
+    let order = match (ascending, nulls) {
+        (true, None) => SortOrder::Asc,
+        (false, None) => SortOrder::Desc,
+        (true, Some(true)) => SortOrder::AscNullsFirst,
+        (true, Some(false)) => SortOrder::AscNullsLast,
+        (false, Some(true)) => SortOrder::DescNullsFirst,
+        (false, Some(false)) => SortOrder::DescNullsLast,
+    };
+    Ok((input, aggregate_sort_cage(key, order)))
+}
+
+/// Parse a single function argument (supports expressions or star)
+pub fn parse_function_arg(input: &str) -> IResult<&str, Expr> {
+    alt((map(tag("*"), |_| Expr::Star), parse_expression)).parse(input)
+}
+
+/// Call argument with optional `variadic` and `name =>` (or `name :=`)
+/// prefixes; a plain argument stays a bare expression.
+fn parse_call_arg(input: &str) -> IResult<&str, Expr> {
+    let (input, variadic) = opt((tag_no_case("variadic"), multispace1)).parse(input)?;
+    let (input, name) = opt(nom::sequence::terminated(
+        parse_identifier,
+        (multispace0, alt((tag("=>"), tag(":="))), multispace0),
+    ))
+    .parse(input)?;
+    let (input, value) = parse_function_arg(input)?;
+    if variadic.is_none() && name.is_none() {
+        return Ok((input, value));
+    }
+    Ok((
+        input,
+        Expr::FunctionArg {
+            name: name.map(str::to_string),
+            variadic: variadic.is_some(),
+            value: Box::new(value),
+        },
+    ))
+}
+
+/// Parse FILTER (WHERE condition) clause for aggregates
+fn parse_filter_clause(input: &str) -> IResult<&str, Vec<Condition>> {
+    let (input, _) = tag_no_case("filter").parse(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, _) = char('(').parse(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, _) = tag_no_case("where").parse(input)?;
+    let (input, _) = multispace1(input)?;
+
+    let (input, conditions) = parse_filter_conditions(input)?;
+
+    let (input, _) = multispace0(input)?;
+    let (input, _) = char(')').parse(input)?;
+
+    Ok((input, conditions))
+}
+
+/// Parse conditions inside FILTER clause
+fn parse_filter_conditions(input: &str) -> IResult<&str, Vec<Condition>> {
+    let mut conditions = Vec::new();
+    let mut current_input = input;
+
+    loop {
+        let (input, _) = multispace0(current_input)?;
+        let (input, col) = parse_identifier(input)?;
+        let (input, _) = multispace0(input)?;
+        let (input, op) = parse_operator(input)?;
+        let (input, _) = multispace0(input)?;
+
+        // For IS NULL / IS NOT NULL, no value needed
+        let (input, value) = if op.is_postfix() {
+            (input, Value::Null)
+        } else if matches!(op, Operator::In | Operator::NotIn) {
+            let (input, _) = multispace0(input)?;
+            if let Ok((input, _)) = char::<_, nom::error::Error<&str>>('(').parse(input) {
+                let (input, _) = multispace0(input)?;
+                let (input, values) =
+                    separated_list0((multispace0, char(','), multispace0), parse_value)
+                        .parse(input)?;
+                let (input, _) = multispace0(input)?;
+                let (input, _) = char(')').parse(input)?;
