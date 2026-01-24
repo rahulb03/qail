@@ -352,3 +352,121 @@ pub(crate) async fn branch_merge_handler(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"error": "Database connection unavailable"})),
             )
+                .into_response();
+        }
+    }
+
+    let overlay_sql = qail_pg::driver::branch_sql::merge_overlay_rows_sql(&name);
+    let mut applied = 0u32;
+    let mut errors: Vec<String> = Vec::new();
+    let mut mutated_tables: HashSet<String> = HashSet::new();
+
+    match conn.get_mut() {
+        Ok(pg_conn) => match pg_conn.simple_query(&overlay_sql).await {
+            Ok(overlay_rows) => {
+                let mut pending_overlay_cmds = Vec::with_capacity(overlay_rows.len());
+                for row in &overlay_rows {
+                    let overlay = match branch_overlay_merge_row_from_pg(row) {
+                        Ok(overlay) => overlay,
+                        Err(e) => {
+                            errors.push(e);
+                            continue;
+                        }
+                    };
+                    let pk_col = state
+                        .schema
+                        .table(&overlay.table)
+                        .and_then(|t| t.primary_key.as_deref());
+                    match build_branch_overlay_merge_cmd(
+                        &overlay.table,
+                        &overlay.row_pk,
+                        &overlay.operation,
+                        &overlay.row_data,
+                        pk_col,
+                    ) {
+                        Ok(mut qail_cmd) => {
+                            state.optimize_qail_for_execution(&mut qail_cmd);
+                            pending_overlay_cmds.push((overlay, qail_cmd));
+                        }
+                        Err(e) => {
+                            errors.push(format!("{}.{}: {}", overlay.table, overlay.row_pk, e));
+                        }
+                    }
+                }
+
+                if errors.is_empty() {
+                    for (overlay, qail_cmd) in pending_overlay_cmds {
+                        match conn.fetch_all_uncached(&qail_cmd).await {
+                            Ok(rows)
+                                if branch_merge_requires_affected_row(&overlay.operation)
+                                    && rows.is_empty() =>
+                            {
+                                errors.push(format!(
+                                    "{}.{}: merge {} affected no rows",
+                                    overlay.table, overlay.row_pk, overlay.operation
+                                ));
+                            }
+                            Ok(_) => {
+                                applied += 1;
+                                mutated_tables.insert(overlay.table.clone());
+                            }
+                            Err(e) => {
+                                errors.push(format!("{}.{}: {}", overlay.table, overlay.row_pk, e))
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                errors.push(format!("Failed to read overlay: {}", e));
+            }
+        },
+        Err(e) => errors.push(format!("Failed to access DB connection: {}", e)),
+    }
+
+    if !errors.is_empty() {
+        if let Err(e) = conn.rollback_to(BRANCH_MERGE_SAVEPOINT).await {
+            tracing::error!("Branch merge rollback failed for '{}': {}", name, e);
+            let _ = conn.rollback_and_release().await;
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "Merge rollback failed"})),
+            )
+                .into_response();
+        }
+        if let Err(e) = conn.release_savepoint(BRANCH_MERGE_SAVEPOINT).await {
+            tracing::warn!(
+                "Branch merge savepoint release after rollback failed: {}",
+                e
+            );
+        }
+        conn.release().await;
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "Merge failed — rolled back", "merge_errors": errors})),
+        )
+            .into_response();
+    }
+
+    let merge_sql = qail_pg::driver::branch_sql::mark_merged_sql(&name);
+    let mut rollback_merge = false;
+    let mut commit_merge = false;
+    let result = match conn.get_mut() {
+        Ok(pg_conn) => match pg_conn.simple_query(&merge_sql).await {
+            Ok(rows) => {
+                if rows.is_empty() {
+                    rollback_merge = true;
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({"error": "Branch not found or not active"})),
+                    )
+                        .into_response()
+                } else {
+                    commit_merge = true;
+                    let mut response = json!({
+                        "branch": name,
+                        "status": "merged",
+                        "applied": applied,
+                        "overlay_stats": stats,
+                    });
+                    if !errors.is_empty() {
