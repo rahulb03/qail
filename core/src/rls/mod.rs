@@ -451,3 +451,116 @@ impl RlsContext {
             tenant_id: String::new(),
             is_super_admin: false,
             is_global: true,
+            user_id: String::new(),
+        }
+    }
+
+    /// Create a super admin context that bypasses tenant isolation.
+    ///
+    /// Requires a `SuperAdminToken` — which can only be created via
+    /// named constructors (`for_system_process`, `for_webhook`, `for_auth`).
+    ///
+    /// Uses nil UUID for all IDs to avoid `''::uuid` cast errors
+    /// in PostgreSQL RLS policies (PostgreSQL doesn't short-circuit OR).
+    pub fn super_admin(_token: SuperAdminToken) -> Self {
+        let nil = "00000000-0000-0000-0000-000000000000".to_string();
+        Self {
+            tenant_id: nil,
+            is_super_admin: true,
+            is_global: false,
+            user_id: String::new(),
+        }
+    }
+
+    /// Create an empty context (no tenant, no super admin).
+    ///
+    /// Used for system-level operations that must not operate within
+    /// any tenant scope (startup introspection, migrations, health checks).
+    pub fn empty() -> Self {
+        Self {
+            tenant_id: String::new(),
+            is_super_admin: false,
+            is_global: false,
+            user_id: String::new(),
+        }
+    }
+
+    /// Create a user-scoped context for authenticated end-user operations.
+    ///
+    /// Sets `app.current_user_id` so that DB policies can enforce
+    /// row-level isolation by user (e.g. `user_id = get_current_user_id()`).
+    /// Does NOT bypass tenant isolation or grant super-admin.
+    pub fn user(user_id: &str) -> Self {
+        Self {
+            tenant_id: String::new(),
+            is_super_admin: false,
+            is_global: false,
+            user_id: user_id.to_string(),
+        }
+    }
+
+    /// Attach an authenticated user ID to an existing tenant/global context.
+    ///
+    /// User scope is orthogonal to tenant scope: PostgreSQL policies can
+    /// use both `app.current_tenant_id` and `app.current_user_id`.
+    pub fn with_user(mut self, user_id: &str) -> Self {
+        self.user_id = user_id.to_string();
+        self
+    }
+
+    /// Returns true if this context has a tenant scope.
+    pub fn has_tenant(&self) -> bool {
+        !self.tenant_id.is_empty()
+    }
+
+    /// Returns true if this context has a user scope.
+    pub fn has_user(&self) -> bool {
+        !self.user_id.is_empty()
+    }
+
+    /// Returns the user ID for this context (empty if none).
+    pub fn user_id(&self) -> &str {
+        &self.user_id
+    }
+
+    /// Returns true if this context bypasses tenant isolation.
+    pub fn bypasses_rls(&self) -> bool {
+        self.is_super_admin
+    }
+
+    /// Returns true if this context is explicitly scoped to global rows.
+    pub fn is_global(&self) -> bool {
+        self.is_global
+    }
+}
+
+impl std::fmt::Display for RlsContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_super_admin {
+            write!(f, "RlsContext(super_admin)")
+        } else if self.is_global {
+            write!(f, "RlsContext(global)")
+        } else if !self.tenant_id.is_empty() {
+            write!(f, "RlsContext(tenant={})", self.tenant_id)
+        } else {
+            write!(f, "RlsContext(none)")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_mode_seals_one_way_policy_only_first() {
+        // Local coordinator: never touches the process-global SCOPE_MODE.
+        let mode = ScopeModeCoordinator::new();
+        assert_eq!(mode.state(), ScopeRegistryState::Uninitialized);
+        assert_eq!(mode.policy_only_reason(), None);
+
+        mode.declare_policy_only("db policies only").unwrap();
+        assert_eq!(mode.state(), ScopeRegistryState::PolicyOnly);
+        assert_eq!(mode.policy_only_reason(), Some("db policies only"));
+
+        // Same declaration again is idempotent; the first reason stands.

@@ -1805,3 +1805,606 @@ fn execute_step<'a, E: WorkflowExecutor>(
                             restore_for_each_item(ctx, previous_item);
                             return Err(err);
                         }
+                    }
+                }
+            }
+
+            WorkflowStep::Transition { to } => {
+                ensure_no_child_cursor("Transition", cursor_frames)?;
+                ctx.transition_to(to, None);
+            }
+
+            WorkflowStep::Log { message } => {
+                ensure_no_child_cursor("Log", cursor_frames)?;
+                let resolved = resolve_log_message(ctx, message);
+                // Engine logging — consumers can override via tracing subscriber
+                eprintln!("[workflow:{}] {}", ctx.workflow_id, resolved);
+            }
+
+            WorkflowStep::Charge {
+                provider,
+                amount_key,
+                reference_key,
+                description_key,
+                payment_method_key,
+                order_origin_key,
+                store_as,
+            } => {
+                ensure_no_child_cursor("Charge", cursor_frames)?;
+                ensure_optional_user_context_key(store_as.as_ref(), "Charge store_as")?;
+                let amount = resolve_charge_amount(ctx, amount_key)?;
+
+                let reference_id = ctx
+                    .get_str(reference_key)
+                    .ok_or_else(|| WorkflowError::MissingContextKey(reference_key.clone()))?
+                    .to_string();
+
+                let description = resolve_optional_charge_string(ctx, description_key.as_ref())?;
+                let payment_method =
+                    resolve_optional_charge_string(ctx, payment_method_key.as_ref())?;
+                let order_origin = resolve_optional_order_origin(ctx, order_origin_key.as_ref())?;
+
+                let request = ChargeRequest {
+                    amount,
+                    currency: Currency::default(),
+                    reference_id,
+                    description,
+                    payment_method,
+                    order_origin,
+                    idempotency_key: None,
+                    return_url: None,
+                    metadata: None,
+                };
+
+                let operation =
+                    side_effect_operation(ctx, scope, step_index, WorkflowSideEffectKind::Charge);
+                let response = executor
+                    .create_charge_once(&operation, provider, request.clone())
+                    .await?;
+
+                if let Some(key) = store_as {
+                    let response_json = serde_json::to_value(response.display_for(&request))
+                        .map_err(|e| WorkflowError::Other(e.to_string()))?;
+                    ctx.set(key, response_json);
+                }
+            }
+        }
+
+        Ok(StepOutcome::Continue)
+    })
+}
+
+fn resolve_charge_amount(ctx: &WorkflowContext, amount_key: &str) -> Result<i64, WorkflowError> {
+    let value = ctx.get(amount_key).ok_or_else(|| {
+        WorkflowError::MissingContextKey(format!("{amount_key} (expected numeric amount)"))
+    })?;
+
+    let amount = match value {
+        Value::Number(number) => charge_amount_from_number(number, amount_key)?,
+        _ => {
+            return Err(WorkflowError::MissingContextKey(format!(
+                "{amount_key} (expected numeric amount)"
+            )));
+        }
+    };
+
+    if amount <= 0 {
+        return Err(invalid_charge_amount(
+            amount_key,
+            "amount must be greater than zero",
+        ));
+    }
+
+    Ok(amount)
+}
+
+fn resolve_optional_charge_string(
+    ctx: &WorkflowContext,
+    key: Option<&String>,
+) -> Result<Option<String>, WorkflowError> {
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    ctx.get_str(key)
+        .map(|value| Some(value.to_string()))
+        .ok_or_else(|| WorkflowError::MissingContextKey(format!("{key} (expected string)")))
+}
+
+fn resolve_optional_order_origin(
+    ctx: &WorkflowContext,
+    key: Option<&String>,
+) -> Result<Option<OrderOrigin>, WorkflowError> {
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let value = ctx.get_str(key).ok_or_else(|| {
+        WorkflowError::MissingContextKey(format!("{key} (expected order origin)"))
+    })?;
+
+    OrderOrigin::parse(value).map(Some).ok_or_else(|| {
+        WorkflowError::Other(format!(
+            "Charge order_origin_key '{key}' must resolve to one of: whatsapp, mcp, web, ios_app, android_app, api"
+        ))
+    })
+}
+
+fn charge_amount_from_number(
+    number: &serde_json::Number,
+    amount_key: &str,
+) -> Result<i64, WorkflowError> {
+    if let Some(value) = number.as_i64() {
+        return Ok(value);
+    }
+
+    if let Some(value) = number.as_u64() {
+        return i64::try_from(value).map_err(|_| {
+            invalid_charge_amount(amount_key, "integer amount must fit in signed 64-bit range")
+        });
+    }
+
+    if let Some(value) = number.as_f64() {
+        const MAX_SAFE_JSON_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+        if !value.is_finite() {
+            return Err(invalid_charge_amount(
+                amount_key,
+                "float amount must be finite",
+            ));
+        }
+
+        if value.fract() != 0.0 {
+            return Err(invalid_charge_amount(
+                amount_key,
+                "float amount must be an integer in the smallest currency unit",
+            ));
+        }
+
+        if !(-MAX_SAFE_JSON_INTEGER..=MAX_SAFE_JSON_INTEGER).contains(&value) {
+            return Err(invalid_charge_amount(
+                amount_key,
+                "float amount exceeds JSON safe integer range",
+            ));
+        }
+
+        return Ok(value as i64);
+    }
+
+    Err(invalid_charge_amount(
+        amount_key,
+        "amount number is not representable",
+    ))
+}
+
+fn invalid_charge_amount(amount_key: &str, message: &str) -> WorkflowError {
+    WorkflowError::Other(format!(
+        "Invalid charge amount at '{amount_key}': {message}"
+    ))
+}
+
+fn normalize_query_wire_for_execution(cmd_json: &str) -> Result<String, WorkflowError> {
+    if !is_current_workflow_query_wire(cmd_json) {
+        return Err(WorkflowError::QueryFailed(
+            "Legacy workflow query payload detected: cmd_json must use QAIL wire text \
+             (QAIL-CMD/1 or QAIL-CMD/2). Migrate persisted workflow rows to wire text or purge/restart pending workflows."
+                .to_string(),
+        ));
+    }
+
+    let cmd = qail_core::wire::decode_cmd_text(cmd_json).map_err(|e| {
+        WorkflowError::QueryFailed(format!(
+            "Invalid workflow query wire payload (expected QAIL-CMD/1 or QAIL-CMD/2): {}",
+            e
+        ))
+    })?;
+
+    // Canonicalize payload before handing it to the executor.
+    Ok(qail_core::wire::encode_cmd_text(&cmd))
+}
+
+/// Run a workflow from its current state until it reaches a Wait or terminal state.
+///
+/// Returns the final state name after execution.
+///
+/// # Behavior
+///
+/// 1. Finds the transition matching `ctx.current_state`
+/// 2. Executes each step in the transition
+/// 3. If a `Wait` step is encountered, persists state and returns
+/// 4. If a `Transition` step moves to a new state, looks for the next transition
+/// 5. Continues until no more transitions or a terminal state is reached
+///
+/// # Example
+///
+/// ```rust,ignore
+/// let mut ctx = WorkflowContext::new("booking-123", "operator_declined");
+/// let final_state = run_workflow(&executor, &recovery_workflow, &mut ctx).await?;
+/// // final_state might be "recovery_mode" (paused at Wait)
+/// // or "cancelled" (if timeout was immediate)
+/// ```
+pub async fn run_workflow<E: WorkflowExecutor>(
+    executor: &E,
+    definition: &WorkflowDefinition,
+    ctx: &mut WorkflowContext,
+) -> Result<String, WorkflowError> {
+    run_workflow_with_options(executor, definition, ctx, WorkflowRunOptions::default()).await
+}
+
+/// Run a workflow with optional lease and idempotency controls.
+pub async fn run_workflow_with_options<E: WorkflowExecutor>(
+    executor: &E,
+    definition: &WorkflowDefinition,
+    ctx: &mut WorkflowContext,
+    options: WorkflowRunOptions,
+) -> Result<String, WorkflowError> {
+    validate_workflow_definition(definition)?;
+    validate_workflow_context_identity(ctx)?;
+    let guard = match RuntimeGuard::enter(
+        executor,
+        &definition.name,
+        &ctx.workflow_id,
+        WorkflowOperationKind::Run,
+        options,
+    )
+    .await?
+    {
+        RuntimeEntry::Active(guard) => guard,
+        RuntimeEntry::Completed(state) => return Ok(state),
+    };
+
+    let result = run_workflow_inner(executor, definition, ctx, RunMode::Normal).await;
+    finish_runtime_operation(executor, guard, result).await
+}
+
+async fn run_workflow_inner<'a, E: WorkflowExecutor>(
+    executor: &E,
+    definition: &WorkflowDefinition,
+    ctx: &mut WorkflowContext,
+    mode: RunMode<'a>,
+) -> Result<String, WorkflowError> {
+    validate_workflow_definition(definition)?;
+    validate_workflow_context_identity(ctx)?;
+    ensure_context_definition(ctx, definition)?;
+    let run_start_transition_count = ctx.transition_count();
+    let mut pending_cursor_frames = match ctx.cursor.clone() {
+        Some(cursor) if cursor.state == ctx.current_state => {
+            ensure_cursor_has_frames(&cursor)?;
+            if timeout_fallback_from_context(ctx)?.is_some() {
+                return Err(WorkflowError::Other(
+                    "Workflow is executing a timeout fallback; resume with timeout_workflow"
+                        .to_string(),
+                ));
+            }
+            match (&cursor.wait, mode) {
+                (Some(wait), RunMode::Normal) => {
+                    return Err(WorkflowError::Other(format!(
+                        "Workflow is paused awaiting event '{}'; resume with a matching event",
+                        wait.event
+                    )));
+                }
+                (Some(wait), RunMode::EventResume { event }) => {
+                    if wait.event != event {
+                        return Err(WorkflowError::Other(format!(
+                            "Workflow is waiting for event '{}', received '{}'",
+                            wait.event, event
+                        )));
+                    }
+                    if Utc::now() > wait.deadline_at {
+                        return Err(WorkflowError::Timeout {
+                            event: wait.event.clone(),
+                        });
+                    }
+                    ctx.clear_cursor();
+                    Some(cursor.frames)
+                }
+                (None, RunMode::EventResume { .. }) => {
+                    return Err(WorkflowError::Other(
+                        "Workflow is not waiting for an external event".to_string(),
+                    ));
+                }
+                (None, RunMode::Normal) => {
+                    ctx.clear_cursor();
+                    Some(cursor.frames)
+                }
+            }
+        }
+        Some(_) => match mode {
+            RunMode::Normal => {
+                ctx.clear_cursor();
+                None
+            }
+            RunMode::EventResume { .. } => {
+                return Err(invalid_cursor(
+                    "resume cursor state does not match current workflow state",
+                ));
+            }
+        },
+        None => match mode {
+            RunMode::Normal => None,
+            RunMode::EventResume { .. } => {
+                return Err(WorkflowError::Other(
+                    "Workflow is not waiting for an external event".to_string(),
+                ));
+            }
+        },
+    };
+
+    loop {
+        // Find transition from current state
+        let transition = find_single_transition(definition, &ctx.current_state)?;
+
+        let transition = match transition {
+            Some(t) => t,
+            None => {
+                // No transition = terminal state or waiting
+                executor.save_state(ctx).await?;
+                return Ok(ctx.current_state.clone());
+            }
+        };
+
+        // Safety: prevent infinite loops before executing the next transition.
+        if ctx
+            .transition_count()
+            .saturating_sub(run_start_transition_count)
+            >= 50
+        {
+            return Err(WorkflowError::Other(
+                "Maximum transition count exceeded (50)".into(),
+            ));
+        }
+
+        let cursor_frames = pending_cursor_frames.take().unwrap_or_default();
+        let (start_index, nested_cursor) = match cursor_frames.first() {
+            Some(WorkflowCursorFrame::Steps { index }) => (*index, &cursor_frames[1..]),
+            Some(_) => {
+                return Err(invalid_cursor(
+                    "top-level transition resume must start with a Steps frame",
+                ));
+            }
+            None => (0, &[][..]),
+        };
+
+        if let Some(pause) = execute_steps(
+            executor,
+            &transition.steps,
+            ctx,
+            start_index,
+            nested_cursor,
+            StepExecutionScope::new(&transition.from, StepListCursorKind::Steps, true),
+        )
+        .await?
+        {
+            clear_timeout_fallback(ctx);
+            ctx.set_cursor(WorkflowCursor {
+                state: transition.from.clone(),
+                frames: pause.frames,
+                wait: Some(pause.wait),
+            });
+            executor.save_state(ctx).await?;
+            return Ok(ctx.current_state.clone());
+        }
+
+        // After executing all steps, if a Transition step changed the state,
+        // loop again to check for chained transitions.
+        // If state didn't change (steps didn't include Transition), we're done.
+        if ctx.current_state == transition.from {
+            // No transition happened, move to `to` state
+            ctx.transition_to(&transition.to, None);
+        }
+
+        // Persist after each state change
+        executor.save_state(ctx).await?;
+    }
+}
+
+/// Resume a workflow after a Wait event was received.
+///
+/// Call this when a webhook/callback arrives that matches the Wait event.
+/// The workflow continues from where it paused.
+pub async fn resume_workflow<E: WorkflowExecutor>(
+    executor: &E,
+    definition: &WorkflowDefinition,
+    workflow_id: &str,
+    event_data: Value,
+) -> Result<String, WorkflowError> {
+    resume_workflow_with_options(
+        executor,
+        definition,
+        workflow_id,
+        event_data,
+        WorkflowRunOptions::default(),
+    )
+    .await
+}
+
+/// Resume a workflow after a Wait event with optional lease/idempotency controls.
+pub async fn resume_workflow_with_options<E: WorkflowExecutor>(
+    executor: &E,
+    definition: &WorkflowDefinition,
+    workflow_id: &str,
+    event_data: Value,
+    options: WorkflowRunOptions,
+) -> Result<String, WorkflowError> {
+    let event_name = extract_resume_event_name(&event_data)?;
+    resume_workflow_with_event_and_options(
+        executor,
+        definition,
+        workflow_id,
+        &event_name,
+        event_data,
+        options,
+    )
+    .await
+}
+
+/// Resume a workflow after a named Wait event was received.
+pub async fn resume_workflow_with_event<E: WorkflowExecutor>(
+    executor: &E,
+    definition: &WorkflowDefinition,
+    workflow_id: &str,
+    event_name: &str,
+    event_data: Value,
+) -> Result<String, WorkflowError> {
+    resume_workflow_with_event_and_options(
+        executor,
+        definition,
+        workflow_id,
+        event_name,
+        event_data,
+        WorkflowRunOptions::default(),
+    )
+    .await
+}
+
+/// Resume a workflow after a named Wait event with optional lease/idempotency controls.
+pub async fn resume_workflow_with_event_and_options<E: WorkflowExecutor>(
+    executor: &E,
+    definition: &WorkflowDefinition,
+    workflow_id: &str,
+    event_name: &str,
+    event_data: Value,
+    options: WorkflowRunOptions,
+) -> Result<String, WorkflowError> {
+    validate_workflow_definition(definition)?;
+    ensure_definition_text(workflow_id, "Workflow id")?;
+    ensure_wait_event_name(event_name)?;
+
+    let guard = match RuntimeGuard::enter(
+        executor,
+        &definition.name,
+        workflow_id,
+        WorkflowOperationKind::Resume {
+            event: event_name.to_string(),
+        },
+        options,
+    )
+    .await?
+    {
+        RuntimeEntry::Active(guard) => guard,
+        RuntimeEntry::Completed(state) => return Ok(state),
+    };
+
+    // Load persisted state
+    let mut ctx = executor
+        .load_state(workflow_id)
+        .await?
+        .ok_or_else(|| WorkflowError::Other(format!("Workflow not found: {}", workflow_id)))?;
+
+    // Store the event data in context
+    ctx.set(RESUME_EVENT_KEY, event_data);
+
+    // Continue running from current state
+    let result = run_workflow_inner(
+        executor,
+        definition,
+        &mut ctx,
+        RunMode::EventResume { event: event_name },
+    )
+    .await;
+    finish_runtime_operation(executor, guard, result).await
+}
+
+/// Execute the timeout fallback for a workflow currently paused at a Wait step.
+pub async fn timeout_workflow<E: WorkflowExecutor>(
+    executor: &E,
+    definition: &WorkflowDefinition,
+    workflow_id: &str,
+) -> Result<String, WorkflowError> {
+    timeout_workflow_with_options(
+        executor,
+        definition,
+        workflow_id,
+        WorkflowRunOptions::default(),
+    )
+    .await
+}
+
+/// Execute a timeout fallback with optional lease/idempotency controls.
+pub async fn timeout_workflow_with_options<E: WorkflowExecutor>(
+    executor: &E,
+    definition: &WorkflowDefinition,
+    workflow_id: &str,
+    options: WorkflowRunOptions,
+) -> Result<String, WorkflowError> {
+    timeout_workflow_with_options_at(executor, definition, workflow_id, options, Utc::now()).await
+}
+
+async fn timeout_workflow_with_options_at<E: WorkflowExecutor>(
+    executor: &E,
+    definition: &WorkflowDefinition,
+    workflow_id: &str,
+    options: WorkflowRunOptions,
+    now: DateTime<Utc>,
+) -> Result<String, WorkflowError> {
+    validate_workflow_definition(definition)?;
+    ensure_definition_text(workflow_id, "Workflow id")?;
+    let guard = match RuntimeGuard::enter(
+        executor,
+        &definition.name,
+        workflow_id,
+        WorkflowOperationKind::Timeout,
+        options,
+    )
+    .await?
+    {
+        RuntimeEntry::Active(guard) => guard,
+        RuntimeEntry::Completed(state) => return Ok(state),
+    };
+
+    let result = timeout_workflow_inner(executor, definition, workflow_id, now).await;
+    finish_runtime_operation(executor, guard, result).await
+}
+
+/// Execute timeout fallbacks for workflows whose wait deadlines are due.
+///
+/// Apps provide due workflow ids by implementing
+/// [`WorkflowExecutor::load_due_workflow_timeouts`]. Each workflow is executed
+/// independently so one bad row does not stop the whole drain batch.
+pub async fn timeout_due_workflows<E: WorkflowExecutor>(
+    executor: &E,
+    definition: &WorkflowDefinition,
+    now: DateTime<Utc>,
+    limit: usize,
+    options: WorkflowRunOptions,
+) -> Result<Vec<WorkflowTimeoutOutcome>, WorkflowError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    validate_workflow_definition(definition)?;
+
+    let workflow_ids = executor
+        .load_due_workflow_timeouts(&definition.name, now, limit)
+        .await?;
+    let mut outcomes = Vec::with_capacity(workflow_ids.len().min(limit));
+
+    for workflow_id in workflow_ids.into_iter().take(limit) {
+        let run_options = timeout_options_for_workflow(&options, definition, &workflow_id, now);
+        let outcome = match timeout_workflow_with_options_at(
+            executor,
+            definition,
+            &workflow_id,
+            run_options,
+            now,
+        )
+        .await
+        {
+            Ok(state) => WorkflowTimeoutOutcome {
+                workflow_id,
+                state: Some(state),
+                error: None,
+            },
+            Err(err) => WorkflowTimeoutOutcome {
+                workflow_id,
+                state: None,
+                error: Some(err.to_string()),
+            },
+        };
+        outcomes.push(outcome);
+    }
+
+    Ok(outcomes)
+}
+
+fn timeout_options_for_workflow(
+    options: &WorkflowRunOptions,
+    definition: &WorkflowDefinition,
+    workflow_id: &str,
