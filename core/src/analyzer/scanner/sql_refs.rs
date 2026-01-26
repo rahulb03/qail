@@ -1646,3 +1646,415 @@ fn skip_sql_utility_options(sql: &str, start: usize, option_keywords: &[&str]) -
         }
     }
     cursor
+}
+
+fn skip_sql_optional_if_exists(sql: &str, start: usize) -> usize {
+    let cursor = skip_sql_ws(sql.as_bytes(), start);
+    if starts_with_keyword_at(sql, cursor, "IF") {
+        let after_if = skip_sql_ws(sql.as_bytes(), cursor + "IF".len());
+        if starts_with_keyword_at(sql, after_if, "EXISTS") {
+            return skip_sql_ws(sql.as_bytes(), after_if + "EXISTS".len());
+        }
+    }
+    cursor
+}
+
+fn skip_sql_optional_if_not_exists(sql: &str, start: usize) -> usize {
+    let cursor = skip_sql_ws(sql.as_bytes(), start);
+    if starts_with_keyword_at(sql, cursor, "IF") {
+        let after_if = skip_sql_ws(sql.as_bytes(), cursor + "IF".len());
+        if starts_with_keyword_at(sql, after_if, "NOT") {
+            let after_not = skip_sql_ws(sql.as_bytes(), after_if + "NOT".len());
+            if starts_with_keyword_at(sql, after_not, "EXISTS") {
+                return skip_sql_ws(sql.as_bytes(), after_not + "EXISTS".len());
+            }
+        }
+    }
+    cursor
+}
+
+fn parse_sql_update_from_references(
+    sql: &str,
+    inherited_cte_aliases: &[String],
+    local_cte_aliases: &[String],
+) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(update_idx) = find_keyword_top_level_from(sql, "UPDATE", 0) else {
+        return Vec::new();
+    };
+    let Some((_, table_end)) =
+        parse_sql_write_object_name_with_end(sql, update_idx + "UPDATE".len())
+    else {
+        return Vec::new();
+    };
+    let Some(from_idx) = find_keyword_top_level_from(sql, "FROM", table_end) else {
+        return Vec::new();
+    };
+
+    let source_start = from_idx + "FROM".len();
+    let source_end = sql_table_source_clause_end(sql, source_start);
+    let sources =
+        parse_sql_select_table_sources(sql, source_start, inherited_cte_aliases, local_cte_aliases);
+    let columns_by_source = collect_sql_update_from_columns_by_source(
+        sql,
+        &sources,
+        source_start,
+        source_end,
+        table_end,
+    );
+
+    sources
+        .into_iter()
+        .zip(columns_by_source)
+        .map(|(source, columns)| (SqlStmtKind::Update, source.table, columns))
+        .collect()
+}
+
+fn parse_sql_delete_using_references(
+    sql: &str,
+    inherited_cte_aliases: &[String],
+    local_cte_aliases: &[String],
+) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(delete_idx) = find_keyword_top_level_from(sql, "DELETE", 0) else {
+        return Vec::new();
+    };
+    let Some(from_idx) = find_keyword_top_level_from(sql, "FROM", delete_idx + "DELETE".len())
+    else {
+        return Vec::new();
+    };
+    let Some((_, table_end)) = parse_sql_write_object_name_with_end(sql, from_idx + "FROM".len())
+    else {
+        return Vec::new();
+    };
+    let Some(using_idx) = find_keyword_top_level_from(sql, "USING", table_end) else {
+        return Vec::new();
+    };
+
+    let source_start = using_idx + "USING".len();
+    let source_end = sql_table_source_clause_end(sql, source_start);
+    let sources =
+        parse_sql_select_table_sources(sql, source_start, inherited_cte_aliases, local_cte_aliases);
+    let columns_by_source = collect_sql_auxiliary_columns_by_source(
+        sql,
+        &sources,
+        source_start,
+        source_end,
+        table_end,
+        &["WHERE", "RETURNING"],
+    );
+
+    sources
+        .into_iter()
+        .zip(columns_by_source)
+        .map(|(source, columns)| (SqlStmtKind::Delete, source.table, columns))
+        .collect()
+}
+
+fn parse_sql_merge_source_references(
+    sql: &str,
+    inherited_cte_aliases: &[String],
+    local_cte_aliases: &[String],
+) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let Some(merge_idx) = find_keyword_top_level_from(sql, "MERGE", 0) else {
+        return Vec::new();
+    };
+    let Some(into_idx) = find_keyword_top_level_from(sql, "INTO", merge_idx + "MERGE".len()) else {
+        return Vec::new();
+    };
+    let Some((_, target_end)) = parse_sql_object_name_with_end(sql, into_idx + "INTO".len()) else {
+        return Vec::new();
+    };
+    let (_, target_alias_end) = parse_sql_optional_table_alias(sql, target_end);
+    let Some(using_idx) = find_keyword_top_level_from(sql, "USING", target_alias_end) else {
+        return Vec::new();
+    };
+    let source_start = using_idx + "USING".len();
+    let source_end = top_level_sql_clause_start(sql, source_start, &["ON"]).unwrap_or(sql.len());
+    if sql
+        .as_bytes()
+        .get(skip_sql_ws(sql.as_bytes(), source_start))
+        == Some(&b'(')
+    {
+        return Vec::new();
+    }
+
+    let sources =
+        parse_sql_select_table_sources(sql, source_start, inherited_cte_aliases, local_cte_aliases);
+    let columns_by_source = collect_sql_merge_columns_by_source(sql, &sources, source_end);
+
+    sources
+        .into_iter()
+        .zip(columns_by_source)
+        .map(|(source, columns)| (SqlStmtKind::Merge, source.table, columns))
+        .collect()
+}
+
+fn parse_sql_insert_select_references(
+    sql: &str,
+    kind: SqlStmtKind,
+    inherited_cte_aliases: &[String],
+    local_cte_aliases: &[String],
+) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    if kind != SqlStmtKind::Insert {
+        return Vec::new();
+    }
+
+    let Some(insert_idx) = find_keyword_top_level_from(sql, "INSERT", 0) else {
+        return Vec::new();
+    };
+    let Some(into_idx) = find_keyword_top_level_from(sql, "INTO", insert_idx + "INSERT".len())
+    else {
+        return Vec::new();
+    };
+    let Some((_, table_end)) = parse_sql_object_name_with_end(sql, into_idx + "INTO".len()) else {
+        return Vec::new();
+    };
+    let Some(select_idx) = find_keyword_top_level_from(sql, "SELECT", table_end) else {
+        return Vec::new();
+    };
+    let select_end = top_level_sql_clause_start(sql, select_idx + "SELECT".len(), &["RETURNING"])
+        .unwrap_or(sql.len());
+    let Some(select_sql) = sql.get(select_idx..select_end).map(str::trim) else {
+        return Vec::new();
+    };
+    if classify_sql_kind(select_sql) != Some(SqlStmtKind::Select) {
+        return Vec::new();
+    }
+
+    let mut aliases = inherited_cte_aliases.to_vec();
+    aliases.extend(local_cte_aliases.iter().cloned());
+    parse_sql_references_with_cte_aliases(select_sql, &aliases)
+}
+
+fn parse_sql_set_operation_references(
+    sql: &str,
+    inherited_cte_aliases: &[String],
+    local_cte_aliases: &[String],
+) -> Vec<(SqlStmtKind, String, Vec<String>)> {
+    let mut refs = Vec::new();
+    let mut cursor = 0usize;
+    let mut aliases = inherited_cte_aliases.to_vec();
+    aliases.extend(local_cte_aliases.iter().cloned());
+
+    while let Some((set_idx, keyword)) = next_sql_set_operator(sql, cursor) {
+        let mut operand_start = skip_sql_ws(sql.as_bytes(), set_idx + keyword.len());
+        for modifier in ["ALL", "DISTINCT"] {
+            if starts_with_keyword_at(sql, operand_start, modifier) {
+                operand_start = skip_sql_ws(sql.as_bytes(), operand_start + modifier.len());
+                break;
+            }
+        }
+
+        let operand_end = next_sql_set_operator(sql, operand_start)
+            .map(|(idx, _)| idx)
+            .unwrap_or(sql.len());
+        if let Some(operand) = sql.get(operand_start..operand_end).map(str::trim)
+            && classify_sql_kind(operand) == Some(SqlStmtKind::Select)
+        {
+            refs.extend(parse_sql_references_with_cte_aliases(operand, &aliases));
+        }
+        cursor = operand_end;
+    }
+
+    refs
+}
+
+fn next_sql_set_operator(sql: &str, min_idx: usize) -> Option<(usize, &'static str)> {
+    ["UNION", "INTERSECT", "EXCEPT"]
+        .into_iter()
+        .filter_map(|keyword| {
+            find_keyword_top_level_from(sql, keyword, min_idx).map(|idx| (idx, keyword))
+        })
+        .min_by_key(|(idx, _)| *idx)
+}
+
+fn parse_sql_reference(sql: &str) -> Option<(SqlStmtKind, String, Vec<String>)> {
+    let normalized = normalize_whitespace(sql);
+    let kind = classify_sql_kind(&normalized)?;
+
+    match kind {
+        SqlStmtKind::Select => {
+            let select_idx = find_keyword_top_level_from(&normalized, "SELECT", 0)?;
+            let from_idx =
+                find_keyword_top_level_from(&normalized, "FROM", select_idx + "SELECT".len())?;
+
+            let columns_raw = normalized
+                .get(select_idx + "SELECT".len()..from_idx)?
+                .trim();
+            let table = parse_sql_object_name(&normalized, from_idx + "FROM".len())?;
+
+            let columns = collect_sql_select_columns(&normalized, columns_raw, from_idx);
+
+            Some((kind, table, columns))
+        }
+        SqlStmtKind::Insert => {
+            let insert_idx = find_keyword_top_level_from(&normalized, "INSERT", 0)?;
+            let into_idx =
+                find_keyword_top_level_from(&normalized, "INTO", insert_idx + "INSERT".len())?;
+            let (table, table_end) =
+                parse_sql_object_name_with_end(&normalized, into_idx + "INTO".len())?;
+            let (alias, cursor) = parse_sql_optional_insert_alias(&normalized, table_end);
+            let columns = collect_sql_insert_columns(
+                &normalized,
+                &table,
+                alias.as_deref().unwrap_or(&table),
+                cursor,
+            );
+            Some((kind, table, columns))
+        }
+        SqlStmtKind::Update => {
+            let update_idx = find_keyword_top_level_from(&normalized, "UPDATE", 0)?;
+            let (table, table_end) =
+                parse_sql_write_object_name_with_end(&normalized, update_idx + "UPDATE".len())?;
+            let (alias, alias_end) = parse_sql_optional_table_alias(&normalized, table_end);
+            let columns = collect_sql_update_columns(
+                &normalized,
+                &table,
+                alias.as_deref().unwrap_or(&table),
+                alias_end,
+            );
+            Some((kind, table, columns))
+        }
+        SqlStmtKind::Delete => {
+            let delete_idx = find_keyword_top_level_from(&normalized, "DELETE", 0)?;
+            let from_idx =
+                find_keyword_top_level_from(&normalized, "FROM", delete_idx + "DELETE".len())?;
+            let (table, table_end) =
+                parse_sql_write_object_name_with_end(&normalized, from_idx + "FROM".len())?;
+            let (alias, alias_end) = parse_sql_optional_table_alias(&normalized, table_end);
+            let columns = collect_sql_delete_columns(
+                &normalized,
+                &table,
+                alias.as_deref().unwrap_or(&table),
+                alias_end,
+            );
+            Some((kind, table, columns))
+        }
+        SqlStmtKind::Merge => {
+            let merge_idx = find_keyword_top_level_from(&normalized, "MERGE", 0)?;
+            let into_idx =
+                find_keyword_top_level_from(&normalized, "INTO", merge_idx + "MERGE".len())?;
+            let (table, table_end) =
+                parse_sql_object_name_with_end(&normalized, into_idx + "INTO".len())?;
+            let (alias, alias_end) = parse_sql_optional_table_alias(&normalized, table_end);
+            let columns = collect_sql_merge_target_columns(
+                &normalized,
+                &table,
+                alias.as_deref().unwrap_or(&table),
+                alias_end,
+            );
+            Some((kind, table, columns))
+        }
+        SqlStmtKind::Truncate => {
+            let truncate_idx = find_keyword_top_level_from(&normalized, "TRUNCATE", 0)?;
+            let cursor =
+                skip_optional_sql_keyword(&normalized, truncate_idx + "TRUNCATE".len(), "TABLE");
+            let (table, _) = parse_sql_write_object_name_with_end(&normalized, cursor)?;
+            Some((kind, table, Vec::new()))
+        }
+        SqlStmtKind::Copy => {
+            let copy_idx = find_keyword_top_level_from(&normalized, "COPY", 0)?;
+            let cursor = copy_idx + "COPY".len();
+            if normalized
+                .as_bytes()
+                .get(skip_sql_ws(normalized.as_bytes(), cursor))
+                .copied()
+                == Some(b'(')
+            {
+                return None;
+            }
+            let (table, table_end) = parse_sql_object_name_with_end(&normalized, cursor)?;
+            let columns = collect_sql_copy_columns(&normalized, table_end);
+            Some((kind, table, columns))
+        }
+        SqlStmtKind::Lock => {
+            let lock_idx = find_keyword_top_level_from(&normalized, "LOCK", 0)?;
+            let table_idx =
+                find_keyword_top_level_from(&normalized, "TABLE", lock_idx + "LOCK".len())?;
+            let (table, _) =
+                parse_sql_write_object_name_with_end(&normalized, table_idx + "TABLE".len())?;
+            Some((kind, table, Vec::new()))
+        }
+        SqlStmtKind::Create
+        | SqlStmtKind::Alter
+        | SqlStmtKind::Comment
+        | SqlStmtKind::Grant
+        | SqlStmtKind::Revoke
+        | SqlStmtKind::Analyze
+        | SqlStmtKind::Vacuum
+        | SqlStmtKind::Reindex
+        | SqlStmtKind::Cluster
+        | SqlStmtKind::Refresh
+        | SqlStmtKind::Drop => None,
+    }
+}
+
+fn parse_sql_object_name(sql: &str, start: usize) -> Option<String> {
+    parse_sql_object_name_with_end(sql, start).map(|(name, _)| name)
+}
+
+fn parse_sql_write_object_name_with_end(sql: &str, start: usize) -> Option<(String, usize)> {
+    let mut cursor = skip_sql_ws(sql.as_bytes(), start);
+    if starts_with_keyword_at(sql, cursor, "ONLY") {
+        cursor = skip_sql_ws(sql.as_bytes(), cursor + "ONLY".len());
+    }
+    parse_sql_object_name_with_end(sql, cursor)
+}
+
+fn skip_optional_sql_keyword(sql: &str, start: usize, keyword: &str) -> usize {
+    let cursor = skip_sql_ws(sql.as_bytes(), start);
+    if starts_with_keyword_at(sql, cursor, keyword) {
+        skip_sql_ws(sql.as_bytes(), cursor + keyword.len())
+    } else {
+        cursor
+    }
+}
+
+fn parse_sql_object_name_with_end(sql: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = sql.as_bytes();
+    let mut cursor = skip_sql_ws(bytes, start);
+    if cursor >= bytes.len() {
+        return None;
+    }
+
+    let mut segments = Vec::new();
+    loop {
+        if cursor >= bytes.len() {
+            break;
+        }
+
+        let (segment, next) = if matches!(bytes[cursor], b'"' | b'`') {
+            parse_sql_quoted_identifier(sql, cursor)?
+        } else {
+            let start_seg = cursor;
+            while cursor < bytes.len()
+                && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_')
+            {
+                cursor += 1;
+            }
+            (sql.get(start_seg..cursor)?.to_string(), cursor)
+        };
+
+        if segment.is_empty() {
+            break;
+        }
+        segments.push(segment);
+        cursor = skip_sql_ws(bytes, next);
+        if cursor < bytes.len() && bytes[cursor] == b'.' {
+            cursor = skip_sql_ws(bytes, cursor + 1);
+            continue;
+        }
+        break;
+    }
+
+    let tail = segments.last()?.trim();
+    if tail.is_empty() {
+        None
+    } else {
+        Some((tail.to_string(), cursor))
+    }
+}
+
+fn collect_sql_select_columns(sql: &str, columns_raw: &str, from_idx: usize) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+

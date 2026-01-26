@@ -410,3 +410,106 @@ mod tests {
             "  with a as (get users fields id) get a fields id"
         ));
         assert!(looks_like_qail_query("export users fields id"));
+        assert!(looks_like_qail_query("count users fields id"));
+        assert!(looks_like_qail_query("insert users fields id values :id"));
+        assert!(!looks_like_qail_query("SELECT id FROM users"));
+        assert!(!looks_like_qail_query(
+            "WITH x AS (SELECT id FROM users) SELECT id FROM x"
+        ));
+        assert!(!looks_like_qail_query("INSERT INTO users (id) VALUES ($1)"));
+        assert!(!looks_like_qail_query("DELETE FROM users WHERE id = $1"));
+        assert!(!looks_like_qail_query(
+            "MERGE INTO users USING source_users ON users.id = source_users.id WHEN MATCHED THEN UPDATE SET name = source_users.name"
+        ));
+    }
+
+    #[test]
+    fn classifier_matches_sql_heads() {
+        assert!(looks_like_sql_query("SELECT id FROM users"));
+        assert!(looks_like_sql_query("with x as (select 1) select * from x"));
+        assert!(!looks_like_sql_query("get users fields id"));
+    }
+
+    #[test]
+    fn trim_bounds_drops_ws_and_semicolon() {
+        let text = " \n  get users fields id ; \n";
+        let (start, end) = trim_query_bounds(text).expect("trim bounds");
+        assert_eq!(&text[start..end], "get users fields id");
+    }
+
+    #[test]
+    fn extract_literals_ignores_comments_and_supports_multiline() {
+        let src = r#"
+// "get users fields id" should not be extracted
+-- "get tasks fields id" should not be extracted
+/* "SELECT id FROM block_users" should not be extracted */
+const q = `
+  get users
+  fields id, email
+`;
+const sql = "SELECT id FROM users";
+"#;
+
+        let literals = extract_text_literals(src);
+        assert_eq!(literals.len(), 2);
+        assert!(literals[0].text.contains("get users"));
+        assert!(literals[1].text.contains("SELECT id FROM users"));
+    }
+
+    #[test]
+    fn extract_literals_ignores_multiline_block_comments() {
+        let src = r#"
+/*
+const q = "get ghost fields id";
+const sql = "SELECT id FROM ghosts";
+*/
+const q = "get users fields id";
+"#;
+
+        let literals = extract_text_literals(src);
+
+        assert_eq!(literals.len(), 1, "{literals:?}");
+        assert_eq!(literals[0].text, "get users fields id");
+        assert_eq!(literals[0].start_line, 6);
+    }
+
+    #[test]
+    fn extract_literals_preserves_js_private_fields() {
+        let src = r#"
+class Store {
+    #query = "get users fields id";
+    #sql = "SELECT id FROM users";
+}
+"#;
+
+        let literals = extract_text_literals(src);
+
+        assert_eq!(literals.len(), 2, "{literals:?}");
+        assert_eq!(literals[0].text, "get users fields id");
+        assert_eq!(literals[1].text, "SELECT id FROM users");
+    }
+
+    #[test]
+    fn extract_literals_preserves_js_decrement_operator_line() {
+        let src = r#"
+let counter = 1;
+counter--; const q = "get users fields id";
+"#;
+
+        let literals = extract_text_literals(src);
+
+        assert_eq!(literals.len(), 1, "{literals:?}");
+        assert_eq!(literals[0].text, "get users fields id");
+    }
+
+    #[test]
+    fn literal_offset_maps_to_absolute_line_col() {
+        let src = "const q = `get\nusers`;\n";
+        let literals = extract_text_literals(src);
+        let lit = literals.first().expect("literal");
+        let offset = lit.text.find("users").expect("users offset");
+        let (line, col) = literal_offset_to_line_col(lit, offset);
+        assert_eq!(line, 2);
+        assert_eq!(col, 1);
+    }
+}
