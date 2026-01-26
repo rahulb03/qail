@@ -217,3 +217,112 @@ fn condition_sql(condition: &Condition, generator: &dyn SqlGenerator, context: &
         Operator::JsonValue => {
             let path = json_path_arg(condition, generator, context);
             format!("{} IS NOT NULL", generator.json_value(&left, &path))
+        }
+        Operator::Between | Operator::NotBetween => {
+            if let Value::Array(values) = &condition.value
+                && values.len() == 2
+            {
+                return format!(
+                    "{left} {} {} AND {}",
+                    condition.op.sql_symbol(),
+                    value_sql(&values[0], generator, context),
+                    value_sql(&values[1], generator, context)
+                );
+            }
+            invalid_between_condition_sql()
+        }
+        Operator::Exists | Operator::NotExists => match &condition.value {
+            Value::Subquery(query) => {
+                let keyword = condition.op.sql_symbol();
+                format!("{keyword} ({})", read_only_subquery_sql(query))
+            }
+            _ => invalid_exists_condition_sql(),
+        },
+        _ => condition
+            .op
+            .infix_sql(&left, &value_sql(&condition.value, generator, context)),
+    }
+}
+
+fn invalid_exists_condition_sql() -> String {
+    "FALSE /* ERROR: EXISTS condition requires subquery value */".to_string()
+}
+
+fn invalid_in_condition_sql() -> String {
+    "FALSE /* ERROR: IN condition requires a non-empty array, subquery, or array parameter */"
+        .to_string()
+}
+
+fn invalid_between_condition_sql() -> String {
+    "FALSE /* ERROR: BETWEEN condition requires exactly two array values */".to_string()
+}
+
+fn value_sql(value: &Value, generator: &dyn SqlGenerator, context: &Qail) -> String {
+    match value {
+        Value::Column(column) => render_named_expr(column, generator, context),
+        Value::Expr(expr) => expr_sql(expr, generator, context),
+        Value::Subquery(query) => format!("({})", read_only_subquery_sql(query)),
+        Value::Function(function) => render_raw_function_value(function),
+        Value::NamedParam(name) => render_named_param(name),
+        Value::Array(values) => {
+            let values = values
+                .iter()
+                .map(|value| value_sql(value, generator, context))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({values})")
+        }
+        _ => value.to_string(),
+    }
+}
+
+fn json_path_arg(condition: &Condition, generator: &dyn SqlGenerator, context: &Qail) -> String {
+    match &condition.value {
+        Value::String(path) => path.clone(),
+        Value::Param(index) => generator.placeholder(*index),
+        Value::NamedParam(name) => render_named_param(name),
+        _ => value_sql(&condition.value, generator, context),
+    }
+}
+
+fn in_condition_sql(
+    condition: &Condition,
+    left: &str,
+    generator: &dyn SqlGenerator,
+    context: &Qail,
+) -> String {
+    match &condition.value {
+        Value::Array(values) if !values.is_empty() => {
+            let values = values
+                .iter()
+                .map(|value| value_sql(value, generator, context))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{left} {} ({values})", condition.op.sql_symbol())
+        }
+        Value::Subquery(_) => {
+            format!(
+                "{left} {} {}",
+                condition.op.sql_symbol(),
+                value_sql(&condition.value, generator, context)
+            )
+        }
+        Value::Param(_) | Value::NamedParam(_) if condition.op == Operator::In => {
+            generator.in_array(left, &value_sql(&condition.value, generator, context))
+        }
+        Value::Param(_) | Value::NamedParam(_) => {
+            generator.not_in_array(left, &value_sql(&condition.value, generator, context))
+        }
+        _ if condition.op == Operator::In => invalid_in_condition_sql(),
+        _ => invalid_in_condition_sql(),
+    }
+}
+
+fn fuzzy_pattern_sql(value: &Value, generator: &dyn SqlGenerator, context: &Qail) -> String {
+    match value {
+        Value::String(value) => format!("'%{}%'", escape_sql_string_literal(value)),
+        Value::Function(value) => format!("'%{}%'", escape_sql_string_literal(value)),
+        Value::Param(index) => {
+            let placeholder = generator.placeholder(*index);
+            generator.string_concat(&["'%'", &placeholder, "'%'"])
+        }

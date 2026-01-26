@@ -112,3 +112,118 @@ get docs -- outside line comment
 fields id /* outside block comment */ where active = true
 ```
 ```sql
+SELECT id FROM docs WHERE active = true
+```
+
+Comment markers inside a string literal are **not** stripped:
+
+```qail
+get docs fields id where body = "alpha -- beta /* gamma */"
+```
+```sql
+SELECT id FROM docs WHERE body = 'alpha -- beta /* gamma */'
+```
+
+The same holds inside a triple-quoted string:
+
+```qail
+get docs fields id where body = '''alpha -- beta /* gamma */'''
+```
+```sql
+SELECT id FROM docs WHERE body = 'alpha -- beta /* gamma */'
+```
+
+Dollar-quoted bodies are also protected, which is what makes `do` blocks safe:
+
+```qail
+do $$ BEGIN RAISE NOTICE '-- not a comment /* still body */'; END; $$ language plpgsql
+```
+```sql
+DO $$  BEGIN RAISE NOTICE '-- not a comment /* still body */'; END;  $$ LANGUAGE plpgsql
+```
+
+### 2.3 `table[filter]` desugaring
+
+`desugar_bracket_filter` rewrites a bracket immediately after the table name into a `where`
+clause: `action table[cond] rest` becomes `action table rest where cond`. If the query already
+has a `where`, the bracket filter is appended with `AND`.
+
+So `get users[active = true]` is textually rewritten to `get users where active = true`
+before parsing — there is no bracket production in the grammar at all.
+
+The rewrite is guarded. It does **not** fire when the text before the bracket already contains
+` where `, ` fields `, ` having `, ` order `, ` limit `, ` offset `, or ` join `. This is what
+keeps array and JSON literals in clause position intact:
+
+```qail
+get users fields id where tags && '["a","b"]'
+```
+```sql
+SELECT id FROM users WHERE tags && '["a","b"]'
+```
+
+---
+
+## 3. Keyword reference
+
+Grouped by construct, extracted from the grammar productions.
+
+| Construct | Keywords |
+|-----------|----------|
+| Actions | `get`, `export`, `set`, `del`, `delete`, `add`, `insert`, `merge`, `make`, `create`, `cnt`, `count`, `distinct` |
+| Projection | `fields`, `*`, `as` |
+| Filtering | `where`, `and`, `or`, `exists`, `not exists` |
+| Aggregate filtering | `having`, `filter` |
+| Joins | `join`, `inner`, `left`, `right`, `on` |
+| Ordering / paging | `order`, `by`, `asc`, `desc`, `limit`, `offset` |
+| Insert | `values`, `from`, `conflict`, `update`, `nothing` |
+| Update | `values` |
+| Merge | `only`, `using`, `on`, `when`, `matched`, `not`, `by`, `source`, `target`, `then`, `update`, `insert`, `overriding`, `system`, `user`, `value`, `default`, `values`, `delete`, `do`, `nothing` |
+| CTEs | `with`, `recursive`, `as` |
+| Transactions | `begin`, `commit`, `rollback` |
+| Session | `session`, `set`, `show`, `reset` |
+| Procedural | `call`, `do` |
+| DDL | `index`, `unique`, `on`, `primary`, `key` (in query position `unique` *trails* the column list — §4.14) |
+| Window functions | `over`, `partition`, `by`, `order`, `rows`, `range`, `between`, `unbounded`, `preceding`, `current`, `row`, `following` |
+| Case expressions | `case`, `when`, `then`, `else`, `end` |
+| Special functions | `extract`, `substring`, `from`, `for` |
+| Literals | `true`, `false`, `null` |
+| Interval units | `s`, `m`, `h`, `d`, `w`, `mo`, `y` |
+
+Keywords are case-insensitive (`tag_no_case` throughout). Lowercase is conventional.
+
+---
+
+## 4. Constructs
+
+### 4.1 `get` — SELECT
+
+Bare `get` selects everything. `fields *` is equivalent to omitting `fields`.
+
+```qail
+get users
+```
+```sql
+SELECT * FROM users
+```
+
+```qail
+get users fields *
+```
+```sql
+SELECT * FROM users
+```
+
+```qail
+get users fields id, email
+```
+```sql
+SELECT id, email FROM users
+```
+
+### 4.2 `fields` — projection
+
+Comma-separated expressions, or `*`. Expressions are allowed, not just column names.
+
+```qail
+get users fields COALESCE(name, 'fallback'), CASE WHEN active = true THEN 1 ELSE 0 END
