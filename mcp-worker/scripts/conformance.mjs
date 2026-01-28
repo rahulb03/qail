@@ -322,3 +322,111 @@ async function awaitCleanWindow() {
 // ---------------------------------------------------------------------------
 
 async function transportSemantics() {
+    group("transport semantics");
+
+    const get = await fetch(MCP_URL, { method: "GET" });
+    await get.text();
+    assertEqual("GET /mcp is 405", get.status, 405);
+
+    const del = await fetch(MCP_URL, { method: "DELETE" });
+    await del.text();
+    assertEqual("DELETE /mcp is 405", del.status, 405);
+
+    const options = await fetch(MCP_URL, { method: "OPTIONS" });
+    const optionsBody = await options.text();
+    assertEqual("OPTIONS /mcp is 204", options.status, 204);
+    assertEqual("OPTIONS /mcp has empty body", optionsBody.length, 0);
+
+    // A JSON-RPC notification has no id and must get no response body.
+    const notif = await rawPost(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }));
+    assertEqual("notification is 202", notif.status, 202);
+    assertEqual("notification body is empty", notif.text.length, 0);
+
+    const health = await fetch(HEALTH_URL);
+    const healthJson = await health.json().catch(() => ({}));
+    assertEqual("GET /mcp/health is 200", health.status, 200);
+    assertEqual("health.status", healthJson.status, "ok");
+    assertEqual("health.protocol_version", healthJson.protocol_version, EXPECTED_PROTOCOL_VERSION);
+    assertEqual("health.transport", healthJson.transport, "streamable-http");
+    assertEqual("health.stateless", healthJson.stateless, true);
+    assertEqual("health.rate_limited", healthJson.rate_limited, true);
+    // Shape, not just truthiness: "unknown" or "" would sail through a
+    // non-empty-string check while telling us the build stamped nothing.
+    assert(
+        "health.qail_version is a semver",
+        typeof healthJson.qail_version === "string" && /^\d+\.\d+\.\d+/.test(healthJson.qail_version),
+        "a semver like 2.0.0",
+        healthJson.qail_version,
+    );
+    // Pinned only when CI passes the workspace version in, so the deployed wasm
+    // is proven to be the commit that deployed it. Unpinned locally, since
+    // hardcoding a literal here would break on every version bump.
+    if (opts.expectVersion !== null) {
+        assertEqual(
+            "health.qail_version matches --expect-version",
+            healthJson.qail_version,
+            opts.expectVersion,
+            "the live worker is not the build that was just deployed",
+        );
+    }
+}
+
+async function jsonRpcValidation() {
+    group("JSON-RPC validation");
+
+    const badVersion = await post({ jsonrpc: "1.0", id: 1, method: "ping" });
+    assertEqual('jsonrpc "1.0" rejected', errCode(badVersion), -32600);
+
+    const noVersion = await post({ id: 1, method: "ping" });
+    assertEqual("missing jsonrpc field rejected", errCode(noVersion), -32600);
+
+    for (const [label, id] of [
+        ["object", { a: 1 }],
+        ["array", [1, 2]],
+        ["boolean", true],
+    ]) {
+        const r = await post({ jsonrpc: "2.0", id, method: "ping" });
+        assertEqual(`id as ${label} rejected`, errCode(r), -32600);
+    }
+
+    const malformed = await rawPost("{not json");
+    assertEqual("malformed JSON is HTTP 400", malformed.status, 400);
+    assertEqual("malformed JSON is -32700", errCode(malformed), -32700);
+}
+
+async function initializeLifecycle() {
+    group("initialize lifecycle");
+
+    const noParams = await post({ jsonrpc: "2.0", id: 1, method: "initialize" });
+    assertEqual("initialize without params is -32602", errCode(noParams), -32602);
+
+    const good = await rpc("initialize", {
+        protocolVersion: EXPECTED_PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: "qail-conformance", version: "1.0.0" },
+    });
+    assertEqual(
+        "initialize returns protocolVersion",
+        good.json?.result?.protocolVersion,
+        EXPECTED_PROTOCOL_VERSION,
+        good.json?.error ? `server returned error: ${render(good.json.error)}` : undefined,
+    );
+}
+
+async function originAndCors() {
+    group("Origin / CORS");
+
+    const evil = await post({ jsonrpc: "2.0", id: 1, method: "ping" }, { Origin: "https://evil.example" });
+    assertEqual("disallowed Origin is 403", evil.status, 403);
+
+    // Native MCP clients send no Origin at all; rejecting them would break them.
+    const none = await post({ jsonrpc: "2.0", id: 1, method: "ping" });
+    assert(
+        "absent Origin is served",
+        isOkPing(none),
+        "HTTP 200 with a JSON-RPC result",
+        describeResponse(none),
+        "native stdio-style clients omit Origin entirely",
+    );
+
+    const allowed = await post(
