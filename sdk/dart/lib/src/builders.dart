@@ -118,3 +118,124 @@ class SelectBuilder<T> {
   SelectBuilder<T> search(String term, [List<String>? columns]) {
     _search = term;
     if (columns != null) _searchColumns = columns.join(',');
+    return this;
+  }
+
+  /// Enable NDJSON streaming.
+  SelectBuilder<T> stream() {
+    _stream = true;
+    return this;
+  }
+
+  /// Execute and return the full paginated response.
+  Future<ListResponse<T>> exec() {
+    final path = '/api/${encodePathSegment(_table)}${_buildQueryString()}';
+    return _client.requestJson(
+      'GET',
+      path,
+      decode: (json) =>
+          ListResponse.fromJson(json as Map<String, dynamic>, _decodeRow),
+    );
+  }
+
+  /// Execute and return just the data list.
+  Future<List<T>> all() async => (await exec()).data;
+
+  /// Get the first matching row, or null.
+  Future<T?> first() async {
+    final saved = _limit;
+    _limit = 1;
+    try {
+      final res = await exec();
+      return res.data.isEmpty ? null : res.data.first;
+    } finally {
+      _limit = saved;
+    }
+  }
+
+  /// Get exactly one row (throws [QailError] if none found).
+  Future<T> single() async {
+    final row = await first();
+    if (row == null) {
+      throw QailError(
+        status: 404,
+        body: QailErrorBody(
+          code: 'NOT_FOUND',
+          message: 'No rows found in $_table',
+          table: _table,
+        ),
+      );
+    }
+    return row;
+  }
+
+  /// Get the total count of matching rows.
+  Future<int> count() async {
+    final res = await exec();
+    return res.total ?? res.count;
+  }
+
+  /// Get a single row by primary key.
+  Future<T> get(Object id) async {
+    final res = await _client.requestJson(
+      'GET',
+      '/api/${encodePathSegment(_table)}/${encodePathSegment(id)}',
+      decode: (json) =>
+          SingleResponse.fromJson(json as Map<String, dynamic>, _decodeRow),
+    );
+    return res.data;
+  }
+
+  /// Aggregate query (count, sum, avg, min, max).
+  Future<AggregateResponse> aggregate(
+    AggregateFunc func, {
+    String? column,
+    List<String>? groupBy,
+  }) {
+    final params = [MapEntry('func', func.value)];
+    if (column != null) params.add(MapEntry('column', column));
+    if (groupBy != null) params.add(MapEntry('group_by', groupBy.join(',')));
+    for (final filter in _filters) {
+      params.add(MapEntry('${filter.column}.${filter.op.value}', filter.value));
+    }
+
+    return _client.requestJson(
+      'GET',
+      '/api/${encodePathSegment(_table)}/aggregate${buildEncodedQuery(params)}',
+      decode: (json) =>
+          AggregateResponse.fromJson(json as Map<String, dynamic>),
+    );
+  }
+
+  String _buildQueryString() {
+    final params = <MapEntry<String, String>>[];
+    if (_columns != null) params.add(MapEntry('select', _columns!));
+    if (_sorts.isNotEmpty) params.add(MapEntry('sort', _sorts.join(',')));
+    if (_limit != null) params.add(MapEntry('limit', _limit.toString()));
+    if (_offset != null) params.add(MapEntry('offset', _offset.toString()));
+    if (_expands.isNotEmpty) params.add(MapEntry('expand', _expands.join(',')));
+    if (_distinct != null) params.add(MapEntry('distinct', _distinct!));
+    if (_search != null) params.add(MapEntry('search', _search!));
+    if (_searchColumns != null) {
+      params.add(MapEntry('search_columns', _searchColumns!));
+    }
+    if (_stream) params.add(const MapEntry('stream', 'true'));
+
+    for (final filter in _filters) {
+      params.add(MapEntry('${filter.column}.${filter.op.value}', filter.value));
+    }
+
+    return buildEncodedQuery(params);
+  }
+}
+
+// ─── Insert Builder ─────────────────────────────────────────────────
+
+/// Fluent builder for `POST /api/{table}`.
+///
+/// ```dart
+/// final res = await qail.into('users', User.fromJson)
+///     .values({'name': 'Alice', 'email': 'alice@test.com'})
+///     .returning('*')
+///     .exec();
+/// ```
