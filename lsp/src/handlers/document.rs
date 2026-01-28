@@ -117,3 +117,122 @@ impl QailLanguageServer {
             .unwrap_or_default();
 
         for (doc_uri, doc_text, doc_version) in docs_snapshot {
+            if is_schema_uri(&doc_uri) {
+                continue;
+            }
+            let diagnostics = self.get_diagnostics(&doc_text, &doc_uri);
+            if let Ok(parsed_uri) = Url::parse(&doc_uri) {
+                self.client
+                    .publish_diagnostics(parsed_uri, diagnostics, Some(doc_version))
+                    .await;
+            }
+        }
+    }
+}
+
+fn should_apply_version(current: Option<i32>, incoming: i32) -> bool {
+    current.is_none_or(|version| incoming > version)
+}
+
+fn is_schema_uri(uri: &str) -> bool {
+    Url::parse(uri)
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
+        .map(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name == "schema.qail" || name == "_order.qail" || name == "qail.toml"
+                })
+                || (path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("qail"))
+                    && path.ancestors().any(|ancestor| {
+                        ancestor
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name == "schema")
+                    }))
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use super::{is_schema_uri, should_apply_version};
+    use crate::server::QailLanguageServer;
+    use tower_lsp::LspService;
+    use tower_lsp::lsp_types::{
+        DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidOpenTextDocumentParams,
+        FileChangeType, FileEvent, TextDocumentContentChangeEvent, TextDocumentItem, Url,
+        VersionedTextDocumentIdentifier,
+    };
+
+    fn create_temp_dir(prefix: &str) -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time should be after epoch")
+            .as_nanos();
+        dir.push(format!(
+            "qail_lsp_{prefix}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn latest_schema_mtime(signature: &[(PathBuf, Option<SystemTime>)]) -> Option<SystemTime> {
+        let mut latest = None;
+        for (_, mtime) in signature {
+            if let Some(mtime) = *mtime
+                && latest.is_none_or(|current| mtime > current)
+            {
+                latest = Some(mtime);
+            }
+        }
+        latest
+    }
+
+    #[test]
+    fn version_updates_require_newer_sequence() {
+        assert!(should_apply_version(None, 1));
+        assert!(should_apply_version(Some(3), 4));
+        assert!(!should_apply_version(Some(3), 3));
+        assert!(!should_apply_version(Some(3), 2));
+    }
+
+    #[test]
+    fn schema_uri_detection_covers_modular_schema_sources() {
+        assert!(is_schema_uri("file:///workspace/schema.qail"));
+        assert!(is_schema_uri("file:///workspace/schema/users.qail"));
+        assert!(is_schema_uri("file:///workspace/schema/_order.qail"));
+        assert!(is_schema_uri("file:///workspace/qail.toml"));
+        assert!(!is_schema_uri("file:///workspace/queries/users.qail"));
+    }
+
+    #[tokio::test]
+    async fn did_change_ignores_out_of_order_versions_end_to_end() {
+        let (service, _socket) = LspService::new(QailLanguageServer::new);
+        let server = service.inner();
+        let uri = Url::parse("file:///tmp/qail_lsp_versions.rs").expect("uri");
+
+        server
+            .handle_did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "rust".to_string(),
+                    version: 1,
+                    text: "fn demo() {}".to_string(),
+                },
+            })
+            .await;
+
+        let fresh_text = "fn demo_v2() {}".to_string();
+        server
