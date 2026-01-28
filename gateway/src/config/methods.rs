@@ -1,0 +1,156 @@
+use super::{EffectiveLimits, GatewayConfig, GatewayConfigBuilder};
+use std::collections::HashMap;
+use std::time::Duration;
+
+const SECURITY_PROFILE_ENV: &str = "QAIL_SECURITY_PROFILE";
+
+fn secure_profile_requested_from_env() -> bool {
+    std::env::var(SECURITY_PROFILE_ENV)
+        .map(|v| {
+            let normalized = v.trim().to_ascii_lowercase();
+            matches!(
+                normalized.as_str(),
+                "secure" | "strict" | "hardened" | "1" | "true"
+            )
+        })
+        .unwrap_or(false)
+}
+
+impl GatewayConfig {
+    /// Construct hardened gateway defaults suitable for production bootstrapping.
+    ///
+    /// This profile is intentionally fail-closed:
+    /// - local bind by default
+    /// - strict CORS mode enabled
+    /// - production strict checks enabled
+    /// - TLS + SCRAM channel binding required
+    pub fn secure_defaults() -> Self {
+        let mut config = Self::default();
+        config.apply_secure_profile();
+        config
+    }
+
+    /// Apply the hardened security profile in-place.
+    pub fn apply_secure_profile(&mut self) {
+        self.bind_address = "127.0.0.1:8080".to_string();
+        self.cors_strict = true;
+        self.production_strict = true;
+        if self.jwt_allowed_algorithms.is_empty() {
+            self.jwt_allowed_algorithms = vec!["RS256".to_string()];
+        }
+        self.pg_sslmode = "require".to_string();
+        self.pg_channel_binding = "require".to_string();
+    }
+
+    /// Opt into hardened profile via `QAIL_SECURITY_PROFILE`.
+    ///
+    /// Enabled values: `secure`, `strict`, `hardened`, `1`, `true`.
+    pub fn apply_security_profile_from_env(&mut self) {
+        if secure_profile_requested_from_env() {
+            self.apply_secure_profile();
+        }
+    }
+
+    /// Get cache configuration
+    pub fn cache_config(&self) -> crate::cache::CacheConfig {
+        crate::cache::CacheConfig {
+            enabled: self.cache_enabled,
+            max_entries: self.cache_max_entries,
+            ttl: Duration::from_secs(self.cache_ttl_seconds),
+        }
+    }
+
+    /// Build EXPLAIN pre-check config from gateway settings.
+    pub fn explain_config(&self) -> qail_pg::explain::ExplainConfig {
+        use qail_pg::explain::{ExplainConfig, ExplainMode};
+
+        let mode = match self.explain_mode.as_str() {
+            "off" => ExplainMode::Off,
+            "enforce" => ExplainMode::Enforce,
+            _ => ExplainMode::Precheck,
+        };
+
+        ExplainConfig {
+            mode,
+            depth_threshold: self.explain_depth_threshold,
+            max_total_cost: self.explain_max_cost,
+            max_plan_rows: self.explain_max_rows,
+            cache_ttl: Duration::from_secs(self.explain_cache_ttl_secs),
+        }
+    }
+
+    /// Resolve effective limits for a given user role.
+    ///
+    /// Checks `role_overrides` for the role; any unset fields fall back
+    /// to the global defaults. Returns a flat `EffectiveLimits` struct
+    /// that handlers can use without further lookups.
+    pub fn effective_limits(&self, role: &str) -> EffectiveLimits {
+        let overrides = self.role_overrides.get(role);
+        EffectiveLimits {
+            max_result_rows: overrides
+                .and_then(|o| o.max_result_rows)
+                .unwrap_or(self.max_result_rows),
+            statement_timeout_ms: overrides
+                .and_then(|o| o.statement_timeout_ms)
+                .unwrap_or(self.statement_timeout_ms),
+            lock_timeout_ms: overrides
+                .and_then(|o| o.lock_timeout_ms)
+                .unwrap_or(self.lock_timeout_ms),
+            explain_max_cost: overrides
+                .and_then(|o| o.explain_max_cost)
+                .unwrap_or(self.explain_max_cost),
+            explain_max_rows: overrides
+                .and_then(|o| o.explain_max_rows)
+                .unwrap_or(self.explain_max_rows),
+            max_expand_depth: overrides
+                .and_then(|o| o.max_expand_depth)
+                .unwrap_or(self.max_expand_depth),
+        }
+    }
+
+    /// Create gateway config from centralized `QailConfig`.
+    ///
+    /// Maps `[postgres]`, `[gateway]`, and `[project]` sections.
+    pub fn from_qail_config(qail: &qail_core::config::QailConfig) -> Self {
+        let (
+            bind_address,
+            cors_enabled,
+            policy_path,
+            cache_enabled,
+            cache_max_entries,
+            cache_ttl_seconds,
+        ) = if let Some(ref gw) = qail.gateway {
+            let (ce, cme, cts) = if let Some(ref cache) = gw.cache {
+                (cache.enabled, cache.max_entries, cache.ttl_secs)
+            } else {
+                (true, 1000, 60)
+            };
+            (gw.bind.clone(), gw.cors, gw.policy.clone(), ce, cme, cts)
+        } else {
+            ("0.0.0.0:8080".to_string(), true, None, true, 1000, 60)
+        };
+
+        let mut config = Self {
+            database_url: qail.postgres.url.clone(),
+            schema_path: qail.project.schema.clone(),
+            policy_path,
+            access_policy_path: qail
+                .access
+                .as_ref()
+                .filter(|access| access.enabled)
+                .and_then(|access| access.path.clone()),
+            bind_address,
+            cors_enabled,
+            cors_allowed_origins: qail
+                .gateway
+                .as_ref()
+                .and_then(|gw| gw.cors_allowed_origins.clone())
+                .unwrap_or_default(),
+            cors_strict: true,
+            config_root: None,
+            require_auth: true,
+            admin_token: None,
+            ws_allow_query_token: false,
+            cache_enabled,
+            cache_max_entries,
+            cache_ttl_seconds,
