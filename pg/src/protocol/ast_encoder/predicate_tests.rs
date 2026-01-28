@@ -192,3 +192,100 @@ fn bound_subquery_in_group_by_binds_between_where_and_having() {
 
 #[test]
 fn bound_subquery_on_where_left_shares_parameters() {
+    let cmd = Qail::get("orders").columns(["id"]).filter_cond(Condition {
+        left: pending_item_subquery(),
+        op: Operator::Eq,
+        value: Value::Column("item_id".to_string()),
+        is_array_unnest: false,
+    });
+    let (sql, params) = encode(&cmd);
+    assert_eq!(
+        sql,
+        "SELECT id FROM orders WHERE (SELECT id FROM items WHERE status = $1 LIMIT 1) = item_id"
+    );
+    assert_eq!(text_params(&params), ["pending"]);
+}
+
+#[test]
+fn bound_subquery_in_update_and_delete_returning_shares_parameters() {
+    let mut update = Qail::set("orders")
+        .set_value("status", "paid")
+        .filter("id", Operator::Eq, 7);
+    update.returning = Some(vec![col("id"), pending_item_subquery()]);
+    let (sql, params) = encode(&update);
+    assert_eq!(
+        sql,
+        "UPDATE orders SET status = $1 WHERE id = $2 RETURNING id, \
+         (SELECT id FROM items WHERE status = $3 LIMIT 1)"
+    );
+    assert_eq!(params.len(), 3);
+    assert_eq!(text_params(&params)[2], "pending");
+
+    let mut delete = Qail::del("orders").filter("id", Operator::Eq, 7);
+    delete.returning = Some(vec![pending_item_subquery()]);
+    let (sql, params) = encode(&delete);
+    assert_eq!(
+        sql,
+        "DELETE FROM orders WHERE id = $1 RETURNING \
+         (SELECT id FROM items WHERE status = $2 LIMIT 1)"
+    );
+    assert_eq!(params.len(), 2);
+}
+
+#[test]
+fn bound_subquery_in_conflict_assignment_shares_parameters() {
+    let cmd = Qail::add("orders")
+        .set_value("id", 7)
+        .set_value("item_id", 1)
+        .on_conflict_update(&["id"], &[("item_id", pending_item_subquery())]);
+    let (sql, params) = encode(&cmd);
+    assert_eq!(
+        sql,
+        "INSERT INTO orders (id, item_id) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET \
+         item_id = (SELECT id FROM items WHERE status = $3 LIMIT 1)"
+    );
+    assert_eq!(text_params(&params)[2], "pending");
+}
+
+#[test]
+fn empty_returning_list_emits_no_returning_clause() {
+    for mut cmd in [
+        Qail::add("orders").set_value("status", "paid"),
+        Qail::set("orders")
+            .set_value("status", "paid")
+            .filter("id", Operator::Eq, 1),
+        Qail::del("orders").filter("id", Operator::Eq, 1),
+    ] {
+        cmd.returning = Some(Vec::new());
+        let (sql, _) = encode(&cmd);
+        assert!(!sql.contains("RETURNING"), "{sql}");
+    }
+}
+
+#[test]
+fn returning_preview_and_native_agree() {
+    use qail_core::transpiler::ToSql;
+
+    let returning = vec![
+        col("id"),
+        Expr::FunctionCall {
+            name: "upper".to_string(),
+            args: vec![col("status")],
+            alias: Some("s".to_string()),
+        },
+        Expr::Aliased {
+            name: "amount".to_string(),
+            alias: "total".to_string(),
+        },
+    ];
+    let tail = " RETURNING id, UPPER(status) AS s, amount AS total";
+    let insert = Qail::add("orders").set_value("status", "paid");
+    let update = Qail::set("orders")
+        .set_value("status", "paid")
+        .filter("id", Operator::Eq, 1);
+    let delete = Qail::del("orders").filter("id", Operator::Eq, 1);
+    for base in [insert, update, delete] {
+        let mut cmd = base.clone();
+        cmd.returning = Some(returning.clone());
+        let (native, _) = encode(&cmd);
+        let preview = cmd.to_sql();
