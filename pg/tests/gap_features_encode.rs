@@ -298,3 +298,153 @@ fn d7_argument_rules_fail_loudly() {
     assert!(native_err(&variadic_not_last).contains("VARIADIC must mark the last"));
 
     let misplaced = Qail::get("t").columns_expr(vec![named("a", Expr::Named("x".into()))]);
+    assert!(native_err(&misplaced).contains("outside a function call"));
+    assert!(misplaced.to_sql().contains("outside a function call"));
+
+    let bad_name = Qail::get("t").columns_expr(vec![call(
+        "f",
+        vec![named("a; drop", Expr::Named("x".into()))],
+    )]);
+    assert!(native_err(&bad_name).contains("unsafe identifier"));
+}
+
+// ── RETURNING WITH aliases ───────────────────────────────────────────────
+
+#[test]
+fn c_native_returning_with_aliases_on_writes() {
+    let update = Qail::set("orders")
+        .set_value("status", "paid")
+        .filter("id", Operator::Eq, 7)
+        .returning(["o.status", "n.status"])
+        .returning_aliases(Some("o"), Some("n"));
+    let (sql, params) = native(&update);
+    assert_eq!(
+        sql,
+        "UPDATE orders SET status = $1 WHERE id = $2 RETURNING WITH (OLD AS o, NEW AS n) o.status, n.status"
+    );
+    assert_eq!(params.len(), 2);
+    assert_eq!(
+        update.to_sql(),
+        "UPDATE orders SET status = 'paid' WHERE id = 7 RETURNING WITH (OLD AS o, NEW AS n) o.status, n.status"
+    );
+
+    let delete = Qail::del("orders")
+        .filter("id", Operator::Eq, 7)
+        .returning(["prior.status"])
+        .returning_aliases(Some("prior"), None);
+    assert_eq!(
+        native(&delete).0,
+        "DELETE FROM orders WHERE id = $1 RETURNING WITH (OLD AS prior) prior.status"
+    );
+}
+
+#[test]
+fn c_returning_aliases_misuse_is_loud() {
+    let no_list = Qail::set("orders")
+        .set_value("status", "paid")
+        .returning_aliases(Some("o"), None);
+    assert!(native_err(&no_list).contains("non-empty RETURNING list"));
+
+    let same = Qail::set("orders")
+        .set_value("status", "paid")
+        .returning(["o.status"])
+        .returning_aliases(Some("o"), Some("O"));
+    assert!(native_err(&same).contains("must differ"));
+
+    let mut read = Qail::get("orders").columns(["id"]);
+    read.returning_aliases = Some(ReturningAliases {
+        before: Some("o".into()),
+        after: None,
+    });
+    assert!(native_err(&read).contains("write action"));
+
+    // Text v1 has no syntax for the aliases: never drop them silently. The
+    // text wire carries them in its exact v2 form.
+    let text = qail_core::wire::encode_cmd_text(&same);
+    assert!(text.starts_with("QAIL-CMD/2"), "{text}");
+    assert_eq!(qail_core::wire::decode_cmd_text(&text).unwrap(), same);
+}
+
+#[test]
+fn c_returning_with_string_form_stays_an_identifier() {
+    let cmd = Qail::set("orders")
+        .set_value("status", "paid")
+        .returning(["WITH (OLD AS o, NEW AS n) o.status"]);
+    assert!(native_err(&cmd).contains("unsafe identifier in returning"));
+}
+
+// ── Temporal keys ───────────────────────────────────────────────────────
+
+#[test]
+fn c_native_temporal_key_ddl() {
+    let make = Qail {
+        action: Action::Make,
+        table: "room_bookings".into(),
+        columns: vec![
+            Expr::Def {
+                name: "room_id".into(),
+                data_type: "INT".into(),
+                constraints: vec![],
+            },
+            Expr::Def {
+                name: "during".into(),
+                data_type: "TSTZRANGE".into(),
+                constraints: vec![],
+            },
+        ],
+        table_constraints: vec![TableConstraint::TemporalKey {
+            name: Some("room_bookings_pkey".into()),
+            primary: true,
+            columns: vec!["room_id".into()],
+            period: "during".into(),
+        }],
+        ..Default::default()
+    };
+    let (sql, _) = native(&make);
+    println!("native: {sql}");
+    assert!(
+        sql.contains(
+            "CONSTRAINT room_bookings_pkey PRIMARY KEY (room_id, during WITHOUT OVERLAPS)"
+        ),
+        "{sql}"
+    );
+    let preview = make.to_sql();
+    assert!(
+        preview.contains(
+            "CONSTRAINT room_bookings_pkey PRIMARY KEY (room_id, during WITHOUT OVERLAPS)"
+        ),
+        "{preview}"
+    );
+
+    let fk = Qail {
+        action: Action::Alter,
+        table: "room_cleanings".into(),
+        table_constraints: vec![TableConstraint::ForeignKey {
+            name: Some("room_cleanings_fk".into()),
+            columns: vec!["room_id".into(), "during".into()],
+            ref_table: "room_bookings".into(),
+            ref_columns: vec!["room_id".into(), "during".into()],
+            period: true,
+            on_delete: None,
+            on_update: None,
+            deferrable: None,
+            options: Default::default(),
+        }],
+        ..Default::default()
+    };
+    let (sql, _) = native(&fk);
+    println!("native: {sql}");
+    assert!(
+        sql.contains(
+            "FOREIGN KEY (room_id, PERIOD during) REFERENCES room_bookings(room_id, PERIOD during)"
+        ),
+        "{sql}"
+    );
+    assert!(
+        fk.to_sql().contains(
+            "FOREIGN KEY (room_id, PERIOD during) REFERENCES room_bookings(room_id, PERIOD during)"
+        ),
+        "{}",
+        fk.to_sql()
+    );
+}

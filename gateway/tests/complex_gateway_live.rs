@@ -122,3 +122,127 @@ table {table} {{
   id text primary_key
   name text not_null
   tenant_id text
+}}
+"#
+        ),
+    )
+    .expect("write schema");
+    path
+}
+
+fn write_rpc_allowlist(function: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "qail_complex_gateway_rpc_{}_{}.allow",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    std::fs::write(&path, function).expect("write RPC allowlist");
+    path
+}
+
+async fn build_router(
+    database_url: &str,
+    schema_path: &std::path::Path,
+    rpc_allowlist_path: &std::path::Path,
+) -> axum::Router {
+    let pool = PgPool::connect(pool_config_from_database_url(database_url))
+        .await
+        .expect("gateway pool");
+    let config = GatewayConfig {
+        database_url: database_url.to_string(),
+        production_strict: false,
+        require_auth: false,
+        bind_address: "127.0.0.1:0".to_string(),
+        schema_path: Some(schema_path.to_string_lossy().into_owned()),
+        rpc_allowlist_path: Some(rpc_allowlist_path.to_string_lossy().into_owned()),
+        rpc_signature_check: false,
+        ..GatewayConfig::default()
+    };
+    let state = GatewayState::new_embedded(pool, config)
+        .await
+        .expect("embedded gateway state");
+    create_router(Arc::new(state), &[])
+}
+
+async fn row_names(driver: &mut PgDriver, table: &str) -> Vec<(String, String)> {
+    driver
+        .fetch_all_uncached(&Qail::get(table).columns(["id", "name"]).order_asc("id"))
+        .await
+        .expect("read rows")
+        .into_iter()
+        .map(|row| {
+            (
+                row.get_string(0).expect("id"),
+                row.get_string(1).expect("name"),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "Requires live PostgreSQL; set QAIL_GATEWAY_COMPLEX_DATABASE_URL or DATABASE_URL"]
+async fn branch_overlay_and_rpc_void_fallback_survive_real_postgres() {
+    let database_url = database_url();
+    let table = unique_name("qail_complex_branch");
+    let side_table = unique_name("qail_complex_rpc_side");
+    let function = unique_name("qail_complex_void");
+    let full_function = format!("public.{function}");
+    let branch = unique_name("qa_live");
+    let schema_path = write_schema(&table);
+    let allowlist_path = write_rpc_allowlist(&full_function);
+    let _dev_auth = EnvGuard::set("QAIL_DEV_MODE", "true");
+    let _jwt = EnvGuard::set("JWT_SECRET", "complex-live-secret");
+
+    let mut driver = PgDriver::connect_url(&database_url)
+        .await
+        .expect("setup connection");
+    driver
+        .execute_simple(&format!("DROP TABLE IF EXISTS {table}"))
+        .await
+        .expect("drop table");
+    driver
+        .execute_simple(&format!(
+            "CREATE TABLE {table} (
+                id text PRIMARY KEY,
+                name text NOT NULL,
+                tenant_id text
+            )"
+        ))
+        .await
+        .expect("create table");
+    driver
+        .execute_simple(&format!(
+            "INSERT INTO {table} (id, name, tenant_id) VALUES ('one', 'main-one', 'tenant-a')"
+        ))
+        .await
+        .expect("seed table");
+    driver
+        .execute_simple(&format!("DROP TABLE IF EXISTS {side_table}"))
+        .await
+        .expect("drop RPC side table");
+    driver
+        .execute_simple(&format!(
+            "CREATE TABLE {side_table} (id bigserial PRIMARY KEY, note text NOT NULL)"
+        ))
+        .await
+        .expect("create RPC side table");
+    driver
+        .execute_simple(&format!(
+            "CREATE OR REPLACE FUNCTION public.{function}(note text) RETURNS void
+             LANGUAGE plpgsql AS $$
+             BEGIN
+                 INSERT INTO {side_table} (note) VALUES (note);
+             END
+             $$"
+        ))
+        .await
+        .expect("create void RPC");
+
+    let app = build_router(&database_url, &schema_path, &allowlist_path).await;
+
+    let (status, body) = request_json(
+        app.clone(),
+        admin_request(
+            Request::builder()
+                .method("POST")
+                .uri("/api/_branch")
