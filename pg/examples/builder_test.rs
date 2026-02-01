@@ -328,3 +328,113 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .column("name")
         .filter_cond(not_like("name", "Harbor 1%"))
         .limit(3);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ not_like() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ not_like(): {}", e);
+        }
+    }
+
+    // Test 16: ilike()
+    let q = Qail::get("harbors")
+        .column("name")
+        .filter_cond(ilike("name", "harbor%"))
+        .limit(3);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ ilike() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ ilike(): {}", e);
+        }
+    }
+
+    // Test 17: regex()
+    let q = Qail::get("harbors")
+        .column("name")
+        .filter_cond(regex("name", "^Harbor [0-9]+$"))
+        .limit(3);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ regex() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ regex(): {}", e);
+        }
+    }
+
+    // Test 18: regex_i()
+    let q = Qail::get("harbors")
+        .column("name")
+        .filter_cond(regex_i("name", "^harbor"))
+        .limit(3);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ regex_i() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ regex_i(): {}", e);
+        }
+    }
+
+    // ========================================================================
+    // RANGE CONDITIONS
+    // ========================================================================
+    println!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    println!("RANGE CONDITIONS");
+    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+    // Test 19: between()
+    let q = Qail::get("harbors")
+        .column("id")
+        .filter_cond(between("id", 1, 5))
+        .order_by("id", SortOrder::Asc);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ between() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ between(): {}", e);
+        }
+    }
+
+    // Test 20: not_between()
+    let q = Qail::get("harbors")
+        .column("id")
+        .filter_cond(not_between("id", 1, 5))
+        .limit(5);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ not_between() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ not_between(): {}", e);
+        }
+    }
+
+    // ========================================================================
+    // SET CONDITIONS
+    // ========================================================================
+    println!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    println!("SET CONDITIONS");
+    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+    // Test 21: is_in()
+    let q = Qail::get("harbors")
+        .column("id")
+        .filter_cond(is_in("id", [1, 2, 3]))
+        .order_by("id", SortOrder::Asc);
