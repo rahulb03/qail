@@ -126,3 +126,132 @@ fn parse_with_param_types() {
 }
 
 // ============================================================================
+// BIND MESSAGE
+// ============================================================================
+
+#[test]
+fn bind_with_text_params() {
+    let params = vec![Some(b"hello".to_vec()), Some(b"42".to_vec())];
+    let bytes = PgEncoder::encode_bind("", "", &params).unwrap();
+    assert_eq!(bytes[0], b'B', "Bind message type must be 'B'");
+    let len = i32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    assert_eq!(
+        bytes.len(),
+        1 + len as usize,
+        "Total size must match declared length"
+    );
+}
+
+#[test]
+fn bind_with_null_param() {
+    let params = vec![None];
+    let bytes = PgEncoder::encode_bind("", "", &params).unwrap();
+    // NULL param is encoded as -1 (4 bytes)
+    let content = &bytes[5..]; // skip type + length
+    // portal null + stmt null + format_count(2) + param_count(2)
+    let param_data_start = 1 + 1 + 2 + 2; // = 6
+    let null_marker = i32::from_be_bytes([
+        content[param_data_start],
+        content[param_data_start + 1],
+        content[param_data_start + 2],
+        content[param_data_start + 3],
+    ]);
+    assert_eq!(null_marker, -1, "NULL param must be encoded as -1");
+}
+
+#[test]
+fn bind_too_many_params_rejected() {
+    let params: Vec<Option<Vec<u8>>> = (0..32768).map(|_| Some(vec![0])).collect();
+    let result = PgEncoder::encode_bind("", "", &params);
+    assert!(result.is_err(), "Must reject > i16::MAX params");
+    match result.unwrap_err() {
+        EncodeError::TooManyParameters(n) => assert_eq!(n, 32768),
+        e => panic!("Wrong error type: {:?}", e),
+    }
+}
+
+#[test]
+fn bind_exactly_max_params() {
+    // i16::MAX = 32767 — this should succeed
+    let params: Vec<Option<Vec<u8>>> = (0..32767).map(|_| Some(vec![0])).collect();
+    let result = PgEncoder::encode_bind("", "", &params);
+    assert!(result.is_ok(), "Exactly i16::MAX params must succeed");
+}
+
+#[test]
+fn bind_empty_params() {
+    let params: Vec<Option<Vec<u8>>> = vec![];
+    let bytes = PgEncoder::encode_bind("", "", &params).unwrap();
+    assert_eq!(bytes[0], b'B');
+    let len = i32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    assert!(len > 4, "Even empty bind has header overhead");
+}
+
+#[test]
+fn bind_binary_data_param() {
+    // Param containing raw bytes including null bytes
+    let data = vec![0u8, 1, 2, 255, 0, 128];
+    let params = vec![Some(data.clone())];
+    let bytes = PgEncoder::encode_bind("", "", &params).unwrap();
+    // Verify the data is in the buffer
+    let content = &bytes[5..];
+    // Find the param data: portal(1) + stmt(1) + format(2) + count(2) + len(4) = 10
+    let data_start = 1 + 1 + 2 + 2 + 4;
+    assert_eq!(
+        &content[data_start..data_start + 6],
+        &data,
+        "Binary data must be preserved exactly"
+    );
+}
+
+// ============================================================================
+// EXECUTE MESSAGE
+// ============================================================================
+
+#[test]
+fn execute_message_structure() {
+    let bytes = PgEncoder::try_encode_execute("", 0).unwrap();
+    assert_eq!(bytes[0], b'E', "Execute type");
+    let len = i32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    assert_eq!(len, 9, "Execute len = 4 + 1(portal null) + 4(max_rows)");
+    assert_eq!(bytes[5], 0, "Unnamed portal");
+    let max_rows = i32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
+    assert_eq!(max_rows, 0, "Unlimited rows");
+}
+
+#[test]
+fn execute_with_row_limit() {
+    let bytes = PgEncoder::try_encode_execute("", 100).unwrap();
+    let max_rows = i32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
+    assert_eq!(max_rows, 100, "Row limit must be 100");
+}
+
+// ============================================================================
+// DESCRIBE MESSAGE
+// ============================================================================
+
+#[test]
+fn describe_statement() {
+    let bytes = PgEncoder::try_encode_describe(false, "").unwrap();
+    assert_eq!(bytes[0], b'D', "Describe type");
+    assert_eq!(bytes[5], b'S', "Describe Statement");
+}
+
+#[test]
+fn describe_portal() {
+    let bytes = PgEncoder::try_encode_describe(true, "").unwrap();
+    assert_eq!(bytes[0], b'D');
+    assert_eq!(bytes[5], b'P', "Describe Portal");
+}
+
+// ============================================================================
+// EXTENDED QUERY PIPELINE
+// ============================================================================
+
+#[test]
+fn extended_query_pipeline_ordering() {
+    let params = vec![Some(b"test".to_vec())];
+    let bytes = PgEncoder::encode_extended_query("SELECT $1", &params).unwrap();
+
+    // Find all message type bytes and verify ordering: P, B, E, S
+    let mut types = Vec::new();
