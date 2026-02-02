@@ -228,3 +228,118 @@ impl GrpcClient {
                 }
             } else {
                 break;
+            }
+        }
+
+        // If the generation is still current_gen, it means the dead connection we checked
+        // is still the one stored in `guard.sender`. We should clear it before establishing
+        // a new one.
+        if guard.generation == current_gen {
+            guard.sender = None;
+        }
+
+        if guard.sender.is_none() {
+            let new_sender = if self.tls {
+                let config = self.tls_config.as_ref().ok_or_else(|| {
+                    QdrantError::Connection("TLS config missing on reconnect".to_string())
+                })?;
+                Self::establish_tls(&self.host, self.port, config).await?
+            } else {
+                Self::establish_plain(&self.host, self.port).await?
+            };
+
+            guard.sender = Some(new_sender);
+            guard.generation = guard.generation.wrapping_add(1);
+        }
+
+        let sender = match guard.sender.clone() {
+            Some(sender) => sender,
+            None => {
+                return Err(QdrantError::Connection(
+                    "missing gRPC sender after reconnect".to_string(),
+                ));
+            }
+        };
+        drop(guard);
+
+        let ready = sender.ready().await.map_err(|e| {
+            QdrantError::Grpc(format!("Connection not ready after reconnect: {}", e))
+        })?;
+
+        Ok(ready)
+    }
+
+    // ========================================================================
+    // gRPC Call
+    // ========================================================================
+
+    /// Send a gRPC request and receive response, with timeout and auto-reconnect.
+    pub async fn call(&self, method: &str, body: Bytes) -> QdrantResult<Bytes> {
+        tokio::time::timeout(self.timeout, self.call_inner(method, body))
+            .await
+            .map_err(|_| QdrantError::Timeout)?
+    }
+
+    /// Inner call without timeout wrapper.
+    async fn call_inner(&self, method: &str, body: Bytes) -> QdrantResult<Bytes> {
+        let framed = grpc_frame(body)?;
+
+        let request = Request::builder()
+            .method("POST")
+            .uri(method)
+            .header("content-type", GRPC_CONTENT_TYPE)
+            .header("te", "trailers")
+            .body(())
+            .map_err(|e| QdrantError::Encode(format!("Request build failed: {}", e)))?;
+
+        let mut ready_sender = self.get_sender().await?;
+
+        let (response, mut send_body) = ready_sender
+            .send_request(request, false)
+            .map_err(|e| QdrantError::Grpc(format!("Send request failed: {}", e)))?;
+
+        send_body
+            .send_data(framed, true)
+            .map_err(|e| QdrantError::Grpc(format!("Send body failed: {}", e)))?;
+
+        let (head, mut body) = response
+            .await
+            .map_err(|e| QdrantError::Grpc(format!("Response failed: {}", e)))?
+            .into_parts();
+
+        if head.status != http::StatusCode::OK {
+            return Err(QdrantError::Grpc(format!(
+                "gRPC error: HTTP {}",
+                head.status
+            )));
+        }
+        reject_nonzero_grpc_status(&head.headers)?;
+
+        let mut response_buf = BytesMut::new();
+        while let Some(chunk) = body.data().await {
+            let chunk =
+                chunk.map_err(|e| QdrantError::Decode(format!("Body read failed: {}", e)))?;
+            let chunk_len = chunk.len();
+            let next_len = response_buf
+                .len()
+                .checked_add(chunk_len)
+                .ok_or_else(|| QdrantError::Decode("gRPC response size overflow".to_string()))?;
+            if next_len > MAX_GRPC_RESPONSE_BYTES {
+                return Err(QdrantError::Decode(format!(
+                    "gRPC response too large: {} bytes (max {})",
+                    next_len, MAX_GRPC_RESPONSE_BYTES
+                )));
+            }
+            response_buf.extend_from_slice(&chunk);
+
+            if response_buf.len() >= 5 {
+                let declared_len = u32::from_be_bytes([
+                    response_buf[1],
+                    response_buf[2],
+                    response_buf[3],
+                    response_buf[4],
+                ]) as usize;
+                if declared_len > MAX_GRPC_RESPONSE_BYTES.saturating_sub(5) {
+                    return Err(QdrantError::Decode(format!(
+                        "gRPC response frame too large: {} bytes (max {})",
+                        declared_len,
