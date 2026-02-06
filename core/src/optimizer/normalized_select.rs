@@ -116,3 +116,121 @@ impl TryFrom<&Qail> for NormalizedSelect {
                 }
                 CageKind::Qualify => {
                     return Err(NormalizeError::UnsupportedFeature("QUALIFY cages"));
+                }
+                CageKind::Partition => {
+                    return Err(NormalizeError::UnsupportedFeature("GROUP BY cages"));
+                }
+            }
+        }
+
+        let columns = if qail.columns.is_empty() {
+            vec![Expr::Star]
+        } else {
+            qail.columns.clone()
+        };
+
+        let joins = qail
+            .joins
+            .iter()
+            .map(|join| NormalizedJoin {
+                table: join.table.clone(),
+                kind: join.kind.clone(),
+                on: join.on.clone(),
+                on_true: join.on_true,
+            })
+            .collect();
+
+        Ok(Self {
+            table: qail.table.clone(),
+            columns,
+            joins,
+            filters,
+            order_by,
+            limit,
+            offset,
+        })
+    }
+}
+
+impl NormalizedSelect {
+    /// Apply a deterministic cleanup rewrite that preserves the supported-subset semantics.
+    ///
+    /// Cleanup rules:
+    /// - merge all `AND` filter clauses into one clause
+    /// - merge all `OR` filter clauses into one clause
+    /// - remove empty filter clauses
+    /// - sort and dedupe conditions in filter and join ON clauses
+    /// - dedupe repeated ORDER BY items while preserving the first occurrence
+    pub fn cleaned(&self) -> Self {
+        let mut cleaned = self.clone();
+
+        for join in &mut cleaned.joins {
+            if join.on_true {
+                join.on = None;
+            } else if let Some(on) = &mut join.on {
+                *on = dedupe_conditions_sorted(std::mem::take(on));
+            }
+        }
+
+        let mut and_conditions = Vec::new();
+        let mut or_conditions = Vec::new();
+        for filter in &cleaned.filters {
+            match filter.logical_op {
+                LogicalOp::And => and_conditions.extend(filter.conditions.clone()),
+                LogicalOp::Or => or_conditions.extend(filter.conditions.clone()),
+            }
+        }
+
+        and_conditions = dedupe_conditions_sorted(and_conditions);
+        or_conditions = dedupe_conditions_sorted(or_conditions);
+
+        cleaned.filters.clear();
+        if !and_conditions.is_empty() {
+            cleaned.filters.push(FilterClause {
+                logical_op: LogicalOp::And,
+                conditions: and_conditions,
+            });
+        }
+        if !or_conditions.is_empty() {
+            cleaned.filters.push(FilterClause {
+                logical_op: LogicalOp::Or,
+                conditions: or_conditions,
+            });
+        }
+
+        cleaned.order_by = dedupe_order_by_stable(std::mem::take(&mut cleaned.order_by));
+
+        cleaned
+    }
+
+    /// Return a canonicalized clone for structural comparison.
+    ///
+    /// This only reorders semantically commutative components:
+    /// - condition order within a filter clause
+    /// - condition order within a join `ON` conjunction
+    ///
+    /// It intentionally preserves the order of:
+    /// - projection columns
+    /// - joins
+    /// - filter clauses
+    /// - ORDER BY items
+    pub fn canonicalized(&self) -> Self {
+        self.cleaned()
+    }
+
+    /// Compare two normalized queries under the supported-subset semantics.
+    pub fn equivalent_shape(&self, other: &Self) -> bool {
+        self.canonicalized() == other.canonicalized()
+    }
+
+    /// Lower the normalized form back into a canonical QAIL `SELECT`.
+    pub fn to_qail(&self) -> Qail {
+        let mut qail = Qail {
+            action: Action::Get,
+            table: self.table.clone(),
+            columns: self.columns.clone(),
+            joins: self
+                .joins
+                .iter()
+                .map(|join| Join {
+                    table: join.table.clone(),

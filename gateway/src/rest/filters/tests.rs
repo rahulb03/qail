@@ -314,3 +314,109 @@ fn test_sql_injection_in_filter_value() {
         "Robert'); DROP TABLE students;--",
         "1' AND '1'='1",
         "admin'--",
+        "' OR ''='",
+    ];
+    for payload in payloads {
+        let qs = format!("name.eq={}", urlencoding::encode(payload));
+        let filters = parse_filters(&qs);
+        assert_eq!(
+            filters.len(),
+            1,
+            "Injection payload should produce exactly 1 filter"
+        );
+        match &filters[0].2 {
+            QailValue::String(s) => assert_eq!(s, payload),
+            QailValue::Int(_) | QailValue::Float(_) => {}
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn test_null_bytes_in_filter() {
+    let filters = parse_filters("name.eq=hello%00world");
+    assert_eq!(filters.len(), 1);
+}
+
+#[test]
+fn test_extremely_long_value() {
+    let long_val = "a".repeat(100_000);
+    let qs = format!("name.eq={}", long_val);
+    let filters = parse_filters(&qs);
+    assert_eq!(filters.len(), 1);
+}
+
+#[test]
+fn test_empty_and_malformed_query_strings() {
+    assert!(parse_filters("").is_empty());
+    assert!(parse_filters("&&&").is_empty());
+    assert!(parse_filters("key_no_value").is_empty());
+    let f = parse_filters("col.eq=");
+    assert_eq!(f.len(), 1);
+}
+
+#[test]
+fn test_unicode_in_filters() {
+    let filters = parse_filters("name.eq=日本語テスト&city.like=%E4%B8%8A%E6%B5%B7");
+    assert_eq!(filters.len(), 2);
+    match &filters[0].2 {
+        QailValue::String(s) => assert_eq!(s, "日本語テスト"),
+        _ => panic!("Expected unicode string"),
+    }
+}
+
+mod fuzz {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arb_query_string() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            (
+                "[a-z_]{1,20}",
+                prop_oneof![
+                    Just("eq"),
+                    Just("ne"),
+                    Just("gt"),
+                    Just("gte"),
+                    Just("lt"),
+                    Just("lte"),
+                    Just("like"),
+                    Just("ilike"),
+                    Just("in"),
+                    Just("not_in"),
+                    Just("is_null"),
+                    Just("contains"),
+                    Just("unknown_op"),
+                ],
+                ".*",
+            ),
+            0..10,
+        )
+        .prop_map(|pairs| {
+            pairs
+                .into_iter()
+                .map(|(col, op, val)| format!("{}.{}={}", col, op, urlencoding::encode(&val)))
+                .collect::<Vec<_>>()
+                .join("&")
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn fuzz_parse_filters_never_panics(qs in ".*") {
+            let _ = parse_filters(&qs);
+        }
+
+        #[test]
+        fn fuzz_parse_scalar_value_never_panics(s in ".*") {
+            let _ = parse_scalar_value(&s);
+        }
+
+        #[test]
+        fn fuzz_structured_filters(qs in arb_query_string()) {
+            let filters = parse_filters(&qs);
+            for (col, _op, _val) in &filters {
+                prop_assert!(!col.is_empty(), "Column name must not be empty");
+            }
+        }
+
