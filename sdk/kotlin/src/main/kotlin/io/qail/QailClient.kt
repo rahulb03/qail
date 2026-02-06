@@ -262,3 +262,135 @@ class QailClient(@PublishedApi internal val config: QailConfig) {
     suspend inline fun <reified T> put(path: String, body: Any? = null): T =
         request(HttpMethod.Put, path) {
             if (body != null) {
+                contentType(ContentType.Application.Json)
+                setBody(body)
+            }
+        }
+
+    /**
+     * DELETE an arbitrary path with an optional JSON body.
+     * Named `deleteRaw` to avoid colliding with [delete] (the table CRUD builder).
+     */
+    suspend inline fun <reified T> deleteRaw(path: String, body: Any? = null): T =
+        request(HttpMethod.Delete, path) {
+            if (body != null) {
+                contentType(ContentType.Application.Json)
+                setBody(body)
+            }
+        }
+
+    // ── Internal HTTP ───────────────────────────────────────────────
+
+    /** Internal typed request. */
+    @PublishedApi
+    internal suspend inline fun <reified T> request(
+        method: HttpMethod,
+        path: String,
+        noinline block: HttpRequestBuilder.() -> Unit = {},
+    ): T {
+        val response = client.request("$baseUrl$path") {
+            this.method = method
+
+            // Default headers
+            config.headers.forEach { (k, v) -> header(k, v) }
+
+            // Auth token
+            val token = config.token
+                ?: config.tokenProvider?.invoke()
+            token?.let { header(HttpHeaders.Authorization, "Bearer $it") }
+
+            block()
+        }
+
+        if (!response.status.isSuccess()) {
+            val text = response.bodyAsText()
+            val body = try {
+                json.decodeFromString<QailErrorBody>(text)
+            } catch (_: Exception) {
+                QailErrorBody(
+                    code = "HTTP_${response.status.value}",
+                    message = text,
+                )
+            }
+            throw QailError(status = response.status.value, body = body)
+        }
+
+        return response.body()
+    }
+
+    /** Internal text request. */
+    @PublishedApi
+    internal suspend fun requestText(
+        method: HttpMethod,
+        path: String,
+    ): String {
+        val response = client.request("$baseUrl$path") {
+            this.method = method
+            config.headers.forEach { (k, v) -> header(k, v) }
+            val token = config.token ?: config.tokenProvider?.invoke()
+            token?.let { header(HttpHeaders.Authorization, "Bearer $it") }
+        }
+        if (!response.status.isSuccess()) {
+            val text = response.bodyAsText()
+            val body = try {
+                json.decodeFromString<QailErrorBody>(text)
+            } catch (_: Exception) {
+                QailErrorBody(code = "HTTP_${response.status.value}", message = text)
+            }
+            throw QailError(status = response.status.value, body = body)
+        }
+        return response.bodyAsText()
+    }
+
+    @PublishedApi
+    internal fun buildWebSocketUrl(token: String?): String {
+        val wsBase = baseUrl
+            .replace(Regex("^https"), "wss")
+            .replace(Regex("^http"), "ws")
+        val basePath = "$wsBase/ws"
+        if (token == null || config.wsAuthMode != WebSocketAuthMode.QUERY) {
+            return basePath
+        }
+        val sep = if (basePath.contains("?")) "&" else "?"
+        val key = encodeQueryComponent(config.wsTokenQueryParam)
+        val value = encodeQueryComponent(token)
+        return "$basePath$sep$key=$value"
+    }
+
+    private fun encodeQueryComponent(value: String): String =
+        URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20")
+}
+
+/**
+ * Handle for an active transaction session.
+ */
+class QailTxnSession(@PublishedApi internal val client: QailClient, val txnId: String) {
+
+    /** Execute a query within this transaction. */
+    suspend inline fun <reified T> query(dsl: String): QueryResponse<T> =
+        client.request(HttpMethod.Post, "/txn/query") {
+            header("X-Transaction-Id", txnId)
+            setBody(dsl)
+            contentType(ContentType.Text.Plain)
+        }
+
+    /** Commit the transaction. */
+    suspend fun commit(): TxnEndResponse =
+        client.request(HttpMethod.Post, "/txn/commit") {
+            header("X-Transaction-Id", txnId)
+        }
+
+    /** Rollback the transaction. */
+    suspend fun rollback(): TxnEndResponse =
+        client.request(HttpMethod.Post, "/txn/rollback") {
+            header("X-Transaction-Id", txnId)
+        }
+
+    /** Create or release a savepoint within this transaction. */
+    suspend fun savepoint(action: String, name: String): SavepointResponse =
+        client.request(HttpMethod.Post, "/txn/savepoint") {
+            header("X-Transaction-Id", txnId)
+            setBody(SavepointRequest(action = action, name = name))
+            contentType(ContentType.Application.Json)
+        }
+}
