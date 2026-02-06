@@ -234,3 +234,121 @@ impl NormalizedSelect {
                 .iter()
                 .map(|join| Join {
                     table: join.table.clone(),
+                    kind: join.kind.clone(),
+                    on: if join.on_true { None } else { join.on.clone() },
+                    on_true: join.on_true,
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+        for filter in &self.filters {
+            qail.cages.push(Cage {
+                kind: CageKind::Filter,
+                conditions: filter.conditions.clone(),
+                logical_op: filter.logical_op,
+            });
+        }
+
+        for item in &self.order_by {
+            qail.cages.push(Cage {
+                kind: CageKind::Sort(item.order),
+                conditions: vec![Condition {
+                    left: item.expr.clone(),
+                    op: crate::ast::Operator::Eq,
+                    value: Value::Null,
+                    is_array_unnest: false,
+                }],
+                logical_op: LogicalOp::And,
+            });
+        }
+
+        if let Some(limit) = self.limit {
+            qail.cages.push(Cage {
+                kind: CageKind::Limit(limit),
+                conditions: Vec::new(),
+                logical_op: LogicalOp::And,
+            });
+        }
+
+        if let Some(offset) = self.offset {
+            qail.cages.push(Cage {
+                kind: CageKind::Offset(offset),
+                conditions: Vec::new(),
+                logical_op: LogicalOp::And,
+            });
+        }
+
+        qail
+    }
+}
+
+fn reject_unsupported_select_features(qail: &Qail) -> Result<(), NormalizeError> {
+    if qail.distinct {
+        return Err(NormalizeError::UnsupportedFeature("DISTINCT"));
+    }
+    if !qail.distinct_on.is_empty() {
+        return Err(NormalizeError::UnsupportedFeature("DISTINCT ON"));
+    }
+    if !qail.table_constraints.is_empty() {
+        return Err(NormalizeError::UnsupportedFeature("table constraints"));
+    }
+    if !qail.set_ops.is_empty() {
+        return Err(NormalizeError::UnsupportedFeature("set operations"));
+    }
+    if !qail.having.is_empty() {
+        return Err(NormalizeError::UnsupportedFeature("HAVING"));
+    }
+    if !qail.group_by_mode.is_simple() {
+        return Err(NormalizeError::UnsupportedFeature("GROUP BY mode"));
+    }
+    if !qail.ctes.is_empty() {
+        return Err(NormalizeError::UnsupportedFeature("CTEs"));
+    }
+    if qail.returning.is_some() {
+        return Err(NormalizeError::UnsupportedFeature("RETURNING"));
+    }
+    if qail.on_conflict.is_some() {
+        return Err(NormalizeError::UnsupportedFeature("ON CONFLICT"));
+    }
+    if qail.source_query.is_some() {
+        return Err(NormalizeError::UnsupportedFeature("source query"));
+    }
+    if qail.channel.is_some() || qail.payload.is_some() {
+        return Err(NormalizeError::UnsupportedFeature("LISTEN/NOTIFY metadata"));
+    }
+    if qail.savepoint_name.is_some() {
+        return Err(NormalizeError::UnsupportedFeature("savepoint metadata"));
+    }
+    if !qail.from_tables.is_empty() || !qail.using_tables.is_empty() {
+        return Err(NormalizeError::UnsupportedFeature(
+            "auxiliary FROM/USING tables",
+        ));
+    }
+    if qail.lock_mode.is_some() || qail.skip_locked || qail.lock_nowait || !qail.lock_of.is_empty()
+    {
+        return Err(NormalizeError::UnsupportedFeature("row locks"));
+    }
+    if qail.fetch.is_some() {
+        return Err(NormalizeError::UnsupportedFeature("FETCH FIRST"));
+    }
+    if qail.default_values {
+        return Err(NormalizeError::UnsupportedFeature("DEFAULT VALUES"));
+    }
+    if qail.overriding.is_some() {
+        return Err(NormalizeError::UnsupportedFeature("OVERRIDING"));
+    }
+    if qail.sample.is_some() {
+        return Err(NormalizeError::UnsupportedFeature("TABLESAMPLE"));
+    }
+    if qail.only_table {
+        return Err(NormalizeError::UnsupportedFeature("ONLY"));
+    }
+    if qail.from_source.is_some() {
+        return Err(NormalizeError::UnsupportedFeature("typed FROM source"));
+    }
+    if qail.returning_aliases.is_some() {
+        return Err(NormalizeError::UnsupportedFeature("RETURNING aliases"));
+    }
+    if qail.vector.is_some()
+        || qail.score_threshold.is_some()

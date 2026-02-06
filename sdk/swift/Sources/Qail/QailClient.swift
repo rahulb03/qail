@@ -291,3 +291,101 @@ public final class QailClient: Sendable {
         return try decoder.decode(T.self, from: data)
     }
 
+    /// Internal request that returns raw JSON dictionary.
+    private func requestRaw(
+        method: String,
+        path: String
+    ) async throws -> [String: Any] {
+        let data = try await performRequest(method: method, path: path)
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw QailError(code: "PARSE_ERROR", message: "Response is not a JSON object", details: nil, requestId: nil, hint: nil, table: nil, column: nil)
+        }
+        return json
+    }
+
+    /// Internal request that returns plain text.
+    internal func requestText(
+        method: String,
+        path: String
+    ) async throws -> String {
+        let data = try await performRequest(method: method, path: path)
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw QailError(code: "PARSE_ERROR", message: "Response is not valid UTF-8", details: nil, requestId: nil, hint: nil, table: nil, column: nil)
+        }
+        return text
+    }
+
+    /// Core HTTP engine.
+    private func performRequest(
+        method: String,
+        path: String,
+        body: Data? = nil,
+        contentType: String = "application/json"
+    ) async throws -> Data {
+        guard let url = URL(string: "\(baseUrl)\(path)") else {
+            throw QailError(code: "INVALID_URL", message: "Bad URL: \(baseUrl)\(path)", details: nil, requestId: nil, hint: nil, table: nil, column: nil)
+        }
+
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.httpMethod = method
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+
+        // Default headers
+        for (key, value) in defaultHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+
+        // Auth token
+        if let tokenSource {
+            let token = try await tokenSource.resolve()
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+
+        // Body
+        if method != "GET", let body {
+            request.httpBody = body
+        }
+
+        let (data, response) = try await session.data(for: request)
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw QailError(code: "NETWORK_ERROR", message: "Invalid response", details: nil, requestId: nil, hint: nil, table: nil, column: nil)
+        }
+
+        guard (200..<300).contains(httpResponse.statusCode) else {
+            throw QailError.from(data: data, status: httpResponse.statusCode)
+        }
+
+        return data
+    }
+
+    internal func makeWebSocketRequest(token: String?) throws -> URLRequest {
+        guard var components = URLComponents(string: baseUrl) else {
+            throw QailError(code: "INVALID_URL", message: "Bad URL: \(baseUrl)", details: nil, requestId: nil, hint: nil, table: nil, column: nil)
+        }
+
+        switch components.scheme?.lowercased() {
+        case "https": components.scheme = "wss"
+        case "http": components.scheme = "ws"
+        default:
+            throw QailError(code: "INVALID_URL", message: "Unsupported URL scheme for WebSocket: \(baseUrl)", details: nil, requestId: nil, hint: nil, table: nil, column: nil)
+        }
+
+        let existingPath = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        components.path = "/" + [existingPath, "ws"].filter { !$0.isEmpty }.joined(separator: "/")
+
+        if let token {
+            switch webSocketAuthMode {
+            case .none, .header:
+                break
+            case .query(let parameter):
+                var items = components.queryItems ?? []
+                items.append(URLQueryItem(name: parameter, value: token))
+                components.queryItems = items
+            }
+        }
+
+        guard let url = components.url else {
+            throw QailError(code: "INVALID_URL", message: "Bad WebSocket URL from: \(baseUrl)", details: nil, requestId: nil, hint: nil, table: nil, column: nil)
+        }
+

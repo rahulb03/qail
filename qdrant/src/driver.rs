@@ -109,3 +109,114 @@ fn validate_vector_finite(label: &str, vector: &[f32]) -> QdrantResult<()> {
             "Qdrant {label} vector must not be empty"
         )));
     }
+    if let Some((idx, value)) = vector
+        .iter()
+        .enumerate()
+        .find(|(_, value)| !value.is_finite())
+    {
+        return Err(encode_error(format!(
+            "Qdrant {label} contains non-finite vector value at index {idx}: {value}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_vector_size(vector_size: u64) -> QdrantResult<()> {
+    if vector_size == 0 {
+        return Err(encode_error(
+            "Qdrant collection vector_size must be greater than zero",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_score_threshold(score_threshold: Option<f32>) -> QdrantResult<()> {
+    if let Some(value) = score_threshold
+        && !value.is_finite()
+    {
+        return Err(encode_error(format!(
+            "Qdrant score threshold must be finite, got {value}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_search_limit(limit: u64) -> QdrantResult<()> {
+    if limit == 0 {
+        return Err(encode_error(
+            "Qdrant search limit must be greater than zero",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_scroll_limit(limit: u32) -> QdrantResult<()> {
+    if limit == 0 {
+        return Err(encode_error(
+            "Qdrant scroll limit must be greater than zero",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_vector_name(vector_name: Option<&str>) -> QdrantResult<()> {
+    if let Some(name) = vector_name
+        && name.trim().is_empty()
+    {
+        return Err(encode_error("Qdrant vector name must not be empty"));
+    }
+    Ok(())
+}
+
+fn validate_search_request(request: &encoder::SearchRequest<'_>) -> QdrantResult<()> {
+    validate_collection_name(request.collection)?;
+    validate_vector_finite("search request", request.vector)?;
+    validate_search_limit(request.limit)?;
+    validate_score_threshold(request.score_threshold)?;
+    validate_vector_name(request.vector_name)
+}
+
+fn validate_ast_value_finite(value: &qail_core::ast::Value, label: &str) -> QdrantResult<()> {
+    use qail_core::ast::Value;
+
+    match value {
+        Value::Float(value) if !value.is_finite() => Err(encode_error(format!(
+            "Qdrant {label} contains non-finite float: {value}"
+        ))),
+        Value::Array(items) => {
+            for item in items {
+                validate_ast_value_finite(item, label)?;
+            }
+            Ok(())
+        }
+        Value::Vector(values) => {
+            validate_vector_finite(label, values)?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_conditions_finite(
+    conditions: &[qail_core::ast::Condition],
+    label: &str,
+) -> QdrantResult<()> {
+    for condition in conditions {
+        validate_ast_value_finite(&condition.value, label)?;
+    }
+    Ok(())
+}
+
+fn validate_condition_groups_finite(
+    groups: &[Vec<qail_core::ast::Condition>],
+    label: &str,
+) -> QdrantResult<()> {
+    for group in groups {
+        validate_conditions_finite(group, label)?;
+    }
+    Ok(())
+}
+
+fn validate_payload_value_finite(
+    value: &crate::point::PayloadValue,
+    label: &str,
