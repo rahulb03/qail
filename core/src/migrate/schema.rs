@@ -783,3 +783,396 @@ impl MultiColumnForeignKey {
     pub fn new(
         columns: Vec<String>,
         ref_table: impl Into<String>,
+        ref_columns: Vec<String>,
+    ) -> Self {
+        Self {
+            columns,
+            ref_table: ref_table.into(),
+            ref_columns,
+            on_delete: FkAction::default(),
+            on_update: FkAction::default(),
+            deferrable: Deferrable::default(),
+            period: false,
+            name: None,
+            options: ForeignKeyOptions::default(),
+        }
+    }
+
+    /// Set the ON DELETE action.
+    pub fn on_delete(mut self, action: FkAction) -> Self {
+        self.on_delete = action;
+        self
+    }
+
+    /// Set the ON UPDATE action.
+    pub fn on_update(mut self, action: FkAction) -> Self {
+        self.on_update = action;
+        self
+    }
+
+    /// Set an explicit constraint name.
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Make the foreign key DEFERRABLE.
+    pub fn deferrable(mut self) -> Self {
+        self.deferrable = Deferrable::Deferrable;
+        self
+    }
+
+    /// Make the foreign key DEFERRABLE INITIALLY DEFERRED.
+    pub fn initially_deferred(mut self) -> Self {
+        self.deferrable = Deferrable::InitiallyDeferred;
+        self
+    }
+
+    /// Make the foreign key DEFERRABLE INITIALLY IMMEDIATE.
+    pub fn initially_immediate(mut self) -> Self {
+        self.deferrable = Deferrable::InitiallyImmediate;
+        self
+    }
+}
+
+// ============================================================================
+// Phase 9: Views, Functions, Triggers, Grants
+// ============================================================================
+
+/// A SQL view definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewDef {
+    /// View name.
+    pub name: String,
+    /// Underlying SQL query.
+    pub query: String,
+    /// Whether this is a MATERIALIZED VIEW.
+    pub materialized: bool,
+    /// `WITH (security_invoker = true)` — evaluate the base tables with the
+    /// CALLER's privileges instead of the view owner's.
+    ///
+    /// Without it Postgres checks the base tables as the view OWNER, so any
+    /// row-level security on them is bypassed: a tenant selecting through the
+    /// view sees every tenant's rows. Set this on any view over an
+    /// RLS-protected table. Leave it off only for views that are deliberately
+    /// owner-rights (a public projection that must be readable with no tenant
+    /// context) — and say so in a comment, because the default is the unsafe
+    /// direction. Requires PostgreSQL 15+; ignored on MATERIALIZED views,
+    /// which Postgres does not support it for.
+    pub security_invoker: bool,
+    /// `WITH (security_barrier = true)`: caller-supplied functions and
+    /// operators cannot see rows the view's own WHERE filters out.
+    pub security_barrier: bool,
+    /// `WITH LOCAL|CASCADED CHECK OPTION`: writes through the view must
+    /// satisfy its WHERE clause.
+    pub check_option: Option<ViewCheckOption>,
+}
+
+impl ViewDef {
+    /// Create a standard (non-materialized) view.
+    pub fn new(name: impl Into<String>, query: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            query: query.into(),
+            materialized: false,
+            security_invoker: false,
+            security_barrier: false,
+            check_option: None,
+        }
+    }
+
+    /// Mark as MATERIALIZED VIEW.
+    pub fn materialized(mut self) -> Self {
+        self.materialized = true;
+        self
+    }
+
+    /// Evaluate base tables with the caller's privileges so their RLS applies.
+    pub fn security_invoker(mut self) -> Self {
+        self.security_invoker = true;
+        self
+    }
+
+    /// Mark as a security barrier view.
+    pub fn security_barrier(mut self) -> Self {
+        self.security_barrier = true;
+        self
+    }
+
+    /// Require writes through the view to satisfy its WHERE clause.
+    pub fn check_option(mut self, option: ViewCheckOption) -> Self {
+        self.check_option = Some(option);
+        self
+    }
+}
+
+/// A PL/pgSQL function definition for the schema model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchemaFunctionDef {
+    /// Function name.
+    pub name: String,
+    /// Function arguments (e.g. `"p_id uuid"`).
+    pub args: Vec<String>,
+    /// Return type.
+    pub returns: String,
+    /// Function body.
+    pub body: String,
+    /// Language (default `"plpgsql"`).
+    pub language: String,
+    /// Volatility category (VOLATILE, STABLE, IMMUTABLE).
+    pub volatility: Option<String>,
+    /// STRICT, SECURITY DEFINER, LEAKPROOF, PARALLEL, COST, ROWS, SET.
+    pub options: crate::ast::FunctionOptions,
+}
+
+impl SchemaFunctionDef {
+    /// Create a new function definition.
+    pub fn new(
+        name: impl Into<String>,
+        returns: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            args: Vec::new(),
+            returns: returns.into(),
+            body: body.into(),
+            language: "plpgsql".to_string(),
+            volatility: None,
+            options: crate::ast::FunctionOptions::default(),
+        }
+    }
+
+    /// Set the function language.
+    pub fn language(mut self, lang: impl Into<String>) -> Self {
+        self.language = lang.into();
+        self
+    }
+
+    /// Add a function argument.
+    pub fn arg(mut self, arg: impl Into<String>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    /// Set the volatility category.
+    pub fn volatility(mut self, v: impl Into<String>) -> Self {
+        self.volatility = Some(v.into());
+        self
+    }
+}
+
+/// A trigger definition for the schema model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchemaTriggerDef {
+    /// Trigger name.
+    pub name: String,
+    /// Target table.
+    pub table: String,
+    /// Timing (BEFORE, AFTER, INSTEAD OF).
+    pub timing: String,
+    /// Events that fire the trigger (INSERT, UPDATE, DELETE).
+    pub events: Vec<String>,
+    /// Optional column list for `UPDATE OF` triggers.
+    pub update_columns: Vec<String>,
+    /// Whether the trigger fires FOR EACH ROW (vs. FOR EACH STATEMENT).
+    pub for_each_row: bool,
+    /// Function to execute.
+    pub execute_function: String,
+    /// Arguments passed to the function. PostgreSQL stores every trigger
+    /// argument as a string (`tgargs`), so `f(42)` holds `"42"`.
+    pub execute_args: Vec<String>,
+    /// Optional WHEN condition.
+    pub condition: Option<String>,
+    /// REFERENCING OLD TABLE AS name.
+    pub old_table: Option<String>,
+    /// REFERENCING NEW TABLE AS name.
+    pub new_table: Option<String>,
+}
+
+impl SchemaTriggerDef {
+    /// Create a new trigger definition.
+    pub fn new(
+        name: impl Into<String>,
+        table: impl Into<String>,
+        execute_function: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            table: table.into(),
+            timing: "BEFORE".to_string(),
+            events: vec!["INSERT".to_string()],
+            update_columns: Vec::new(),
+            for_each_row: true,
+            execute_function: execute_function.into(),
+            execute_args: Vec::new(),
+            condition: None,
+            old_table: None,
+            new_table: None,
+        }
+    }
+
+    /// Set the function arguments.
+    pub fn execute_args(mut self, args: Vec<String>) -> Self {
+        self.execute_args = args;
+        self
+    }
+
+    /// The arguments as PostgreSQL prints them in `pg_get_triggerdef`:
+    /// each one single-quoted, `'` doubled, joined by `", "`.
+    pub fn execute_args_literal(&self) -> String {
+        self.execute_args
+            .iter()
+            .map(|arg| format!("'{}'", arg.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Set the trigger timing.
+    pub fn timing(mut self, t: impl Into<String>) -> Self {
+        self.timing = t.into();
+        self
+    }
+
+    /// Set the trigger events.
+    pub fn events(mut self, evts: Vec<String>) -> Self {
+        self.events = evts;
+        self
+    }
+
+    /// Fire FOR EACH STATEMENT instead of FOR EACH ROW.
+    pub fn for_each_statement(mut self) -> Self {
+        self.for_each_row = false;
+        self
+    }
+
+    /// Set an optional WHEN condition.
+    pub fn condition(mut self, cond: impl Into<String>) -> Self {
+        self.condition = Some(cond.into());
+        self
+    }
+}
+
+/// GRANT or REVOKE permission.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Grant {
+    /// GRANT or REVOKE.
+    pub action: GrantAction,
+    /// Privileges being granted/revoked.
+    pub privileges: Vec<Privilege>,
+    /// Target object (table, schema, sequence).
+    pub on_object: String,
+    /// Role receiving (or losing) the privileges.
+    pub to_role: String,
+}
+
+/// Whether a permission statement is a GRANT or REVOKE.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum GrantAction {
+    #[default]
+    /// Grant privileges.
+    Grant,
+    /// Revoke privileges.
+    Revoke,
+}
+
+/// SQL privilege type.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Privilege {
+    /// ALL PRIVILEGES.
+    All,
+    /// SELECT.
+    Select,
+    /// INSERT.
+    Insert,
+    /// UPDATE.
+    Update,
+    /// DELETE.
+    Delete,
+    /// USAGE (on schemas, sequences).
+    Usage,
+    /// EXECUTE (on functions).
+    Execute,
+}
+
+impl std::fmt::Display for Privilege {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Privilege::All => write!(f, "ALL"),
+            Privilege::Select => write!(f, "SELECT"),
+            Privilege::Insert => write!(f, "INSERT"),
+            Privilege::Update => write!(f, "UPDATE"),
+            Privilege::Delete => write!(f, "DELETE"),
+            Privilege::Usage => write!(f, "USAGE"),
+            Privilege::Execute => write!(f, "EXECUTE"),
+        }
+    }
+}
+
+impl Grant {
+    /// Create a GRANT statement.
+    pub fn new(
+        privileges: Vec<Privilege>,
+        on_object: impl Into<String>,
+        to_role: impl Into<String>,
+    ) -> Self {
+        Self {
+            action: GrantAction::Grant,
+            privileges,
+            on_object: on_object.into(),
+            to_role: to_role.into(),
+        }
+    }
+
+    /// Create a REVOKE statement.
+    pub fn revoke(
+        privileges: Vec<Privilege>,
+        on_object: impl Into<String>,
+        from_role: impl Into<String>,
+    ) -> Self {
+        Self {
+            action: GrantAction::Revoke,
+            privileges,
+            on_object: on_object.into(),
+            to_role: from_role.into(),
+        }
+    }
+}
+
+impl Schema {
+    /// Create an empty schema.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add a table definition.
+    pub fn add_table(&mut self, table: Table) {
+        self.tables.insert(table.name.clone(), table);
+    }
+
+    /// Add an index definition.
+    pub fn add_index(&mut self, index: Index) {
+        self.indexes.push(index);
+    }
+
+    /// Add a migration hint.
+    pub fn add_hint(&mut self, hint: MigrationHint) {
+        self.migrations.push(hint);
+    }
+
+    /// Add a PostgreSQL extension.
+    pub fn add_extension(&mut self, ext: Extension) {
+        self.extensions.push(ext);
+    }
+
+    /// Add a schema comment.
+    pub fn add_comment(&mut self, comment: Comment) {
+        self.comments.push(comment);
+    }
+
+    /// Add a standalone sequence.
+    pub fn add_sequence(&mut self, seq: Sequence) {
+        self.sequences.push(seq);
+    }
+
+    /// Add a standalone ENUM type.

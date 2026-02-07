@@ -112,3 +112,118 @@ impl PgWorkflowStore {
         self
     }
 
+    /// Override how long a started operation or side effect is considered in progress.
+    pub fn with_in_progress_ttl(mut self, ttl: Duration) -> Self {
+        self.in_progress_ttl = ttl;
+        self
+    }
+
+    /// Return the storage table names.
+    pub fn tables(&self) -> &PgWorkflowTables {
+        &self.tables
+    }
+
+    /// Return QAIL AST schema commands for this store.
+    pub fn schema_commands(&self) -> Vec<Qail> {
+        self.tables.schema_commands()
+    }
+
+    async fn execute_command(&self, cmd: &Qail) -> Result<u64, WorkflowError> {
+        match &self.backend {
+            PgWorkflowBackend::Driver(driver) => {
+                let mut driver = driver.lock().await;
+                driver.execute_ast(cmd).await.map_err(pg_error)
+            }
+            PgWorkflowBackend::Pool(pool) => {
+                // SAFETY: workflow storage owns internal ledger tables and every
+                // command is generated as QAIL AST, so no tenant app data is read.
+                let mut conn = pool.acquire_raw().await.map_err(pg_error)?;
+                let result = conn.execute_ast(cmd).await.map_err(pg_error);
+                finish_pool_connection(conn, result).await
+            }
+        }
+    }
+
+    async fn fetch_all_command(&self, cmd: &Qail) -> Result<Vec<PgRow>, WorkflowError> {
+        match &self.backend {
+            PgWorkflowBackend::Driver(driver) => {
+                let mut driver = driver.lock().await;
+                driver.fetch_all_ast(cmd).await.map_err(pg_error)
+            }
+            PgWorkflowBackend::Pool(pool) => {
+                // SAFETY: workflow storage owns internal ledger tables and every
+                // command is generated as QAIL AST, so no tenant app data is read.
+                let mut conn = pool.acquire_raw().await.map_err(pg_error)?;
+                let result = conn.fetch_all_ast(cmd).await.map_err(pg_error);
+                finish_pool_connection(conn, result).await
+            }
+        }
+    }
+
+    async fn begin_pool_transaction(pool: &PgPool) -> Result<PooledConnection, WorkflowError> {
+        // SAFETY: workflow storage owns internal ledger tables and every command
+        // is generated as QAIL AST, so no tenant app data is read.
+        let mut conn = pool.acquire_raw().await.map_err(pg_error)?;
+        if let Err(err) = conn.begin().await.map_err(pg_error) {
+            let _ = conn.rollback_and_release().await;
+            return Err(err);
+        }
+        Ok(conn)
+    }
+
+    /// Execute the schema commands through the AST driver path.
+    pub async fn install_schema(&self) -> Result<(), WorkflowError> {
+        for cmd in self.schema_commands() {
+            self.execute_command(&cmd).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn save_state(&self, ctx: &WorkflowContext) -> Result<(), WorkflowError> {
+        let context_json = serde_json::to_string(ctx).map_err(json_error)?;
+        let wait = ctx.cursor.as_ref().and_then(|cursor| cursor.wait.as_ref());
+        let wait_event = wait.map(|wait| wait.event.clone());
+        let wait_deadline = wait.map(|wait| timestamp(wait.deadline_at));
+        let now = timestamp(Utc::now());
+
+        let cmd = Qail::add(&self.tables.states)
+            .columns([
+                "workflow_id",
+                "definition_name",
+                "definition_version",
+                "current_state",
+                "context",
+                "wait_event",
+                "wait_deadline_at",
+                "timeout_claimed_until",
+                "created_at",
+                "updated_at",
+            ])
+            .values([
+                QailValue::String(ctx.workflow_id.clone()),
+                option_string(ctx.definition_name.clone()),
+                option_string(ctx.definition_version.clone()),
+                QailValue::String(ctx.current_state.clone()),
+                QailValue::Json(context_json),
+                option_string(wait_event),
+                option_string(wait_deadline),
+                QailValue::Null,
+                QailValue::String(timestamp(ctx.created_at)),
+                QailValue::String(now),
+            ])
+            .on_conflict_update(
+                &["workflow_id"],
+                &[
+                    ("definition_name", excluded("definition_name")),
+                    ("definition_version", excluded("definition_version")),
+                    ("current_state", excluded("current_state")),
+                    ("context", excluded("context")),
+                    ("wait_event", excluded("wait_event")),
+                    ("wait_deadline_at", excluded("wait_deadline_at")),
+                    ("timeout_claimed_until", excluded("timeout_claimed_until")),
+                    ("updated_at", excluded("updated_at")),
+                ],
+            );
+
+        self.execute_command(&cmd).await?;
+        Ok(())
