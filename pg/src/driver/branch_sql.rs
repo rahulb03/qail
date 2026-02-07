@@ -127,3 +127,133 @@ pub fn delete_branch_sql(name: &str) -> String {
 ///
 /// Holding this row lock blocks concurrent overlay writes that use
 /// `FOR KEY SHARE` until the merge commits or rolls back.
+pub fn lock_active_branch_for_merge_sql(name: &str) -> String {
+    let safe_name = escape_literal(name);
+    format!(
+        "SELECT id FROM _qail_branches \
+         WHERE name = {} AND status = 'active' \
+         FOR UPDATE;",
+        safe_name
+    )
+}
+
+/// SQL to verify that a branch exists and is active.
+pub fn active_branch_exists_sql(name: &str) -> String {
+    let safe_name = escape_literal(name);
+    format!(
+        "SELECT id FROM _qail_branches \
+         WHERE name = {} AND status = 'active' \
+         LIMIT 1;",
+        safe_name
+    )
+}
+
+/// SQL to read overlay rows for a branch on a specific table.
+///
+/// Returns the ordered operation stream so CoW reads can replay inserts,
+/// patches, and tombstones chronologically.
+pub fn read_overlay_sql(branch_name: &str, table_name: &str) -> String {
+    let safe_branch = escape_literal(branch_name);
+    let safe_table = escape_literal(table_name);
+    format!(
+        "SELECT row_pk, operation, row_data::text \
+         FROM _qail_branch_rows \
+         WHERE branch_id = (SELECT id FROM _qail_branches WHERE name = {} AND status = 'active') \
+           AND table_name = {} \
+         ORDER BY row_seq ASC NULLS FIRST, created_at ASC, id ASC;",
+        safe_branch, safe_table
+    )
+}
+
+/// SQL to insert a CoW write into the overlay.
+///
+/// # Arguments
+///
+/// * `branch_name` — Name of the branch to write to.
+/// * `table_name` — Target table for the overlay row.
+/// * `row_pk` — Primary key of the affected row.
+/// * `operation` — Operation type (`insert`, `update`, `delete`).
+pub fn write_overlay_sql(
+    branch_name: &str,
+    table_name: &str,
+    row_pk: &str,
+    operation: &str,
+) -> String {
+    let safe_branch = escape_literal(branch_name);
+    let safe_table = escape_literal(table_name);
+    let safe_pk = escape_literal(row_pk);
+    let safe_op = escape_literal(operation);
+    format!(
+        "INSERT INTO _qail_branch_rows (branch_id, table_name, row_pk, operation, row_data) \
+         SELECT b.id, {}, {}, {}, $1::jsonb \
+         FROM _qail_branches b \
+         WHERE b.name = {} AND b.status = 'active' \
+         FOR KEY SHARE \
+         RETURNING id;",
+        safe_table, safe_pk, safe_op, safe_branch
+    )
+}
+
+/// SQL to merge a branch — applies all overlay rows to the main tables.
+///
+/// This is a multi-step operation:
+/// 1. For each 'insert' overlay: INSERT INTO main table
+/// 2. For each 'update' overlay: UPDATE main table SET ... WHERE pk = ...
+/// 3. For each 'delete' overlay: DELETE FROM main table WHERE pk = ...
+/// 4. Mark branch as merged
+///
+/// Returns SQL to mark the branch as merged (the actual merge logic
+/// is done in Rust by iterating overlay rows).
+pub fn mark_merged_sql(name: &str) -> String {
+    let safe_name = escape_literal(name);
+    format!(
+        "WITH target AS (\
+           SELECT id FROM _qail_branches \
+           WHERE name = {} AND status = 'active' \
+           FOR UPDATE\
+         ) \
+         UPDATE _qail_branches b SET status = 'merged', merged_at = now() \
+         FROM target \
+         WHERE b.id = target.id \
+         RETURNING b.id;",
+        safe_name
+    )
+}
+
+/// SQL to get overlay stats for a branch.
+pub fn branch_stats_sql(name: &str) -> String {
+    let safe_name = escape_literal(name);
+    format!(
+        "SELECT table_name, operation, COUNT(*) as count \
+         FROM _qail_branch_rows \
+         WHERE branch_id = (SELECT id FROM _qail_branches WHERE name = {} AND status = 'active') \
+         GROUP BY table_name, operation \
+         ORDER BY table_name, operation;",
+        safe_name
+    )
+}
+
+/// SQL to get all overlay rows for a branch, ordered for merge application.
+///
+/// Returns (table_name, row_pk, operation, row_data) tuples.
+/// Order: by monotonic row_seq so operations are applied in the same global
+/// order they were recorded. `created_at` and `id` are deterministic fallbacks
+/// for pre-migration rows that do not have row_seq populated.
+pub fn merge_overlay_rows_sql(name: &str) -> String {
+    let safe_name = escape_literal(name);
+    format!(
+        "SELECT table_name, row_pk, operation, row_data::text \
+         FROM _qail_branch_rows \
+         WHERE branch_id = (SELECT id FROM _qail_branches WHERE name = {} AND status = 'active') \
+         ORDER BY row_seq ASC NULLS FIRST, created_at ASC, id ASC;",
+        safe_name
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_branch_context_sql() {
+        let sql = branch_context_sql("feature-auth");

@@ -231,3 +231,120 @@ impl WorkloadSpec {
                 requires_bench_payload: false,
             },
             Workload::LargeRows => Self {
+                workload,
+                name: "large_rows",
+                sql: LARGE_ROWS_SQL,
+                total_queries: LARGE_ROWS_TOTAL_QUERIES,
+                iterations: LARGE_ROWS_ITERATIONS,
+                latency_samples: 40,
+                result_mode: ResultMode::WideRows,
+                requires_bench_payload: true,
+            },
+            Workload::ManyParams => Self {
+                workload,
+                name: "many_params",
+                sql: MANY_PARAMS_SQL,
+                total_queries: MANY_PARAMS_TOTAL_QUERIES,
+                iterations: MANY_PARAMS_ITERATIONS,
+                latency_samples: 2_000,
+                result_mode: ResultMode::ScalarInt,
+                requires_bench_payload: false,
+            },
+            Workload::MonsterCte => Self {
+                workload,
+                name: "monster_cte",
+                sql: MONSTER_CTE_SQL,
+                total_queries: MONSTER_CTE_TOTAL_QUERIES,
+                iterations: MONSTER_CTE_ITERATIONS,
+                latency_samples: 40,
+                result_mode: ResultMode::ScalarInt,
+                requires_bench_payload: true,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct BatchStats {
+    completed: usize,
+    rows: usize,
+    bytes: usize,
+    checksum: u64,
+}
+
+impl BatchStats {
+    fn add(&mut self, other: Self) {
+        self.completed += other.completed;
+        self.rows += other.rows;
+        self.bytes += other.bytes;
+        self.checksum = self.checksum.wrapping_add(other.checksum);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BenchmarkResult {
+    qps: f64,
+    rows_per_sec: Option<f64>,
+    mib_per_sec: Option<f64>,
+    checksum: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LatencyResult {
+    avg_ms: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+}
+
+#[derive(Clone, Debug)]
+struct BenchDbConfig {
+    host: String,
+    port: u16,
+    user: String,
+    database: String,
+    password: Option<String>,
+    tls_mode: TlsMode,
+}
+
+impl BenchDbConfig {
+    fn from_env() -> Result<Self, String> {
+        if let Some(url) = std::env::var("QAIL_BENCH_DATABASE_URL")
+            .ok()
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        {
+            return Self::from_database_url(&url);
+        }
+
+        let host = env_override("QAIL_BENCH_HOST", "PGHOST").unwrap_or_else(|| "127.0.0.1".into());
+        let port = env_override("QAIL_BENCH_PORT", "PGPORT")
+            .unwrap_or_else(|| "5432".into())
+            .parse::<u16>()
+            .map_err(|e| format!("invalid benchmark port: {}", e))?;
+        let user = env_override("QAIL_BENCH_USER", "PGUSER").unwrap_or_else(|| "orion".into());
+        let database =
+            env_override("QAIL_BENCH_DB", "PGDATABASE").unwrap_or_else(|| "example_staging".into());
+        let password = env_override("QAIL_BENCH_PASSWORD", "PGPASSWORD");
+        let sslmode =
+            env_override("QAIL_BENCH_SSLMODE", "PGSSLMODE").unwrap_or_else(|| "disable".into());
+        let tls_mode = TlsMode::parse_sslmode(&sslmode)
+            .ok_or_else(|| format!("invalid sslmode '{}'", sslmode))?;
+
+        Ok(Self {
+            host,
+            port,
+            user,
+            database,
+            password,
+            tls_mode,
+        })
+    }
+
+    fn from_database_url(url: &str) -> Result<Self, String> {
+        let after_scheme = url
+            .split("://")
+            .nth(1)
+            .ok_or_else(|| "invalid DATABASE_URL: missing scheme".to_string())?;
+
+        let (auth_part, host_db_part) = if let Some(at_pos) = after_scheme.rfind('@') {
+            (Some(&after_scheme[..at_pos]), &after_scheme[at_pos + 1..])
