@@ -140,3 +140,145 @@ pub(super) fn parse_rpc_signatures(
             required_string(row, "arg_type_oids_json", 6, "arg_type_oids_json")?;
         let arg_type_oids: Vec<u32> = serde_json::from_str(&raw_arg_type_oids)
             .map_err(|e| ApiError::internal(format!("Invalid RPC arg type OID metadata: {}", e)))?;
+
+        let raw_arg_types = required_string(row, "arg_types_json", 7, "arg_types_json")?;
+        let mut arg_types: Vec<String> = serde_json::from_str(&raw_arg_types)
+            .map_err(|e| ApiError::internal(format!("Invalid RPC arg type metadata: {}", e)))?;
+        arg_types = arg_types
+            .into_iter()
+            .map(|t| normalize_pg_type_name(&t))
+            .collect();
+
+        if arg_names.len() < total_args {
+            arg_names.resize(total_args, None);
+        } else if arg_names.len() > total_args {
+            arg_names.truncate(total_args);
+        }
+        if arg_types.len() != total_args {
+            return Err(ApiError::internal(format!(
+                "Invalid RPC arg type metadata length: expected {}, got {}",
+                total_args,
+                arg_types.len()
+            )));
+        }
+        if arg_type_oids.len() != total_args {
+            return Err(ApiError::internal(format!(
+                "Invalid RPC arg type OID metadata length: expected {}, got {}",
+                total_args,
+                arg_type_oids.len()
+            )));
+        }
+        if arg_type_oids.contains(&0) {
+            return Err(ApiError::internal(
+                "Invalid RPC arg type OID metadata: OID 0 is not allowed",
+            ));
+        }
+
+        let variadic_element_oid =
+            optional_u32(row, "variadic_element_oid", 3, "variadic_element_oid")?;
+        if variadic_element_oid == Some(0) {
+            return Err(ApiError::internal(
+                "Invalid RPC variadic element OID metadata: OID 0 is not allowed",
+            ));
+        }
+        if variadic && variadic_element_oid.is_none() {
+            return Err(ApiError::internal(
+                "Invalid RPC signature metadata: variadic function is missing element OID",
+            ));
+        }
+
+        signatures.push(RpcCallableSignature {
+            total_args,
+            default_args,
+            variadic,
+            arg_names,
+            arg_types,
+            arg_type_oids,
+            variadic_element_oid,
+            identity_args: required_string(row, "identity_args", 8, "identity_args")?,
+            result_type: required_string(row, "result_type", 9, "result_type")?,
+        });
+    }
+
+    Ok(signatures)
+}
+
+fn required_non_negative_usize(
+    row: &qail_pg::PgRow,
+    name: &str,
+    idx: usize,
+    label: &str,
+) -> Result<usize, ApiError> {
+    let value = row
+        .try_get_by_name::<i32>(name)
+        .ok()
+        .or_else(|| row.get_i32(idx))
+        .ok_or_else(|| ApiError::internal(format!("Invalid RPC {} metadata", label)))?;
+    usize::try_from(value)
+        .map_err(|_| ApiError::internal(format!("Invalid negative RPC {} metadata", label)))
+}
+
+fn required_bool(
+    row: &qail_pg::PgRow,
+    name: &str,
+    idx: usize,
+    label: &str,
+) -> Result<bool, ApiError> {
+    row.try_get_by_name::<bool>(name)
+        .ok()
+        .or_else(|| row.get_bool(idx))
+        .ok_or_else(|| ApiError::internal(format!("Invalid RPC {} metadata", label)))
+}
+
+fn required_string(
+    row: &qail_pg::PgRow,
+    name: &str,
+    idx: usize,
+    label: &str,
+) -> Result<String, ApiError> {
+    row.try_get_by_name::<String>(name)
+        .ok()
+        .or_else(|| row.get_string(idx))
+        .ok_or_else(|| ApiError::internal(format!("Invalid RPC {} metadata", label)))
+}
+
+fn optional_u32(
+    row: &qail_pg::PgRow,
+    name: &str,
+    idx: usize,
+    label: &str,
+) -> Result<Option<u32>, ApiError> {
+    if row.is_null(idx) {
+        return Ok(None);
+    }
+    let value = row
+        .try_get_by_name::<i64>(name)
+        .ok()
+        .or_else(|| row.get_i64(idx))
+        .ok_or_else(|| ApiError::internal(format!("Invalid RPC {} metadata", label)))?;
+    u32::try_from(value)
+        .map(Some)
+        .map_err(|_| ApiError::internal(format!("Invalid RPC {} metadata", label)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_rpc_input_arg_names, parse_rpc_signatures};
+    use qail_pg::PgRow;
+
+    fn rpc_signature_row(values: &[Option<&str>]) -> PgRow {
+        PgRow {
+            columns: values
+                .iter()
+                .map(|value| value.map(|value| value.as_bytes().to_vec()))
+                .collect(),
+            column_info: None,
+        }
+    }
+
+    fn valid_rpc_signature_row() -> PgRow {
+        rpc_signature_row(&[
+            Some("2"),
+            Some("1"),
+            Some("f"),
+            None,
