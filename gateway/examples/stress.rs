@@ -99,3 +99,105 @@ impl PhaseMetrics {
             }
         }
     }
+
+    async fn report(&self, phase_name: &str) {
+        let h = self.histogram.lock().await;
+        let total = self.success.load(Ordering::Relaxed)
+            + self.client_errors.load(Ordering::Relaxed)
+            + self.server_errors.load(Ordering::Relaxed)
+            + self.network_errors.load(Ordering::Relaxed);
+
+        let ok = self.success.load(Ordering::Relaxed);
+        let err_4xx = self.client_errors.load(Ordering::Relaxed);
+        let err_5xx = self.server_errors.load(Ordering::Relaxed);
+        let err_net = self.network_errors.load(Ordering::Relaxed);
+
+        println!();
+        println!("  {}", phase_name);
+        println!("  ────────────────────────────────────────────");
+        println!(
+            "  Requests: {} total | {} ok | {} 4xx | {} 5xx | {} net-err",
+            total, ok, err_4xx, err_5xx, err_net
+        );
+
+        if !h.is_empty() {
+            println!(
+                "  Latency:  p50={:.1}ms | p95={:.1}ms | p99={:.1}ms | max={:.1}ms",
+                h.value_at_quantile(0.50) as f64 / 1000.0,
+                h.value_at_quantile(0.95) as f64 / 1000.0,
+                h.value_at_quantile(0.99) as f64 / 1000.0,
+                h.max() as f64 / 1000.0,
+            );
+        }
+
+        if total > 0 {
+            let duration_s = h.max() as f64 / 1_000_000.0; // rough estimate
+            if duration_s > 0.0 {
+                // QPS is better computed from wall clock; we'll use the phase runner's value
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Phase Runner
+// ============================================================================
+
+async fn run_phase<F, Fut>(
+    name: &str,
+    concurrency: usize,
+    duration: Duration,
+    client: &Client,
+    base_url: &str,
+    metrics: &Arc<PhaseMetrics>,
+    task_fn: F,
+) where
+    F: Fn(Client, String, Arc<PhaseMetrics>, u64) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    let start = Instant::now();
+    let task_fn = Arc::new(task_fn);
+
+    let mut handles = Vec::with_capacity(concurrency);
+
+    for worker_id in 0..concurrency {
+        let client = client.clone();
+        let base_url = base_url.to_string();
+        let metrics = Arc::clone(metrics);
+        let task_fn = Arc::clone(&task_fn);
+        let deadline = duration;
+
+        handles.push(tokio::spawn(async move {
+            let worker_start = Instant::now();
+            let mut iteration = 0u64;
+            while worker_start.elapsed() < deadline {
+                task_fn(
+                    client.clone(),
+                    base_url.clone(),
+                    Arc::clone(&metrics),
+                    worker_id as u64 * 1_000_000 + iteration,
+                )
+                .await;
+                iteration += 1;
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+
+    let wall_time = start.elapsed();
+    let total = metrics.success.load(Ordering::Relaxed)
+        + metrics.client_errors.load(Ordering::Relaxed)
+        + metrics.server_errors.load(Ordering::Relaxed)
+        + metrics.network_errors.load(Ordering::Relaxed);
+
+    let qps = total as f64 / wall_time.as_secs_f64();
+
+    metrics.report(name).await;
+    println!(
+        "  Wall:     {:.2}s | {:.0} QPS",
+        wall_time.as_secs_f64(),
+        qps
+    );
