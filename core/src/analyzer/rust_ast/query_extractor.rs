@@ -237,3 +237,122 @@ fn is_valid_query_boundary(bytes: &[u8], start: usize, pat: &QueryFnPattern) -> 
         return false;
     }
 
+    true
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn skip_ws(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+fn starts_with(haystack: &[u8], idx: usize, needle: &[u8]) -> bool {
+    haystack
+        .get(idx..idx.saturating_add(needle.len()))
+        .is_some_and(|s| s == needle)
+}
+
+fn compute_line_starts(source: &str) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(source.lines().count() + 1);
+    starts.push(0);
+    for (idx, b) in source.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+fn offset_to_line_col(line_starts: &[usize], offset: usize) -> (usize, usize) {
+    let idx = line_starts.partition_point(|&start| start <= offset);
+    let line_idx = idx.saturating_sub(1);
+    let line_start = line_starts.get(line_idx).copied().unwrap_or(0);
+    (line_idx + 1, offset.saturating_sub(line_start))
+}
+
+fn find_matching_delim(source: &str, open_idx: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if bytes.get(open_idx).copied() != Some(open) {
+        return None;
+    }
+
+    let mut depth = 1usize;
+    let mut i = open_idx + 1;
+
+    while i < bytes.len() {
+        if starts_with(bytes, i, b"//") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if starts_with(bytes, i, b"/*") {
+            i = consume_block_comment(bytes, i);
+            continue;
+        }
+
+        if let Some(next) = consume_rust_literal(bytes, i) {
+            i = next;
+            continue;
+        }
+
+        if bytes[i] == open {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+            i += 1;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    None
+}
+
+fn find_await_in_chain(source: &str, start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut i = start;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+
+    while i < bytes.len() {
+        if starts_with(bytes, i, b"//") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if starts_with(bytes, i, b"/*") {
+            i = consume_block_comment(bytes, i);
+            continue;
+        }
+
+        if let Some(next) = consume_rust_literal(bytes, i) {
+            i = next;
+            continue;
+        }
+
+        if paren == 0 && bracket == 0 && brace == 0 {
+            if starts_with(bytes, i, b".await")
+                && !bytes
+                    .get(i + ".await".len())
+                    .copied()
+                    .is_some_and(is_ident_byte)

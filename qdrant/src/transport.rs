@@ -343,3 +343,119 @@ impl GrpcClient {
                     return Err(QdrantError::Decode(format!(
                         "gRPC response frame too large: {} bytes (max {})",
                         declared_len,
+                        MAX_GRPC_RESPONSE_BYTES.saturating_sub(5)
+                    )));
+                }
+            }
+
+            let _ = body.flow_control().release_capacity(chunk_len);
+        }
+
+        let trailers = body
+            .trailers()
+            .await
+            .map_err(|e| QdrantError::Grpc(format!("Trailers failed: {}", e)))?;
+
+        if let Some(trailers) = trailers
+            && let Err(err) = reject_nonzero_grpc_status(&trailers)
+        {
+            return Err(err);
+        }
+
+        let response_bytes = grpc_unframe(response_buf.freeze())?;
+        Ok(response_bytes)
+    }
+
+    // ========================================================================
+    // gRPC Method Wrappers
+    // ========================================================================
+
+    /// Search using pre-encoded protobuf.
+    pub async fn search(&self, encoded_request: Bytes) -> QdrantResult<Bytes> {
+        self.call(METHOD_SEARCH, encoded_request).await
+    }
+
+    /// Upsert using pre-encoded protobuf.
+    pub async fn upsert(&self, encoded_request: Bytes) -> QdrantResult<Bytes> {
+        self.call(METHOD_UPSERT, encoded_request).await
+    }
+
+    /// Delete points using pre-encoded protobuf.
+    pub async fn delete(&self, encoded_request: Bytes) -> QdrantResult<Bytes> {
+        self.call(METHOD_DELETE, encoded_request).await
+    }
+
+    /// Get points by ID using pre-encoded protobuf.
+    pub async fn get(&self, encoded_request: Bytes) -> QdrantResult<Bytes> {
+        self.call(METHOD_GET, encoded_request).await
+    }
+
+    /// Scroll through points using pre-encoded protobuf.
+    pub async fn scroll(&self, encoded_request: Bytes) -> QdrantResult<Bytes> {
+        self.call(METHOD_SCROLL, encoded_request).await
+    }
+
+    /// Recommend similar points using pre-encoded protobuf.
+    pub async fn recommend(&self, encoded_request: Bytes) -> QdrantResult<Bytes> {
+        self.call(METHOD_RECOMMEND, encoded_request).await
+    }
+
+    /// Create collection using pre-encoded protobuf.
+    pub async fn create_collection(&self, encoded_request: Bytes) -> QdrantResult<Bytes> {
+        self.call(METHOD_CREATE_COLLECTION, encoded_request).await
+    }
+
+    /// Delete collection using pre-encoded protobuf.
+    pub async fn delete_collection(&self, encoded_request: Bytes) -> QdrantResult<Bytes> {
+        self.call(METHOD_DELETE_COLLECTION, encoded_request).await
+    }
+
+    /// List all collections.
+    pub async fn list_collections(&self, encoded_request: Bytes) -> QdrantResult<Bytes> {
+        self.call(METHOD_LIST_COLLECTIONS, encoded_request).await
+    }
+
+    /// Get collection info.
+    pub async fn collection_info(&self, encoded_request: Bytes) -> QdrantResult<Bytes> {
+        self.call(METHOD_COLLECTION_INFO, encoded_request).await
+    }
+
+    /// Set/update payload on existing points.
+    pub async fn update_payload(&self, encoded_request: Bytes) -> QdrantResult<Bytes> {
+        self.call(METHOD_UPDATE_PAYLOAD, encoded_request).await
+    }
+
+    /// Create a payload field index.
+    pub async fn create_field_index(&self, encoded_request: Bytes) -> QdrantResult<Bytes> {
+        self.call(METHOD_CREATE_INDEX, encoded_request).await
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ConnectEndpoint {
+    host: String,
+    port: u16,
+    tls: bool,
+}
+
+fn parse_connect_url(url: &str) -> QdrantResult<ConnectEndpoint> {
+    if url.contains('#') {
+        return Err(QdrantError::Connection(
+            "Qdrant URL must not include a path, query, or fragment".to_string(),
+        ));
+    }
+    let uri: Uri = url
+        .parse()
+        .map_err(|e| QdrantError::Connection(format!("Invalid URL: {}", e)))?;
+
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| QdrantError::Connection("URL scheme is required".to_string()))?;
+    let tls = match scheme {
+        "http" => false,
+        "https" => true,
+        other => {
+            return Err(QdrantError::Connection(format!(
+                "Unsupported Qdrant URL scheme: {}",
+                other
+            )));
