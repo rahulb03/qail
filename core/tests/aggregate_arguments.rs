@@ -107,3 +107,112 @@ fn access_policy_sees_columns_inside_arguments_and_sort_keys() {
         left,
         op: Operator::Gt,
         value: Value::Int(0),
+        is_array_unnest: false,
+    };
+
+    // A restricted projection names its output columns; an expression
+    // aggregate has none, so it fails closed like any computed column.
+    let projected = Qail::get("orders").column_expr(
+        aggregate(AggregateFunc::Sum, [product("price", "quantity")]).alias("revenue"),
+    );
+    assert_eq!(
+        policy
+            .check_command(&ctx, &projected)
+            .expect_err("computed")
+            .kind,
+        AccessErrorKind::UnsupportedColumnExpression {
+            context: "read projection"
+        }
+    );
+
+    let mut allowed = Qail::get("orders").columns(["id"]);
+    allowed.having.push(having(
+        aggregate(AggregateFunc::Sum, [product("price", "quantity")]).build(),
+    ));
+    policy
+        .check_command(&ctx, &allowed)
+        .expect("allowed columns");
+
+    let mut hidden_in_arg = Qail::get("orders").columns(["id"]);
+    hidden_in_arg.having.push(having(
+        aggregate(AggregateFunc::Sum, [product("price", "cost")]).build(),
+    ));
+    assert_eq!(
+        policy
+            .check_command(&ctx, &hidden_in_arg)
+            .expect_err("cost is not readable")
+            .kind,
+        AccessErrorKind::ColumnDenied {
+            column: "cost".to_string()
+        }
+    );
+
+    let mut hidden_in_order = Qail::get("orders").columns(["id"]);
+    hidden_in_order.having.push(having(
+        aggregate(AggregateFunc::Max, [col("price")])
+            .order_by("cost", SortOrder::Desc)
+            .build(),
+    ));
+    assert_eq!(
+        policy
+            .check_command(&ctx, &hidden_in_order)
+            .expect_err("ordering by cost reads it")
+            .kind,
+        AccessErrorKind::ColumnDenied {
+            column: "cost".to_string()
+        }
+    );
+}
+
+#[test]
+fn rls_scopes_a_subquery_inside_an_aggregate_argument() {
+    qail_core::rls::init_scope_registries_from_tables(
+        &[
+            ("_agg_rls_orders", "tenant_id"),
+            ("_agg_rls_rates", "tenant_id"),
+        ],
+        &[],
+    )
+    .expect("boundary registration");
+
+    let rate = Expr::Subquery {
+        query: Box::new(Qail::get("_agg_rls_rates").columns(["rate"]).limit(1)),
+        alias: None,
+    };
+    let query = Qail::get("_agg_rls_orders").column_expr(
+        aggregate(
+            AggregateFunc::Sum,
+            [Expr::Binary {
+                left: Box::new(col("amount")),
+                op: BinaryOp::Mul,
+                right: Box::new(rate),
+                alias: None,
+            }],
+        )
+        .alias("converted"),
+    );
+    let scoped = query
+        .with_rls(&RlsContext::tenant("tenant-agg"))
+        .expect("rls should apply");
+
+    let Expr::Aggregate { args, .. } = &scoped.columns[0] else {
+        panic!("{:?}", scoped.columns[0]);
+    };
+    let Expr::Binary { right, .. } = &args[0] else {
+        panic!("{:?}", args[0]);
+    };
+    let Expr::Subquery { query, .. } = right.as_ref() else {
+        panic!("{right:?}");
+    };
+    assert!(
+        query.cages.iter().any(|cage| {
+            matches!(cage.kind, CageKind::Filter)
+                && cage.conditions.iter().any(|condition: &Condition| {
+                    matches!(&condition.left, Expr::Named(name) if name.ends_with("tenant_id"))
+                        && condition.op == Operator::Eq
+                        && matches!(&condition.value, Value::String(v) if v == "tenant-agg")
+                })
+        }),
+        "nested subquery was not tenant-scoped: {query:?}"
+    );
+}

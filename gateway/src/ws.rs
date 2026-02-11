@@ -120,3 +120,125 @@ pub enum WsServerMessage {
         table: String,
         /// Current result set.
         rows: Vec<serde_json::Value>,
+        /// Number of rows in this snapshot.
+        count: usize,
+        /// Monotonically increasing sequence number
+        seq: u64,
+    },
+
+    /// Keep-alive pong response.
+    #[serde(rename = "pong")]
+    Pong,
+}
+
+const WS_ERR_DB_UNAVAILABLE: &str = "Database connection unavailable";
+const WS_ERR_DB_UNAVAILABLE_UNSUBSCRIBE: &str = "Database connection unavailable for unsubscribe";
+const WS_ERR_LIVE_QUERY_SUB_FAILED: &str = "Live query subscription failed";
+const WS_ERR_LIVE_QUERY_STOPPED_DB_UNAVAILABLE: &str = "Live query stopped: database unavailable";
+const WS_ERR_LIVE_QUERY_UNSUB_FAILED: &str = "Live query unsubscribe failed";
+const WS_OUTBOX_CAPACITY: usize = 32;
+const WS_MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 50;
+const WS_MIN_LIVE_QUERY_INTERVAL_MS: u64 = 1000;
+const WS_MAX_MESSAGE_BYTES: usize = 64 * 1024;
+const WS_LISTENER_RETRY_MS: u64 = 500;
+
+fn auth_headers_for_ws<'a>(
+    headers: &'a HeaderMap,
+    uri: &Uri,
+    allow_query_token: bool,
+) -> std::borrow::Cow<'a, HeaderMap> {
+    if headers.contains_key(AUTHORIZATION) {
+        return std::borrow::Cow::Borrowed(headers);
+    }
+    if !allow_query_token {
+        return std::borrow::Cow::Borrowed(headers);
+    }
+
+    let token = uri.query().and_then(|q| {
+        url::form_urlencoded::parse(q.as_bytes())
+            .find(|(k, _)| k == "access_token")
+            .map(|(_, v)| v.into_owned())
+    });
+
+    if let Some(token) = token
+        && let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", token))
+    {
+        let mut auth_headers = headers.clone();
+        auth_headers.insert(AUTHORIZATION, value);
+        return std::borrow::Cow::Owned(auth_headers);
+    }
+
+    std::borrow::Cow::Borrowed(headers)
+}
+const WS_LISTENER_CMD_TIMEOUT_MS: u64 = 3000;
+const WS_LISTENER_UNAVAILABLE_NOTICE_MS: u64 = 5000;
+const WS_NOTIFY_QUEUE_CAPACITY: usize = 256;
+
+enum ListenControl {
+    Listen {
+        channel: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Unlisten {
+        channel: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone)]
+struct ListenerNotification {
+    channel: String,
+    payload: String,
+}
+
+struct WsConnectionState {
+    subscribed_channels: Vec<String>,
+    manual_subscriptions: std::collections::HashSet<String>,
+    channel_refcounts: std::collections::HashMap<String, usize>,
+    live_query_tasks: std::collections::HashMap<String, tokio::task::JoinHandle<()>>,
+    live_query_triggers: std::collections::HashMap<String, mpsc::Sender<()>>,
+    live_query_channels: std::collections::HashMap<String, String>,
+}
+
+fn tracked_channel_count(conn_state: &WsConnectionState) -> usize {
+    conn_state.channel_refcounts.len()
+}
+
+fn increment_channel_refcount(conn_state: &mut WsConnectionState, channel: &str) {
+    let entry = conn_state
+        .channel_refcounts
+        .entry(channel.to_string())
+        .or_insert(0);
+    *entry = entry.saturating_add(1);
+    if *entry == 1 {
+        conn_state.subscribed_channels.push(channel.to_string());
+    }
+}
+
+fn decrement_channel_refcount(conn_state: &mut WsConnectionState, channel: &str) -> bool {
+    match conn_state.channel_refcounts.get_mut(channel) {
+        Some(count) if *count > 1 => {
+            *count -= 1;
+            false
+        }
+        Some(_) => {
+            conn_state.channel_refcounts.remove(channel);
+            conn_state.subscribed_channels.retain(|c| c != channel);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Manual `subscribe` channel: derived in core so producers
+/// (`Qail::notify_scoped`) and this listener share one naming algorithm.
+/// Rejects the reserved `qail_table_`/`qail_lq_` live_query namespaces.
+pub(super) fn build_manual_notify_channel(
+    scope: qail_core::rls::channel::ChannelScope,
+    id: &str,
+    channel_fragment: &str,
+) -> Result<String, String> {
+    qail_core::rls::channel::scoped_channel_in(scope, id, channel_fragment)
+}
+

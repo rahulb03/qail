@@ -232,3 +232,121 @@ fn condition_left_sql(expr: &Expr, generator: &dyn SqlGenerator, context: Option
                 sql.push_str(&format!(
                     " ELSE {}",
                     condition_left_sql(value, generator, context)
+                ));
+            }
+            sql.push_str(" END");
+            sql
+        }
+        Expr::Binary {
+            left, op, right, ..
+        } => {
+            let left = condition_left_sql(left, generator, context);
+            let right = condition_left_sql(right, generator, context);
+            match op {
+                op if op.is_postfix() => format!("({left} {op})"),
+                _ => op.infix_sql(&left, &right),
+            }
+        }
+        Expr::FunctionCall { name, args, .. } => {
+            let Some(function) = render_function_name(name) else {
+                return "/* ERROR: Invalid function name */".to_string();
+            };
+            match crate::transpiler::render_function_args(args, generator, |arg| {
+                condition_left_sql(arg, generator, context)
+            }) {
+                Ok(args) => format!("{function}({args})"),
+                Err(error) => error,
+            }
+        }
+        Expr::FunctionArg { .. } => crate::transpiler::MISPLACED_FUNCTION_ARG_SQL.to_string(),
+        Expr::SpecialFunction { name, args, .. } => {
+            let Some(function) = render_function_name(name) else {
+                return "/* ERROR: Invalid function name */".to_string();
+            };
+            let mut parts = Vec::new();
+            for (keyword, expr) in args {
+                let expr = condition_left_sql(expr, generator, context);
+                if let Some(keyword) = keyword {
+                    let Some(keyword) = render_sql_keyword(keyword) else {
+                        return "/* ERROR: Invalid function keyword */".to_string();
+                    };
+                    parts.push(format!("{keyword} {expr}"));
+                } else {
+                    parts.push(expr);
+                }
+            }
+            format!("{function}({})", parts.join(" "))
+        }
+        Expr::Cast {
+            expr, target_type, ..
+        } => {
+            let Some(target_type) = checked_sql_type_fragment(target_type) else {
+                return "/* ERROR: Invalid cast target type */".to_string();
+            };
+            format!(
+                "{}::{}",
+                condition_left_sql(expr, generator, context),
+                target_type
+            )
+        }
+        Expr::Collate {
+            expr, collation, ..
+        } => format!(
+            "{} COLLATE {}",
+            condition_left_sql(expr, generator, context),
+            render_qualified_identifier(collation, generator)
+        ),
+        Expr::FieldAccess { expr, field, .. } => format!(
+            "({}).{}",
+            condition_left_sql(expr, generator, context),
+            render_qualified_identifier(field, generator)
+        ),
+        Expr::ArrayConstructor { elements, .. } => {
+            let elements = elements
+                .iter()
+                .map(|element| condition_left_sql(element, generator, context))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("ARRAY[{elements}]")
+        }
+        Expr::RowConstructor { elements, .. } => {
+            let elements = elements
+                .iter()
+                .map(|element| condition_left_sql(element, generator, context))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("ROW({elements})")
+        }
+        Expr::Subscript { expr, index, .. } => subscript_sql(
+            expr,
+            condition_left_sql(expr, generator, context),
+            &condition_left_sql(index, generator, context),
+        ),
+        Expr::ArraySlice {
+            expr, lower, upper, ..
+        } => subscript_sql(
+            expr,
+            condition_left_sql(expr, generator, context),
+            &slice_bounds_sql(lower, upper, |bound| {
+                condition_left_sql(bound, generator, context)
+            }),
+        ),
+        Expr::Subquery { query, .. } => format!("({})", read_only_subquery_sql(query)),
+        Expr::Exists { query, negated, .. } => {
+            if *negated {
+                format!("NOT EXISTS ({})", read_only_subquery_sql(query))
+            } else {
+                format!("EXISTS ({})", read_only_subquery_sql(query))
+            }
+        }
+        _ => "/* ERROR: Invalid condition expression */".to_string(),
+    }
+}
+
+/// RETURNING for INSERT, UPDATE, DELETE and MERGE previews, matching the
+/// native encoder: `None` and an empty list render nothing, `[Star]` is `*`,
+/// output aliases are kept. `render` writes an expression without its alias.
+pub(crate) fn returning_clause_sql(
+    cmd: &Qail,
+    generator: &dyn SqlGenerator,
+    render: impl Fn(&Expr) -> String,
