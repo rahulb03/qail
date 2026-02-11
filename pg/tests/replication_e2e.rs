@@ -129,3 +129,135 @@ async fn setup_schema(host: &str, port: u16) -> Result<(), String> {
 #[tokio::test]
 #[ignore = "Requires Docker/Podman and ~20s runtime"]
 async fn logical_replication_receives_xlog_data() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = runtime_bin().map_err(|e| {
+        format!(
+            "{}. set QAIL_CONTAINER_RUNTIME=docker|podman to force runtime selection.",
+            e
+        )
+    })?;
+
+    let host_port = pick_free_port();
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    let container = format!("qail-repl-e2e-{}-{}", std::process::id(), ts);
+
+    run_cmd(
+        &runtime,
+        &[
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            &container,
+            "-e",
+            &format!("POSTGRES_USER={}", USER),
+            "-e",
+            &format!("POSTGRES_PASSWORD={}", PASSWORD),
+            "-e",
+            &format!("POSTGRES_DB={}", DATABASE),
+            "-p",
+            &format!("127.0.0.1:{}:5432", host_port),
+            "postgres:17",
+            "-c",
+            "wal_level=logical",
+            "-c",
+            "max_replication_slots=10",
+            "-c",
+            "max_wal_senders=10",
+        ],
+    )
+    .map_err(|e| format!("failed to start postgres container: {}", e))?;
+    let _guard = ContainerGuard {
+        runtime: runtime.clone(),
+        name: container.clone(),
+    };
+
+    wait_for_pg("127.0.0.1", host_port, Duration::from_secs(45))
+        .await
+        .map_err(|e| format!("postgres readiness check failed: {}", e))?;
+    setup_schema("127.0.0.1", host_port)
+        .await
+        .map_err(|e| format!("schema setup failed: {}", e))?;
+
+    let mut repl = PgDriver::connect_logical_replication(
+        "127.0.0.1",
+        host_port,
+        USER,
+        DATABASE,
+        Some(PASSWORD),
+    )
+    .await
+    .map_err(|e| format!("replication connect failed: {}", e))?;
+
+    let slot_name = format!(
+        "qailslot{}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()
+    );
+    let slot = repl
+        .create_logical_replication_slot(&slot_name, "pgoutput", true, false)
+        .await
+        .map_err(|e| format!("create replication slot failed: {}", e))?;
+
+    repl.start_logical_replication(
+        &slot_name,
+        &slot.consistent_point,
+        &[
+            ReplicationOption {
+                key: "proto_version".to_string(),
+                value: "1".to_string(),
+            },
+            ReplicationOption {
+                key: "publication_names".to_string(),
+                value: PUBLICATION.to_string(),
+            },
+        ],
+    )
+    .await
+    .map_err(|e| format!("start replication failed: {}", e))?;
+
+    let marker = format!(
+        "marker-{}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    let marker_sql = marker.replace('\'', "''");
+    let mut writer =
+        PgConnection::connect_with_password("127.0.0.1", host_port, USER, DATABASE, Some(PASSWORD))
+            .await
+            .map_err(|e| format!("writer connect failed: {}", e))?;
+    writer
+        .execute_simple(&format!(
+            "INSERT INTO {} (payload) VALUES ('{}')",
+            TABLE, marker_sql
+        ))
+        .await
+        .map_err(|e| format!("writer insert failed: {}", e))?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut saw_xlog = false;
+    while tokio::time::Instant::now() < deadline {
+        let msg = tokio::time::timeout(Duration::from_secs(5), repl.recv_replication_message())
+            .await
+            .map_err(|_| "timed out waiting for replication message")?
+            .map_err(|e| format!("recv replication message failed: {}", e))?;
+
+        match msg {
+            ReplicationStreamMessage::XLogData(x) => {
+                saw_xlog = true;
+                repl.send_standby_status_update(x.wal_end, x.wal_end, x.wal_end, false)
+                    .await
+                    .map_err(|e| format!("send standby status update failed: {}", e))?;
+                break;
+            }
+            ReplicationStreamMessage::Keepalive(k) => {
+                if k.reply_requested {
+                    repl.send_standby_status_update(k.wal_end, k.wal_end, k.wal_end, false)
+                        .await
+                        .map_err(|e| format!("send keepalive reply failed: {}", e))?;
+                }
+            }
+            ReplicationStreamMessage::Raw { .. } => {}
+        }
+    }
+
+    assert!(saw_xlog, "did not receive XLogData after insert");
+    Ok(())
+}

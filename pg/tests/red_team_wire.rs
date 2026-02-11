@@ -136,3 +136,142 @@ fn redteam_data_row_zero_columns() {
 #[test]
 fn redteam_empty_query_response() {
     // EmptyQueryResponse: 'I' + length(4)
+    let msg = vec![b'I', 0, 0, 0, 4];
+    let (decoded, consumed) =
+        BackendMessage::decode(&msg).expect("Should decode EmptyQueryResponse");
+    assert_eq!(consumed, 5);
+    assert!(matches!(decoded, BackendMessage::EmptyQueryResponse));
+}
+
+#[test]
+fn redteam_error_response_with_all_fields() {
+    // Build a complete ErrorResponse with all field types
+    let mut payload = Vec::new();
+    payload.push(b'S');
+    payload.extend_from_slice(b"FATAL\0");
+    payload.push(b'C');
+    payload.extend_from_slice(b"42P01\0");
+    payload.push(b'M');
+    payload.extend_from_slice(b"relation does not exist\0");
+    payload.push(b'D');
+    payload.extend_from_slice(b"Table \"orders\" not found\0");
+    payload.push(b'H');
+    payload.extend_from_slice(b"Check spelling\0");
+    payload.push(0); // terminator
+
+    let len = (payload.len() + 4) as i32;
+    let mut msg = vec![b'E'];
+    msg.extend_from_slice(&len.to_be_bytes());
+    msg.extend_from_slice(&payload);
+
+    let (decoded, _) = BackendMessage::decode(&msg).expect("Should decode error with all fields");
+    match decoded {
+        BackendMessage::ErrorResponse(fields) => {
+            assert_eq!(fields.severity, "FATAL");
+            assert_eq!(fields.code, "42P01");
+            assert_eq!(fields.message, "relation does not exist");
+            assert_eq!(
+                fields.detail,
+                Some("Table \"orders\" not found".to_string())
+            );
+            assert_eq!(fields.hint, Some("Check spelling".to_string()));
+        }
+        _ => panic!("Expected ErrorResponse"),
+    }
+}
+
+#[test]
+fn redteam_error_response_empty_payload() {
+    // ErrorResponse with just a terminator
+    let payload = vec![0u8]; // only terminator
+    let len = (payload.len() + 4) as i32;
+    let mut msg = vec![b'E'];
+    msg.extend_from_slice(&len.to_be_bytes());
+    msg.extend_from_slice(&payload);
+
+    let (decoded, _) = BackendMessage::decode(&msg).expect("Should decode empty error");
+    match decoded {
+        BackendMessage::ErrorResponse(fields) => {
+            assert_eq!(fields.severity, "");
+            assert_eq!(fields.code, "");
+        }
+        _ => panic!("Expected ErrorResponse"),
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// #15: FrontendMessage edge cases
+// ══════════════════════════════════════════════════════════════════════
+
+#[test]
+fn redteam_encode_bind_many_null_params() {
+    let params: Vec<Option<Vec<u8>>> = vec![None; 100];
+    let msg = FrontendMessage::Bind {
+        portal: String::new(),
+        statement: String::new(),
+        params,
+    };
+    let bytes = msg.encode_checked().expect("valid bind must encode");
+    // Must not panic and must have correct structure
+    assert_eq!(bytes[0], b'B');
+    let len = i32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
+    assert_eq!(bytes.len(), len + 1);
+}
+
+#[test]
+fn redteam_encode_query_empty_string() {
+    let msg = FrontendMessage::Query(String::new());
+    let bytes = msg.encode_checked().expect("valid query must encode");
+    assert_eq!(bytes[0], b'Q');
+    // SQL "" + null terminator = 1 byte
+    assert_eq!(*bytes.last().unwrap(), 0u8);
+}
+
+#[test]
+fn redteam_encode_parse_many_param_types() {
+    let msg = FrontendMessage::Parse {
+        name: String::new(),
+        query: "SELECT $1, $2, $3, $4, $5".to_string(),
+        param_types: vec![23, 25, 700, 1043, 1184], // int4, text, float4, varchar, timestamptz
+    };
+    let bytes = msg.encode_checked().expect("valid parse must encode");
+    assert_eq!(bytes[0], b'P');
+    let len = i32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
+    assert_eq!(bytes.len(), len + 1);
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// #13: Duplicate relation in backend decode (invalid column count)
+// ══════════════════════════════════════════════════════════════════════
+
+#[test]
+fn redteam_data_row_declares_more_columns_than_data() {
+    // DataRow says 5 columns but only has data for 2
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&5i16.to_be_bytes()); // claims 5
+    // Only provide 2 columns
+    payload.extend_from_slice(&(-1i32).to_be_bytes()); // col 0: NULL
+    payload.extend_from_slice(&4i32.to_be_bytes()); // col 1: 4 bytes
+    payload.extend_from_slice(b"data");
+    // Missing col 2-4 data
+
+    let len = (payload.len() + 4) as i32;
+    let mut msg = vec![b'D'];
+    msg.extend_from_slice(&len.to_be_bytes());
+    msg.extend_from_slice(&payload);
+
+    let result = BackendMessage::decode(&msg);
+    assert!(result.is_err(), "Truncated DataRow must return error");
+}
+
+#[test]
+fn redteam_row_description_declares_more_fields_than_data() {
+    // Claims 3 fields but only has data for 1
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&3i16.to_be_bytes());
+    payload.extend_from_slice(b"col_0\0");
+    payload.extend_from_slice(&0u32.to_be_bytes()); // table_oid
+    payload.extend_from_slice(&0i16.to_be_bytes()); // column_attr
+    payload.extend_from_slice(&23u32.to_be_bytes()); // type_oid
+    payload.extend_from_slice(&4i16.to_be_bytes()); // type_size
+    // Missing type_modifier and format for field 0, and all of fields 1-2

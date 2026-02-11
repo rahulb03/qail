@@ -319,3 +319,110 @@ fn update_with_set_and_where() {
 #[test]
 fn delete_with_where() {
     let cmd = Qail {
+        action: Action::Del,
+        table: "sessions".to_string(),
+        cages: vec![filter_cage(vec![cond(
+            "expired",
+            Operator::Eq,
+            Value::Bool(true),
+        )])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.starts_with("DELETE"), "Must start with DELETE: {}", sql);
+    assert!(sql.contains("WHERE"), "Must contain WHERE: {}", sql);
+}
+
+#[test]
+fn delete_without_where_still_valid() {
+    let cmd = Qail {
+        action: Action::Del,
+        table: "temp_data".to_string(),
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.starts_with("DELETE"), "Must start with DELETE: {}", sql);
+    assert!(sql.contains("temp_data"), "Must contain table: {}", sql);
+}
+
+// ============================================================================
+// JOINs
+// ============================================================================
+
+#[test]
+fn select_with_inner_join() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "orders".to_string(),
+        joins: vec![Join {
+            table: "users".to_string(),
+            kind: JoinKind::Inner,
+            on: Some(vec![cond(
+                "orders.user_id",
+                Operator::Eq,
+                Value::Column("users.id".to_string()),
+            )]),
+            on_true: false,
+        }],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.contains("JOIN"), "Must contain JOIN: {}", sql);
+    assert!(sql.contains("users"), "Must contain joined table: {}", sql);
+    assert!(sql.contains("ON"), "Must contain ON clause: {}", sql);
+}
+
+#[test]
+fn select_with_left_join() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "orders".to_string(),
+        joins: vec![Join {
+            table: "payments".to_string(),
+            kind: JoinKind::Left,
+            on: Some(vec![cond(
+                "orders.id",
+                Operator::Eq,
+                Value::Column("payments.order_id".to_string()),
+            )]),
+            on_true: false,
+        }],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.contains("LEFT"), "Must contain LEFT: {}", sql);
+    assert!(sql.contains("JOIN"), "Must contain JOIN: {}", sql);
+}
+
+// ============================================================================
+// Aggregates
+// ============================================================================
+
+#[test]
+fn aggregate_count() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "orders".to_string(),
+        columns: vec![Expr::Aggregate {
+            col: "*".to_string(),
+            func: AggregateFunc::Count,
+            distinct: false,
+            filter: None,
+            alias: None,
+            args: vec![],
+            order_by: vec![],
+            within_group: vec![],
+        }],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.contains("COUNT("), "Must contain COUNT(: {}", sql);
+}
+
+#[test]
+fn aggregate_sum_with_alias() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "line_items".to_string(),
+        columns: vec![Expr::Aggregate {
+            col: "amount".to_string(),
