@@ -277,3 +277,143 @@ fn parse_grouped_expr(input: &str) -> IResult<&str, Expr> {
 
     delimited(
         (nom::character::complete::char('('), multispace0),
+        parse_bool_or,
+        (multispace0, nom::character::complete::char(')')),
+    )
+    .parse(input)
+}
+
+fn boolean_chain<'a>(
+    input: &'a str,
+    keyword: &'static str,
+    op: BinaryOp,
+    operand: fn(&'a str) -> IResult<&'a str, Expr>,
+) -> IResult<&'a str, Expr> {
+    use nom::character::complete::multispace1;
+
+    let (mut input, mut left) = operand(input)?;
+    loop {
+        let separator: IResult<&str, _> =
+            (multispace1, tag_no_case(keyword), multispace1).parse(input);
+        let Ok((rest, _)) = separator else {
+            break;
+        };
+        let (rest, right) = operand(rest)?;
+        left = Expr::Binary {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+            alias: None,
+        };
+        input = rest;
+    }
+    Ok((input, left))
+}
+
+fn parse_bool_or(input: &str) -> IResult<&str, Expr> {
+    boolean_chain(input, "or", BinaryOp::Or, parse_bool_and)
+}
+
+fn parse_bool_and(input: &str) -> IResult<&str, Expr> {
+    boolean_chain(input, "and", BinaryOp::And, parse_bool_not)
+}
+
+fn parse_bool_not(input: &str) -> IResult<&str, Expr> {
+    if let Ok((rest, _)) = (
+        tag_no_case::<_, _, nom::error::Error<&str>>("not"),
+        nom::character::complete::multispace1,
+    )
+        .parse(input)
+    {
+        let (rest, inner) = parse_bool_not(rest)?;
+        return Ok((rest, negate(inner)));
+    }
+    parse_comparison(input)
+}
+
+/// `NOT x` as `(x = FALSE)`: identical for booleans, including NULL -> NULL.
+pub(super) fn negate(expr: Expr) -> Expr {
+    Expr::Binary {
+        left: Box::new(expr),
+        op: BinaryOp::Eq,
+        right: Box::new(Expr::Literal(Value::Bool(false))),
+        alias: None,
+    }
+}
+
+fn parse_comparison(input: &str) -> IResult<&str, Expr> {
+    let (input, left) = parse_expression(input)?;
+    let (after_ws, _) = multispace0(input)?;
+    let comparison: IResult<&str, BinaryOp> = alt((
+        nom::combinator::value(BinaryOp::Ne, tag("<>")),
+        nom::combinator::value(BinaryOp::Ne, tag("!=")),
+        nom::combinator::value(BinaryOp::Lte, tag("<=")),
+        nom::combinator::value(BinaryOp::Gte, tag(">=")),
+        nom::combinator::value(BinaryOp::Eq, tag("=")),
+        nom::combinator::value(BinaryOp::Lt, tag("<")),
+        nom::combinator::value(BinaryOp::Gt, tag(">")),
+    ))
+    .parse(after_ws);
+    let Ok((rest, op)) = comparison else {
+        return Ok((input, left));
+    };
+    let (rest, _) = multispace0(rest)?;
+    let (rest, right) = parse_expression(rest)?;
+    Ok((
+        rest,
+        Expr::Binary {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+            alias: None,
+        },
+    ))
+}
+
+/// Parse atomic expressions (functions, case, literals, identifiers, wildcards, grouped)
+fn parse_atom(input: &str) -> IResult<&str, Expr> {
+    alt((
+        parse_grouped_expr, // Try (expr) first
+        parse_case,
+        parse_special_function,
+        parse_function_or_aggregate,
+        parse_star,
+        parse_literal,
+        parse_qualified_star,
+        parse_simple_ident,
+    ))
+    .parse(input)
+}
+
+fn parse_star(input: &str) -> IResult<&str, Expr> {
+    map(tag("*"), |_| Expr::Star).parse(input)
+}
+
+/// `table.*` / `schema.table.*`: kept as `Expr::Named("table.*")`, the
+/// qualified-wildcard form every renderer and policy check recognizes.
+fn parse_qualified_star(input: &str) -> IResult<&str, Expr> {
+    let (rest, dotted) = nom::bytes::complete::take_while1(|c: char| {
+        c.is_ascii_alphanumeric() || c == '_' || c == '.'
+    })
+    .parse(input)?;
+    let (rest, _) = tag("*").parse(rest)?;
+    let qualifier = dotted.strip_suffix('.').ok_or_else(|| {
+        nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Tag))
+    })?;
+    match parse_identifier(qualifier) {
+        Ok(("", _)) => Ok((rest, Expr::Named(format!("{qualifier}.*")))),
+        _ => Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Tag,
+        ))),
+    }
+}
+
+/// Parse literal values (strings, numbers, named params) as expressions
+fn parse_literal(input: &str) -> IResult<&str, Expr> {
+    map(parse_value, value_to_expr).parse(input)
+}
+
+fn parse_simple_ident(input: &str) -> IResult<&str, Expr> {
+    map(parse_identifier, |s| Expr::Named(s.to_string())).parse(input)
+}
