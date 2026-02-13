@@ -326,3 +326,112 @@ pub async fn ensure_migration_table(driver: &mut PgDriver) -> anyhow::Result<()>
                 return Err(create_err.into());
             }
         }
+    }
+
+    ensure_migration_receipt_columns(driver).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_deltas_dir_from, stable_cmds_checksum};
+    use crate::project::TempTree;
+    use qail_core::ast::{Action, Expr, IndexDef, Qail};
+
+    /// The shape in engine.qail.io: the deltas live at the repo root, and the
+    /// gateway config reaches them with a `..`. That `..` is written relative to
+    /// the gateway directory, so resolving it against the working directory
+    /// gives a different answer depending on where `qail` was run.
+    #[test]
+    fn migrations_dir_resolves_against_the_declaring_file() {
+        let tree = TempTree::new();
+        tree.dir("db/deltas");
+        tree.write(
+            "gateway/qail.toml",
+            "[project]\nmigrations_dir = \"../db/deltas\"\n",
+        );
+        let deep = tree.dir("gateway/sub/deeper");
+
+        for start in [tree.path("gateway"), deep] {
+            let resolved = resolve_deltas_dir_from(&start, false).expect("resolve");
+            assert_eq!(
+                resolved.canonicalize().expect("canonicalize"),
+                tree.path("db/deltas").canonicalize().expect("canonicalize"),
+                "'..' must be relative to the config, not the cwd (from {})",
+                start.display()
+            );
+        }
+    }
+
+    #[test]
+    fn deltas_dir_is_the_same_from_any_subdirectory() {
+        let tree = TempTree::new();
+        tree.dir("db/deltas");
+        tree.write("qail.toml", "[project]\nmigrations_dir = \"db/deltas\"\n");
+        let nested = tree.dir("workers/src/domains");
+
+        let from_root = resolve_deltas_dir_from(&tree.path(""), false).expect("resolve");
+        let from_nested = resolve_deltas_dir_from(&nested, false).expect("resolve");
+
+        assert_eq!(from_root, from_nested);
+    }
+
+    #[test]
+    fn nearer_config_without_migrations_dir_does_not_mask_an_ancestor() {
+        let tree = TempTree::new();
+        tree.dir("db/deltas");
+        tree.write("qail.toml", "[project]\nmigrations_dir = \"db/deltas\"\n");
+        tree.write("gateway/qail.toml", "[project]\nname = \"gateway\"\n");
+
+        let resolved = resolve_deltas_dir_from(&tree.path("gateway"), false).expect("resolve");
+
+        assert_eq!(
+            resolved.canonicalize().expect("canonicalize"),
+            tree.path("db/deltas").canonicalize().expect("canonicalize")
+        );
+    }
+
+    #[test]
+    fn declared_but_missing_dir_is_an_error_not_a_silent_default() {
+        let tree = TempTree::new();
+        // A `deltas/` that would be picked up by the default branch.
+        tree.dir("deltas");
+        tree.write("qail.toml", "[project]\nmigrations_dir = \"db/deltas\"\n");
+
+        let err = resolve_deltas_dir_from(&tree.path(""), false)
+            .expect_err("a declared path that does not exist must not fall back");
+
+        let msg = err.to_string();
+        assert!(msg.contains("db/deltas"), "{msg}");
+        assert!(msg.contains("does not exist"), "{msg}");
+    }
+
+    #[test]
+    fn declared_dir_is_created_when_requested() {
+        let tree = TempTree::new();
+        tree.write("qail.toml", "[project]\nmigrations_dir = \"db/deltas\"\n");
+
+        let resolved = resolve_deltas_dir_from(&tree.path(""), true).expect("resolve");
+
+        assert!(resolved.is_dir(), "create_if_missing must create the path");
+        assert_eq!(resolved, tree.path("db/deltas"));
+    }
+
+    #[test]
+    fn default_deltas_sits_beside_the_config() {
+        let tree = TempTree::new();
+        tree.dir("deltas");
+        tree.write("qail.toml", "[project]\nname = \"t\"\n");
+        let nested = tree.dir("gateway/sub");
+
+        let resolved = resolve_deltas_dir_from(&nested, false).expect("resolve");
+
+        assert_eq!(
+            resolved.canonicalize().expect("canonicalize"),
+            tree.path("deltas").canonicalize().expect("canonicalize"),
+            "the default must be the project's deltas/, not one relative to cwd"
+        );
+    }
+
+    #[test]
+    fn a_malformed_config_is_an_error_not_a_silent_default() {
