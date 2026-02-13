@@ -184,3 +184,96 @@ fn hex_encode(bytes: &[u8]) -> String {
     }
     out
 }
+
+/// Convert a PG text value to JSON using the column's OID for type-directed conversion.
+///
+/// PG OID reference:
+///   16 = bool, 20/21/23/26 = int8/int2/int4/oid, 700/701 = float4/float8
+///   114/3802 = json/jsonb, 1700 = numeric
+///   25/1042/1043 = text/bpchar/varchar, 2950 = uuid
+///   1082/1114/1184 = date/timestamp/timestamptz
+///
+/// When OID is known, this skips the expensive try-parse chain entirely.
+#[inline]
+pub(crate) fn text_to_json_typed(s: &str, oid: u32) -> serde_json::Value {
+    match oid {
+        // ── Boolean (OID 16) ──────────────────────────────────────
+        16 => match s.trim() {
+            "t" | "T" | "true" | "TRUE" | "1" => serde_json::Value::Bool(true),
+            "f" | "F" | "false" | "FALSE" | "0" => serde_json::Value::Bool(false),
+            _ => serde_json::Value::String(s.to_string()),
+        },
+
+        // ── Integer types (OID 20=int8, 21=int2, 23=int4, 26=oid) ──
+        20 | 21 | 23 | 26 => match s.parse::<i64>() {
+            Ok(n) => serde_json::Value::Number(n.into()),
+            Err(_) => serde_json::Value::String(s.to_string()),
+        },
+
+        // ── Float types (OID 700=float4, 701=float8) ──────────────
+        700 | 701 => match s.parse::<f64>() {
+            Ok(f) => match serde_json::Number::from_f64(f) {
+                Some(num) => serde_json::Value::Number(num),
+                None => serde_json::Value::String(s.to_string()),
+            },
+            Err(_) => serde_json::Value::String(s.to_string()),
+        },
+
+        // ── Numeric/Decimal (OID 1700) — preserve precision as string or number ──
+        1700 => numeric_to_json(s),
+
+        // ── JSON/JSONB (OID 114, 3802) — parse directly ──────────
+        114 | 3802 => match serde_json::from_str(s) {
+            Ok(v) => v,
+            Err(_) => serde_json::Value::String(s.to_string()),
+        },
+
+        // ── Array types (int[], text[], etc.) — parse as JSON array ──
+        1005 | 1007 | 1009 | 1015 | 1016 | 1021 | 1022 | 1000 | 1231 => pg_array_to_json(s),
+
+        // ── Text, varchar, uuid, date, timestamp, etc. — return as string ──
+        25 | 1042 | 1043 | 2950 | 1082 | 1114 | 1184 | 17 | 142 | 1186 => {
+            serde_json::Value::String(s.to_string())
+        }
+
+        // ── Unknown OID (0 = no metadata) — fall back to guessing ──
+        _ => text_to_json_guess(s),
+    }
+}
+
+/// Fallback: guess JSON type from text content (used when OID is unknown).
+#[inline]
+fn text_to_json_guess(s: &str) -> serde_json::Value {
+    if (s.starts_with('{') && s.ends_with('}')) || (s.starts_with('[') && s.ends_with(']')) {
+        match serde_json::from_str(s) {
+            Ok(v) => v,
+            Err(_) => serde_json::Value::String(s.to_string()),
+        }
+    } else if let Ok(n) = s.parse::<i64>() {
+        serde_json::Value::Number(n.into())
+    } else if let Ok(f) = s.parse::<f64>() {
+        match serde_json::Number::from_f64(f) {
+            Some(num) => serde_json::Value::Number(num),
+            None => serde_json::Value::String(s.to_string()),
+        }
+    } else if s == "t" || s == "true" {
+        serde_json::Value::Bool(true)
+    } else if s == "f" || s == "false" {
+        serde_json::Value::Bool(false)
+    } else {
+        serde_json::Value::String(s.to_string())
+    }
+}
+
+fn numeric_to_json(s: &str) -> serde_json::Value {
+    const MAX_SAFE_JSON_FLOAT_INTEGER: f64 = 9_007_199_254_740_991.0;
+    const MAX_JSON_NUMERIC_SIGNIFICANT_DIGITS: usize = 15;
+
+    let trimmed = s.trim();
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return serde_json::Value::Number(n.into());
+    }
+
+    if let Some(integer_part) = integral_decimal_integer_part(trimmed)
+        && let Ok(n) = integer_part.parse::<i64>()
+    {

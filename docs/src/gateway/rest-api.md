@@ -96,3 +96,102 @@ GET /api/orders?distinct=status                           # Distinct values
 
 ---
 
+## Relationships & Expansion
+
+### FK-Based JOIN Expansion
+
+Automatically resolves foreign key relationships with `?expand=`:
+
+```
+GET /api/orders?expand=users                              # Inline user object
+GET /api/orders?expand=users,operators                    # Multiple relations
+GET /api/orders?expand=nested:users                       # Nested FK expansion
+```
+
+Response includes the full related object inline — **no N+1 queries**. The gateway performs a server-side JOIN.
+
+`expand=` is for forward (many-to-one / one-to-one) relations. For reverse one-to-many expansion, use `nested:` to avoid parent-row duplication.
+
+### Nested Resource Routes
+
+Access child resources through parent:
+
+```
+GET /api/operators/:id/orders                             # All orders for operator
+GET /api/users/:id/bookings?status=confirmed              # Filtered child resources
+```
+
+---
+
+## Mutations
+
+### Create
+
+```bash
+# Single insert
+curl -X POST /api/orders -d '{"user_id": "...", "total": 100}'
+
+# Batch insert
+curl -X POST /api/orders -d '[{"total": 100}, {"total": 200}]'
+```
+
+### Update
+
+```bash
+curl -X PATCH /api/orders/:id -d '{"status": "shipped"}'
+```
+
+### Upsert
+
+```bash
+curl -X POST /api/orders -H "X-Upsert: true" \
+  -H "X-On-Conflict: order_number" \
+  -d '{"order_number": "ORD-001", "total": 150}'
+```
+
+### Delete
+
+```bash
+curl -X DELETE /api/orders/:id
+```
+
+### Returning Clause
+
+All mutations support `?returning=id,status` to get back specific columns after the operation.
+
+---
+
+## Aggregations
+
+```
+GET /api/orders/aggregate?fn=count                        # COUNT(*)
+GET /api/orders/aggregate?fn=sum&column=total             # SUM(total)
+GET /api/orders/aggregate?fn=avg&column=total             # AVG
+GET /api/orders/aggregate?fn=min&column=created_at        # MIN
+GET /api/orders/aggregate?fn=max&column=total             # MAX
+GET /api/orders/aggregate?fn=count&status=paid            # Filtered aggregation
+```
+
+Supported functions: `count`, `sum`, `avg`, `min`, `max`.
+
+---
+
+## RPC Functions
+
+Call PostgreSQL functions directly:
+
+```bash
+# Named arguments (object body)
+curl -X POST /api/rpc/search_orders \
+  -d '{"tenant_id":"acme","limit":25}'
+
+# Positional arguments (array body)
+curl -X POST /api/rpc/rebuild_index \
+  -d '["orders", true]'
+```
+
+Accepted body formats:
+- JSON object: named args (`arg => value`)
+- JSON array: positional args
+- scalar/null: single positional arg
+- empty body: no args

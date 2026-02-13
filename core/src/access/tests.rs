@@ -220,3 +220,114 @@ fn merge_write_targets_reject_qualified_builder_columns_before_policy_allowlist(
         .when_matched_update(&[("orders.status", Expr::Named("src.status".to_string()))]);
 
     assert_eq!(
+        policy
+            .check_command(&AccessContext::anonymous(), &qualified_update)
+            .expect_err("qualified MERGE update target must fail closed")
+            .kind,
+        AccessErrorKind::UnsupportedColumnExpression {
+            context: "merge update target"
+        }
+    );
+
+    let qualified_insert = Qail::merge_into("orders")
+        .using_table_as("incoming_orders", "src")
+        .merge_on_condition(Condition {
+            left: Expr::Named("orders.id".to_string()),
+            op: Operator::Eq,
+            value: Value::Column("src.id".to_string()),
+            is_array_unnest: false,
+        })
+        .when_not_matched_insert(&["orders.status"], &[Expr::Named("src.status".to_string())]);
+
+    assert_eq!(
+        policy
+            .check_command(&AccessContext::anonymous(), &qualified_insert)
+            .expect_err("qualified MERGE insert target must fail closed")
+            .kind,
+        AccessErrorKind::UnsupportedColumnExpression {
+            context: "merge insert target"
+        }
+    );
+}
+
+#[test]
+fn read_column_policy_does_not_block_write_only_payloads() {
+    let policy = AccessPolicy::new().with_table(
+        "orders",
+        TableAccessPolicy::new()
+            .allow_operations([AccessOperation::Update])
+            .read_columns(ColumnRule::only(["id"]))
+            .write_columns(ColumnRule::only(["status"])),
+    );
+
+    let allowed = Qail::set("orders")
+        .set_value("status", "paid")
+        .filter("id", Operator::Eq, 1);
+    policy
+        .check_command(&AccessContext::anonymous(), &allowed)
+        .expect("write-only payload column should not require read access");
+
+    let denied_filter =
+        Qail::set("orders")
+            .set_value("status", "paid")
+            .filter("status", Operator::Eq, "draft");
+    assert_eq!(
+        policy
+            .check_command(&AccessContext::anonymous(), &denied_filter)
+            .expect_err("filter column should still require read access")
+            .kind,
+        AccessErrorKind::ColumnDenied {
+            column: "status".to_string()
+        }
+    );
+}
+
+#[test]
+fn write_payload_values_require_read_access_for_column_refs() {
+    let policy = AccessPolicy::new().with_table(
+        "orders",
+        TableAccessPolicy::new()
+            .allow_operations([AccessOperation::Update])
+            .read_columns(ColumnRule::only(["id"]))
+            .write_columns(ColumnRule::only(["status"])),
+    );
+
+    let copy_denied_column = Qail::set("orders")
+        .set_value("status", Value::Column("private_note".to_string()))
+        .filter("id", Operator::Eq, 1);
+    assert_eq!(
+        policy
+            .check_command(&AccessContext::anonymous(), &copy_denied_column)
+            .expect_err("payload RHS column refs should require read access")
+            .kind,
+        AccessErrorKind::ColumnDenied {
+            column: "private_note".to_string()
+        }
+    );
+
+    let raw_expr = Qail::set("orders")
+        .set_value("status", Value::Function("private_note".to_string()))
+        .filter("id", Operator::Eq, 1);
+    assert_eq!(
+        policy
+            .check_command(&AccessContext::anonymous(), &raw_expr)
+            .expect_err("raw payload RHS SQL cannot be inspected under read column policy")
+            .kind,
+        AccessErrorKind::UnsupportedColumnExpression {
+            context: "write payload value"
+        }
+    );
+}
+
+#[test]
+fn conflict_update_values_require_read_access_for_target_column_refs() {
+    let policy = AccessPolicy::new().with_table(
+        "orders",
+        TableAccessPolicy::new()
+            .allow_operations([AccessOperation::Create, AccessOperation::Update])
+            .read_columns(ColumnRule::only(["id", "status"]))
+            .write_columns(ColumnRule::only(["status"])),
+    );
+
+    let copy_denied_column = Qail::add("orders")
+        .columns(["status"])
