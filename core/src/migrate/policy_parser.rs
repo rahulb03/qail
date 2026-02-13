@@ -144,3 +144,149 @@ fn parse_setting_expr(setting_side: &str) -> Option<(String, String)> {
         } else if is_sql_bool_string_literal(arg2.trim()) {
             // COALESCE(..., 'false'::text) is used for boolean context in pg_dump output
             cast = "boolean".to_string();
+        }
+        return Some((session_var, cast));
+    }
+
+    None
+}
+
+fn parse_cast_suffix(rest: &str) -> Option<String> {
+    let tail = strip_outer_parens(rest).trim();
+    tail.strip_prefix("::").map(|s| s.trim().to_string())
+}
+
+fn split_args2(args: &str) -> Option<(&str, &str)> {
+    let idx = find_top_level_char(args, ',')?;
+    Some((&args[..idx], &args[idx + 1..]))
+}
+
+fn parse_function_args_and_rest_ci<'a>(s: &'a str, fn_name: &str) -> Option<(&'a str, &'a str)> {
+    let s = s.trim();
+    let prefix = format!("{fn_name}(");
+    if !starts_with_ci(s, &prefix) {
+        return None;
+    }
+    let open_idx = fn_name.len();
+    let close_idx = find_matching_paren(s, open_idx)?;
+    let args = &s[open_idx + 1..close_idx];
+    let rest = &s[close_idx + 1..];
+    Some((args, rest))
+}
+
+fn parse_current_setting_call(expr: &str) -> Option<(String, &str)> {
+    let (args, rest) = parse_function_args_and_rest_ci(expr, "current_setting")?;
+    let session_var = extract_first_string_literal(args)?;
+    Some((session_var, rest))
+}
+
+fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|h| h.eq_ignore_ascii_case(prefix))
+}
+
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if *bytes.get(open_idx)? != b'(' {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\'' {
+                // SQL escaped quote: ''
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_string = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_top_level_char(s: &str, needle: char) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_string = true,
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {
+                if depth == 0 && (b as char) == needle {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_first_string_literal(s: &str) -> Option<String> {
+    let s = s.trim();
+    let bytes = s.as_bytes();
+    if bytes.first().copied()? != b'\'' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                out.push('\'');
+                i += 2;
+                continue;
+            }
+            return Some(out);
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    None
+}
+
+fn is_sql_true_literal(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "true" | "'true'" | "'true'::text" | "'true'::varchar"
+    )
+}
+
+fn is_sql_false_literal(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
