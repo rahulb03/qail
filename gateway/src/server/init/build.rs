@@ -118,3 +118,123 @@ impl Gateway {
         } else {
             tracing::info!("Qdrant: not configured (no [qdrant] section)");
             None
+        };
+
+        let prometheus_handle = Arc::new(crate::metrics::init_metrics());
+
+        let complexity_guard = crate::middleware::QueryComplexityGuard::new(
+            self.config.max_query_depth,
+            self.config.max_query_filters,
+            self.config.max_query_joins,
+        );
+        tracing::info!(
+            "Complexity guard: max_depth={}, max_filters={}, max_joins={}",
+            self.config.max_query_depth,
+            self.config.max_query_filters,
+            self.config.max_query_joins
+        );
+
+        let mut allow_list = crate::middleware::QueryAllowList::new();
+        if let Some(ref path) = self.config.allow_list_path {
+            let canonical =
+                crate::config::validate_config_path(path, self.config.config_root.as_deref())
+                    .map_err(GatewayError::Config)?;
+            allow_list
+                .load_from_file(canonical.to_str().unwrap_or(path))
+                .map_err(|e| {
+                    GatewayError::Config(format!(
+                        "Failed to load allow-list from '{}': {}",
+                        path, e
+                    ))
+                })?;
+            tracing::info!(
+                "Query allow-list: {} patterns loaded from '{}'",
+                allow_list.len(),
+                path
+            );
+        }
+
+        let rpc_allow_list = if let Some(ref path) = self.config.rpc_allowlist_path {
+            let canonical =
+                crate::config::validate_config_path(path, self.config.config_root.as_deref())
+                    .map_err(GatewayError::Config)?;
+            let set = load_rpc_allow_list(&canonical)?;
+            tracing::info!(
+                "RPC allow-list: {} entries loaded from '{}'",
+                set.len(),
+                canonical.display()
+            );
+            Some(set)
+        } else {
+            None
+        };
+
+        tracing::info!("Tenant column: '{}'", self.config.tenant_column);
+
+        let jwks_store = if let Some(store) = crate::jwks::JwksKeyStore::from_env() {
+            match store.initial_fetch().await {
+                Ok(n) => {
+                    tracing::info!("JWKS: loaded {} keys from endpoint", n);
+                    store.start_refresh_task();
+                    Some(store)
+                }
+                Err(e) => {
+                    tracing::warn!("JWKS: initial fetch failed (non-fatal): {}", e);
+                    Some(store)
+                }
+            }
+        } else {
+            None
+        };
+
+        let jwt_allowed_algorithms =
+            crate::auth::parse_allowed_algorithms(&self.config.jwt_allowed_algorithms)?;
+
+        let txn_max_sessions = if self.config.txn_max_sessions > 0 {
+            self.config.txn_max_sessions
+        } else {
+            std::cmp::max(pool.max_connections() / 2, 2)
+        };
+        let transaction_manager = Arc::new(crate::transaction::TransactionSessionManager::new(
+            txn_max_sessions,
+            self.config.txn_session_timeout_secs,
+            self.config.txn_max_lifetime_secs,
+            self.config.txn_max_statements_per_session,
+        ));
+        tracing::info!(
+            "Transaction sessions: max_sessions={}, idle_timeout={}s, max_lifetime={}s, max_statements={}",
+            txn_max_sessions,
+            self.config.txn_session_timeout_secs,
+            self.config.txn_max_lifetime_secs,
+            self.config.txn_max_statements_per_session
+        );
+        crate::transaction::spawn_reaper(Arc::clone(&transaction_manager));
+
+        Ok(StartupState {
+            policy_engine,
+            access_policy,
+            event_engine,
+            schema,
+            cache,
+            pool,
+            rate_limiter,
+            tenant_rate_limiter,
+            explain_cache,
+            explain_config,
+            tenant_semaphore,
+            db_backpressure,
+            user_tenant_map,
+            #[cfg(feature = "qdrant")]
+            qdrant_pool,
+            prometheus_handle,
+            complexity_guard,
+            allow_list,
+            rpc_allow_list,
+            jwks_store,
+            jwt_allowed_algorithms,
+            blocked_tables: self.config.blocked_tables.iter().cloned().collect(),
+            allowed_tables: self.config.allowed_tables.iter().cloned().collect(),
+            transaction_manager,
+        })
+    }
+}
