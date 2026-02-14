@@ -212,3 +212,110 @@ pub(crate) async fn rpc_handler(
         "text"
     };
 
+    let mut conn = state.acquire_with_auth_rls_guarded(&auth, None).await?;
+
+    let contract = match super::signature::enforce_rpc_signature_contract(
+        &state,
+        &mut conn,
+        &function,
+        args.as_ref(),
+    )
+    .await
+    {
+        Ok(contract) => contract,
+        Err(err) => {
+            let _ = conn.rollback_and_release().await;
+            crate::metrics::record_rpc_call(
+                started_at.elapsed().as_secs_f64() * 1000.0,
+                false,
+                result_format_label,
+            );
+            return Err(err);
+        }
+    };
+    let execution_mode = contract.execution_mode;
+    let signature = contract.signature;
+    if let Err(err) = enforce_rpc_tenant_arg_boundary(
+        args.as_ref(),
+        signature.as_ref(),
+        auth.tenant_id.as_deref(),
+        &state.config.tenant_column,
+        &function.canonical(),
+    ) {
+        conn.release().await;
+        crate::metrics::record_rpc_call(
+            started_at.elapsed().as_secs_f64() * 1000.0,
+            false,
+            result_format_label,
+        );
+        return Err(err);
+    }
+
+    if matches!(execution_mode, super::signature::RpcExecutionMode::Void) {
+        let scalar_query =
+            match build_rpc_bound_sql(&function, args.as_ref(), signature.as_ref(), true) {
+                Ok(query) => query,
+                Err(err) => {
+                    conn.release().await;
+                    crate::metrics::record_rpc_call(
+                        started_at.elapsed().as_secs_f64() * 1000.0,
+                        false,
+                        result_format_label,
+                    );
+                    return Err(err);
+                }
+            };
+
+        if let Err(e) = execute_rpc_rows(&mut conn, &scalar_query, result_format).await {
+            let _ = conn.rollback_and_release().await;
+            crate::metrics::record_rpc_call(
+                started_at.elapsed().as_secs_f64() * 1000.0,
+                false,
+                result_format_label,
+            );
+            return Err(ApiError::from_pg_driver_error(&e, None));
+        }
+
+        if let Err(e) = conn.release_checked().await {
+            state.cache.invalidate_all();
+            crate::metrics::record_rpc_call(
+                started_at.elapsed().as_secs_f64() * 1000.0,
+                false,
+                result_format_label,
+            );
+            return Err(ApiError::from_pg_driver_error(&e, None));
+        }
+        state.cache.invalidate_all();
+        crate::metrics::record_rpc_call(
+            started_at.elapsed().as_secs_f64() * 1000.0,
+            true,
+            result_format_label,
+        );
+        return Ok(Json(json!({
+            "data": [],
+            "count": 0,
+            "function": function.canonical(),
+            "result_format": result_format_label,
+        })));
+    }
+
+    let row_query = match build_rpc_bound_sql(&function, args.as_ref(), signature.as_ref(), false) {
+        Ok(query) => query,
+        Err(err) => {
+            conn.release().await;
+            crate::metrics::record_rpc_call(
+                started_at.elapsed().as_secs_f64() * 1000.0,
+                false,
+                result_format_label,
+            );
+            return Err(err);
+        }
+    };
+
+    let row_probe_uses_savepoint =
+        matches!(execution_mode, super::signature::RpcExecutionMode::Unknown);
+    if row_probe_uses_savepoint && let Err(e) = conn.savepoint(RPC_RESULT_PROBE_SAVEPOINT).await {
+        let _ = conn.rollback_and_release().await;
+        crate::metrics::record_rpc_call(
+            started_at.elapsed().as_secs_f64() * 1000.0,
+            false,
