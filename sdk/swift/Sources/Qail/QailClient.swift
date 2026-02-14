@@ -389,3 +389,101 @@ public final class QailClient: Sendable {
             throw QailError(code: "INVALID_URL", message: "Bad WebSocket URL from: \(baseUrl)", details: nil, requestId: nil, hint: nil, table: nil, column: nil)
         }
 
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        for (key, value) in defaultHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        if let token, case .header = webSocketAuthMode {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    private func resolveWebSocketToken() async throws -> String? {
+        guard let tokenSource else { return nil }
+        return try await tokenSource.resolve()
+    }
+}
+
+/// Handle for an active transaction session.
+public final class QailTxnSession: Sendable {
+    public let txnId: String
+    private let client: QailClient
+
+    init(client: QailClient, txnId: String) {
+        self.client = client
+        self.txnId = txnId
+    }
+
+    /// Execute a query within this transaction.
+    public func query<T: Decodable>(_ dsl: String) async throws -> QueryResponse<T> {
+        try await client.request(
+            method: "POST",
+            path: "/txn/query",
+            body: dsl.data(using: .utf8),
+            contentType: "text/plain"
+        ) { request in
+            request.setValue(txnId, forHTTPHeaderField: "X-Transaction-Id")
+        }
+    }
+
+    /// Commit the transaction.
+    public func commit() async throws -> TxnEndResponse {
+        try await client.request(method: "POST", path: "/txn/commit") { request in
+            request.setValue(txnId, forHTTPHeaderField: "X-Transaction-Id")
+        }
+    }
+
+    /// Rollback the transaction.
+    public func rollback() async throws -> TxnEndResponse {
+        try await client.request(method: "POST", path: "/txn/rollback") { request in
+            request.setValue(txnId, forHTTPHeaderField: "X-Transaction-Id")
+        }
+    }
+
+    /// Create or release a savepoint within this transaction.
+    public func savepoint(action: String, name: String) async throws -> SavepointResponse {
+        let body = try JSONEncoder().encode(SavepointRequest(action: action, name: name))
+        return try await client.request(method: "POST", path: "/txn/savepoint", body: body) { request in
+            request.setValue(txnId, forHTTPHeaderField: "X-Transaction-Id")
+        }
+    }
+}
+
+extension QailClient {
+    /// Internal helper for transaction requests with header modification.
+    internal func request<T: Decodable>(
+        method: String,
+        path: String,
+        body: Data? = nil,
+        contentType: String = "application/json",
+        configure: (inout URLRequest) -> Void
+    ) async throws -> T {
+        guard let url = URL(string: "\(baseUrl)\(path)") else {
+            throw QailError(code: "INVALID_URL", message: "Bad URL", details: nil, requestId: nil, hint: nil, table: nil, column: nil)
+        }
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.httpMethod = method
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        for (key, value) in defaultHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        if let tokenSource {
+            let token = try await tokenSource.resolve()
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        if method != "GET", let body {
+            request.httpBody = body
+        }
+        configure(&request)
+
+        let (data, response) = try await session.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw QailError(code: "NETWORK_ERROR", message: "Invalid response", details: nil, requestId: nil, hint: nil, table: nil, column: nil)
+        }
+        guard (200..<300).contains(httpResponse.statusCode) else {
+            throw QailError.from(data: data, status: httpResponse.statusCode)
+        }
+        return try decoder.decode(T.self, from: data)
+    }
+}

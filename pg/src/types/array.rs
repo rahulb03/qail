@@ -108,3 +108,114 @@ fn decode_elements<T: FromPg>(
                 .transpose()
                 .map_err(|e| TypeError::InvalidData(format!("array element {}: {}", idx, e)))
         })
+        .collect()
+}
+
+/// Binary array payload split into its header and element byte slices.
+pub(crate) struct RawBinaryArray<'a> {
+    pub(crate) element_oid: u32,
+    pub(crate) dimensions: Vec<ArrayDimension>,
+    pub(crate) elements: Vec<Option<&'a [u8]>>,
+}
+
+fn read_i32(bytes: &[u8], pos: &mut usize) -> Result<i32, TypeError> {
+    let end = pos
+        .checked_add(4)
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(|| TypeError::InvalidData("binary array truncated".to_string()))?;
+    let value = i32::from_be_bytes([
+        bytes[*pos],
+        bytes[*pos + 1],
+        bytes[*pos + 2],
+        bytes[*pos + 3],
+    ]);
+    *pos = end;
+    Ok(value)
+}
+
+/// Parse the `array_send` layout: ndim, has-null flag, element OID,
+/// (length, lower bound) per dimension, then length-prefixed elements.
+pub(crate) fn parse_binary_array(bytes: &[u8]) -> Result<RawBinaryArray<'_>, TypeError> {
+    let mut pos = 0;
+    let ndim = read_i32(bytes, &mut pos)?;
+    let flags = read_i32(bytes, &mut pos)?;
+    let element_oid = read_i32(bytes, &mut pos)? as u32;
+
+    let ndim = usize::try_from(ndim)
+        .ok()
+        .filter(|n| *n <= MAX_DIMENSIONS)
+        .ok_or_else(|| {
+            TypeError::InvalidData(format!("binary array dimension count out of range: {ndim}"))
+        })?;
+    if flags != 0 && flags != 1 {
+        return Err(TypeError::InvalidData(format!(
+            "binary array has invalid flags: {flags}"
+        )));
+    }
+
+    let mut dimensions = Vec::with_capacity(ndim);
+    let mut count: usize = 1;
+    for _ in 0..ndim {
+        let len = read_i32(bytes, &mut pos)?;
+        let lower_bound = read_i32(bytes, &mut pos)?;
+        let len = usize::try_from(len).map_err(|_| {
+            TypeError::InvalidData(format!("binary array dimension length negative: {len}"))
+        })?;
+        if len > 0 && lower_bound.checked_add((len - 1) as i32).is_none() {
+            return Err(TypeError::InvalidData(
+                "binary array upper bound overflows int4".to_string(),
+            ));
+        }
+        count = count
+            .checked_mul(len)
+            .ok_or_else(|| TypeError::InvalidData("binary array too large".to_string()))?;
+        dimensions.push(ArrayDimension { len, lower_bound });
+    }
+    if ndim == 0 {
+        count = 0;
+    }
+    // Every element carries at least a 4-byte length, which bounds the
+    // allocation by the payload actually received.
+    if count > (bytes.len() - pos) / 4 {
+        return Err(TypeError::InvalidData(format!(
+            "binary array declares {count} elements but the payload is shorter"
+        )));
+    }
+    if count == 0 {
+        // array_recv stores any zero-length dimension as the empty array.
+        dimensions.clear();
+    }
+
+    let mut elements = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = read_i32(bytes, &mut pos)?;
+        if len == -1 {
+            elements.push(None);
+            continue;
+        }
+        let len = usize::try_from(len).map_err(|_| {
+            TypeError::InvalidData(format!("binary array element length invalid: {len}"))
+        })?;
+        let end = pos
+            .checked_add(len)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| TypeError::InvalidData("binary array element truncated".to_string()))?;
+        elements.push(Some(&bytes[pos..end]));
+        pos = end;
+    }
+    if pos != bytes.len() {
+        return Err(TypeError::InvalidData(
+            "binary array has trailing bytes".to_string(),
+        ));
+    }
+
+    Ok(RawBinaryArray {
+        element_oid,
+        dimensions,
+        elements,
+    })
+}
+
+/// Decode a one-dimensional, NULL-free binary array into `Vec<T>`, refusing
+/// every shape a `Vec` cannot hold instead of flattening it.
+pub(crate) fn decode_binary_vec<T: FromPg>(
