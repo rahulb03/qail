@@ -418,3 +418,214 @@ fn validate_on_conflict_shape(cmd: &Qail) -> Result<(), crate::protocol::EncodeE
 
     if let ConflictAction::DoUpdate { assignments } = &on_conflict.action {
         cmd.validate_conflict_update_scope()
+            .map_err(|error| crate::protocol::EncodeError::InvalidAst(error.to_string()))?;
+        if cmd
+            .conflict_update_scope
+            .iter()
+            .any(|condition| !on_conflict.where_conditions.contains(condition))
+        {
+            return Err(crate::protocol::EncodeError::InvalidAst(
+                "ON CONFLICT DO UPDATE is missing an applied scope guard".to_string(),
+            ));
+        }
+        if on_conflict.columns.is_empty() && on_conflict.constraint.is_none() {
+            return Err(crate::protocol::EncodeError::InvalidAst(
+                "ON CONFLICT DO UPDATE requires at least one conflict target".to_string(),
+            ));
+        }
+        if assignments.is_empty() {
+            return Err(crate::protocol::EncodeError::InvalidAst(
+                "ON CONFLICT DO UPDATE requires at least one assignment".to_string(),
+            ));
+        }
+        validate_merge_write_targets(
+            assignments.iter().map(|(column, _)| column.as_str()),
+            "ON CONFLICT UPDATE",
+        )?;
+    }
+
+    Ok(())
+}
+
+pub(crate) fn validate_expr_ref(
+    field: &str,
+    expr: &Expr,
+) -> Result<(), crate::protocol::EncodeError> {
+    match expr {
+        Expr::Star => Ok(()),
+        Expr::Named(name) => validate_qualified_ident(field, name, true),
+        Expr::Aliased { name, alias } => {
+            validate_qualified_ident(field, name, true)?;
+            validate_ident_atom(&format!("{field}.alias"), alias)
+        }
+        Expr::Aggregate {
+            col,
+            func,
+            distinct,
+            alias,
+            filter,
+            args,
+            order_by,
+            within_group,
+        } => {
+            qail_core::ast::check_aggregate_shape(
+                *func,
+                col,
+                *distinct,
+                args,
+                order_by,
+                within_group,
+            )
+            .map_err(crate::protocol::EncodeError::InvalidAst)?;
+            // `col` is empty when the arguments live in `args` (or MODE() has none).
+            if !col.is_empty() {
+                validate_qualified_ident(field, col, true)?;
+            }
+            for arg in args {
+                validate_expr_ref(&format!("{field}.arg"), arg)?;
+            }
+            if let Some(alias) = alias {
+                validate_ident_atom(&format!("{field}.alias"), alias)?;
+            }
+            if let Some(filter) = filter {
+                validate_conditions(&format!("{field}.filter"), filter)?;
+            }
+            for cage in order_by.iter().chain(within_group) {
+                validate_cage_conditions(&format!("{field}.order_by"), false, &cage.conditions)?;
+            }
+            Ok(())
+        }
+        Expr::Cast {
+            expr,
+            target_type,
+            alias,
+        } => {
+            validate_expr_ref(field, expr)?;
+            validate_sql_type_fragment(&format!("{field}.cast_type"), target_type)?;
+            if let Some(alias) = alias {
+                validate_ident_atom(&format!("{field}.alias"), alias)?;
+            }
+            Ok(())
+        }
+        Expr::Def {
+            name,
+            data_type,
+            constraints,
+        } => {
+            validate_ident_atom(field, name)?;
+            validate_sql_type_fragment(&format!("{field}.type"), data_type)?;
+            for constraint in constraints {
+                validate_def_constraint(field, constraint)?;
+            }
+            Ok(())
+        }
+        Expr::Mod { col, .. } => validate_expr_ref(field, col),
+        Expr::Window {
+            name,
+            func,
+            params,
+            filter,
+            partition,
+            order,
+            ..
+        } => {
+            if !name.is_empty() {
+                validate_ident_atom(&format!("{field}.alias"), name)?;
+            }
+            validate_qualified_ident(&format!("{field}.function"), func, false)?;
+            for param in params {
+                validate_expr_ref(&format!("{field}.param"), param)?;
+            }
+            if let Some(filter) = filter {
+                validate_conditions(&format!("{field}.filter"), filter)?;
+            }
+            for part in partition {
+                validate_qualified_ident(&format!("{field}.partition"), part, false)?;
+            }
+            for cage in order {
+                validate_cage_conditions(field, cage.kind == CageKind::Payload, &cage.conditions)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            when_clauses,
+            else_value,
+            alias,
+        } => {
+            for (condition, then_expr) in when_clauses {
+                validate_condition(&format!("{field}.when"), condition)?;
+                validate_expr_ref(&format!("{field}.then"), then_expr)?;
+            }
+            if let Some(else_value) = else_value {
+                validate_expr_ref(&format!("{field}.else"), else_value)?;
+            }
+            if let Some(alias) = alias {
+                validate_ident_atom(&format!("{field}.alias"), alias)?;
+            }
+            Ok(())
+        }
+        Expr::JsonAccess {
+            column,
+            path_segments,
+            alias,
+        } => {
+            validate_qualified_ident(field, column, false)?;
+            for (segment, _) in path_segments {
+                if segment
+                    .as_key()
+                    .is_some_and(|key| key.as_bytes().contains(&0))
+                {
+                    return Err(crate::protocol::EncodeError::NullByte);
+                }
+            }
+            if let Some(alias) = alias {
+                validate_ident_atom(&format!("{field}.alias"), alias)?;
+            }
+            Ok(())
+        }
+        Expr::FunctionCall { name, args, alias } => {
+            validate_qualified_ident(&format!("{field}.function"), name, false)?;
+            validate_function_call_args(field, args)?;
+            if let Some(alias) = alias {
+                validate_ident_atom(&format!("{field}.alias"), alias)?;
+            }
+            Ok(())
+        }
+        Expr::FunctionArg { .. } => Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "{field}: named/VARIADIC argument outside a function call"
+        ))),
+        Expr::SpecialFunction { name, args, alias } => {
+            validate_qualified_ident(&format!("{field}.special_function"), name, false)?;
+            for (keyword, arg) in args {
+                if let Some(keyword) = keyword {
+                    validate_ident_atom(&format!("{field}.keyword"), keyword)?;
+                }
+                validate_expr_ref(&format!("{field}.arg"), arg)?;
+            }
+            if let Some(alias) = alias {
+                validate_ident_atom(&format!("{field}.alias"), alias)?;
+            }
+            Ok(())
+        }
+        Expr::Binary {
+            left, right, alias, ..
+        } => {
+            validate_expr_ref(&format!("{field}.left"), left)?;
+            validate_expr_ref(&format!("{field}.right"), right)?;
+            if let Some(alias) = alias {
+                validate_ident_atom(&format!("{field}.alias"), alias)?;
+            }
+            Ok(())
+        }
+        Expr::Literal(value) => validate_value_ref(field, value),
+        Expr::ArrayConstructor { elements, alias } | Expr::RowConstructor { elements, alias } => {
+            for element in elements {
+                validate_expr_ref(&format!("{field}.element"), element)?;
+            }
+            if let Some(alias) = alias {
+                validate_ident_atom(&format!("{field}.alias"), alias)?;
+            }
+            Ok(())
+        }
+        Expr::Subscript { expr, index, alias } => {
+            validate_expr_ref(&format!("{field}.subscript"), expr)?;

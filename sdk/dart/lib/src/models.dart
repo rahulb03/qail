@@ -138,3 +138,144 @@ class SingleResponse<T> {
   final T data;
 }
 
+/// Mutation response from POST/PATCH operations.
+class MutationResponse<T> {
+  const MutationResponse({required this.data, this.count, this.metadata});
+
+  factory MutationResponse.fromJson(
+    Map<String, dynamic> json,
+    RowDecoder<T> decodeRow,
+  ) =>
+      MutationResponse(
+        data: decodeRow(json['data'] as Map<String, dynamic>),
+        count: _asIntOrNull(json['count']),
+        metadata: _metadataFromJson(json['metadata']),
+      );
+
+  final T data;
+  final int? count;
+  final ResponseMetadata? metadata;
+}
+
+/// Raw DSL query response from `POST /qail`.
+class QueryResponse<T> {
+  const QueryResponse({required this.rows, required this.count, this.metadata});
+
+  factory QueryResponse.fromJson(
+    Map<String, dynamic> json,
+    RowDecoder<T> decodeRow,
+  ) =>
+      QueryResponse(
+        rows: (json['rows'] as List)
+            .map((row) => decodeRow(row as Map<String, dynamic>))
+            .toList(),
+        count: _asInt(json['count']),
+        metadata: _metadataFromJson(json['metadata']),
+      );
+
+  final List<T> rows;
+  final int count;
+  final ResponseMetadata? metadata;
+}
+
+/// Fast query response (array-of-arrays) from `POST /qail/fast`.
+class FastQueryResponse {
+  const FastQueryResponse({
+    required this.rows,
+    required this.count,
+    this.metadata,
+  });
+
+  factory FastQueryResponse.fromJson(Map<String, dynamic> json) =>
+      FastQueryResponse(
+        rows: (json['rows'] as List)
+            .map((row) => (row as List).cast<Object?>())
+            .toList(),
+        count: _asInt(json['count']),
+        metadata: _metadataFromJson(json['metadata']),
+      );
+
+  final List<List<Object?>> rows;
+  final int count;
+  final ResponseMetadata? metadata;
+}
+
+/// Health check response.
+class HealthResponse {
+  const HealthResponse({
+    required this.status,
+    required this.version,
+    this.poolActive,
+    this.poolIdle,
+  });
+
+  factory HealthResponse.fromJson(Map<String, dynamic> json) => HealthResponse(
+        status: json['status'] as String,
+        version: json['version'] as String,
+        poolActive: _asIntOrNull(json['pool_active']),
+        poolIdle: _asIntOrNull(json['pool_idle']),
+      );
+
+  final String status;
+  final String version;
+  final int? poolActive;
+  final int? poolIdle;
+}
+
+/// Batch query response.
+class BatchResponse<T> {
+  const BatchResponse({
+    required this.results,
+    required this.total,
+    required this.success,
+    this.metadata,
+  });
+
+  factory BatchResponse.fromJson(
+    Map<String, dynamic> json,
+    RowDecoder<T> decodeRow,
+  ) =>
+      BatchResponse(
+        results: (json['results'] as List)
+            .map((r) =>
+                BatchResult.fromJson(r as Map<String, dynamic>, decodeRow))
+            .toList(),
+        total: _asInt(json['total']),
+        success: _asInt(json['success']),
+        metadata: _metadataFromJson(json['metadata']),
+      );
+
+  final List<BatchResult<T>> results;
+  final int total;
+  final int success;
+  final ResponseMetadata? metadata;
+}
+
+/// Batch result for multi-query execution.
+class BatchResult<T> {
+  const BatchResult({
+    required this.index,
+    required this.success,
+    this.rows,
+    this.count,
+    this.error,
+  });
+
+  factory BatchResult.fromJson(
+    Map<String, dynamic> json,
+    RowDecoder<T> decodeRow,
+  ) =>
+      BatchResult(
+        index: _asInt(json['index']),
+        success: json['success'] as bool,
+        rows: (json['rows'] as List?)
+            ?.map((row) => decodeRow(row as Map<String, dynamic>))
+            .toList(),
+        count: _asIntOrNull(json['count']),
+        error: json['error'] as String?,
+      );
+
+  final int index;
+  final bool success;
+  final List<T>? rows;
+  final int? count;
