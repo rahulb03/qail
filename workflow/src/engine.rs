@@ -2408,3 +2408,605 @@ fn timeout_options_for_workflow(
     options: &WorkflowRunOptions,
     definition: &WorkflowDefinition,
     workflow_id: &str,
+    now: DateTime<Utc>,
+) -> WorkflowRunOptions {
+    let mut run_options = options.clone();
+    run_options.idempotency_key = match &options.idempotency_key {
+        Some(prefix) if prefix.trim().is_empty() => Some(prefix.clone()),
+        Some(prefix) => Some(timeout_operation_idempotency_key(prefix, workflow_id, now)),
+        None => Some(timeout_operation_idempotency_key(
+            &definition.name,
+            workflow_id,
+            now,
+        )),
+    };
+    run_options
+}
+
+fn timeout_operation_idempotency_key(scope: &str, workflow_id: &str, now: DateTime<Utc>) -> String {
+    serde_json::json!([
+        "qail-workflow-timeout",
+        2,
+        scope,
+        workflow_id,
+        now.to_rfc3339_opts(SecondsFormat::Micros, true)
+    ])
+    .to_string()
+}
+
+async fn timeout_workflow_inner<E: WorkflowExecutor>(
+    executor: &E,
+    definition: &WorkflowDefinition,
+    workflow_id: &str,
+    now: DateTime<Utc>,
+) -> Result<String, WorkflowError> {
+    let mut ctx = executor
+        .load_state(workflow_id)
+        .await?
+        .ok_or_else(|| WorkflowError::Other(format!("Workflow not found: {}", workflow_id)))?;
+    validate_workflow_context_identity(&ctx)?;
+    ensure_context_definition(&mut ctx, definition)?;
+
+    let cursor = ctx
+        .cursor
+        .clone()
+        .ok_or_else(|| WorkflowError::Other("Workflow is not paused at a Wait step".to_string()))?;
+    ensure_cursor_has_frames(&cursor)?;
+    if cursor.state != ctx.current_state {
+        return Err(invalid_cursor(
+            "timeout cursor state does not match current workflow state",
+        ));
+    }
+    let timeout_fallback = timeout_fallback_from_context(&ctx)?;
+    if let (Some(cursor_wait), Some(timeout)) = (&cursor.wait, &timeout_fallback)
+        && cursor_wait != timeout
+    {
+        return Err(invalid_cursor(
+            "timeout cursor wait metadata does not match timeout fallback metadata",
+        ));
+    }
+
+    let (wait, cursor_frames) = if let Some(timeout) = timeout_fallback {
+        (timeout, cursor.frames.clone())
+    } else {
+        let wait = cursor.wait.clone().ok_or_else(|| {
+            WorkflowError::Other("Workflow is not waiting for a timeout".to_string())
+        })?;
+        (wait, Vec::new())
+    };
+
+    ensure_wait_event_name(&wait.event)?;
+    if now < wait.deadline_at {
+        return Err(WorkflowError::Other(format!(
+            "Workflow wait for event '{}' has not timed out",
+            wait.event
+        )));
+    }
+    if wait.on_timeout.is_empty() {
+        return Err(WorkflowError::Timeout { event: wait.event });
+    }
+    if steps_contain_wait(&wait.on_timeout) {
+        return Err(WorkflowError::Other(
+            "Wait steps inside on_timeout fallback are not supported".to_string(),
+        ));
+    }
+    validate_workflow_steps(&wait.on_timeout)?;
+
+    set_timeout_fallback(&mut ctx, &wait)?;
+    ctx.clear_cursor();
+    ctx.set(
+        RESUME_EVENT_KEY,
+        serde_json::json!({
+            "event": wait.event.clone(),
+            "timeout": true,
+        }),
+    );
+
+    let (start_index, nested_cursor) = match cursor_frames.first() {
+        Some(WorkflowCursorFrame::Steps { index }) => (*index, &cursor_frames[1..]),
+        Some(_) => {
+            return Err(invalid_cursor(
+                "timeout fallback resume must start with a Steps frame",
+            ));
+        }
+        None => (0, &[][..]),
+    };
+
+    if execute_steps(
+        executor,
+        &wait.on_timeout,
+        &mut ctx,
+        start_index,
+        nested_cursor,
+        StepExecutionScope::new(&cursor.state, StepListCursorKind::Steps, true)
+            .with_timeout_checkpoint(),
+    )
+    .await?
+    .is_some()
+    {
+        return Err(WorkflowError::Other(
+            "on_timeout fallback paused unexpectedly".to_string(),
+        ));
+    }
+
+    clear_timeout_fallback(&mut ctx);
+    ctx.clear_cursor();
+    if ctx.current_state == cursor.state {
+        executor.save_state(&ctx).await?;
+        return Ok(ctx.current_state.clone());
+    }
+
+    run_workflow_inner(executor, definition, &mut ctx, RunMode::Normal).await
+}
+
+fn extract_resume_event_name(event_data: &Value) -> Result<String, WorkflowError> {
+    let event = ["event", "event_name", "type"]
+        .iter()
+        .find_map(|key| event_data.get(*key).and_then(Value::as_str))
+        .ok_or_else(|| {
+            WorkflowError::Other(
+                "Resume event data must include a string 'event' field".to_string(),
+            )
+        })?;
+    ensure_wait_event_name(event)?;
+    Ok(event.to_string())
+}
+
+fn steps_contain_wait(steps: &[WorkflowStep]) -> bool {
+    steps.iter().any(|step| match step {
+        WorkflowStep::Wait { .. } => true,
+        WorkflowStep::Branch {
+            branches, default, ..
+        } => {
+            branches
+                .iter()
+                .any(|(_, branch_steps)| steps_contain_wait(branch_steps))
+                || steps_contain_wait(default)
+        }
+        WorkflowStep::BranchWhen {
+            branches, default, ..
+        } => {
+            branches
+                .iter()
+                .any(|(_, branch_steps)| steps_contain_wait(branch_steps))
+                || steps_contain_wait(default)
+        }
+        WorkflowStep::ForEach { steps, .. } => steps_contain_wait(steps),
+        WorkflowStep::Query { .. }
+        | WorkflowStep::Notify { .. }
+        | WorkflowStep::Transition { .. }
+        | WorkflowStep::Log { .. }
+        | WorkflowStep::Charge { .. } => false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::StateChange;
+    use crate::payment::{ChargeResponse, ChargeStatus, PaymentKind};
+
+    struct MockExecutor {
+        queries: std::sync::Mutex<Vec<String>>,
+        query_failures: std::sync::Mutex<std::collections::HashSet<String>>,
+        notifications: std::sync::Mutex<Vec<(String, String)>>,
+        charges: std::sync::Mutex<Vec<ChargeRequest>>,
+        saved_state: std::sync::Mutex<Option<WorkflowContext>>,
+        reject_leases: std::sync::Mutex<bool>,
+        acquired_leases: std::sync::Mutex<Vec<WorkflowLease>>,
+        released_leases: std::sync::Mutex<Vec<WorkflowLease>>,
+        workflow_operations:
+            std::sync::Mutex<std::collections::HashMap<String, WorkflowOperationStatus>>,
+        workflow_operation_begin_failures: std::sync::Mutex<std::collections::HashSet<String>>,
+        workflow_operation_complete_failures: std::sync::Mutex<std::collections::HashSet<String>>,
+        workflow_operation_fail_failures: std::sync::Mutex<std::collections::HashSet<String>>,
+        completed_workflow_operations: std::sync::Mutex<Vec<(String, String)>>,
+        failed_workflow_operations: std::sync::Mutex<Vec<(String, String)>>,
+        due_timeout_workflow_ids: std::sync::Mutex<Vec<String>>,
+        skip_notify_side_effects: std::sync::Mutex<bool>,
+        completed_side_effects: std::sync::Mutex<Vec<String>>,
+        failed_side_effects: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    impl MockExecutor {
+        fn new() -> Self {
+            Self {
+                queries: std::sync::Mutex::new(Vec::new()),
+                query_failures: std::sync::Mutex::new(std::collections::HashSet::new()),
+                notifications: std::sync::Mutex::new(Vec::new()),
+                charges: std::sync::Mutex::new(Vec::new()),
+                saved_state: std::sync::Mutex::new(None),
+                reject_leases: std::sync::Mutex::new(false),
+                acquired_leases: std::sync::Mutex::new(Vec::new()),
+                released_leases: std::sync::Mutex::new(Vec::new()),
+                workflow_operations: std::sync::Mutex::new(std::collections::HashMap::new()),
+                workflow_operation_begin_failures: std::sync::Mutex::new(
+                    std::collections::HashSet::new(),
+                ),
+                workflow_operation_complete_failures: std::sync::Mutex::new(
+                    std::collections::HashSet::new(),
+                ),
+                workflow_operation_fail_failures: std::sync::Mutex::new(
+                    std::collections::HashSet::new(),
+                ),
+                completed_workflow_operations: std::sync::Mutex::new(Vec::new()),
+                failed_workflow_operations: std::sync::Mutex::new(Vec::new()),
+                due_timeout_workflow_ids: std::sync::Mutex::new(Vec::new()),
+                skip_notify_side_effects: std::sync::Mutex::new(false),
+                completed_side_effects: std::sync::Mutex::new(Vec::new()),
+                failed_side_effects: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn fail_query(&self, cmd_wire: impl Into<String>) {
+            self.query_failures.lock().unwrap().insert(cmd_wire.into());
+        }
+
+        fn reject_workflow_leases(&self) {
+            *self.reject_leases.lock().unwrap() = true;
+        }
+
+        fn set_workflow_operation_status(
+            &self,
+            idempotency_key: impl Into<String>,
+            status: WorkflowOperationStatus,
+        ) {
+            self.workflow_operations
+                .lock()
+                .unwrap()
+                .insert(idempotency_key.into(), status);
+        }
+
+        fn fail_workflow_operation_begin(&self, idempotency_key: impl Into<String>) {
+            self.workflow_operation_begin_failures
+                .lock()
+                .unwrap()
+                .insert(idempotency_key.into());
+        }
+
+        fn fail_workflow_operation_complete(&self, idempotency_key: impl Into<String>) {
+            self.workflow_operation_complete_failures
+                .lock()
+                .unwrap()
+                .insert(idempotency_key.into());
+        }
+
+        fn fail_workflow_operation_fail(&self, idempotency_key: impl Into<String>) {
+            self.workflow_operation_fail_failures
+                .lock()
+                .unwrap()
+                .insert(idempotency_key.into());
+        }
+
+        fn skip_notify_side_effects(&self) {
+            *self.skip_notify_side_effects.lock().unwrap() = true;
+        }
+
+        fn set_due_timeout_workflow_ids(&self, workflow_ids: Vec<&str>) {
+            *self.due_timeout_workflow_ids.lock().unwrap() =
+                workflow_ids.into_iter().map(ToString::to_string).collect();
+        }
+    }
+
+    fn charge_only_workflow(name: &str) -> WorkflowDefinition {
+        WorkflowDefinition::new(name)
+            .initial_state("created")
+            .transition(
+                "created",
+                "awaiting_payment",
+                vec![WorkflowStep::charge(
+                    PaymentKind::Xendit,
+                    "order.total",
+                    "order.id",
+                    Some("charge"),
+                )],
+            )
+    }
+
+    #[async_trait]
+    impl WorkflowExecutor for MockExecutor {
+        async fn execute_query(&self, cmd_json: &str) -> Result<Value, WorkflowError> {
+            self.queries.lock().unwrap().push(cmd_json.to_string());
+            if self.query_failures.lock().unwrap().contains(cmd_json) {
+                return Err(WorkflowError::QueryFailed(
+                    "forced query failure".to_string(),
+                ));
+            }
+            // Return mock results
+            Ok(serde_json::json!([
+                {"id": "op-1", "phone": "+628111"},
+                {"id": "op-2", "phone": "+628222"},
+            ]))
+        }
+
+        async fn send_notification(
+            &self,
+            _channel: &ChannelKind,
+            recipient: &str,
+            template: &str,
+            _params: &Value,
+        ) -> Result<(), WorkflowError> {
+            self.notifications
+                .lock()
+                .unwrap()
+                .push((recipient.to_string(), template.to_string()));
+            Ok(())
+        }
+
+        async fn save_state(&self, ctx: &WorkflowContext) -> Result<(), WorkflowError> {
+            *self.saved_state.lock().unwrap() = Some(ctx.clone());
+            Ok(())
+        }
+
+        async fn load_state(
+            &self,
+            workflow_id: &str,
+        ) -> Result<Option<WorkflowContext>, WorkflowError> {
+            Ok(self
+                .saved_state
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|ctx| ctx.workflow_id == workflow_id)
+                .cloned())
+        }
+
+        async fn create_charge(
+            &self,
+            _provider: &PaymentKind,
+            request: ChargeRequest,
+        ) -> Result<ChargeResponse, WorkflowError> {
+            self.charges.lock().unwrap().push(request.clone());
+            Ok(ChargeResponse {
+                charge_id: format!("mock-charge-{}", request.reference_id),
+                status: ChargeStatus::Pending,
+                redirect_url: None,
+                qr_code: Some("00020101021226610014ID.CO.MOCK".into()),
+                payment_code: None,
+                expires_at: Some("2026-02-13T16:00:00Z".into()),
+                raw: Some(serde_json::json!({"provider_secret": "hidden"})),
+            })
+        }
+
+        async fn acquire_workflow_lease(
+            &self,
+            lease: &WorkflowLease,
+        ) -> Result<bool, WorkflowError> {
+            if *self.reject_leases.lock().unwrap() {
+                return Ok(false);
+            }
+            self.acquired_leases.lock().unwrap().push(lease.clone());
+            Ok(true)
+        }
+
+        async fn release_workflow_lease(&self, lease: &WorkflowLease) -> Result<(), WorkflowError> {
+            self.released_leases.lock().unwrap().push(lease.clone());
+            Ok(())
+        }
+
+        async fn begin_workflow_operation(
+            &self,
+            operation: &WorkflowOperation,
+        ) -> Result<WorkflowOperationStatus, WorkflowError> {
+            if self
+                .workflow_operation_begin_failures
+                .lock()
+                .unwrap()
+                .contains(&operation.idempotency_key)
+            {
+                return Err(WorkflowError::Other(
+                    "forced operation begin failure".to_string(),
+                ));
+            }
+            Ok(self
+                .workflow_operations
+                .lock()
+                .unwrap()
+                .get(&operation.idempotency_key)
+                .cloned()
+                .unwrap_or(WorkflowOperationStatus::Started))
+        }
+
+        async fn complete_workflow_operation(
+            &self,
+            operation: &WorkflowOperation,
+            state: &str,
+        ) -> Result<(), WorkflowError> {
+            if self
+                .workflow_operation_complete_failures
+                .lock()
+                .unwrap()
+                .contains(&operation.idempotency_key)
+            {
+                return Err(WorkflowError::Other(
+                    "forced operation complete failure".to_string(),
+                ));
+            }
+            self.completed_workflow_operations
+                .lock()
+                .unwrap()
+                .push((operation.idempotency_key.clone(), state.to_string()));
+            Ok(())
+        }
+
+        async fn fail_workflow_operation(
+            &self,
+            operation: &WorkflowOperation,
+            error: &str,
+        ) -> Result<(), WorkflowError> {
+            if self
+                .workflow_operation_fail_failures
+                .lock()
+                .unwrap()
+                .contains(&operation.idempotency_key)
+            {
+                return Err(WorkflowError::Other(
+                    "forced operation fail failure".to_string(),
+                ));
+            }
+            self.failed_workflow_operations
+                .lock()
+                .unwrap()
+                .push((operation.idempotency_key.clone(), error.to_string()));
+            Ok(())
+        }
+
+        async fn load_due_workflow_timeouts(
+            &self,
+            _workflow_name: &str,
+            _now: DateTime<Utc>,
+            limit: usize,
+        ) -> Result<Vec<String>, WorkflowError> {
+            Ok(self
+                .due_timeout_workflow_ids
+                .lock()
+                .unwrap()
+                .iter()
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+
+        async fn begin_workflow_side_effect(
+            &self,
+            operation: &WorkflowSideEffect,
+        ) -> Result<WorkflowSideEffectStatus, WorkflowError> {
+            if operation.kind == WorkflowSideEffectKind::Notify
+                && *self.skip_notify_side_effects.lock().unwrap()
+            {
+                return Ok(WorkflowSideEffectStatus::AlreadyCompleted { result: None });
+            }
+            Ok(WorkflowSideEffectStatus::Execute)
+        }
+
+        async fn complete_workflow_side_effect(
+            &self,
+            operation: &WorkflowSideEffect,
+            _result: Option<&Value>,
+        ) -> Result<(), WorkflowError> {
+            self.completed_side_effects
+                .lock()
+                .unwrap()
+                .push(operation.operation_id.clone());
+            Ok(())
+        }
+
+        async fn fail_workflow_side_effect(
+            &self,
+            operation: &WorkflowSideEffect,
+            error: &str,
+        ) -> Result<(), WorkflowError> {
+            self.failed_side_effects
+                .lock()
+                .unwrap()
+                .push((operation.operation_id.clone(), error.to_string()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_simple_workflow() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("test")
+            .initial_state("start")
+            .transition(
+                "start",
+                "done",
+                vec![
+                    WorkflowStep::log("Starting workflow"),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-001", "start");
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "done");
+        assert_eq!(ctx.transition_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn versioned_workflow_stamps_context_metadata() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("versioned_booking")
+            .version("v1")
+            .initial_state("start")
+            .transition("start", "done", vec![WorkflowStep::transition("done")]);
+
+        let mut ctx = WorkflowContext::new("wf-versioned", "start");
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+
+        assert_eq!(result, "done");
+        assert_eq!(ctx.definition_name.as_deref(), Some("versioned_booking"));
+        assert_eq!(ctx.definition_version.as_deref(), Some("v1"));
+    }
+
+    #[tokio::test]
+    async fn versioned_resume_rejects_definition_version_drift() {
+        let executor = MockExecutor::new();
+
+        let wf_v1 = WorkflowDefinition::new("versioned_resume")
+            .version("v1")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::wait("operator.accepted", std::time::Duration::from_secs(3600)),
+                    WorkflowStep::notify(ChannelKind::Email, "accepted", "customer.email"),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+        let wf_v2 = WorkflowDefinition::new("versioned_resume")
+            .version("v2")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::wait("operator.accepted", std::time::Duration::from_secs(3600)),
+                    WorkflowStep::notify(ChannelKind::Email, "accepted", "customer.email"),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-version-drift", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+        let result = run_workflow(&executor, &wf_v1, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+
+        let err = resume_workflow(
+            &executor,
+            &wf_v2,
+            "wf-version-drift",
+            serde_json::json!({"event": "operator.accepted"}),
+        )
+        .await
+        .expect_err("version drift must fail before replay");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("definition version 'v1'"), "got: {msg}");
+                assert!(msg.contains("not 'v2'"), "got: {msg}");
+            }
+            other => panic!("expected version drift error, got {other:?}"),
+        }
+        assert!(executor.notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_with_options_acquires_lease_and_completes_operation() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("runtime_guarded_run")
+            .initial_state("start")
+            .transition("start", "done", vec![WorkflowStep::transition("done")]);
+
+        let mut ctx = WorkflowContext::new("wf-runtime-run", "start");
+        let options = WorkflowRunOptions::default()
+            .with_lease("worker-a", std::time::Duration::from_secs(30))
+            .with_idempotency_key("run-1");
