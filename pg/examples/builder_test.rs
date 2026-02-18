@@ -438,3 +438,113 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .column("id")
         .filter_cond(is_in("id", [1, 2, 3]))
         .order_by("id", SortOrder::Asc);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ is_in() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ is_in(): {}", e);
+        }
+    }
+
+    // Test 22: not_in()
+    let q = Qail::get("harbors")
+        .column("id")
+        .filter_cond(not_in("id", [1, 2, 3]))
+        .limit(5);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ not_in() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ not_in(): {}", e);
+        }
+    }
+
+    // ========================================================================
+    // NULL CONDITIONS
+    // ========================================================================
+    println!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    println!("NULL CONDITIONS");
+    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+    // Test 23: is_null()
+    let q = Qail::get("harbors")
+        .column("id")
+        .filter_cond(is_null("name"))
+        .limit(3);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ is_null() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ is_null(): {}", e);
+        }
+    }
+
+    // Test 24: is_not_null()
+    let q = Qail::get("harbors")
+        .column("id")
+        .filter_cond(is_not_null("name"))
+        .limit(3);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ is_not_null() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ is_not_null(): {}", e);
+        }
+    }
+
+    // ========================================================================
+    // AGGREGATE FUNCTIONS
+    // ========================================================================
+    println!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    println!("AGGREGATE FUNCTIONS");
+    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+    // Test 25: count()
+    let q = Qail::get("harbors").column_expr(count().alias("cnt"));
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ count() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ count(): {}", e);
+        }
+    }
+
+    // Test 26: sum()
+    let q = Qail::get("harbors").column_expr(sum("id").alias("total"));
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ sum() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ sum(): {}", e);
+        }
+    }
+
+    // Test 27: avg()
+    let q = Qail::get("harbors").column_expr(avg("id").alias("average"));
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ avg() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ avg(): {}", e);
+        }

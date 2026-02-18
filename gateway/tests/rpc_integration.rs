@@ -108,3 +108,114 @@ struct EnvGuard {
 
 impl EnvGuard {
     fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var(key).ok();
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => unsafe {
+                std::env::set_var(self.key, value);
+            },
+            None => unsafe {
+                std::env::remove_var(self.key);
+            },
+        }
+    }
+}
+
+fn init_test_tracing() {
+    static TRACING_INIT: Once = Once::new();
+    TRACING_INIT.call_once(|| {
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("off"));
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_test_writer()
+            .try_init();
+    });
+}
+
+async fn build_rpc_router(allowlist: &[&str]) -> axum::Router {
+    init_test_tracing();
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let pool = PgPool::connect(pool_config_from_database_url(&database_url))
+        .await
+        .expect("pool");
+    let allowlist_path = write_rpc_allowlist(allowlist);
+    let config = GatewayConfig {
+        production_strict: false,
+        require_auth: false,
+        bind_address: "127.0.0.1:0".to_string(),
+        database_url,
+        rpc_allowlist_path: Some(allowlist_path.to_string_lossy().into_owned()),
+        ..GatewayConfig::default()
+    };
+    let state = GatewayState::new_embedded(pool, config)
+        .await
+        .expect("embedded gateway state");
+    create_router(Arc::new(state), &[])
+}
+
+async fn response_json(response: axum::response::Response) -> Value {
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read response body");
+    serde_json::from_slice(&body).expect("valid json response")
+}
+
+async fn integration_test_serial_guard() -> tokio::sync::OwnedSemaphorePermit {
+    static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    Arc::clone(SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1))))
+        .acquire_owned()
+        .await
+        .expect("serial permit")
+}
+
+/// One-time schema setup guard — prevents parallel test DDL races.
+static SCHEMA_INIT: Once = Once::new();
+static SCHEMA_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ensure the `qail_test` schema and test functions exist.
+/// Uses `Once` so only the first test to arrive does the DDL;
+/// other tests wait until it's done.
+async fn ensure_schema() {
+    if !has_database_url() {
+        return;
+    }
+
+    // Fast path: already initialized.
+    if SCHEMA_READY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+
+    // Slow path: first caller runs DDL; others spin-wait.
+    let mut did_init = false;
+    SCHEMA_INIT.call_once(|| {
+        did_init = true;
+    });
+
+    if did_init {
+        let mut pg = connect_sql().await;
+        // Drop and recreate to guarantee a clean slate.
+        pg.execute_simple("DROP SCHEMA IF EXISTS qail_test CASCADE")
+            .await
+            .ok();
+        pg.execute_simple("CREATE SCHEMA qail_test")
+            .await
+            .expect("create schema");
+
+        // ── Simple two-arg function ──
+        pg.execute_simple(
+            "CREATE FUNCTION qail_test.add(a int, b int) RETURNS int
+             LANGUAGE sql IMMUTABLE AS $$ SELECT a + b $$",
+        )
+        .await
+        .expect("create add");
+
+        // ── Function with default ──

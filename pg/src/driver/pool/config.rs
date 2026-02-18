@@ -223,3 +223,116 @@ impl PoolConfig {
         self
     }
 
+    /// Enable mTLS for pool connections.
+    pub fn mtls(mut self, config: TlsConfig) -> Self {
+        self.mtls = Some(config);
+        self.tls_mode = TlsMode::Require;
+        self
+    }
+
+    /// Set a stateful Kerberos/GSS/SSPI token provider.
+    pub fn gss_token_provider(mut self, provider: GssTokenProvider) -> Self {
+        self.gss_token_provider = Some(provider);
+        self
+    }
+
+    /// Set retry count for transient GSS/Kerberos connection failures.
+    pub fn gss_connect_retries(mut self, retries: usize) -> Self {
+        self.gss_connect_retries = retries;
+        self
+    }
+
+    /// Set base backoff delay for GSS/Kerberos connection retry.
+    pub fn gss_retry_base_delay(mut self, delay: Duration) -> Self {
+        self.gss_retry_base_delay = delay;
+        self
+    }
+
+    /// Set failure threshold for opening local GSS circuit breaker.
+    pub fn gss_circuit_breaker_threshold(mut self, threshold: usize) -> Self {
+        self.gss_circuit_breaker_threshold = threshold;
+        self
+    }
+
+    /// Set rolling failure window for GSS circuit breaker.
+    pub fn gss_circuit_breaker_window(mut self, window: Duration) -> Self {
+        self.gss_circuit_breaker_window = window;
+        self
+    }
+
+    /// Set cooldown duration for open GSS circuit breaker.
+    pub fn gss_circuit_breaker_cooldown(mut self, cooldown: Duration) -> Self {
+        self.gss_circuit_breaker_cooldown = cooldown;
+        self
+    }
+
+    /// Set authentication policy.
+    pub fn auth_settings(mut self, settings: AuthSettings) -> Self {
+        self.auth_settings = settings;
+        self
+    }
+
+    /// Opt into Linux io_uring for plain TCP transport.
+    ///
+    /// This only has an effect on Linux builds compiled with the `io_uring`
+    /// feature and when the connection uses plaintext TCP.
+    pub fn io_uring(mut self, enabled: bool) -> Self {
+        self.io_uring = enabled;
+        self
+    }
+
+    /// Create a `PoolConfig` from a centralized `QailConfig`.
+    ///
+    /// Parses `postgres.url` for host/port/user/database/password
+    /// and applies pool tuning from `[postgres]` section.
+    pub fn from_qail_config(qail: &qail_core::config::QailConfig) -> PgResult<Self> {
+        let pg = &qail.postgres;
+        let (host, port, user, database, password) = parse_pg_url(&pg.url)?;
+
+        let mut config = PoolConfig::new(&host, port, &user, &database)
+            .max_connections(pg.max_connections)
+            .min_connections(pg.min_connections)
+            .idle_timeout(Duration::from_secs(pg.idle_timeout_secs))
+            .acquire_timeout(Duration::from_secs(pg.acquire_timeout_secs))
+            .connect_timeout(Duration::from_secs(pg.connect_timeout_secs))
+            .test_on_acquire(pg.test_on_acquire)
+            .io_uring(pg.io_uring);
+
+        if let Some(ref pw) = password {
+            config = config.password(pw);
+        }
+
+        // Optional URL query params for enterprise auth/TLS settings.
+        if let Some((_, query)) = pg.url.split_once('?') {
+            apply_url_query_params(&mut config, query, &host)?;
+        }
+
+        Ok(config)
+    }
+
+    /// Create a pool configuration directly from a PostgreSQL URL.
+    ///
+    /// This parses the same URL shape and query parameters as
+    /// [`crate::driver::PgDriver::connect_url`], then applies the pool builder
+    /// defaults for connection limits and timeouts.
+    pub fn from_url(url: &str) -> PgResult<Self> {
+        let (host, port, user, database, password) = parse_pg_url(url)?;
+        let mut config = PoolConfig::new(&host, port, &user, &database);
+
+        if let Some(ref pw) = password {
+            config = config.password(pw);
+        }
+
+        if let Some((_, query)) = url.split_once('?') {
+            apply_url_query_params(&mut config, query, &host)?;
+        }
+
+        Ok(config)
+    }
+}
+
+/// Apply enterprise auth/TLS query parameters to a `PoolConfig`.
+///
+/// Shared between `PoolConfig::from_qail_config` and `PgDriver::connect_url`
+/// so that both paths support the same set of URL knobs.
+#[allow(unused_variables)]
