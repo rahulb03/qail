@@ -236,3 +236,122 @@ mod tests {
 
         let fresh_text = "fn demo_v2() {}".to_string();
         server
+            .handle_did_change(DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier {
+                    uri: uri.clone(),
+                    version: 2,
+                },
+                content_changes: vec![TextDocumentContentChangeEvent {
+                    range: None,
+                    range_length: None,
+                    text: fresh_text.clone(),
+                }],
+            })
+            .await;
+
+        server
+            .handle_did_change(DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier {
+                    uri: uri.clone(),
+                    version: 1,
+                },
+                content_changes: vec![TextDocumentContentChangeEvent {
+                    range: None,
+                    range_length: None,
+                    text: "fn stale() {}".to_string(),
+                }],
+            })
+            .await;
+
+        let docs = server.documents.read().expect("documents lock");
+        let doc = docs.get(uri.as_str()).expect("open document");
+        assert_eq!(doc.version, 2);
+        assert_eq!(doc.text, fresh_text);
+    }
+
+    #[tokio::test]
+    async fn watched_schema_change_reloads_schema_and_preserves_document_state() {
+        let root = create_temp_dir("watch");
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).expect("src dir");
+        let schema_path = root.join("schema.qail");
+        fs::write(
+            &schema_path,
+            r#"
+table users {
+  id UUID
+}
+"#,
+        )
+        .expect("initial schema");
+
+        let file_path = src_dir.join("main.rs");
+        let file_uri = Url::from_file_path(&file_path).expect("file uri");
+        let schema_uri = Url::from_file_path(&schema_path).expect("schema uri");
+
+        let (service, _socket) = LspService::new(QailLanguageServer::new);
+        let server = service.inner();
+        let doc_version = 7;
+        server
+            .handle_did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: file_uri.clone(),
+                    language_id: "rust".to_string(),
+                    version: doc_version,
+                    text: "fn demo() { let _ = query(\"get users fields id\"); }".to_string(),
+                },
+            })
+            .await;
+
+        let initial_schema_mtime = {
+            let schemas = server.schemas.read().expect("schema cache");
+            let root_cache = schemas.get(&root).expect("root schema cache");
+            latest_schema_mtime(&root_cache.schema_watch_mtimes)
+        };
+
+        std::thread::sleep(Duration::from_secs(1));
+        fs::write(
+            &schema_path,
+            r#"
+table users {
+  id UUID
+  tenant_id UUID
+}
+"#,
+        )
+        .expect("updated schema");
+
+        server
+            .handle_did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: schema_uri,
+                    typ: FileChangeType::CHANGED,
+                }],
+            })
+            .await;
+
+        let (updated_schema_mtime, doc_text, doc_version_after) = {
+            let schemas = server.schemas.read().expect("schema cache");
+            let root_cache = schemas.get(&root).expect("root schema cache");
+            let docs = server.documents.read().expect("documents lock");
+            let doc = docs.get(file_uri.as_str()).expect("open document");
+            (
+                latest_schema_mtime(&root_cache.schema_watch_mtimes),
+                doc.text.clone(),
+                doc.version,
+            )
+        };
+
+        assert_ne!(
+            initial_schema_mtime, updated_schema_mtime,
+            "schema cache should refresh after watched change"
+        );
+        assert_eq!(doc_version_after, doc_version);
+        assert_eq!(
+            doc_text,
+            "fn demo() { let _ = query(\"get users fields id\"); }"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+}

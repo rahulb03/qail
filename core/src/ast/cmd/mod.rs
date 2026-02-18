@@ -1,0 +1,106 @@
+use crate::ast::{
+    Action, Cage, Condition, Distance, Expr, GroupByMode, IndexDef, Join, LockMode, OverridingKind,
+    SampleMethod, SetOp, TableConstraint,
+};
+
+/// The core Qail AST node representing a single database operation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Qail {
+    /// SQL action to perform.
+    pub action: Action,
+    /// Target table name.
+    pub table: String,
+    /// Typed FROM item that replaces `table` in a SELECT (`FROM (subquery) AS t`,
+    /// `FROM generate_series(..) AS t`). `table` must equal the source alias:
+    /// scoping and policy lookups key on `table`, so a mismatch is rejected.
+    pub from_source: Option<FromSource>,
+    /// Selected / inserted / modified columns.
+    pub columns: Vec<Expr>,
+    /// Join clauses.
+    pub joins: Vec<Join>,
+    /// Filter / sort / group / limit cages.
+    pub cages: Vec<Cage>,
+    /// SELECT DISTINCT.
+    pub distinct: bool,
+    /// Index definition for CREATE INDEX. The DDL definitions are boxed: every
+    /// builder moves a Qail by value, and inline they made it 2048 bytes.
+    pub index_def: Option<Box<IndexDef>>,
+    /// Table-level constraints (composite UNIQUE / PK).
+    pub table_constraints: Vec<TableConstraint>,
+    /// UNION / INTERSECT / EXCEPT operations.
+    pub set_ops: Vec<(SetOp, Box<Qail>)>,
+    /// HAVING clause conditions.
+    pub having: Vec<Condition>,
+    /// GROUP BY mode (simple, rollup, cube, grouping sets).
+    pub group_by_mode: GroupByMode,
+    /// Common table expressions (WITH).
+    pub ctes: Vec<CTEDef>,
+    /// DISTINCT ON columns.
+    pub distinct_on: Vec<Expr>,
+    /// RETURNING clause.
+    pub returning: Option<Vec<Expr>>,
+    /// `RETURNING WITH (OLD AS .., NEW AS ..)` row-alias renames (PostgreSQL 18).
+    pub returning_aliases: Option<ReturningAliases>,
+    /// ON CONFLICT clause for upsert.
+    pub on_conflict: Option<OnConflict>,
+    /// Applied INSERT scope retained for later conflict-builder calls.
+    ///
+    /// These guards survive replacing the conflict action or target. The
+    /// builders copy them into `OnConflict::where_conditions` for DO UPDATE.
+    pub conflict_update_scope: Vec<Condition>,
+    /// PostgreSQL MERGE specification.
+    pub merge: Option<Merge>,
+    /// INSERT … SELECT source query.
+    pub source_query: Option<Box<Qail>>,
+    /// LISTEN/NOTIFY channel.
+    pub channel: Option<String>,
+    /// NOTIFY payload.
+    pub payload: Option<String>,
+    /// SAVEPOINT name.
+    pub savepoint_name: Option<String>,
+    /// UPDATE … FROM additional tables.
+    pub from_tables: Vec<String>,
+    /// DELETE … USING additional tables.
+    pub using_tables: Vec<String>,
+    /// Row locking (FOR UPDATE / FOR SHARE).
+    pub lock_mode: Option<LockMode>,
+    /// SKIP LOCKED modifier for row locking (FOR UPDATE SKIP LOCKED).
+    pub skip_locked: bool,
+    /// NOWAIT modifier for row locking; exclusive with `skip_locked`.
+    pub lock_nowait: bool,
+    /// `FOR ... OF name, ...`: unqualified FROM names (tables or aliases) to lock.
+    pub lock_of: Vec<String>,
+    /// FETCH FIRST n ROWS [ONLY|WITH TIES].
+    pub fetch: Option<(u64, bool)>,
+    /// INSERT with DEFAULT VALUES. MERGE rejects it; set it on the INSERT arm.
+    pub default_values: bool,
+    /// OVERRIDING clause for generated columns. MERGE rejects it; set it on the INSERT arm.
+    pub overriding: Option<OverridingKind>,
+    /// TABLESAMPLE method, percentage, and optional seed.
+    pub sample: Option<(SampleMethod, f64, Option<u64>)>,
+    /// ONLY on the SELECT/UPDATE/DELETE/MERGE target (exclude inheritance).
+    pub only_table: bool,
+    // Vector database fields (Qdrant)
+    /// Search vector for similarity queries.
+    pub vector: Option<Vec<f32>>,
+    /// Minimum score threshold.
+    pub score_threshold: Option<f32>,
+    /// Named vector in multi-vector collections.
+    pub vector_name: Option<String>,
+    /// Include vector data in results.
+    pub with_vector: bool,
+    /// Vector dimensionality.
+    pub vector_size: Option<u64>,
+    /// Distance metric.
+    pub distance: Option<Distance>,
+    /// Store vectors on disk.
+    pub on_disk: Option<bool>,
+    // PostgreSQL procedural objects
+    /// Function definition.
+    pub function_def: Option<Box<crate::ast::FunctionDef>>,
+    /// Trigger definition.
+    pub trigger_def: Option<Box<crate::ast::TriggerDef>>,
+    /// RLS policy definition.
+    pub policy_def: Option<Box<crate::migrate::policy::RlsPolicy>>,
+    /// `CREATE VIEW … WITH (security_invoker = true)`.
+    ///
