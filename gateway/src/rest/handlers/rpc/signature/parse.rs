@@ -282,3 +282,146 @@ mod tests {
             Some("1"),
             Some("f"),
             None,
+            Some(r#"["tenant_id","limit"]"#),
+            Some("[]"),
+            Some("[25,23]"),
+            Some(r#"["text","integer"]"#),
+            Some("tenant_id text, limit integer DEFAULT 10"),
+            Some("jsonb"),
+        ])
+    }
+
+    fn assert_internal_error(err: crate::middleware::ApiError) {
+        assert_eq!(err.code, "INTERNAL_ERROR");
+        assert_eq!(err.message, "An internal error occurred.");
+    }
+
+    #[test]
+    fn input_arg_names_fall_back_to_pronargs_slice_for_all_in_functions() {
+        let names =
+            parse_rpc_input_arg_names(r#"["tenant_id","limit","unused_output"]"#, r#"[]"#, 2)
+                .expect("parse input arg names");
+        assert_eq!(
+            names,
+            vec![Some("tenant_id".to_string()), Some("limit".to_string())]
+        );
+    }
+
+    #[test]
+    fn input_arg_names_skip_out_args_when_proargmodes_present() {
+        let names = parse_rpc_input_arg_names(
+            r#"["tenant_id","result_count","limit"]"#,
+            r#"["i","o","i"]"#,
+            2,
+        )
+        .expect("parse input arg names");
+        assert_eq!(
+            names,
+            vec![Some("tenant_id".to_string()), Some("limit".to_string())]
+        );
+    }
+
+    #[test]
+    fn input_arg_names_include_inout_and_variadic_args() {
+        let names = parse_rpc_input_arg_names(
+            r#"["tenant_id","cursor_token","ids"]"#,
+            r#"["i","b","v"]"#,
+            3,
+        )
+        .expect("parse input arg names");
+        assert_eq!(
+            names,
+            vec![
+                Some("tenant_id".to_string()),
+                Some("cursor_token".to_string()),
+                Some("ids".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn input_arg_names_skip_table_result_modes() {
+        let names = parse_rpc_input_arg_names(
+            r#"["tenant_id","row_id","row_name"]"#,
+            r#"["i","t","t"]"#,
+            1,
+        )
+        .expect("parse input arg names");
+        assert_eq!(names, vec![Some("tenant_id".to_string())]);
+    }
+
+    #[test]
+    fn input_arg_names_reject_unknown_modes() {
+        let err =
+            parse_rpc_input_arg_names(r#"["tenant_id","limit"]"#, r#"["i","x"]"#, 2).unwrap_err();
+
+        assert_internal_error(err);
+    }
+
+    #[test]
+    fn input_arg_names_handle_missing_names_with_modes() {
+        let names = parse_rpc_input_arg_names(r#"[]"#, r#"["i","o","i"]"#, 2)
+            .expect("parse unnamed input arg names");
+
+        assert_eq!(names, vec![None, None]);
+    }
+
+    #[test]
+    fn parse_rpc_signatures_accepts_complete_metadata() {
+        let signatures = parse_rpc_signatures(&[valid_rpc_signature_row()]).unwrap();
+        assert_eq!(signatures.len(), 1);
+        assert_eq!(signatures[0].total_args, 2);
+        assert_eq!(signatures[0].default_args, 1);
+        assert_eq!(signatures[0].arg_types, vec!["text", "integer"]);
+        assert_eq!(signatures[0].arg_type_oids, vec![25, 23]);
+    }
+
+    #[test]
+    fn parse_rpc_signatures_rejects_bad_required_counts() {
+        let mut row = valid_rpc_signature_row();
+        row.columns[0] = Some(b"not-an-int".to_vec());
+        let err = parse_rpc_signatures(&[row]).unwrap_err();
+        assert_internal_error(err);
+
+        let mut row = valid_rpc_signature_row();
+        row.columns[1] = Some(b"3".to_vec());
+        let err = parse_rpc_signatures(&[row]).unwrap_err();
+        assert_internal_error(err);
+    }
+
+    #[test]
+    fn parse_rpc_signatures_rejects_type_metadata_length_mismatch() {
+        let mut row = valid_rpc_signature_row();
+        row.columns[6] = Some(b"[25]".to_vec());
+        let err = parse_rpc_signatures(&[row]).unwrap_err();
+        assert_internal_error(err);
+
+        let mut row = valid_rpc_signature_row();
+        row.columns[7] = Some(br#"["text"]"#.to_vec());
+        let err = parse_rpc_signatures(&[row]).unwrap_err();
+        assert_internal_error(err);
+    }
+
+    #[test]
+    fn parse_rpc_signatures_rejects_zero_type_oids() {
+        let mut row = valid_rpc_signature_row();
+        row.columns[6] = Some(b"[25,0]".to_vec());
+        let err = parse_rpc_signatures(&[row]).unwrap_err();
+        assert_internal_error(err);
+
+        let mut row = valid_rpc_signature_row();
+        row.columns[2] = Some(b"t".to_vec());
+        row.columns[3] = Some(b"0".to_vec());
+        let err = parse_rpc_signatures(&[row]).unwrap_err();
+        assert_internal_error(err);
+    }
+
+    #[test]
+    fn parse_rpc_signatures_rejects_missing_variadic_element_oid() {
+        let mut row = valid_rpc_signature_row();
+        row.columns[2] = Some(b"t".to_vec());
+        row.columns[3] = None;
+        let err = parse_rpc_signatures(&[row]).unwrap_err();
+        assert_internal_error(err);
+    }
+}

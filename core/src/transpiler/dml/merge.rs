@@ -326,3 +326,113 @@ fn fuzzy_pattern_sql(value: &Value, generator: &dyn SqlGenerator, context: &Qail
             let placeholder = generator.placeholder(*index);
             generator.string_concat(&["'%'", &placeholder, "'%'"])
         }
+        Value::NamedParam(name) => {
+            let placeholder = render_named_param(name);
+            generator.string_concat(&["'%'", &placeholder, "'%'"])
+        }
+        value => format!(
+            "'%{}%'",
+            escape_sql_string_literal(&value_sql(value, generator, context))
+        ),
+    }
+}
+
+fn merge_action_sql(action: &MergeAction, generator: &dyn SqlGenerator, context: &Qail) -> String {
+    match action {
+        MergeAction::Update { assignments } => {
+            let assignments = assignments
+                .iter()
+                .map(|(col, expr)| {
+                    format!(
+                        "{} = {}",
+                        generator.quote_identifier(col),
+                        write_value_sql(expr, generator, context)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("UPDATE SET {}", assignments)
+        }
+        MergeAction::Insert {
+            columns,
+            values,
+            overriding,
+            default_values,
+        } => {
+            if *default_values {
+                return "INSERT DEFAULT VALUES".to_string();
+            }
+            let mut sql = String::from("INSERT");
+            if !columns.is_empty() {
+                let cols = columns
+                    .iter()
+                    .map(|col| generator.quote_identifier(col))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                sql.push_str(" (");
+                sql.push_str(&cols);
+                sql.push(')');
+            }
+            match overriding {
+                Some(OverridingKind::SystemValue) => sql.push_str(" OVERRIDING SYSTEM VALUE"),
+                Some(OverridingKind::UserValue) => sql.push_str(" OVERRIDING USER VALUE"),
+                None => {}
+            }
+            let values = values
+                .iter()
+                .map(|expr| write_value_sql(expr, generator, context))
+                .collect::<Vec<_>>()
+                .join(", ");
+            sql.push_str(" VALUES (");
+            sql.push_str(&values);
+            sql.push(')');
+            sql
+        }
+        MergeAction::Delete => "DELETE".to_string(),
+        MergeAction::DoNothing => "DO NOTHING".to_string(),
+    }
+}
+
+/// A whole UPDATE assignment value or INSERT value, the only places `DEFAULT` is valid.
+fn write_value_sql(expr: &Expr, generator: &dyn SqlGenerator, context: &Qail) -> String {
+    match expr {
+        Expr::Default => "DEFAULT".to_string(),
+        expr => expr_sql(expr, generator, context),
+    }
+}
+
+fn expr_sql(expr: &Expr, generator: &dyn SqlGenerator, context: &Qail) -> String {
+    match expr {
+        Expr::Star => "*".to_string(),
+        Expr::Named(name) => render_named_expr(name, generator, context),
+        Expr::Aliased { name, alias } => format!(
+            "{} AS {}",
+            render_named_expr(name, generator, context),
+            render_identifier_or_error(alias, generator)
+        ),
+        Expr::Aggregate { .. } => crate::transpiler::aggregate::aggregate_call_sql(
+            expr,
+            &|col| render_named_expr(col, generator, context),
+            &|arg| expr_sql(arg, generator, context),
+            &|conditions| conditions_sql(conditions, generator, context),
+        ),
+        Expr::Literal(value) => value_sql(value, generator, context),
+        Expr::Case {
+            when_clauses,
+            else_value,
+            ..
+        } => {
+            let mut sql = String::from("CASE");
+            for (condition, value) in when_clauses {
+                sql.push_str(" WHEN ");
+                sql.push_str(&condition_sql(condition, generator, context));
+                sql.push_str(" THEN ");
+                sql.push_str(&expr_sql(value, generator, context));
+            }
+            if let Some(value) = else_value {
+                sql.push_str(" ELSE ");
+                sql.push_str(&expr_sql(value, generator, context));
+            }
+            sql.push_str(" END");
+            sql
+        }

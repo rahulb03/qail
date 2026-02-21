@@ -290,3 +290,149 @@ fn is_sql_true_literal(s: &str) -> bool {
 fn is_sql_false_literal(s: &str) -> bool {
     matches!(
         s.trim().to_ascii_lowercase().as_str(),
+        "false" | "'false'" | "'false'::text" | "'false'::varchar"
+    )
+}
+
+fn is_sql_bool_string_literal(s: &str) -> bool {
+    is_sql_true_literal(s) || is_sql_false_literal(s)
+}
+
+/// Strip balanced outer parentheses from an expression.
+pub fn strip_outer_parens(s: &str) -> &str {
+    let s = s.trim();
+    if s.starts_with('(') && s.ends_with(')') {
+        // Check that parens are balanced (the opening matches the closing)
+        let mut depth = 0;
+        let bytes = s.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 && i < bytes.len() - 1 {
+                        // The opening paren closes before the end — not a wrapper
+                        return s;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if depth == 0 {
+            return strip_outer_parens(&s[1..s.len() - 1]);
+        }
+    }
+    s
+}
+
+/// Find a top-level (not inside parentheses) occurrence of `op` in `s`.
+pub fn find_top_level_op(s: &str, op: &str) -> Option<usize> {
+    let mut depth = 0;
+    let bytes = s.as_bytes();
+    let op_bytes = op.as_bytes();
+    if bytes.len() < op_bytes.len() {
+        return None;
+    }
+    for i in 0..=bytes.len() - op_bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && &bytes[i..i + op_bytes.len()] == op_bytes {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_simple_tenant_check() {
+        let expr = parse_policy_expr("id = current_setting('app.current_tenant_id', true)::uuid")
+            .expect("expected tenant check parse");
+        match &expr {
+            Expr::Binary {
+                left, op, right, ..
+            } => {
+                assert!(matches!(op, BinaryOp::Eq));
+                assert!(matches!(left.as_ref(), Expr::Named(n) if n == "id"));
+                assert!(
+                    matches!(right.as_ref(), Expr::Cast { target_type, .. } if target_type == "uuid")
+                );
+            }
+            _ => panic!("Expected Binary, got {:?}", expr),
+        }
+    }
+
+    #[test]
+    fn test_or_combinator() {
+        let expr = parse_policy_expr(
+            "id = current_setting('app.op', true)::uuid OR current_setting('app.admin', true)::boolean = true",
+        )
+        .expect("expected OR parse");
+        assert!(matches!(
+            &expr,
+            Expr::Binary {
+                op: BinaryOp::Or,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_unsupported_expr_returns_error() {
+        let expr = parse_policy_expr("status = 'cancelled'::text");
+        assert!(expr.is_err());
+    }
+
+    #[test]
+    fn test_coalesce_current_setting_boolean_eq_true() {
+        let expr = parse_policy_expr(
+            "COALESCE(current_setting('app.is_super_admin'::text, true), 'false'::text) = 'true'::text",
+        )
+        .expect("expected COALESCE(current_setting(...)) parse");
+        match &expr {
+            Expr::Binary {
+                left, op, right, ..
+            } => {
+                assert!(matches!(op, BinaryOp::Eq));
+                assert!(matches!(left.as_ref(), Expr::Literal(Value::Bool(true))));
+                assert!(
+                    matches!(right.as_ref(), Expr::Cast { target_type, .. } if target_type == "boolean")
+                );
+            }
+            _ => panic!("Expected Binary, got {:?}", expr),
+        }
+    }
+
+    #[test]
+    fn test_nullif_current_setting_cast_uuid() {
+        let expr = parse_policy_expr(
+            "tenant_id = (NULLIF(current_setting('app.current_tenant_id'::text, true), ''::text))::uuid",
+        )
+        .expect("expected NULLIF(current_setting(...)) parse");
+        match &expr {
+            Expr::Binary {
+                left, op, right, ..
+            } => {
+                assert!(matches!(op, BinaryOp::Eq));
+                assert!(matches!(left.as_ref(), Expr::Named(n) if n == "tenant_id"));
+                assert!(
+                    matches!(right.as_ref(), Expr::Cast { target_type, .. } if target_type == "uuid")
+                );
+            }
+            _ => panic!("Expected Binary, got {:?}", expr),
+        }
+    }
+
+    #[test]
+    fn test_strip_outer_parens() {
+        assert_eq!(strip_outer_parens("(foo)"), "foo");
+        assert_eq!(strip_outer_parens("((foo))"), "foo");
+        assert_eq!(strip_outer_parens("(a) AND (b)"), "(a) AND (b)");
+    }
+}
