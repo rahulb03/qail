@@ -356,3 +356,123 @@ fn find_await_in_chain(source: &str, start: usize) -> Option<usize> {
                     .get(i + ".await".len())
                     .copied()
                     .is_some_and(is_ident_byte)
+            {
+                return Some(i);
+            }
+            if bytes[i] == b';' {
+                break;
+            }
+        }
+
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+
+        i += 1;
+    }
+
+    None
+}
+
+fn consume_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    let mut depth = 1usize;
+
+    while i < bytes.len() && depth > 0 {
+        if starts_with(bytes, i, b"/*") {
+            depth += 1;
+            i += 2;
+        } else if starts_with(bytes, i, b"*/") {
+            depth = depth.saturating_sub(1);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    i
+}
+
+fn consume_rust_literal(bytes: &[u8], start: usize) -> Option<usize> {
+    if let Some((_, _, hashes)) = raw_string_prefix(bytes, start) {
+        let content_start = raw_string_prefix(bytes, start).map(|(_, cs, _)| cs)?;
+        let end_quote = find_raw_string_end(bytes, content_start, hashes)?;
+        return Some(end_quote + 1 + hashes);
+    }
+
+    if bytes.get(start).copied() == Some(b'"') || starts_with(bytes, start, b"b\"") {
+        let quote_offset = if bytes.get(start).copied() == Some(b'"') {
+            start
+        } else {
+            start + 1
+        };
+
+        let mut i = quote_offset + 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'"' {
+                return Some(i + 1);
+            }
+            i += 1;
+        }
+        return Some(bytes.len());
+    }
+
+    if bytes.get(start).copied() == Some(b'\'') {
+        let mut i = start + 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                return Some(i + 1);
+            }
+            i += 1;
+        }
+        return Some(bytes.len());
+    }
+
+    None
+}
+
+fn raw_string_prefix(bytes: &[u8], idx: usize) -> Option<(usize, usize, usize)> {
+    if bytes.get(idx).copied() == Some(b'r') {
+        let mut j = idx + 1;
+        while bytes.get(j).copied() == Some(b'#') {
+            j += 1;
+        }
+        if bytes.get(j).copied() == Some(b'"') {
+            let hashes = j - (idx + 1);
+            return Some((idx, j + 1, hashes));
+        }
+        return None;
+    }
+
+    if bytes.get(idx).copied() == Some(b'b') && bytes.get(idx + 1).copied() == Some(b'r') {
+        let mut j = idx + 2;
+        while bytes.get(j).copied() == Some(b'#') {
+            j += 1;
+        }
+        if bytes.get(j).copied() == Some(b'"') {
+            let hashes = j - (idx + 2);
+            return Some((idx, j + 1, hashes));
+        }
+    }
+
+    None
+}
+
+fn find_raw_string_end(bytes: &[u8], mut idx: usize, hashes: usize) -> Option<usize> {
+    while idx < bytes.len() {
+        if bytes[idx] == b'"' {
+            let mut ok = true;
