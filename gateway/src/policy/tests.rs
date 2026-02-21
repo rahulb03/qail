@@ -879,3 +879,223 @@ fn test_merge_rejects_filtered_policy_that_cannot_be_injected() {
 }
 
 #[test]
+fn test_merge_enforces_column_policies_for_actions() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "users_create".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Create],
+        allowed_columns: vec!["id".into(), "name".into()],
+        denied_columns: vec![],
+    });
+    engine.add_policy(PolicyDef {
+        name: "users_update".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Update],
+        allowed_columns: vec!["email".into()],
+        denied_columns: vec![],
+    });
+    add_unrestricted_merge_source_read_policy(&mut engine);
+
+    let mut cmd = test_merge_command();
+    let err = engine
+        .apply_policies(&merge_policy_auth(), &mut cmd)
+        .unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("does not allow Update on column 'name'")
+    );
+}
+
+#[test]
+fn test_merge_update_column_blacklist_rejects_target_rhs() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "users_update".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Update],
+        allowed_columns: vec![],
+        denied_columns: vec!["password_hash".into()],
+    });
+    add_unrestricted_merge_source_read_policy(&mut engine);
+
+    let mut cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update(&[("status", Expr::Named("users.password_hash".to_string()))]);
+    let err = engine
+        .apply_policies(&merge_policy_auth(), &mut cmd)
+        .unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("denies Update on column 'password_hash'")
+    );
+}
+
+#[test]
+fn test_merge_update_column_blacklist_rejects_target_alias_rhs() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "users_update".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Update],
+        allowed_columns: vec![],
+        denied_columns: vec!["password_hash".into()],
+    });
+    add_unrestricted_merge_source_read_policy(&mut engine);
+
+    let mut cmd = Qail::merge_into("users")
+        .target_alias("u")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("u.id", Operator::Eq, "s.id")
+        .when_matched_update(&[("status", Expr::Named("u.password_hash".to_string()))]);
+    let err = engine
+        .apply_policies(&merge_policy_auth(), &mut cmd)
+        .unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("denies Update on column 'password_hash'")
+    );
+}
+
+#[test]
+fn test_merge_delete_requires_delete_policy() {
+    let mut engine = PolicyEngine::new();
+    for operation in [OperationType::Create, OperationType::Update] {
+        engine.add_policy(PolicyDef {
+            name: format!("users_{operation:?}"),
+            table: "users".to_string(),
+            filter: None,
+            role: None,
+            operations: vec![operation],
+            allowed_columns: vec![],
+            denied_columns: vec![],
+        });
+    }
+    add_unrestricted_merge_source_read_policy(&mut engine);
+
+    let mut cmd = test_merge_command();
+    let merge = cmd.merge.as_mut().expect("merge spec");
+    merge.clauses.push(qail_core::ast::MergeClause {
+        match_kind: qail_core::ast::MergeMatchKind::Matched,
+        condition: vec![],
+        action: MergeAction::Delete,
+    });
+
+    let err = engine
+        .apply_policies(&merge_policy_auth(), &mut cmd)
+        .unwrap_err();
+
+    assert!(err.to_string().contains("Delete"));
+}
+
+#[test]
+fn test_merge_table_source_requires_read_policy() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "users_update".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Update],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let mut cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update(&[("name", Expr::Named("s.name".to_string()))]);
+    let err = engine
+        .apply_policies(&merge_policy_auth(), &mut cmd)
+        .unwrap_err();
+
+    assert!(err.to_string().contains("Read"));
+    assert!(err.to_string().contains("staging_users"));
+}
+
+#[test]
+fn test_merge_table_source_injects_filtered_read_policy_into_on() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "users_update".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Update],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+    engine.add_policy(PolicyDef {
+        name: "staging_region_read".to_string(),
+        table: "staging_users".to_string(),
+        filter: Some("region = 'west'".to_string()),
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let mut cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update(&[("name", Expr::Named("s.name".to_string()))]);
+    engine
+        .apply_policies(&merge_policy_auth(), &mut cmd)
+        .unwrap();
+
+    let merge = cmd.merge.as_ref().expect("merge spec");
+    assert_eq!(merge.on.len(), 2);
+    let condition = &merge.on[1];
+    assert_eq!(condition.left, Expr::Named("s.region".to_string()));
+    assert_eq!(condition.value, Value::String("west".to_string()));
+}
+
+#[test]
+fn test_merge_table_source_rejects_column_restricted_read_policy() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "users_update".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Update],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+    engine.add_policy(PolicyDef {
+        name: "staging_read_limited".to_string(),
+        table: "staging_users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec!["id".to_string()],
+        denied_columns: vec![],
+    });
+
+    let mut cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update(&[("name", Expr::Named("s.name".to_string()))]);
+    let err = engine
+        .apply_policies(&merge_policy_auth(), &mut cmd)
+        .unwrap_err();
+
+    assert!(err.to_string().contains("column policies"));
+}
+
+#[test]
+fn test_filter_cages_for_operation_returns_filtered_vector_policies() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {

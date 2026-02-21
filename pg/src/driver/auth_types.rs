@@ -127,3 +127,132 @@ impl AuthSettings {
 /// TLS policy for connection establishment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TlsMode {
+    /// Do not attempt TLS.
+    #[default]
+    Disable,
+    /// Try TLS first; fallback to plaintext only when server has no TLS support.
+    Prefer,
+    /// Require TLS and fail if unavailable.
+    Require,
+}
+
+impl TlsMode {
+    /// Parse libpq-style `sslmode` values.
+    pub fn parse_sslmode(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "disable" => Some(Self::Disable),
+            "allow" | "prefer" => Some(Self::Prefer),
+            "require" | "verify-ca" | "verify-full" => Some(Self::Require),
+            _ => None,
+        }
+    }
+}
+
+/// GSSAPI encryption mode for transport-level encryption via Kerberos.
+///
+/// Controls whether the driver attempts GSSAPI session encryption
+/// (GSSENCRequest) before falling back to TLS or plaintext.
+///
+/// See: PostgreSQL protocol §54.2.11 — GSSAPI Session Encryption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GssEncMode {
+    /// Never attempt GSSAPI encryption.
+    #[default]
+    Disable,
+    /// Try GSSAPI encryption first; fall back to TLS or plaintext.
+    Prefer,
+    /// Require GSSAPI encryption — fail if the server rejects GSSENCRequest.
+    Require,
+}
+
+impl GssEncMode {
+    /// Parse libpq-style `gssencmode` values.
+    pub fn parse_gssencmode(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "disable" => Some(Self::Disable),
+            "prefer" => Some(Self::Prefer),
+            "require" => Some(Self::Require),
+            _ => None,
+        }
+    }
+}
+
+/// Advanced connection options for enterprise deployments.
+///
+/// Protocol-version controls are intentionally not exposed here in this
+/// milestone. The driver requests protocol 3.2 by default and performs a
+/// one-shot fallback to protocol 3.0 only on explicit version rejection.
+#[derive(Clone, Default)]
+pub struct ConnectOptions {
+    /// TLS mode for the primary connection.
+    pub tls_mode: TlsMode,
+    /// GSSAPI session encryption mode.
+    pub gss_enc_mode: GssEncMode,
+    /// Optional custom CA bundle (PEM) for TLS server validation.
+    pub tls_ca_cert_pem: Option<Vec<u8>>,
+    /// Optional mTLS client certificate/key config.
+    pub mtls: Option<TlsConfig>,
+    /// Optional stateful Kerberos/GSS/SSPI token provider.
+    pub gss_token_provider: Option<GssTokenProvider>,
+    /// Password-auth policy.
+    pub auth: AuthSettings,
+    /// Opt into Linux io_uring for plain TCP transport.
+    ///
+    /// This is ignored for TLS, mTLS, Unix sockets, and GSSENC paths.
+    /// Defaults to false so deployments must explicitly accept the kernel
+    /// attack-surface tradeoff.
+    pub io_uring: bool,
+    /// Additional startup parameters sent in StartupMessage.
+    /// Example: `replication=database` for logical replication mode.
+    pub startup_params: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for ConnectOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectOptions")
+            .field("tls_mode", &self.tls_mode)
+            .field("gss_enc_mode", &self.gss_enc_mode)
+            .field(
+                "tls_ca_cert_pem",
+                &self.tls_ca_cert_pem.as_ref().map(std::vec::Vec::len),
+            )
+            .field("mtls", &self.mtls.as_ref().map(|_| "<configured>"))
+            .field(
+                "gss_token_provider",
+                &self.gss_token_provider.as_ref().map(|_| "<configured>"),
+            )
+            .field("auth", &self.auth)
+            .field("io_uring", &self.io_uring)
+            .field("startup_params_count", &self.startup_params.len())
+            .finish()
+    }
+}
+
+impl ConnectOptions {
+    /// Add a startup parameter.
+    ///
+    /// Example: `opts.with_startup_param("application_name", "qail-repl")`.
+    pub fn with_startup_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        let key = key.into();
+        let value = value.into();
+        self.startup_params
+            .retain(|(existing, _)| !existing.eq_ignore_ascii_case(&key));
+        self.startup_params.push((key, value));
+        self
+    }
+
+    /// Enable logical replication startup mode (`replication=database`).
+    pub fn with_logical_replication(mut self) -> Self {
+        self.startup_params
+            .retain(|(k, _)| !k.eq_ignore_ascii_case("replication"));
+        self.startup_params
+            .push(("replication".to_string(), "database".to_string()));
+        self
+    }
+
+    /// Opt into Linux io_uring for plain TCP transport.
+    pub fn with_io_uring(mut self, enabled: bool) -> Self {
+        self.io_uring = enabled;
+        self
+    }
+}
