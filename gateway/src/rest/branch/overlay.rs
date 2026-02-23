@@ -112,3 +112,117 @@ fn required_overlay_string(
     if value.is_empty() {
         return Err(ApiError::internal(format!(
             "Invalid empty branch overlay {} metadata",
+            name
+        )));
+    }
+    Ok(value)
+}
+
+fn overlay_row_pk_and_operation_checked(
+    row: &qail_pg::PgRow,
+) -> Result<(String, String), ApiError> {
+    let row_pk = required_overlay_string(row, "row_pk", 0)?;
+    let operation = required_overlay_string(row, "operation", 1)?;
+    Ok((row_pk, operation))
+}
+
+#[cfg(test)]
+fn branch_overlay_row_state_from_ops<'a>(
+    operations: impl IntoIterator<Item = (&'a str, &'a str)>,
+    row_pk: &str,
+) -> BranchOverlayRowState {
+    let mut state = BranchOverlayRowState::Absent;
+
+    for (overlay_pk, operation) in operations {
+        if overlay_pk != row_pk {
+            continue;
+        }
+
+        state = match operation {
+            "insert" | "update" => BranchOverlayRowState::Visible,
+            "delete" => BranchOverlayRowState::Deleted,
+            _ => state,
+        };
+    }
+
+    state
+}
+
+pub(crate) fn branch_overlay_row_state(
+    rows: &[qail_pg::PgRow],
+    row_pk: &str,
+) -> Result<BranchOverlayRowState, ApiError> {
+    let mut state = BranchOverlayRowState::Absent;
+
+    for row in rows {
+        let (overlay_pk, operation) = overlay_row_pk_and_operation_checked(row)?;
+        if overlay_pk != row_pk {
+            continue;
+        }
+
+        state = match operation.as_str() {
+            "insert" | "update" => BranchOverlayRowState::Visible,
+            "delete" => BranchOverlayRowState::Deleted,
+            _ => {
+                return Err(ApiError::internal(format!(
+                    "Unknown branch overlay operation '{}'",
+                    operation
+                )));
+            }
+        };
+    }
+
+    Ok(state)
+}
+
+fn upsert_overlay_row(
+    data: &mut Vec<Value>,
+    data_map: &mut std::collections::HashMap<String, usize>,
+    to_delete: &mut std::collections::HashSet<usize>,
+    row_pk: &str,
+    mut row: Value,
+    pk_column: &str,
+) -> Result<(), ApiError> {
+    ensure_pk_on_overlay_row(&mut row, pk_column, row_pk)?;
+    if let Some(&idx) = data_map.get(row_pk) {
+        data[idx] = row;
+        to_delete.remove(&idx);
+    } else {
+        let idx = data.len();
+        data.push(row);
+        data_map.insert(row_pk.to_string(), idx);
+    }
+    Ok(())
+}
+
+fn patch_overlay_row(
+    data: &mut Vec<Value>,
+    data_map: &mut std::collections::HashMap<String, usize>,
+    to_delete: &mut std::collections::HashSet<usize>,
+    row_pk: &str,
+    mut patch: Value,
+    pk_column: &str,
+) -> Result<(), ApiError> {
+    ensure_pk_on_overlay_row(&mut patch, pk_column, row_pk)?;
+    if let Some(&idx) = data_map.get(row_pk) {
+        to_delete.remove(&idx);
+        let existing = &mut data[idx];
+        match patch {
+            Value::Object(patch_obj) => {
+                if let Some(existing_obj) = existing.as_object_mut() {
+                    existing_obj.extend(patch_obj);
+                } else {
+                    *existing = Value::Object(patch_obj);
+                }
+            }
+            patch => {
+                *existing = patch;
+            }
+        }
+    } else {
+        let idx = data.len();
+        data.push(patch);
+        data_map.insert(row_pk.to_string(), idx);
+    }
+    Ok(())
+}
