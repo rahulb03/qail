@@ -232,3 +232,121 @@ mod tests {
     #[test]
     fn test_new_context() {
         let ctx = WorkflowContext::new("wf-001", "created");
+        assert_eq!(ctx.workflow_id, "wf-001");
+        assert_eq!(ctx.current_state, "created");
+        assert!(ctx.definition_name.is_none());
+        assert!(ctx.definition_version.is_none());
+        assert!(ctx.data.is_empty());
+        assert!(ctx.history.is_empty());
+        assert!(ctx.cursor.is_none());
+    }
+
+    #[test]
+    fn test_set_and_get() {
+        let mut ctx = WorkflowContext::new("wf-001", "created");
+        ctx.set("name", Value::String("test".into()));
+        assert_eq!(ctx.get_str("name"), Some("test"));
+        assert!(ctx.get("missing").is_none());
+    }
+
+    #[test]
+    fn test_dot_notation() {
+        let mut ctx = WorkflowContext::new("wf-001", "created");
+        ctx.set(
+            "guest",
+            serde_json::json!({
+                "name": "John",
+                "phone": "+628123456",
+                "address": { "city": "Bali" }
+            }),
+        );
+        assert_eq!(ctx.get_str("guest.name"), Some("John"));
+        assert_eq!(ctx.get_str("guest.phone"), Some("+628123456"));
+        assert_eq!(ctx.get_str("guest.address.city"), Some("Bali"));
+        assert!(ctx.get("guest.missing").is_none());
+    }
+
+    #[test]
+    fn test_state_transition() {
+        let mut ctx = WorkflowContext::new("wf-001", "created");
+        ctx.transition_to("paid_escrow", Some("Payment received".into()));
+        assert_eq!(ctx.current_state, "paid_escrow");
+        assert_eq!(ctx.transition_count(), 1);
+        assert_eq!(ctx.history[0].from, "created");
+        assert_eq!(ctx.history[0].to, "paid_escrow");
+    }
+
+    #[test]
+    fn test_context_serialization() {
+        let mut ctx = WorkflowContext::new("wf-001", "created");
+        ctx.set("booking_id", Value::String("b-123".into()));
+        ctx.transition_to("pending", None);
+
+        let json = serde_json::to_string(&ctx).unwrap();
+        let restored: WorkflowContext = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.workflow_id, "wf-001");
+        assert_eq!(restored.current_state, "pending");
+        assert_eq!(restored.get_str("booking_id"), Some("b-123"));
+        assert!(restored.cursor.is_none());
+    }
+
+    #[test]
+    fn test_context_resume_cursor_round_trip() {
+        let mut ctx = WorkflowContext::new("wf-001", "created");
+        ctx.set_cursor(WorkflowCursor {
+            state: "created".to_string(),
+            frames: vec![
+                WorkflowCursorFrame::Steps { index: 0 },
+                WorkflowCursorFrame::ForEachItem {
+                    item_index: 1,
+                    index: 2,
+                    item: serde_json::json!({"name": "Captain B"}),
+                },
+            ],
+            wait: Some(WorkflowPendingWait {
+                event: "operator_accept".to_string(),
+                deadline_at: Utc::now(),
+                on_timeout: vec![],
+            }),
+        });
+
+        let json = serde_json::to_string(&ctx).unwrap();
+        let restored: WorkflowContext = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.cursor, ctx.cursor);
+    }
+
+    #[test]
+    fn test_context_deserializes_cursor_without_wait_metadata() {
+        let json = r#"{
+            "workflow_id":"wf-001",
+            "current_state":"created",
+            "data":{},
+            "created_at":"2026-01-01T00:00:00Z",
+            "updated_at":"2026-01-01T00:00:00Z",
+            "history":[],
+            "cursor":{
+                "state":"created",
+                "frames":[{"Steps":{"index":1}}]
+            }
+        }"#;
+
+        let restored: WorkflowContext = serde_json::from_str(json).unwrap();
+        let cursor = restored.cursor.expect("cursor should deserialize");
+        assert!(cursor.wait.is_none());
+    }
+
+    #[test]
+    fn test_context_deserializes_without_cursor() {
+        let json = r#"{
+            "workflow_id":"wf-001",
+            "current_state":"created",
+            "data":{},
+            "created_at":"2026-01-01T00:00:00Z",
+            "updated_at":"2026-01-01T00:00:00Z",
+            "history":[]
+        }"#;
+
+        let restored: WorkflowContext = serde_json::from_str(json).unwrap();
+        assert!(restored.cursor.is_none());
+    }
+}
