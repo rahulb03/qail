@@ -431,3 +431,112 @@ async fn dsl_expression_parity_executes() -> PgResult<()> {
         .execute_simple(
             "CREATE TEMP TABLE qail_sx_orders (amount numeric, active boolean, status text, placed timestamptz);
              INSERT INTO qail_sx_orders VALUES (12.345, true, 'paid', '2026-10-03 10:00:00+00');",
+        )
+        .await?;
+    let cmd = qail_core::parse(
+        "get qail_sx_orders fields amount::numeric(12,2)::text as amt, \
+         (amount > 10 and active = true) as big, not active as inactive, \
+         case status when 'paid' then 1 when 'void' then 2 else 0 end as code, \
+         amount::double precision as dbl, placed::timestamp with time zone as at, \
+         (amount + 1) as bumped",
+    )
+    .expect("DSL parses");
+    let rows = fetch(&mut driver, &cmd).await?;
+    let row = &rows[0];
+    println!(
+        "amt={} big={:?} inactive={:?} code={:?} dbl={:?}",
+        text(row, 0),
+        row.get_bool(1),
+        row.get_bool(2),
+        row.get_i32(3),
+        row.get_f64(4)
+    );
+    assert_eq!(text(row, 0), "12.35");
+    assert_eq!(row.get_bool(1), Some(true));
+    assert_eq!(row.get_bool(2), Some(false));
+    assert_eq!(row.get_i32(3), Some(1));
+    assert_eq!(row.get_f64(4), Some(12.345));
+    assert_eq!(text(row, 6), "13.345");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a database where the test may create a scratch table (QAIL_TEST_DB_URL)"]
+async fn row_lock_options_across_sessions() -> PgResult<()> {
+    let table = format!("qail_sx_lock_{}", Uuid::new_v4().simple());
+    let mut holder = connect().await?;
+    let mut waiter = connect().await?;
+    holder
+        .execute_simple(&format!(
+            "CREATE TABLE {table} (id integer PRIMARY KEY, state text);
+             INSERT INTO {table} VALUES (1, 'queued'), (2, 'queued');"
+        ))
+        .await?;
+
+    let outcome = async {
+        holder.execute_simple("BEGIN").await?;
+        let held = fetch(
+            &mut holder,
+            &Qail::get(table.as_str())
+                .columns(["id"])
+                .eq("id", 1)
+                .for_update(),
+        )
+        .await?;
+        assert_eq!(held.len(), 1);
+
+        waiter.execute_simple("BEGIN").await?;
+        let nowait = must_fail(
+            fetch(
+                &mut waiter,
+                &Qail::get(table.as_str())
+                    .columns(["id"])
+                    .eq("id", 1)
+                    .for_update()
+                    .nowait(),
+            )
+            .await,
+            "NOWAIT on a locked row errors instead of waiting",
+        );
+        println!("NOWAIT: {nowait}");
+        assert_eq!(nowait.sqlstate(), Some("55P03"));
+        waiter.execute_simple("ROLLBACK").await?;
+
+        waiter.execute_simple("BEGIN").await?;
+        let skipped = fetch(
+            &mut waiter,
+            &Qail::get(table.as_str())
+                .columns(["id"])
+                .for_no_key_update()
+                .lock_of([table.as_str()])
+                .skip_locked(),
+        )
+        .await?;
+        let ids: Vec<i32> = skipped.iter().filter_map(|row| row.get_i32(0)).collect();
+        println!("FOR NO KEY UPDATE OF ... SKIP LOCKED: {ids:?}");
+        assert_eq!(ids, vec![2]);
+        waiter.execute_simple("ROLLBACK").await?;
+
+        let dsl = qail_core::parse(&format!(
+            "get {table} fields id where id = 1 for update nowait"
+        ))
+        .expect("DSL lock parses");
+        waiter.execute_simple("BEGIN").await?;
+        let dsl_err = must_fail(
+            fetch(&mut waiter, &dsl).await,
+            "DSL NOWAIT errors on the held row",
+        );
+        assert_eq!(dsl_err.sqlstate(), Some("55P03"));
+        waiter.execute_simple("ROLLBACK").await?;
+
+        holder.execute_simple("ROLLBACK").await?;
+        PgResult::Ok(())
+    }
+    .await;
+
+    let mut cleanup = connect().await?;
+    cleanup
+        .execute_simple(&format!("DROP TABLE IF EXISTS {table}"))
+        .await?;
+    outcome
+}
