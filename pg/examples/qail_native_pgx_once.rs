@@ -121,3 +121,127 @@ impl WorkloadSpec {
                 workload,
                 name: "point",
                 total_queries: POINT_TOTAL_QUERIES,
+                iterations: POINT_ITERATIONS,
+                latency_samples: 2_000,
+                result_mode: ResultMode::PointRows,
+                requires_payload: false,
+                requires_many_params: false,
+            },
+            Workload::WideRows => Self {
+                workload,
+                name: "wide_rows",
+                total_queries: WIDE_ROWS_TOTAL_QUERIES,
+                iterations: WIDE_ROWS_ITERATIONS,
+                latency_samples: 120,
+                result_mode: ResultMode::WideRows,
+                requires_payload: true,
+                requires_many_params: false,
+            },
+            Workload::LargeRows => Self {
+                workload,
+                name: "large_rows",
+                total_queries: LARGE_ROWS_TOTAL_QUERIES,
+                iterations: LARGE_ROWS_ITERATIONS,
+                latency_samples: 40,
+                result_mode: ResultMode::WideRows,
+                requires_payload: true,
+                requires_many_params: false,
+            },
+            Workload::ManyParams => Self {
+                workload,
+                name: "many_params",
+                total_queries: MANY_PARAMS_TOTAL_QUERIES,
+                iterations: MANY_PARAMS_ITERATIONS,
+                latency_samples: 2_000,
+                result_mode: ResultMode::ScalarInt,
+                requires_payload: false,
+                requires_many_params: true,
+            },
+            Workload::Aggregate => Self {
+                workload,
+                name: "aggregate",
+                total_queries: AGGREGATE_TOTAL_QUERIES,
+                iterations: AGGREGATE_ITERATIONS,
+                latency_samples: 120,
+                result_mode: ResultMode::AggregateScalars,
+                requires_payload: true,
+                requires_many_params: false,
+            },
+        };
+
+        spec.with_env_scale()
+    }
+
+    fn with_env_scale(mut self) -> Self {
+        let scale = env_usize("QAIL_BENCH_SCALE").unwrap_or(1).max(1);
+        self.total_queries = self.total_queries.saturating_mul(scale);
+        self.latency_samples = self.latency_samples.saturating_mul(scale);
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
+enum BenchInput {
+    Id(i64),
+    Limit(i64),
+    ManyParams(Vec<i64>),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct BatchStats {
+    completed: usize,
+    rows: usize,
+    bytes: usize,
+    checksum: u64,
+}
+
+impl BatchStats {
+    fn add(&mut self, other: Self) {
+        self.completed += other.completed;
+        self.rows += other.rows;
+        self.bytes += other.bytes;
+        self.checksum = self.checksum.wrapping_add(other.checksum);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BenchmarkResult {
+    qps: f64,
+    rows_per_sec: Option<f64>,
+    mib_per_sec: Option<f64>,
+    checksum: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LatencyResult {
+    avg_ms: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedBatch {
+    sql: String,
+    params_batch: Vec<Vec<Option<Vec<u8>>>>,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedSinglesWireBatch {
+    wires: Vec<Bytes>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SingleProfile {
+    send: Duration,
+    consume: Duration,
+    calls: usize,
+}
+
+impl SingleProfile {
+    fn record(&mut self, send: Duration, consume: Duration) {
+        self.send += send;
+        self.consume += consume;
+        self.calls += 1;
+    }
+}
