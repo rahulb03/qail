@@ -2058,3 +2058,416 @@ fn collect_sql_select_columns(sql: &str, columns_raw: &str, from_idx: usize) -> 
     let mut cols = Vec::new();
     let mut seen = HashSet::new();
 
+    if columns_raw == "*" {
+        push_column_ref("*", &mut cols, &mut seen);
+    } else {
+        collect_sql_projection_columns(columns_raw, &mut cols, &mut seen);
+    }
+
+    let clause_min = from_idx + "FROM".len();
+    for clause in ["WHERE", "GROUP BY", "HAVING", "ORDER BY"] {
+        if let Some(segment) = top_level_sql_clause_segment(sql, clause, clause_min) {
+            collect_sql_identifier_columns(segment, &mut cols, &mut seen);
+        }
+    }
+    if let Some(segment) = top_level_sql_clause_segment(sql, "WINDOW", clause_min) {
+        collect_sql_window_columns(segment, &mut cols, &mut seen);
+    }
+
+    cols
+}
+
+fn collect_sql_select_columns_by_source(
+    sql: &str,
+    columns_raw: &str,
+    from_idx: usize,
+    sources: &[SqlTableSource],
+) -> Vec<Vec<String>> {
+    let mut qualified = Vec::new();
+    let mut unqualified = Vec::new();
+
+    collect_sql_projection_column_refs(columns_raw, &mut qualified, &mut unqualified);
+    collect_sql_join_condition_refs(sql, from_idx, &mut qualified, &mut unqualified);
+
+    let clause_min = from_idx + "FROM".len();
+    for clause in ["WHERE", "GROUP BY", "HAVING", "ORDER BY"] {
+        if let Some(segment) = top_level_sql_clause_segment(sql, clause, clause_min) {
+            collect_sql_column_refs(segment, &mut qualified, &mut unqualified);
+        }
+    }
+    if let Some(segment) = top_level_sql_clause_segment(sql, "WINDOW", clause_min) {
+        collect_sql_window_column_refs(segment, &mut qualified, &mut unqualified);
+    }
+
+    let mut columns = vec![Vec::new(); sources.len()];
+    let mut seen = vec![HashSet::new(); sources.len()];
+
+    for (qualifier, column) in qualified {
+        for (idx, source) in sources.iter().enumerate() {
+            if sql_ident_eq(&qualifier, &source.alias) || sql_ident_eq(&qualifier, &source.table) {
+                push_column_ref(&column, &mut columns[idx], &mut seen[idx]);
+            }
+        }
+    }
+
+    for column in unqualified {
+        if sources.len() == 1 {
+            push_column_ref(&column, &mut columns[0], &mut seen[0]);
+        } else {
+            for idx in 0..sources.len() {
+                push_column_ref(&column, &mut columns[idx], &mut seen[idx]);
+            }
+        }
+    }
+
+    columns
+}
+
+fn collect_sql_projection_column_refs(
+    columns_raw: &str,
+    qualified: &mut Vec<(String, String)>,
+    unqualified: &mut Vec<String>,
+) {
+    for projection in split_sql_top_level(columns_raw, ',') {
+        let mut base = strip_sql_distinct_prefix(projection.trim());
+        if let Some((distinct_on_segment, remainder)) = split_sql_distinct_on_projection(base) {
+            collect_sql_column_refs(distinct_on_segment, qualified, unqualified);
+            base = strip_sql_projection_alias(remainder);
+        } else {
+            base = strip_sql_projection_alias(base);
+        }
+        if base == "*" {
+            if !unqualified.iter().any(|column| column == "*") {
+                unqualified.push("*".to_string());
+            }
+            continue;
+        }
+
+        collect_sql_column_refs(base, qualified, unqualified);
+    }
+}
+
+fn collect_sql_window_columns(segment: &str, cols: &mut Vec<String>, seen: &mut HashSet<String>) {
+    let mut qualified = Vec::new();
+    let mut unqualified = Vec::new();
+    collect_sql_window_column_refs(segment, &mut qualified, &mut unqualified);
+    for (_, column) in qualified {
+        push_column_ref(&column, cols, seen);
+    }
+    for column in unqualified {
+        push_column_ref(&column, cols, seen);
+    }
+}
+
+fn collect_sql_window_column_refs(
+    segment: &str,
+    qualified: &mut Vec<(String, String)>,
+    unqualified: &mut Vec<String>,
+) {
+    let mut cursor = 0usize;
+    while let Some(as_idx) = find_keyword_top_level_from(segment, "AS", cursor) {
+        let after_as = skip_sql_ws(segment.as_bytes(), as_idx + "AS".len());
+        if segment.as_bytes().get(after_as).copied() == Some(b'(')
+            && let Some((body, end)) = balanced_paren_segment(segment, after_as)
+        {
+            collect_sql_column_refs(body, qualified, unqualified);
+            cursor = end;
+            continue;
+        }
+        cursor = as_idx + "AS".len();
+    }
+}
+
+fn collect_sql_join_condition_refs(
+    sql: &str,
+    from_idx: usize,
+    qualified: &mut Vec<(String, String)>,
+    unqualified: &mut Vec<String>,
+) {
+    let start = from_idx + "FROM".len();
+    let end = top_level_sql_clause_start(
+        sql,
+        start,
+        &[
+            "WHERE",
+            "GROUP BY",
+            "HAVING",
+            "ORDER BY",
+            "LIMIT",
+            "OFFSET",
+            "FETCH",
+            "FOR",
+            "UNION",
+            "INTERSECT",
+            "EXCEPT",
+            "WINDOW",
+            "RETURNING",
+        ],
+    )
+    .unwrap_or(sql.len());
+
+    collect_sql_join_condition_refs_in_range(sql, start, end, qualified, unqualified);
+}
+
+fn collect_sql_join_condition_refs_in_range(
+    sql: &str,
+    start: usize,
+    end: usize,
+    qualified: &mut Vec<(String, String)>,
+    unqualified: &mut Vec<String>,
+) {
+    let mut cursor = start;
+    while cursor < end {
+        let on_idx = find_keyword_top_level_from(sql, "ON", cursor).filter(|idx| *idx < end);
+        let using_idx = find_keyword_top_level_from(sql, "USING", cursor).filter(|idx| *idx < end);
+        let Some((keyword, idx)) = (match (on_idx, using_idx) {
+            (Some(on), Some(using)) if on < using => Some(("ON", on)),
+            (Some(_), Some(using)) => Some(("USING", using)),
+            (Some(on), None) => Some(("ON", on)),
+            (None, Some(using)) => Some(("USING", using)),
+            (None, None) => None,
+        }) else {
+            break;
+        };
+
+        if keyword == "USING" {
+            let after = skip_sql_ws(sql.as_bytes(), idx + "USING".len());
+            if sql.as_bytes().get(after).copied() == Some(b'(')
+                && let Some((segment, segment_end)) = balanced_paren_segment(sql, after)
+            {
+                collect_sql_column_list(segment, unqualified, &mut HashSet::new());
+                cursor = segment_end;
+                continue;
+            }
+            cursor = idx + "USING".len();
+            continue;
+        }
+
+        let segment_start = idx + "ON".len();
+        let segment_end = next_sql_join_condition_end(sql, segment_start, end);
+        if let Some(segment) = sql.get(segment_start..segment_end) {
+            collect_sql_column_refs(segment, qualified, unqualified);
+        }
+        cursor = segment_end;
+    }
+}
+
+fn collect_sql_auxiliary_columns_by_source(
+    sql: &str,
+    sources: &[SqlTableSource],
+    source_start: usize,
+    source_end: usize,
+    clause_min: usize,
+    clauses: &[&str],
+) -> Vec<Vec<String>> {
+    let mut qualified = Vec::new();
+    let mut unqualified = Vec::new();
+
+    collect_sql_join_condition_refs_in_range(
+        sql,
+        source_start,
+        source_end,
+        &mut qualified,
+        &mut unqualified,
+    );
+    for clause in clauses {
+        if let Some(segment) = top_level_sql_clause_segment(sql, clause, clause_min) {
+            collect_sql_column_refs(segment, &mut qualified, &mut unqualified);
+        }
+    }
+
+    let mut columns = vec![Vec::new(); sources.len()];
+    let mut seen = vec![HashSet::new(); sources.len()];
+
+    for (qualifier, column) in qualified {
+        for (idx, source) in sources.iter().enumerate() {
+            if sql_ident_eq(&qualifier, &source.alias) || sql_ident_eq(&qualifier, &source.table) {
+                push_column_ref(&column, &mut columns[idx], &mut seen[idx]);
+            }
+        }
+    }
+
+    push_unqualified_columns_to_sources(sources, unqualified, &mut columns, &mut seen);
+
+    columns
+}
+
+fn collect_sql_update_from_columns_by_source(
+    sql: &str,
+    sources: &[SqlTableSource],
+    source_start: usize,
+    source_end: usize,
+    clause_min: usize,
+) -> Vec<Vec<String>> {
+    let mut qualified = Vec::new();
+    let mut unqualified = Vec::new();
+
+    collect_sql_join_condition_refs_in_range(
+        sql,
+        source_start,
+        source_end,
+        &mut qualified,
+        &mut unqualified,
+    );
+    if let Some(segment) = top_level_sql_clause_segment(sql, "SET", clause_min) {
+        for assignment in split_sql_top_level(segment, ',') {
+            let Some((_, right)) = assignment.split_once('=') else {
+                continue;
+            };
+            collect_sql_column_refs(right, &mut qualified, &mut unqualified);
+        }
+    }
+    for clause in ["WHERE", "RETURNING"] {
+        if let Some(segment) = top_level_sql_clause_segment(sql, clause, clause_min) {
+            collect_sql_column_refs(segment, &mut qualified, &mut unqualified);
+        }
+    }
+
+    let mut columns = vec![Vec::new(); sources.len()];
+    let mut seen = vec![HashSet::new(); sources.len()];
+
+    for (qualifier, column) in qualified {
+        for (idx, source) in sources.iter().enumerate() {
+            if sql_ident_eq(&qualifier, &source.alias) || sql_ident_eq(&qualifier, &source.table) {
+                push_column_ref(&column, &mut columns[idx], &mut seen[idx]);
+            }
+        }
+    }
+
+    push_unqualified_columns_to_sources(sources, unqualified, &mut columns, &mut seen);
+
+    columns
+}
+
+fn push_unqualified_columns_to_sources(
+    sources: &[SqlTableSource],
+    unqualified: Vec<String>,
+    columns: &mut [Vec<String>],
+    seen: &mut [HashSet<String>],
+) {
+    for column in unqualified {
+        if sources.len() == 1 {
+            push_column_ref(&column, &mut columns[0], &mut seen[0]);
+        } else {
+            for idx in 0..sources.len() {
+                push_column_ref(&column, &mut columns[idx], &mut seen[idx]);
+            }
+        }
+    }
+}
+
+fn collect_sql_merge_columns_by_source(
+    sql: &str,
+    sources: &[SqlTableSource],
+    on_idx: usize,
+) -> Vec<Vec<String>> {
+    let mut qualified = Vec::new();
+    let mut unqualified = Vec::new();
+
+    if let Some(segment) = sql.get(on_idx..) {
+        collect_sql_column_refs(segment, &mut qualified, &mut unqualified);
+    }
+
+    columns_for_qualified_refs(sources, qualified)
+}
+
+fn collect_sql_merge_target_columns(
+    sql: &str,
+    target_table: &str,
+    target_alias: &str,
+    min_idx: usize,
+) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+    let source = SqlTableSource {
+        table: target_table.to_string(),
+        alias: target_alias.to_string(),
+    };
+
+    if let Some(on_idx) = find_keyword_top_level_from(sql, "ON", min_idx) {
+        let scan_end = top_level_sql_clause_start(sql, on_idx, &["RETURNING"]).unwrap_or(sql.len());
+        let mut qualified = Vec::new();
+        let mut unqualified = Vec::new();
+        if let Some(segment) = sql.get(on_idx..scan_end) {
+            collect_sql_column_refs(segment, &mut qualified, &mut unqualified);
+        }
+        for column_set in columns_for_qualified_refs(&[source], qualified) {
+            for column in column_set {
+                push_column_ref(&column, &mut cols, &mut seen);
+            }
+        }
+    }
+
+    collect_sql_merge_update_target_columns(sql, min_idx, &mut cols, &mut seen);
+    collect_sql_merge_insert_target_columns(sql, min_idx, &mut cols, &mut seen);
+    if let Some(returning) = top_level_sql_clause_segment(sql, "RETURNING", min_idx) {
+        collect_sql_target_projection_columns_from_segment(
+            returning,
+            target_table,
+            target_alias,
+            &mut cols,
+            &mut seen,
+        );
+    }
+
+    cols
+}
+
+fn columns_for_qualified_refs(
+    sources: &[SqlTableSource],
+    qualified: Vec<(String, String)>,
+) -> Vec<Vec<String>> {
+    let mut columns = vec![Vec::new(); sources.len()];
+    let mut seen = vec![HashSet::new(); sources.len()];
+
+    for (qualifier, column) in qualified {
+        for (idx, source) in sources.iter().enumerate() {
+            if sql_ident_eq(&qualifier, &source.alias) || sql_ident_eq(&qualifier, &source.table) {
+                push_column_ref(&column, &mut columns[idx], &mut seen[idx]);
+            }
+        }
+    }
+
+    columns
+}
+
+fn collect_sql_merge_update_target_columns(
+    sql: &str,
+    min_idx: usize,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let mut cursor = min_idx;
+    while let Some(set_idx) = find_keyword_top_level_from(sql, "SET", cursor) {
+        let start = set_idx + "SET".len();
+        let end =
+            top_level_sql_clause_start(sql, start, &["WHEN", "RETURNING"]).unwrap_or(sql.len());
+        if let Some(segment) = sql.get(start..end) {
+            for assignment in split_sql_top_level(segment, ',') {
+                let left = assignment
+                    .split_once('=')
+                    .map_or(assignment, |(left, _)| left);
+                if let Some((column, _, _)) = parse_sql_identifier_path(left.trim(), 0) {
+                    push_column_ref(&column, cols, seen);
+                }
+            }
+        }
+        cursor = end;
+    }
+}
+
+fn collect_sql_merge_insert_target_columns(
+    sql: &str,
+    min_idx: usize,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let mut cursor = min_idx;
+    while let Some(insert_idx) = find_keyword_top_level_from(sql, "INSERT", cursor) {
+        let after_insert = skip_sql_ws(sql.as_bytes(), insert_idx + "INSERT".len());
+        if sql.as_bytes().get(after_insert).copied() == Some(b'(')
+            && let Some((segment, end)) = balanced_paren_segment(sql, after_insert)
+        {
+            collect_sql_column_list(segment, cols, seen);
+            cursor = end;
+            continue;
