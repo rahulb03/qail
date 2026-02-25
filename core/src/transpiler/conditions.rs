@@ -350,3 +350,120 @@ pub(crate) fn returning_clause_sql(
     cmd: &Qail,
     generator: &dyn SqlGenerator,
     render: impl Fn(&Expr) -> String,
+) -> String {
+    let Some(exprs) = cmd.returning.as_ref().filter(|exprs| !exprs.is_empty()) else {
+        return String::new();
+    };
+    let items = exprs
+        .iter()
+        .map(|expr| match expr {
+            Expr::Star => "*".to_string(),
+            Expr::Aliased { name, alias } => format!(
+                "{} AS {}",
+                render(&Expr::Named(name.clone())),
+                generator.quote_identifier(alias)
+            ),
+            _ => match output_alias(expr) {
+                Some(alias) => format!("{} AS {}", render(expr), generator.quote_identifier(alias)),
+                None => render(expr),
+            },
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    // PG 18 `RETURNING WITH (OLD AS o, NEW AS n)` precedes the items.
+    let aliases = crate::transpiler::dml::returning_aliases_sql(cmd, generator);
+    format!(" RETURNING {aliases}{items}")
+}
+
+/// Render an output expression without its alias (RETURNING items).
+pub(crate) fn output_expr_sql(expr: &Expr, generator: &dyn SqlGenerator) -> String {
+    match expr {
+        Expr::Named(name) if name == "*" => "*".to_string(),
+        Expr::Named(name) => generator.quote_identifier(name),
+        _ => condition_left_sql(expr, generator, None),
+    }
+}
+
+fn output_alias(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Aliased { alias, .. } => Some(alias),
+        Expr::Window { name, .. } if !name.is_empty() => Some(name),
+        Expr::Aggregate { alias, .. }
+        | Expr::Cast { alias, .. }
+        | Expr::Case { alias, .. }
+        | Expr::JsonAccess { alias, .. }
+        | Expr::FunctionCall { alias, .. }
+        | Expr::SpecialFunction { alias, .. }
+        | Expr::Binary { alias, .. }
+        | Expr::ArrayConstructor { alias, .. }
+        | Expr::RowConstructor { alias, .. }
+        | Expr::Subscript { alias, .. }
+        | Expr::ArraySlice { alias, .. }
+        | Expr::Collate { alias, .. }
+        | Expr::FieldAccess { alias, .. }
+        | Expr::Subquery { alias, .. }
+        | Expr::Exists { alias, .. } => alias.as_deref(),
+        Expr::Star
+        | Expr::Named(_)
+        | Expr::Window { .. }
+        | Expr::Def { .. }
+        | Expr::Mod { .. }
+        | Expr::Literal(_)
+        | Expr::Default
+        | Expr::FunctionArg { .. } => None,
+    }
+}
+
+pub(crate) fn read_only_subquery_sql(query: &Qail) -> String {
+    if let Some(error) = validate_read_only_subquery(query) {
+        format!("/* ERROR: {error} */")
+    } else {
+        query.to_sql()
+    }
+}
+
+pub(crate) fn validate_read_only_subquery(query: &Qail) -> Option<String> {
+    if !matches!(query.action, Action::Get | Action::Cnt | Action::With) {
+        return Some(format!(
+            "subquery must be read-only SELECT, got {}",
+            query.action
+        ));
+    }
+
+    for column in &query.columns {
+        if let Some(error) = validate_read_only_expr(column) {
+            return Some(error);
+        }
+    }
+    for expr in &query.distinct_on {
+        if let Some(error) = validate_read_only_expr(expr) {
+            return Some(error);
+        }
+    }
+    for cage in &query.cages {
+        for condition in &cage.conditions {
+            if let Some(error) = validate_read_only_condition(condition) {
+                return Some(error);
+            }
+        }
+    }
+    for condition in &query.having {
+        if let Some(error) = validate_read_only_condition(condition) {
+            return Some(error);
+        }
+    }
+    for join in &query.joins {
+        if let Some(conditions) = &join.on {
+            for condition in conditions {
+                if let Some(error) = validate_read_only_condition(condition) {
+                    return Some(error);
+                }
+            }
+        }
+    }
+    for cte in &query.ctes {
+        if let Some(error) = validate_read_only_subquery(&cte.base_query) {
+            return Some(error);
+        }
+        if let Some(recursive_query) = &cte.recursive_query
+            && let Some(error) = validate_read_only_subquery(recursive_query)
