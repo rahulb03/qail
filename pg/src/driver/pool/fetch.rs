@@ -340,3 +340,117 @@ impl PooledConnection {
         &mut self,
         cmd: &qail_core::ast::Qail,
         result_format: ResultFormat,
+    ) -> PgResult<Vec<crate::driver::PgRow>> {
+        use crate::driver::ColumnInfo;
+        use crate::protocol::AstEncoder;
+
+        let conn = self.conn_mut()?;
+
+        AstEncoder::encode_cmd_reuse_into_with_result_format(
+            cmd,
+            &mut conn.sql_buf,
+            &mut conn.params_buf,
+            &mut conn.write_buf,
+            result_format.as_wire_code(),
+        )
+        .map_err(|e| PgError::Encode(e.to_string()))?;
+
+        conn.flush_write_buf().await?;
+
+        let mut rows: Vec<crate::driver::PgRow> = Vec::new();
+        let mut column_info: Option<Arc<ColumnInfo>> = None;
+        let mut error: Option<PgError> = None;
+        let mut flow =
+            ExtendedFlowTracker::new(ExtendedFlowConfig::parse_bind_describe_portal_execute());
+
+        loop {
+            let msg = conn.recv().await?;
+            if let Err(err) = flow.validate(&msg, "pool fetch_all execute", error.is_some()) {
+                return return_with_desync(conn, err);
+            }
+            match msg {
+                crate::protocol::BackendMessage::ParseComplete
+                | crate::protocol::BackendMessage::BindComplete => {}
+                crate::protocol::BackendMessage::RowDescription(fields) => {
+                    column_info = Some(Arc::new(ColumnInfo::from_fields(&fields)));
+                }
+                crate::protocol::BackendMessage::DataRow(data) => {
+                    if error.is_none() {
+                        rows.push(crate::driver::PgRow {
+                            columns: data,
+                            column_info: column_info.clone(),
+                        });
+                    }
+                }
+                crate::protocol::BackendMessage::NoData => {}
+                crate::protocol::BackendMessage::CommandComplete(_) => {}
+                crate::protocol::BackendMessage::ReadyForQuery(_) => {
+                    if let Some(err) = error {
+                        return Err(err);
+                    }
+                    return Ok(rows);
+                }
+                crate::protocol::BackendMessage::ErrorResponse(err) => {
+                    if error.is_none() {
+                        error = Some(PgError::QueryServer(err.into()));
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    return return_with_desync(
+                        conn,
+                        unexpected_backend_message("pool fetch_all execute", &other),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Execute a QAIL command and fetch all rows (FAST VERSION).
+    /// Uses native AST-to-wire encoding and optimized recv_with_data_fast.
+    /// Skips column metadata for maximum speed.
+    pub async fn fetch_all_fast(
+        &mut self,
+        cmd: &qail_core::ast::Qail,
+    ) -> PgResult<Vec<crate::driver::PgRow>> {
+        self.fetch_all_fast_with_format(cmd, ResultFormat::Text)
+            .await
+    }
+
+    /// Execute a QAIL command and fetch all rows (FAST VERSION) with explicit result format.
+    pub async fn fetch_all_fast_with_format(
+        &mut self,
+        cmd: &qail_core::ast::Qail,
+        result_format: ResultFormat,
+    ) -> PgResult<Vec<crate::driver::PgRow>> {
+        use crate::protocol::AstEncoder;
+
+        let conn = self.conn_mut()?;
+
+        AstEncoder::encode_cmd_reuse_into_with_result_format(
+            cmd,
+            &mut conn.sql_buf,
+            &mut conn.params_buf,
+            &mut conn.write_buf,
+            result_format.as_wire_code(),
+        )
+        .map_err(|e| PgError::Encode(e.to_string()))?;
+
+        conn.flush_write_buf().await?;
+
+        let mut rows: Vec<crate::driver::PgRow> = Vec::with_capacity(32);
+        let mut error: Option<PgError> = None;
+        let mut flow = ExtendedFlowTracker::new(ExtendedFlowConfig::parse_bind_execute(true));
+
+        loop {
+            let res = conn.recv_with_data_fast().await;
+            match res {
+                Ok((msg_type, data)) => {
+                    if let Err(err) = flow.validate_msg_type(
+                        msg_type,
+                        "pool fetch_all_fast execute",
+                        error.is_some(),
+                    ) {
+                        return return_with_desync(conn, err);
+                    }
+                    match msg_type {
