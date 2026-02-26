@@ -174,3 +174,180 @@ impl PgConnection {
         Ok(())
     }
 
+    /// Execute a query with binary parameters (crate-internal).
+    /// This uses the Extended Query Protocol (Parse/Bind/Execute/Sync):
+    /// - Parameters are sent as binary bytes, skipping the string layer
+    /// - No SQL injection possible - parameters are never interpolated
+    /// - Better performance via prepared statement reuse
+    pub(crate) async fn query(
+        &mut self,
+        sql: &str,
+        params: &[Option<Vec<u8>>],
+    ) -> PgResult<Vec<Vec<Option<Vec<u8>>>>> {
+        self.query_with_result_format(sql, params, PgEncoder::FORMAT_TEXT)
+            .await
+    }
+
+    /// Execute a query with binary parameters and explicit result-column format.
+    pub(crate) async fn query_with_result_format(
+        &mut self,
+        sql: &str,
+        params: &[Option<Vec<u8>>],
+        result_format: i16,
+    ) -> PgResult<Vec<Vec<Option<Vec<u8>>>>> {
+        let bytes = PgEncoder::encode_extended_query_with_result_format(sql, params, result_format)
+            .map_err(|e| PgError::Encode(e.to_string()))?;
+        self.send_bytes(&bytes).await?;
+
+        let mut rows = Vec::new();
+
+        let mut error: Option<PgError> = None;
+        let mut flow = ExtendedFlowTracker::new(ExtendedFlowConfig::parse_bind_execute(true));
+
+        loop {
+            let msg = self.recv().await?;
+            if let Err(err) = flow.validate(&msg, "extended-query execute", error.is_some()) {
+                return return_with_desync(self, err);
+            }
+            match msg {
+                BackendMessage::ParseComplete => {}
+                BackendMessage::BindComplete => {}
+                BackendMessage::RowDescription(_) => {}
+                BackendMessage::DataRow(data) => {
+                    // Only collect rows if no error occurred
+                    if error.is_none() {
+                        rows.push(data);
+                    }
+                }
+                BackendMessage::CommandComplete(_) => {}
+                BackendMessage::NoData => {}
+                BackendMessage::ReadyForQuery(_) => {
+                    if let Some(err) = error {
+                        return Err(err);
+                    }
+                    return Ok(rows);
+                }
+                BackendMessage::ErrorResponse(err) => {
+                    if error.is_none() {
+                        error = Some(PgError::QueryServer(err.into()));
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("extended-query execute", &other),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Execute an uncached query and drain completion without materializing rows.
+    pub async fn query_count(&mut self, sql: &str, params: &[Option<Vec<u8>>]) -> PgResult<()> {
+        self.query_count_with_param_types(sql, &[], params).await
+    }
+
+    /// Execute an uncached query with explicit PostgreSQL parameter type OIDs
+    /// and drain completion without materializing rows.
+    pub async fn query_count_with_param_types(
+        &mut self,
+        sql: &str,
+        param_types: &[u32],
+        params: &[Option<Vec<u8>>],
+    ) -> PgResult<()> {
+        Self::validate_param_type_arity(params, param_types)?;
+
+        self.write_buf.clear();
+        PgEncoder::try_encode_parse_to(&mut self.write_buf, "", sql, param_types)
+            .map_err(|e| PgError::Encode(e.to_string()))?;
+        PgEncoder::encode_bind_to(&mut self.write_buf, "", params)
+            .map_err(|e| PgError::Encode(e.to_string()))?;
+        PgEncoder::encode_execute_to(&mut self.write_buf);
+        PgEncoder::encode_sync_to(&mut self.write_buf);
+
+        self.flush_write_buf().await?;
+
+        let mut error: Option<PgError> = None;
+        let mut flow = ExtendedFlowTracker::new(ExtendedFlowConfig::parse_bind_execute(true));
+
+        loop {
+            match self.recv_msg_type_fast().await {
+                Ok(msg_type) => {
+                    if let Err(err) = flow.validate_msg_type(
+                        msg_type,
+                        "extended-query count execute",
+                        error.is_some(),
+                    ) {
+                        return return_with_desync(self, err);
+                    }
+                    match msg_type {
+                        b'1' | b'2' | b'T' | b'D' | b'C' | b'n' => {}
+                        b'Z' => {
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok(());
+                        }
+                        msg_type if is_ignorable_session_msg_type(msg_type) => {}
+                        other => {
+                            return return_with_desync(
+                                self,
+                                unexpected_backend_msg_type("extended-query count execute", other),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Execute a query with bind parameters and return rows with column metadata.
+    ///
+    /// Uses the Extended Query Protocol without prepared statement caching.
+    /// This is intended for raw SQL compatibility paths that still need
+    /// `PgRow` + `ColumnInfo` for name-aware JSON conversion.
+    pub async fn query_rows(
+        &mut self,
+        sql: &str,
+        params: &[Option<Vec<u8>>],
+    ) -> PgResult<Vec<super::PgRow>> {
+        self.query_rows_with_result_format(sql, params, PgEncoder::FORMAT_TEXT)
+            .await
+    }
+
+    /// Execute a query with bind parameters and explicit result-column format,
+    /// returning rows with column metadata.
+    pub async fn query_rows_with_result_format(
+        &mut self,
+        sql: &str,
+        params: &[Option<Vec<u8>>],
+        result_format: i16,
+    ) -> PgResult<Vec<super::PgRow>> {
+        self.query_rows_with_param_types_and_result_format(sql, &[], params, result_format)
+            .await
+    }
+
+    /// Execute an uncached query and stream zero-copy rows to `on_row`.
+    ///
+    /// This is the lowest-allocation raw-SQL path for large result sets when
+    /// the caller does not need `PgRow` materialization or column-name metadata.
+    pub async fn query_visit_bytes_rows_with_result_format<F>(
+        &mut self,
+        sql: &str,
+        params: &[Option<Vec<u8>>],
+        result_format: i16,
+        on_row: F,
+    ) -> PgResult<usize>
+    where
+        F: FnMut(&super::PgBytesRow) -> PgResult<()>,
+    {
+        self.query_visit_bytes_rows_with_param_types_and_result_format(
+            sql,
