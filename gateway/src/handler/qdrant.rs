@@ -324,3 +324,330 @@ fn inject_qdrant_tenant_scope(cmd: &mut qail_core::ast::Qail, tenant_col: &str, 
         is_array_unnest: false,
     };
 
+    if matches!(cmd.action, Action::Search | Action::Scroll) {
+        if let Some(cage) = cmd
+            .cages
+            .iter_mut()
+            .find(|cage| matches!(cage.kind, CageKind::Filter) && cage.logical_op == LogicalOp::And)
+        {
+            cage.conditions.push(condition.clone());
+        } else {
+            cmd.cages.push(Cage {
+                kind: CageKind::Filter,
+                conditions: vec![condition.clone()],
+                logical_op: LogicalOp::And,
+            });
+        }
+    }
+
+    if matches!(cmd.action, Action::Upsert) {
+        let mut inserted = false;
+        for cage in cmd
+            .cages
+            .iter_mut()
+            .filter(|cage| matches!(cage.kind, CageKind::Payload))
+        {
+            cage.conditions.retain(|cond| match &cond.left {
+                Expr::Named(name) | Expr::Aliased { name, .. } => {
+                    !qdrant_reserved_field_matches(name, tenant_col)
+                }
+                _ => true,
+            });
+            if !inserted {
+                cage.conditions.push(condition.clone());
+                inserted = true;
+            }
+        }
+        if !inserted {
+            cmd.cages.push(Cage {
+                kind: CageKind::Payload,
+                conditions: vec![condition],
+                logical_op: LogicalOp::And,
+            });
+        }
+    }
+}
+
+fn rewrite_tenant_scoped_qdrant_read_id_filters(cmd: &mut qail_core::ast::Qail, tenant_id: &str) {
+    use qail_core::ast::{CageKind, Expr, Operator, Value};
+
+    for condition in cmd
+        .cages
+        .iter_mut()
+        .filter(|cage| matches!(cage.kind, CageKind::Filter))
+        .flat_map(|cage| cage.conditions.iter_mut())
+    {
+        if condition.op != Operator::Eq {
+            continue;
+        }
+        let field = match &condition.left {
+            Expr::Named(name) | Expr::Aliased { name, .. } => name.as_str(),
+            _ => continue,
+        };
+        if !qdrant_reserved_field_matches(field, "id") {
+            continue;
+        }
+        let Some(original_id) = point_id_from_value(&condition.value) else {
+            continue;
+        };
+        condition.value = match tenant_scoped_qdrant_point_id(&original_id, tenant_id) {
+            qail_qdrant::PointId::Uuid(id) => Value::String(id),
+            qail_qdrant::PointId::Num(id) => Value::Int(id as i64),
+        };
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QdrantResponseProjection {
+    folded_fields: HashSet<String>,
+    exact_fields: HashSet<String>,
+}
+
+impl QdrantResponseProjection {
+    fn contains(&self, field: &str) -> bool {
+        self.exact_fields.contains(field)
+            || self
+                .folded_fields
+                .contains(&normalize_qdrant_payload_field_name(field))
+    }
+}
+
+fn qdrant_requested_projection_segment<'a>(raw: &'a str, table: &str) -> &'a str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed
+    } else if let Some(rest) = trimmed
+        .strip_prefix(table)
+        .and_then(|rest| rest.strip_prefix('.'))
+    {
+        rest.trim()
+    } else {
+        trimmed
+    }
+}
+
+fn normalize_qdrant_payload_field_name(raw: &str) -> String {
+    raw.trim().trim_matches('"').to_ascii_lowercase()
+}
+
+fn normalize_qdrant_projection_name(raw: &str, table: &str) -> String {
+    qdrant_requested_projection_segment(raw, table)
+        .trim_matches('"')
+        .to_ascii_lowercase()
+}
+
+fn exact_qdrant_projection_name(raw: &str, table: &str) -> Option<String> {
+    let segment = qdrant_requested_projection_segment(raw, table);
+    (segment.len() >= 2 && segment.starts_with('"') && segment.ends_with('"'))
+        .then(|| segment.trim_matches('"').to_string())
+}
+
+fn qdrant_projection_is_wildcard(raw: &str, table: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        return false;
+    }
+    trimmed == "*" || trimmed.strip_prefix(table).is_some_and(|rest| rest == ".*")
+}
+
+fn qdrant_response_projection_from_cmd(
+    cmd: &qail_core::ast::Qail,
+) -> Result<Option<QdrantResponseProjection>, ApiError> {
+    use qail_core::ast::Expr;
+
+    if cmd.columns.is_empty() {
+        return Ok(None);
+    }
+
+    let mut folded_fields = HashSet::new();
+    let mut exact_fields = HashSet::new();
+    let mut has_wildcard = false;
+    for expr in &cmd.columns {
+        let name = match expr {
+            Expr::Named(name) | Expr::Aliased { name, .. } => name,
+            other => {
+                return Err(ApiError::bad_request(
+                    "INVALID_QDRANT_PROJECTION",
+                    format!("Qdrant projections require named payload fields, got {other:?}"),
+                ));
+            }
+        };
+        if qdrant_projection_is_wildcard(name, &cmd.table) {
+            has_wildcard = true;
+            continue;
+        }
+        let (normalized, exact_match) = match exact_qdrant_projection_name(name, &cmd.table) {
+            Some(exact) => (exact, true),
+            None => (normalize_qdrant_projection_name(name, &cmd.table), false),
+        };
+        if normalized.is_empty() {
+            return Err(ApiError::bad_request(
+                "INVALID_QDRANT_PROJECTION",
+                "Qdrant projection field cannot be empty",
+            ));
+        }
+        if exact_match {
+            exact_fields.insert(normalized);
+        } else {
+            folded_fields.insert(normalized);
+        }
+    }
+
+    if has_wildcard && (!folded_fields.is_empty() || !exact_fields.is_empty()) {
+        return Err(ApiError::bad_request(
+            "INVALID_QDRANT_PROJECTION",
+            "Qdrant wildcard projection cannot be mixed with named payload fields",
+        ));
+    }
+    if has_wildcard {
+        return Ok(None);
+    }
+
+    Ok(Some(QdrantResponseProjection {
+        folded_fields,
+        exact_fields,
+    }))
+}
+
+fn qdrant_should_request_vectors(
+    cmd: &qail_core::ast::Qail,
+    projection: Option<&QdrantResponseProjection>,
+) -> bool {
+    projection.map_or(cmd.with_vector, |projection| projection.contains("vector"))
+}
+
+fn verify_qdrant_points_tenant_boundary(
+    points: &[qail_qdrant::ScoredPoint],
+    expected_tenant_id: &str,
+    tenant_col: &str,
+    collection: &str,
+    endpoint: &str,
+) -> Result<(), ApiError> {
+    for (idx, point) in points.iter().enumerate() {
+        let Some(value) = point.payload.get(tenant_col) else {
+            tracing::error!(
+                collection = %collection,
+                endpoint = %endpoint,
+                row = idx,
+                tenant_col = %tenant_col,
+                "TENANT_BOUNDARY_VIOLATION - Qdrant point missing tenant payload"
+            );
+            return Err(ApiError::with_code(
+                "TENANT_BOUNDARY_VIOLATION",
+                "Data integrity error",
+            ));
+        };
+        if !matches!(value, qail_qdrant::PayloadValue::String(actual) if actual == expected_tenant_id)
+        {
+            tracing::error!(
+                collection = %collection,
+                endpoint = %endpoint,
+                row = idx,
+                tenant_col = %tenant_col,
+                expected = %expected_tenant_id,
+                actual = ?value,
+                "TENANT_BOUNDARY_VIOLATION - Qdrant tenant payload mismatch"
+            );
+            return Err(ApiError::with_code(
+                "TENANT_BOUNDARY_VIOLATION",
+                "Data integrity error",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn split_filter_conditions(
+    cmd: &qail_core::ast::Qail,
+) -> (
+    Vec<qail_core::ast::Condition>,
+    Vec<Vec<qail_core::ast::Condition>>,
+) {
+    use qail_core::ast::{CageKind, LogicalOp};
+
+    let mut must_conditions = Vec::new();
+    let mut should_groups = Vec::new();
+    for cage in cmd
+        .cages
+        .iter()
+        .filter(|c| matches!(c.kind, CageKind::Filter))
+    {
+        match cage.logical_op {
+            LogicalOp::And => must_conditions.extend(cage.conditions.iter().cloned()),
+            LogicalOp::Or => {
+                if !cage.conditions.is_empty() {
+                    should_groups.push(cage.conditions.to_vec());
+                }
+            }
+        }
+    }
+    (must_conditions, should_groups)
+}
+
+fn qdrant_limit_from_cmd(
+    cmd: &qail_core::ast::Qail,
+    max_result_rows: usize,
+) -> Result<u64, ApiError> {
+    use qail_core::ast::CageKind;
+
+    let mut requested = None;
+    for cage in &cmd.cages {
+        if let CageKind::Limit(n) = cage.kind
+            && requested.replace(n).is_some()
+        {
+            return Err(ApiError::parse_error(
+                "Duplicate Qdrant LIMIT clauses are not supported",
+            ));
+        }
+    }
+    let requested = requested.unwrap_or(10);
+    if requested == 0 {
+        return Err(ApiError::parse_error(
+            "Qdrant limit must be greater than zero",
+        ));
+    }
+
+    Ok((requested as u64).min(max_result_rows.max(1) as u64))
+}
+
+fn qdrant_scroll_limit_from_cmd(
+    cmd: &qail_core::ast::Qail,
+    max_result_rows: usize,
+) -> Result<u32, ApiError> {
+    let limit = qdrant_limit_from_cmd(cmd, max_result_rows)?;
+    Ok(u32::try_from(limit).unwrap_or(u32::MAX))
+}
+
+fn qdrant_scroll_offset_from_cmd(
+    cmd: &qail_core::ast::Qail,
+) -> Result<Option<qail_qdrant::PointId>, ApiError> {
+    use qail_core::ast::CageKind;
+
+    let mut offset = None;
+    for cage in &cmd.cages {
+        if let CageKind::Offset(n) = cage.kind
+            && offset.replace(n).is_some()
+        {
+            return Err(ApiError::parse_error(
+                "Duplicate Qdrant OFFSET clauses are not supported",
+            ));
+        }
+    }
+    let Some(offset) = offset else {
+        return Ok(None);
+    };
+    let offset = u64::try_from(offset)
+        .map_err(|_| ApiError::parse_error("Qdrant scroll offset is too large"))?;
+    Ok(Some(qail_qdrant::PointId::Num(offset)))
+}
+
+fn qdrant_point_id_to_json(id: &qail_qdrant::PointId) -> serde_json::Value {
+    match id {
+        qail_qdrant::PointId::Num(id) => serde_json::Value::Number((*id).into()),
+        qail_qdrant::PointId::Uuid(id) => serde_json::Value::String(id.clone()),
+    }
+}
+
+fn qdrant_scroll_metadata(next_offset: Option<&qail_qdrant::PointId>) -> Option<ResponseMetadata> {
+    next_offset.map(|offset| ResponseMetadata {
+        request_id: String::new(),
