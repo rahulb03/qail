@@ -454,3 +454,118 @@ impl PooledConnection {
                         return return_with_desync(conn, err);
                     }
                     match msg_type {
+                        b'D' => {
+                            if error.is_none()
+                                && let Some(columns) = data
+                            {
+                                rows.push(crate::driver::PgRow {
+                                    columns,
+                                    column_info: None,
+                                });
+                            }
+                        }
+                        b'Z' => {
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok(rows);
+                        }
+                        _ => {}
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        if error.is_none() {
+                            error = Some(e);
+                        }
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Execute a QAIL command and fetch all rows (CACHED).
+    /// Uses prepared statement caching: Parse+Describe on first call,
+    /// then Bind+Execute only on subsequent calls with the same SQL shape.
+    /// This matches PostgREST's behavior for fair benchmarks.
+    pub async fn fetch_all_cached(
+        &mut self,
+        cmd: &qail_core::ast::Qail,
+    ) -> PgResult<Vec<crate::driver::PgRow>> {
+        self.fetch_all_cached_with_format(cmd, ResultFormat::Text)
+            .await
+    }
+
+    /// Execute a QAIL command and fetch all rows (CACHED) with explicit result format.
+    pub async fn fetch_all_cached_with_format(
+        &mut self,
+        cmd: &qail_core::ast::Qail,
+        result_format: ResultFormat,
+    ) -> PgResult<Vec<crate::driver::PgRow>> {
+        let mut retried = false;
+        loop {
+            match self
+                .fetch_all_cached_with_format_once(cmd, result_format)
+                .await
+            {
+                Ok(rows) => return Ok(rows),
+                Err(err)
+                    if !retried
+                        && (err.is_prepared_statement_retryable()
+                            || err.is_prepared_statement_already_exists()) =>
+                {
+                    retried = true;
+                    if err.is_prepared_statement_retryable()
+                        && let Some(conn) = self.conn.as_mut()
+                    {
+                        conn.clear_prepared_statement_state();
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Execute a QAIL command and decode rows into typed structs (CACHED, text format).
+    pub async fn fetch_typed<T: crate::driver::row::QailRow>(
+        &mut self,
+        cmd: &qail_core::ast::Qail,
+    ) -> PgResult<Vec<T>> {
+        self.fetch_typed_with_format(cmd, ResultFormat::Text).await
+    }
+
+    /// Execute a QAIL command and decode rows into typed structs with explicit result format.
+    ///
+    /// Use [`ResultFormat::Binary`] for binary wire values; row decoders should use
+    /// metadata-aware helpers like `PgRow::try_get()` / `try_get_by_name()`.
+    pub async fn fetch_typed_with_format<T: crate::driver::row::QailRow>(
+        &mut self,
+        cmd: &qail_core::ast::Qail,
+        result_format: ResultFormat,
+    ) -> PgResult<Vec<T>> {
+        let rows = self
+            .fetch_all_cached_with_format(cmd, result_format)
+            .await?;
+        Ok(rows.iter().map(T::from_row).collect())
+    }
+
+    /// Execute a QAIL command and decode one typed row (CACHED, text format).
+    pub async fn fetch_one_typed<T: crate::driver::row::QailRow>(
+        &mut self,
+        cmd: &qail_core::ast::Qail,
+    ) -> PgResult<Option<T>> {
+        self.fetch_one_typed_with_format(cmd, ResultFormat::Text)
+            .await
+    }
+
+    /// Execute a QAIL command and decode one typed row with explicit result format.
+    pub async fn fetch_one_typed_with_format<T: crate::driver::row::QailRow>(
+        &mut self,
+        cmd: &qail_core::ast::Qail,
+        result_format: ResultFormat,
+    ) -> PgResult<Option<T>> {
+        let rows = self
+            .fetch_all_cached_with_format(cmd, result_format)
+            .await?;

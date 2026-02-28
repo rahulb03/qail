@@ -228,3 +228,118 @@ fn drain_copy_text_rows<F>(pending: &mut Vec<u8>, chunk: &[u8], on_row: &mut F) 
 where
     F: FnMut(Vec<String>) -> PgResult<()>,
 {
+    pending.extend_from_slice(chunk);
+    // Rows are read in place from a moving offset and the consumed prefix is
+    // shifted out once. Draining after every row moved the whole remaining
+    // buffer each time: quadratic in a frame of many small rows.
+    let mut consumed = 0usize;
+    let result = loop {
+        let Some(len) = pending[consumed..].iter().position(|&b| b == b'\n') else {
+            break Ok(());
+        };
+        let row = parse_copy_text_row(&pending[consumed..consumed + len]);
+        consumed += len + 1;
+        if let Err(e) = row.and_then(&mut *on_row) {
+            break Err(e);
+        }
+    };
+    // A failed row is consumed with the rows before it; the rest stay pending.
+    pending.drain(..consumed);
+    result?;
+    // Cap only the residual partial row: CopyData boundaries are arbitrary,
+    // so a large frame full of complete newline-terminated rows is legal —
+    // only a single row growing across frames without a newline is not.
+    if pending.len() > MAX_COPY_TEXT_ROW_BYTES {
+        let buffered = pending.len();
+        pending.clear();
+        return Err(PgError::Protocol(format!(
+            "COPY text row exceeds {} bytes without a newline ({} buffered)",
+            MAX_COPY_TEXT_ROW_BYTES, buffered
+        )));
+    }
+    Ok(())
+}
+
+fn flush_pending_copy_text_row(pending: &[u8]) -> PgResult<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    Err(PgError::Protocol(
+        "COPY text stream ended with a truncated row without final newline".to_string(),
+    ))
+}
+
+impl PgConnection {
+    /// **Fast** bulk insert using COPY protocol with zero-allocation encoding.
+    /// Encodes all rows into a single buffer and writes with one syscall.
+    /// ~2x faster than `copy_in_internal` due to batched I/O.
+    pub(crate) async fn copy_in_fast(
+        &mut self,
+        table: &str,
+        columns: &[String],
+        rows: &[Vec<qail_core::ast::Value>],
+    ) -> PgResult<u64> {
+        use crate::protocol::try_encode_copy_batch;
+
+        let cols: Vec<String> = columns
+            .iter()
+            .map(|c| quote_copy_column_ident(c))
+            .collect::<PgResult<_>>()?;
+        let sql = format!(
+            "COPY {} ({}) FROM STDIN",
+            quote_copy_table_ref(table)?,
+            cols.join(", ")
+        );
+
+        // Encode before opening COPY mode so invalid AST data cannot leave the
+        // connection waiting for CopyFail/CopyDone cleanup.
+        let batch_data = try_encode_copy_batch(rows)?;
+
+        // Send COPY command
+        let bytes = PgEncoder::try_encode_query_string(&sql)?;
+        self.send_bytes(&bytes).await?;
+
+        // Wait for CopyInResponse
+        let mut startup_error: Option<PgError> = None;
+        loop {
+            let msg = self.recv().await?;
+            match msg {
+                BackendMessage::CopyInResponse { .. } => {
+                    if let Some(err) = startup_error {
+                        return return_with_desync(self, err);
+                    }
+                    break;
+                }
+                BackendMessage::ReadyForQuery(_) => {
+                    return return_with_desync(
+                        self,
+                        startup_error.unwrap_or_else(|| {
+                            PgError::Protocol(
+                                "COPY IN failed before CopyInResponse (unexpected ReadyForQuery)"
+                                    .to_string(),
+                            )
+                        }),
+                    );
+                }
+                BackendMessage::ErrorResponse(err) => {
+                    if startup_error.is_none() {
+                        startup_error = Some(PgError::QueryServer(err.into()));
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("copy-in startup", &other),
+                    );
+                }
+            }
+        }
+
+        // Single write for entire batch!
+        self.send_copy_data(&batch_data).await?;
+
+        // Send CopyDone
+        self.send_copy_done().await?;
+
+        // Wait for CommandComplete
