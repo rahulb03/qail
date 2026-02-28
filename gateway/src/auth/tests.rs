@@ -117,3 +117,123 @@ fn test_administrator_pascal_case_bypasses_rls() {
         "Administrator (PascalCase) role should bypass RLS"
     );
 }
+
+#[test]
+fn test_administrator_without_platform_claim_does_not_bypass_rls() {
+    let auth = AuthContext {
+        user_id: "tenant-admin".to_string(),
+        role: "administrator".to_string(),
+        tenant_id: None,
+        claims: HashMap::new(),
+    };
+    assert!(!auth.is_platform_admin());
+    let rls = auth.to_rls_context();
+    assert!(!rls.bypasses_rls());
+}
+
+#[test]
+fn test_tenant_scoped_administrator_does_not_bypass_rls() {
+    let auth = AuthContext {
+        user_id: "tenant-admin".to_string(),
+        role: "administrator".to_string(),
+        tenant_id: Some("tenant-123".to_string()),
+        claims: HashMap::new(),
+    };
+    let rls = auth.to_rls_context();
+    assert!(
+        !rls.bypasses_rls(),
+        "tenant-scoped administrator must NOT bypass RLS"
+    );
+    assert_eq!(rls.tenant_id, "tenant-123");
+}
+
+#[test]
+fn test_super_admin_does_not_bypass_rls() {
+    // Tenant-level super_admin should NOT bypass RLS
+    let auth = AuthContext {
+        user_id: "scoot-user".to_string(),
+        role: "super_admin".to_string(),
+        tenant_id: Some("tenant-123".to_string()),
+        claims: HashMap::new(),
+    };
+    let rls = auth.to_rls_context();
+    assert!(!rls.bypasses_rls(), "super_admin should NOT bypass RLS");
+    assert_eq!(rls.tenant_id, "tenant-123");
+}
+
+#[test]
+fn test_platform_admin_helper_requires_empty_tenant() {
+    let platform = AuthContext {
+        user_id: "platform-admin".to_string(),
+        role: "administrator".to_string(),
+        tenant_id: None,
+        claims: platform_admin_claims(),
+    };
+    assert!(platform.is_platform_admin());
+    assert!(platform.can_use_branching());
+
+    let tenant_scoped = AuthContext {
+        user_id: "tenant-admin".to_string(),
+        role: "administrator".to_string(),
+        tenant_id: Some("tenant-123".to_string()),
+        claims: HashMap::new(),
+    };
+    assert!(!tenant_scoped.is_platform_admin());
+    assert!(!tenant_scoped.can_use_branching());
+}
+
+#[test]
+fn test_platform_admin_helper_requires_explicit_claim() {
+    let no_claim = AuthContext {
+        user_id: "platform-admin".to_string(),
+        role: "administrator".to_string(),
+        tenant_id: None,
+        claims: HashMap::new(),
+    };
+    assert!(!no_claim.is_platform_admin());
+    assert!(!no_claim.can_use_branching());
+}
+
+#[test]
+fn test_platform_admin_helper_rejects_legacy_is_platform_admin_claim() {
+    let auth = AuthContext {
+        user_id: "platform-admin".to_string(),
+        role: "administrator".to_string(),
+        tenant_id: None,
+        claims: {
+            let mut claims = HashMap::new();
+            claims.insert(
+                "is_platform_admin".to_string(),
+                serde_json::Value::Bool(true),
+            );
+            claims
+        },
+    };
+    assert!(!auth.has_platform_admin_claim());
+    assert!(!auth.is_platform_admin());
+    assert!(!auth.can_use_branching());
+}
+
+#[test]
+fn test_platform_admin_helper_rejects_legacy_qail_platform_admin_claim() {
+    let auth = AuthContext {
+        user_id: "platform-admin".to_string(),
+        role: "administrator".to_string(),
+        tenant_id: None,
+        claims: {
+            let mut claims = HashMap::new();
+            claims.insert(
+                "qail_platform_admin".to_string(),
+                serde_json::Value::Bool(true),
+            );
+            claims
+        },
+    };
+    assert!(!auth.has_platform_admin_claim());
+    assert!(!auth.is_platform_admin());
+    assert!(!auth.can_use_branching());
+}
+
+#[test]
+fn test_explain_admin_helper_rejects_legacy_roles() {
+    let admin = AuthContext {
