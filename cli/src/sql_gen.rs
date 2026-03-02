@@ -111,3 +111,116 @@ pub fn cmd_to_sql(cmd: &Qail) -> String {
                                 }
                             }
                         }
+
+                        if !is_pk && !is_nullable {
+                            col_def.push_str(" NOT NULL");
+                        }
+
+                        Some(col_def)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            sql.push_str(&cols.join(", "));
+            sql.push(')');
+            sql
+        }
+        Action::Drop => {
+            format!("DROP TABLE IF EXISTS {}", cmd.table)
+        }
+        Action::Alter => {
+            // ADD COLUMN
+            if let Some(Expr::Def {
+                name,
+                data_type,
+                constraints,
+            }) = cmd.columns.first()
+            {
+                let mut sql = format!(
+                    "ALTER TABLE {} ADD COLUMN {} {}",
+                    cmd.table, name, data_type
+                );
+                if !constraints.contains(&Constraint::Nullable) {
+                    sql.push_str(" NOT NULL");
+                }
+                for c in constraints {
+                    match c {
+                        Constraint::Nullable => {}
+                        Constraint::Unique => sql.push_str(" UNIQUE"),
+                        Constraint::Default(v) => sql.push_str(&format!(" DEFAULT {}", v)),
+                        Constraint::References(target) => {
+                            sql.push_str(&format!(" REFERENCES {}", target))
+                        }
+                        Constraint::Check(vals) => append_column_check_sql(&mut sql, name, vals),
+                        other => {
+                            if let Some(fragment) = column_property_sql(other) {
+                                sql.push_str(&fragment);
+                            }
+                        }
+                    }
+                }
+                return sql;
+            }
+            format!("ALTER TABLE {} ADD COLUMN ...", cmd.table)
+        }
+        Action::AlterDrop => {
+            // DROP COLUMN
+            if let Some(Expr::Named(name)) = cmd.columns.first() {
+                return format!("ALTER TABLE {} DROP COLUMN {}", cmd.table, name);
+            }
+            if let Some(Expr::Def { name, .. }) = cmd.columns.first() {
+                return format!("ALTER TABLE {} DROP COLUMN {}", cmd.table, name);
+            }
+            format!("ALTER TABLE {} DROP COLUMN ...", cmd.table)
+        }
+        Action::AlterAddConstraint => {
+            let name = cmd.channel.as_deref().unwrap_or("...");
+            let expr = cmd.payload.as_deref().unwrap_or("...");
+            format!(
+                "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({})",
+                cmd.table, name, expr
+            )
+        }
+        Action::AlterDropConstraint => {
+            let name = cmd.channel.as_deref().unwrap_or("...");
+            format!("ALTER TABLE {} DROP CONSTRAINT {}", cmd.table, name)
+        }
+        Action::Index => {
+            if let Some(ref idx) = cmd.index_def {
+                let unique = if idx.unique { "UNIQUE " } else { "" };
+                let concurrently = if idx.concurrently {
+                    "CONCURRENTLY "
+                } else {
+                    ""
+                };
+                let table = if idx.table.trim().is_empty() {
+                    cmd.table.as_str()
+                } else {
+                    idx.table.as_str()
+                };
+                let mut sql = format!(
+                    "CREATE {}INDEX {}{} ON {} ({})",
+                    unique,
+                    concurrently,
+                    idx.name,
+                    table,
+                    idx.columns.join(", ")
+                );
+                if let Some(method) = &idx.index_type
+                    && !method.trim().is_empty()
+                {
+                    sql = format!(
+                        "CREATE {}INDEX {}{} ON {} USING {} ({})",
+                        unique,
+                        concurrently,
+                        idx.name,
+                        table,
+                        method.trim(),
+                        idx.columns.join(", ")
+                    );
+                }
+                if !idx.include.is_empty() {
+                    sql.push_str(" INCLUDE (");
+                    sql.push_str(&idx.include.join(", "));
+                    sql.push(')');
