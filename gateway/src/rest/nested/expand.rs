@@ -144,3 +144,149 @@ pub async fn expand_nested(
                     }
                     related.insert(key, json);
                 }
+
+                for row in data.iter_mut() {
+                    if let Some(parent_key_value) = row.get(&plan.parent_key_column) {
+                        let key = json_value_key(parent_key_value);
+                        if let Some(related_row) = related.get(&key)
+                            && let Some(obj) = row.as_object_mut()
+                        {
+                            obj.insert(rel.to_string(), related_row.clone());
+                        }
+                    }
+                }
+            }
+            NestedRelationKind::ReverseArray => {
+                let mut grouped: HashMap<String, Vec<Value>> = HashMap::new();
+                for mut json in related_rows {
+                    let key = match related_match_key(&json, &plan.related_match_column, rel) {
+                        Ok(key) => key,
+                        Err(err) => {
+                            conn.release().await;
+                            return Err(err);
+                        }
+                    };
+                    if let Some(ref scope_column) = related_tenant_column {
+                        strip_json_column(&mut json, scope_column);
+                    }
+                    grouped.entry(key).or_default().push(json);
+                }
+
+                for row in data.iter_mut() {
+                    if let Some(parent_key_value) = row.get(&plan.parent_key_column) {
+                        let key = json_value_key(parent_key_value);
+                        let children = grouped.get(&key).cloned().unwrap_or_default();
+                        if let Some(obj) = row.as_object_mut() {
+                            obj.insert(rel.to_string(), serde_json::json!(children));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Release connection back to pool
+    conn.release().await;
+
+    Ok(())
+}
+
+fn strip_json_column(row: &mut Value, column: &str) {
+    if let Some(object) = row.as_object_mut() {
+        object.remove(column);
+    }
+}
+
+fn related_match_key(row: &Value, match_column: &str, relation: &str) -> Result<String, ApiError> {
+    row.get(match_column).map(json_value_key).ok_or_else(|| {
+        ApiError::internal(format!(
+            "Nested expansion for relation '{}' returned a row missing match column '{}'",
+            relation, match_column
+        ))
+    })
+}
+
+fn relation_registry_for_pair(
+    schema: &crate::schema::SchemaRegistry,
+    left_table: &str,
+    right_table: &str,
+) -> RelationRegistry {
+    let mut relations = RelationRegistry::new();
+    if let Some((fk_col, ref_col)) = schema.relation_for(left_table, right_table) {
+        relations.register(left_table, fk_col, right_table, ref_col);
+    }
+    if let Some((fk_col, ref_col)) = schema.relation_for(right_table, left_table) {
+        relations.register(right_table, fk_col, left_table, ref_col);
+    }
+    relations
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::SchemaRegistry;
+
+    #[test]
+    fn relation_registry_adapter_registers_forward_relation() {
+        let mut schema = SchemaRegistry::new();
+        schema
+            .load_from_qail_str(
+                r#"
+table users {
+    id uuid primary_key
+}
+
+table posts {
+    id uuid primary_key
+    user_id uuid references users(id)
+}
+"#,
+            )
+            .expect("schema should parse");
+
+        let rel = relation_registry_for_pair(&schema, "posts", "users");
+        assert_eq!(rel.get("posts", "users"), Some(("user_id", "id")));
+    }
+
+    #[test]
+    fn relation_registry_adapter_registers_reverse_relation_for_planner() {
+        let mut schema = SchemaRegistry::new();
+        schema
+            .load_from_qail_str(
+                r#"
+table users {
+    id uuid primary_key
+}
+
+table posts {
+    id uuid primary_key
+    user_id uuid references users(id)
+}
+"#,
+            )
+            .expect("schema should parse");
+
+        // Asking for users -> posts should still register the underlying
+        // posts -> users FK so reverse planning can resolve it.
+        let rel = relation_registry_for_pair(&schema, "users", "posts");
+        assert_eq!(rel.get("posts", "users"), Some(("user_id", "id")));
+    }
+
+    #[test]
+    fn related_match_key_rejects_rows_missing_match_column() {
+        let row = serde_json::json!({"id": "post-1"});
+
+        let err = related_match_key(&row, "user_id", "posts").unwrap_err();
+
+        assert_eq!(err.code, "INTERNAL_ERROR");
+    }
+
+    #[test]
+    fn related_match_key_accepts_scalar_match_column() {
+        let row = serde_json::json!({"user_id": 42});
+
+        let key = related_match_key(&row, "user_id", "posts").unwrap();
+
+        assert_eq!(key, "42");
+    }
+}

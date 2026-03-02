@@ -1028,3 +1028,347 @@ async fn verify_applied_commands_effects(
     }
 
     if failures.is_empty() {
+        return Ok(());
+    }
+
+    let detail = failures
+        .into_iter()
+        .take(8)
+        .collect::<Vec<_>>()
+        .join("\n  - ");
+    bail!(
+        "Post-apply verification failed for '{}':\n  - {}",
+        migration_name,
+        detail
+    );
+}
+
+fn split_schema_ident(name: &str) -> (&str, &str) {
+    if let Some((schema, object)) = name.rsplit_once('.') {
+        let schema = schema.trim();
+        let object = object.trim();
+        if !schema.is_empty() && !object.is_empty() {
+            return (schema, object);
+        }
+    }
+    ("public", name.trim())
+}
+
+fn strip_optional_if_exists_prefix(name: &str) -> String {
+    let tokens: Vec<&str> = name.split_whitespace().collect();
+    if tokens.len() >= 3
+        && tokens[0].eq_ignore_ascii_case("if")
+        && tokens[1].eq_ignore_ascii_case("exists")
+    {
+        tokens[2..].join(" ")
+    } else {
+        name.trim().to_string()
+    }
+}
+
+fn parse_rename_expr(raw: &str) -> Option<(&str, &str)> {
+    let (left, right) = raw.split_once("->")?;
+    let left = left.trim();
+    let right = right.trim();
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    Some((left, right))
+}
+
+fn extract_column_names(columns: &[Expr]) -> Vec<String> {
+    columns
+        .iter()
+        .filter_map(|expr| match expr {
+            Expr::Named(name) => Some(name.trim().to_string()),
+            Expr::Def { name, .. } => Some(name.trim().to_string()),
+            _ => None,
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+async fn table_exists(pg: &mut qail_pg::PgDriver, table: &str) -> Result<bool> {
+    let (schema, table_name) = split_schema_ident(table);
+    let cmd = Qail::get("information_schema.tables")
+        .column_expr(crate::util::qail_exists_projection())
+        .where_eq("table_schema", schema)
+        .where_eq("table_name", table_name)
+        .limit(1);
+    let rows = pg
+        .fetch_all(&cmd)
+        .await
+        .with_context(|| format!("Failed table existence check for '{}'", table))?;
+    Ok(!rows.is_empty())
+}
+
+fn collect_policy_final_expectations(cmds: &[Qail]) -> HashMap<(String, String), bool> {
+    let mut expected = HashMap::<(String, String), bool>::new();
+    for cmd in cmds {
+        match cmd.action {
+            Action::CreatePolicy => {
+                if let Some(policy) = &cmd.policy_def {
+                    expected.insert((policy.table.clone(), policy.name.clone()), true);
+                }
+            }
+            Action::DropPolicy => {
+                if let Some(policy_name) = cmd.payload.as_ref() {
+                    expected.insert((cmd.table.clone(), policy_name.clone()), false);
+                }
+            }
+            _ => {}
+        }
+    }
+    expected
+}
+
+fn collect_constraint_final_expectations(cmds: &[Qail]) -> HashMap<(String, String), bool> {
+    let mut expected = HashMap::<(String, String), bool>::new();
+    for cmd in cmds {
+        match cmd.action {
+            Action::AlterAddConstraint => {
+                let name = cmd.channel.as_deref().unwrap_or("").trim().to_string();
+                expected.insert((cmd.table.clone(), name), true);
+            }
+            Action::AlterDropConstraint => {
+                let name = cmd.channel.as_deref().unwrap_or("").trim().to_string();
+                expected.insert((cmd.table.clone(), name), false);
+            }
+            _ => {}
+        }
+    }
+    expected
+}
+
+async fn column_exists(pg: &mut qail_pg::PgDriver, table: &str, column: &str) -> Result<bool> {
+    let (schema, table_name) = split_schema_ident(table);
+    let cmd = Qail::get("information_schema.columns")
+        .column_expr(crate::util::qail_exists_projection())
+        .where_eq("table_schema", schema)
+        .where_eq("table_name", table_name)
+        .where_eq("column_name", column)
+        .limit(1);
+    let rows = pg.fetch_all(&cmd).await.with_context(|| {
+        format!(
+            "Failed column existence check for '{}.{}'",
+            table_name, column
+        )
+    })?;
+    Ok(!rows.is_empty())
+}
+
+struct LiveColumnDefinition {
+    data_type: String,
+    udt_name: Option<String>,
+    character_maximum_length: Option<i32>,
+    numeric_precision: Option<i32>,
+    numeric_scale: Option<i32>,
+    datetime_precision: Option<i32>,
+    /// Interval field restriction, e.g. `DAY TO SECOND(3)`.
+    interval_type: Option<String>,
+    nullable: bool,
+}
+
+async fn live_column_definition(
+    pg: &mut qail_pg::PgDriver,
+    table: &str,
+    column: &str,
+) -> Result<Option<LiveColumnDefinition>> {
+    let (schema, table_name) = split_schema_ident(table);
+    let cmd = Qail::get("information_schema.columns")
+        .columns([
+            "data_type",
+            "udt_name",
+            "is_nullable",
+            "character_maximum_length",
+            "numeric_precision",
+            "numeric_scale",
+            "datetime_precision",
+            "interval_type",
+        ])
+        .where_eq("table_schema", schema)
+        .where_eq("table_name", table_name)
+        .where_eq("column_name", column)
+        .limit(1);
+    let rows = pg.fetch_all(&cmd).await.with_context(|| {
+        format!(
+            "Failed column definition check for '{}.{}'",
+            table_name, column
+        )
+    })?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let data_type = row
+        .get_string(0)
+        .ok_or_else(|| anyhow!("Missing data_type for '{}.{}'", table, column))?;
+    let is_nullable = row
+        .get_string(2)
+        .ok_or_else(|| anyhow!("Missing is_nullable for '{}.{}'", table, column))?;
+    Ok(Some(LiveColumnDefinition {
+        data_type,
+        udt_name: row.get_string(1),
+        character_maximum_length: row.get_i32(3),
+        numeric_precision: row.get_i32(4),
+        numeric_scale: row.get_i32(5),
+        datetime_precision: row.get_i32(6),
+        interval_type: row.get_string(7),
+        nullable: is_nullable.eq_ignore_ascii_case("YES"),
+    }))
+}
+
+async fn verify_created_table_shape(
+    pg: &mut qail_pg::PgDriver,
+    cmd: &Qail,
+    failures: &mut Vec<String>,
+) -> Result<()> {
+    for column in &cmd.columns {
+        let Expr::Def {
+            name,
+            data_type,
+            constraints,
+        } = column
+        else {
+            continue;
+        };
+
+        let Some(live) = live_column_definition(pg, &cmd.table, name).await? else {
+            failures.push(format!(
+                "expected column '{}.{}' to exist for adopted table",
+                cmd.table, name
+            ));
+            continue;
+        };
+
+        if !column_type_matches(data_type, &live) {
+            failures.push(format!(
+                "expected column '{}.{}' type '{}' but found '{}'",
+                cmd.table,
+                name,
+                data_type,
+                live_type_label(&live)
+            ));
+        }
+
+        if !constraints
+            .iter()
+            .any(|constraint| matches!(constraint, Constraint::Nullable))
+            && live.nullable
+        {
+            failures.push(format!(
+                "expected column '{}.{}' to be NOT NULL",
+                cmd.table, name
+            ));
+        }
+
+        if constraints
+            .iter()
+            .any(|constraint| matches!(constraint, Constraint::PrimaryKey))
+            && !column_has_constraint_type(pg, &cmd.table, name, "PRIMARY KEY").await?
+        {
+            failures.push(format!(
+                "expected column '{}.{}' to be PRIMARY KEY",
+                cmd.table, name
+            ));
+        }
+
+        if constraints
+            .iter()
+            .any(|constraint| matches!(constraint, Constraint::Unique))
+            && !column_has_constraint_type(pg, &cmd.table, name, "UNIQUE").await?
+        {
+            failures.push(format!(
+                "expected column '{}.{}' to be UNIQUE",
+                cmd.table, name
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+async fn verify_table_constraints(
+    pg: &mut qail_pg::PgDriver,
+    cmd: &Qail,
+    failures: &mut Vec<String>,
+) -> Result<()> {
+    for constraint in &cmd.table_constraints {
+        match constraint {
+            TableConstraint::PrimaryKey(columns) => {
+                if !table_has_key_constraint(pg, &cmd.table, "PRIMARY KEY", columns).await? {
+                    failures.push(format!(
+                        "expected table '{}' to have PRIMARY KEY ({})",
+                        cmd.table,
+                        columns.join(", ")
+                    ));
+                }
+            }
+            TableConstraint::Unique(columns) => {
+                if !table_has_key_constraint(pg, &cmd.table, "UNIQUE", columns).await? {
+                    failures.push(format!(
+                        "expected table '{}' to have UNIQUE ({})",
+                        cmd.table,
+                        columns.join(", ")
+                    ));
+                }
+            }
+            TableConstraint::TemporalKey {
+                name,
+                primary,
+                columns,
+                period,
+            } => {
+                let kind = if *primary { "PRIMARY KEY" } else { "UNIQUE" };
+                let mut key_columns = columns.clone();
+                key_columns.push(period.clone());
+                if !table_has_key_constraint(pg, &cmd.table, kind, &key_columns).await?
+                    || !table_has_temporal_constraint(pg, &cmd.table, name.as_deref(), kind).await?
+                {
+                    failures.push(format!(
+                        "expected table '{}' to have {} ({}, {} WITHOUT OVERLAPS)",
+                        cmd.table,
+                        kind,
+                        columns.join(", "),
+                        period
+                    ));
+                }
+            }
+            TableConstraint::ForeignKey {
+                name,
+                columns,
+                ref_table,
+                ref_columns,
+                period,
+                on_delete,
+                on_update,
+                deferrable,
+                options,
+            } => {
+                if *period
+                    && !table_has_temporal_constraint(
+                        pg,
+                        &cmd.table,
+                        name.as_deref(),
+                        "FOREIGN KEY",
+                    )
+                    .await?
+                {
+                    failures.push(format!(
+                        "expected table '{}' to have a PERIOD foreign key ({})",
+                        cmd.table,
+                        columns.join(", ")
+                    ));
+                }
+                let expected = ExpectedForeignKeyConstraint {
+                    name: name.as_deref(),
+                    columns,
+                    ref_table,
+                    ref_columns,
+                    on_delete: on_delete.as_deref(),
+                    on_update: on_update.as_deref(),
+                    deferrable: deferrable.as_deref(),
+                    options,
+                };
+                if !table_has_foreign_key_constraint(pg, &cmd.table, &expected).await? {
+                    failures.push(format!(
+                        "expected table '{}' to have FOREIGN KEY ({}) REFERENCES {}({})",
