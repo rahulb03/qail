@@ -184,3 +184,96 @@ fn required_string(
 
 fn rpc_contract_from_row(
     row: &qail_pg::PgRow,
+    rpc_allow_list: &HashSet<String>,
+) -> Result<Option<Value>, ApiError> {
+    let schema_name = required_string(row, "schema_name", 0, "schema_name")?;
+    let function_name = required_string(row, "function_name", 1, "function_name")?;
+    let Some(canonical_name) = callable_rpc_allow_list_key(&schema_name, &function_name) else {
+        return Ok(None);
+    };
+    if !rpc_allow_list.contains(&canonical_name) {
+        return Ok(None);
+    }
+
+    let total_args = required_non_negative_usize(row, "total_args", 2, "total_args")?;
+    let default_args = required_non_negative_usize(row, "default_args", 3, "default_args")?;
+    if default_args > total_args {
+        return Err(ApiError::internal(
+            "Invalid RPC contract metadata: default_args exceeds total_args",
+        ));
+    }
+    let variadic = required_bool(row, "is_variadic", 4, "is_variadic")?;
+    let identity_args = required_string(row, "identity_args", 8, "identity_args")?;
+    let result_type = required_string(row, "result_type", 9, "result_type")?;
+    let required_args = minimum_required_rpc_args(total_args, default_args, variadic);
+
+    let raw_arg_names_json = required_string(row, "arg_names_json", 5, "arg_names_json")?;
+    let raw_arg_modes_json = required_string(row, "arg_modes_json", 6, "arg_modes_json")?;
+    let arg_names =
+        parse_rpc_input_arg_names(&raw_arg_names_json, &raw_arg_modes_json, total_args)?;
+    let raw_arg_types_json = required_string(row, "arg_types_json", 7, "arg_types_json")?;
+    let arg_types = normalize_contract_arg_types(&raw_arg_types_json, total_args)?;
+
+    let mut args_json: Vec<Value> = Vec::with_capacity(total_args);
+    for idx in 0..total_args {
+        let name = arg_names
+            .get(idx)
+            .and_then(|v| v.as_ref())
+            .map(|v| v.to_ascii_lowercase());
+        let arg_type = arg_types
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| ApiError::internal("Missing RPC arg type after metadata validation"))?;
+        args_json.push(json!({
+            "position": idx + 1,
+            "name": name,
+            "type": arg_type,
+            "required": idx < required_args,
+            "variadic": variadic && idx + 1 == total_args,
+        }));
+    }
+
+    Ok(Some(json!({
+        "schema": schema_name,
+        "function": function_name,
+        "name": canonical_name,
+        "identity_args": identity_args,
+        "result_type": result_type,
+        "total_args": total_args,
+        "required_args": required_args,
+        "default_args": default_args,
+        "variadic": variadic,
+        "args": args_json,
+    })))
+}
+
+/// GET /api/_rpc/contracts — Introspect callable PostgreSQL function contracts.
+///
+/// Returns schema-qualified function signatures, argument defaults, and result types.
+/// Useful for generating typed internal clients without GraphQL.
+pub(crate) async fn rpc_contracts_handler(
+    headers: axum::http::HeaderMap,
+    State(state): State<Arc<GatewayState>>,
+) -> Result<Json<Value>, ApiError> {
+    let auth = authenticate_request(state.as_ref(), &headers).await?;
+    if !auth.is_authenticated() {
+        return Err(ApiError::auth_error(
+            "Authentication required for RPC contract introspection",
+        ));
+    }
+    if !auth.can_use_branching() {
+        return Err(ApiError::forbidden(
+            "Platform administrator role required for RPC contract introspection",
+        ));
+    }
+    let Some(rpc_allow_list) = state.rpc_allow_list.as_ref() else {
+        return Err(ApiError::forbidden(
+            "RPC contract endpoint is disabled until rpc_allowlist_path is configured",
+        ));
+    };
+    let allowed_rpc_names = rpc_contract_allow_list_names(rpc_allow_list);
+    if allowed_rpc_names.is_empty() {
+        return Ok(Json(json!({
+            "functions": [],
+            "count": 0,
+        })));
