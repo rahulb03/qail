@@ -219,3 +219,114 @@ impl AlterTable {
             column: column.into(),
             expr: expr.into(),
         });
+        self
+    }
+
+    /// ALTER COLUMN DROP DEFAULT.
+    pub fn drop_default(mut self, column: impl Into<String>) -> Self {
+        self.ops.push(AlterOp::DropDefault(column.into()));
+        self
+    }
+
+    /// ADD CONSTRAINT.
+    pub fn add_constraint(mut self, name: impl Into<String>, constraint: TableConstraint) -> Self {
+        self.ops.push(AlterOp::AddConstraint {
+            name: name.into(),
+            constraint,
+        });
+        self
+    }
+
+    /// DROP CONSTRAINT.
+    pub fn drop_constraint(mut self, name: impl Into<String>) -> Self {
+        self.ops.push(AlterOp::DropConstraint {
+            name: name.into(),
+            cascade: false,
+        });
+        self
+    }
+
+    /// DROP CONSTRAINT CASCADE.
+    pub fn drop_constraint_cascade(mut self, name: impl Into<String>) -> Self {
+        self.ops.push(AlterOp::DropConstraint {
+            name: name.into(),
+            cascade: true,
+        });
+        self
+    }
+
+    /// RENAME TABLE TO.
+    pub fn rename_to(mut self, name: impl Into<String>) -> Self {
+        self.ops.push(AlterOp::RenameTable(name.into()));
+        self
+    }
+
+    /// SET SCHEMA.
+    pub fn set_schema(mut self, schema: impl Into<String>) -> Self {
+        self.ops.push(AlterOp::SetSchema(schema.into()));
+        self
+    }
+
+    /// ENABLE ROW LEVEL SECURITY.
+    pub fn enable_rls(mut self) -> Self {
+        self.ops.push(AlterOp::SetRowLevelSecurity(true));
+        self
+    }
+
+    /// DISABLE ROW LEVEL SECURITY.
+    pub fn disable_rls(mut self) -> Self {
+        self.ops.push(AlterOp::SetRowLevelSecurity(false));
+        self
+    }
+
+    /// FORCE ROW LEVEL SECURITY — policies apply even to table owner.
+    pub fn force_rls(mut self) -> Self {
+        self.ops.push(AlterOp::ForceRowLevelSecurity(true));
+        self
+    }
+
+    /// NO FORCE ROW LEVEL SECURITY — owner bypasses policies (default).
+    pub fn no_force_rls(mut self) -> Self {
+        self.ops.push(AlterOp::ForceRowLevelSecurity(false));
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::migrate::types::ColumnType;
+
+    #[test]
+    fn test_alter_table_builder() {
+        let alter = AlterTable::new("users")
+            .add_column(Column::new("bio", ColumnType::Text))
+            .drop_column("legacy")
+            .rename_column("username", "handle")
+            .set_not_null("email");
+
+        assert_eq!(alter.table, "users");
+        assert_eq!(alter.ops.len(), 4);
+    }
+
+    #[test]
+    fn test_alter_type_with_using() {
+        let alter = AlterTable::new("users").set_type_using("age", ColumnType::Int, "age::integer");
+
+        match &alter.ops[0] {
+            AlterOp::AlterType { column, using, .. } => {
+                assert_eq!(column, "age");
+                assert_eq!(using.as_ref().unwrap(), "age::integer");
+            }
+            _ => panic!("Expected AlterType"),
+        }
+    }
+
+    #[test]
+    fn test_add_constraint() {
+        let alter = AlterTable::new("users")
+            .add_constraint("pk_users", TableConstraint::PrimaryKey(vec!["id".into()]));
+
+        assert_eq!(alter.ops.len(), 1);
+    }
+}
