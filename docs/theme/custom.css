@@ -105,3 +105,110 @@ html {
 .nav-links a {
     color: var(--qail-muted) !important;
     text-decoration: none !important;
+    font-size: 0.9rem;
+    font-weight: 500;
+    transition: var(--qail-transition);
+}
+
+.nav-links a:hover {
+    color: var(--qail-ok) !important;
+}
+
+.nav-links a.active {
+    color: var(--qail-ok) !important;
+    font-weight: 600;
+}
+
+.btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 20px;
+    border-radius: 8px;
+    font-weight: 600;
+    font-size: 0.9rem;
+    text-decoration: none;
+    transition: var(--qail-transition);
+    cursor: pointer;
+    border: none;
+}
+
+.btn-github {
+    background: rgba(255, 255, 255, 0.1);
+    color: var(--qail-text) !important;
+}
+
+.btn-github:hover {
+    background: rgba(255, 255, 255, 0.15);
+}
+
+.nav-actions {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    margin-left: auto;
+}
+
+.mobile-toggle {
+    display: none;
+    flex-direction: column;
+    gap: 6px;
+    background: none;
+    border: none;
+    cursor: pointer;
+    padding: 4px;
+    z-index: 200;
+}
+
+.mobile-toggle span {
+    width: 24px;
+    height: 2px;
+    background: var(--qail-text);
+    transition: var(--qail-transition);
+}
+
+.mobile-menu {
+    position: fixed;
+    top: 68px;
+    left: 0;
+    right: 0;
+    background: var(--qail-surface);
+    border-bottom: 1px solid var(--qail-border);
+    padding: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    transform: translateY(-150%);
+    transition: transform 0.3s ease-in-out;
+    z-index: 99;
+    box-shadow: 0 10px 40px rgba(0, 0, 0, 0.45);
+}
+
+.mobile-menu.active {
+    transform: translateY(0);
+}
+
+.mobile-menu a {
+    color: var(--qail-text) !important;
+    text-decoration: none !important;
+    font-size: 1.02rem;
+    font-weight: 500;
+    padding: 8px 0;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.mobile-menu a:last-child {
+    border-bottom: none;
+    color: var(--qail-accent-2) !important;
+}
+
+.mobile-menu a.active {
+    color: var(--qail-ok) !important;
+}
+
+/* Offset mdBook frame under fixed nav */
+body {
+    padding-top: var(--nav-height) !important;
+    font-family: var(--font-sans) !important;
+    font-size: 1rem !important;
+    line-height: 1.6;
