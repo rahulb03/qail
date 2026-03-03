@@ -344,3 +344,119 @@ impl Formatter {
                 }
                 write!(self.buffer, ")")?;
             }
+            MergeAction::Delete => write!(self.buffer, "delete")?,
+            MergeAction::DoNothing => write!(self.buffer, "do nothing")?,
+        }
+        Ok(())
+    }
+
+    fn format_column(&mut self, col: &Expr) -> Result {
+        match col {
+            Expr::Star => write!(self.buffer, "*")?,
+            Expr::Named(name) => write!(self.buffer, "{}", name)?,
+            Expr::Aliased { name, alias } => write!(self.buffer, "{} as {}", name, alias)?,
+            Expr::Aggregate {
+                col,
+                func,
+                distinct,
+                filter,
+                alias,
+                args,
+                order_by,
+                within_group,
+            } => {
+                write!(self.buffer, "{}(", func.dsl_name())?;
+                if *distinct {
+                    write!(self.buffer, "distinct ")?;
+                }
+                if args.is_empty() {
+                    write!(self.buffer, "{}", col)?;
+                } else {
+                    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                    write!(self.buffer, "{}", args.join(", "))?;
+                }
+                if !order_by.is_empty() {
+                    write!(self.buffer, " order by {}", aggregate_sort_text(order_by))?;
+                }
+                write!(self.buffer, ")")?;
+                if !within_group.is_empty() {
+                    write!(
+                        self.buffer,
+                        " within group (order by {})",
+                        aggregate_sort_text(within_group)
+                    )?;
+                }
+                if let Some(conditions) = filter {
+                    self.format_aggregate_filter(conditions)?;
+                }
+                if let Some(a) = alias {
+                    write!(self.buffer, " as {}", a)?;
+                }
+            }
+            Expr::FunctionCall { name, args, alias } => {
+                let args_str: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                write!(self.buffer, "{}({})", name, args_str.join(", "))?;
+                if let Some(a) = alias {
+                    write!(self.buffer, " as {}", a)?;
+                }
+            }
+            Expr::Window {
+                name,
+                func,
+                params,
+                filter,
+                partition,
+                order,
+                frame,
+            } => {
+                // func(params) filter (where ...) over (partition by ... order by ... rows ...)
+                // `over` is always written: without it the text reparses as a plain aggregate.
+                let params_str: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+                write!(self.buffer, "{}({})", func, params_str.join(", "))?;
+                if let Some(conditions) = filter {
+                    self.format_aggregate_filter(conditions)?;
+                }
+                let mut over_parts = Vec::new();
+                if !partition.is_empty() {
+                    over_parts.push(format!("partition by {}", partition.join(", ")));
+                }
+                if !order.is_empty() {
+                    let items: Vec<String> = order
+                        .iter()
+                        .filter_map(|cage| {
+                            let column = cage.conditions.first()?.left.to_string();
+                            let suffix = match cage.kind {
+                                CageKind::Sort(SortOrder::Desc) => " desc",
+                                CageKind::Sort(SortOrder::AscNullsFirst) => " nulls first",
+                                CageKind::Sort(SortOrder::AscNullsLast) => " nulls last",
+                                CageKind::Sort(SortOrder::DescNullsFirst) => " desc nulls first",
+                                CageKind::Sort(SortOrder::DescNullsLast) => " desc nulls last",
+                                _ => "",
+                            };
+                            Some(format!("{column}{suffix}"))
+                        })
+                        .collect();
+                    over_parts.push(format!("order by {}", items.join(", ")));
+                }
+                if let Some(frame) = frame {
+                    let (unit, start, end, exclude) = match frame {
+                        WindowFrame::Rows {
+                            start,
+                            end,
+                            exclude,
+                        } => ("rows", start, end, exclude),
+                        WindowFrame::Range {
+                            start,
+                            end,
+                            exclude,
+                        } => ("range", start, end, exclude),
+                        WindowFrame::Groups {
+                            start,
+                            end,
+                            exclude,
+                        } => ("groups", start, end, exclude),
+                    };
+                    over_parts.push(format!(
+                        "{unit} between {} and {}{}",
+                        frame_bound_text(start),
+                        frame_bound_text(end),
