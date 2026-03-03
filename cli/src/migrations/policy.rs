@@ -212,3 +212,110 @@ fn report_policy_source(resolution: &PolicyResolution) {
             match policy.receipt_validation {
                 ReceiptValidationMode::Warn => "warn",
                 ReceiptValidationMode::Error => "error",
+            },
+            path.display()
+        ),
+        (Some(path), false) => println!(
+            "{} policy: no [migrations.policy] in {} — destructive operations are blocked until one is declared",
+            "!".yellow(),
+            path.display()
+        ),
+        (None, _) => println!(
+            "{} policy: no qail.toml found — destructive operations are blocked until one declares [migrations.policy]",
+            "!".yellow()
+        ),
+    }
+
+    if resolution.conflicts.is_empty() {
+        return;
+    }
+
+    eprintln!(
+        "{} Multiple qail.toml files declare a conflicting [migrations.policy]:",
+        "!".yellow()
+    );
+    if let Some(winner) = &policy.source {
+        eprintln!("    using:    {}", winner.display());
+    }
+    for path in &resolution.conflicts {
+        eprintln!("    ignoring: {}", path.display());
+    }
+    eprintln!("    Resolve the ambiguity by keeping one declaration.");
+}
+
+/// Parse `[migrations.policy]` out of a single `qail.toml`.
+///
+/// Returns `None` when the file parses but declares no policy table.
+fn parse_policy_file(path: &Path) -> Result<Option<MigrationPolicy>> {
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("Failed to read {} for migration policy", path.display()))?;
+
+    let config: toml::Value = toml::from_str(&content)
+        .map_err(|e| anyhow!("Failed to parse {}: {}", path.display(), e))?;
+
+    let Some(policy_tbl) = config
+        .get("migrations")
+        .and_then(|v| v.get("policy"))
+        .and_then(|v| v.as_table())
+    else {
+        return Ok(None);
+    };
+
+    let mut policy = MigrationPolicy {
+        source: Some(path.to_path_buf()),
+        declared: true,
+        ..Default::default()
+    };
+
+    if let Some(raw) = policy_tbl.get("destructive") {
+        let s = raw.as_str().ok_or_else(|| {
+            anyhow!(
+                "migrations.policy.destructive must be a string (deny|require-flag|allow) in {}",
+                path.display()
+            )
+        })?;
+        policy.destructive = EnforcementMode::parse(s, "destructive", path)?;
+    }
+
+    if let Some(raw) = policy_tbl.get("lock_risk") {
+        let s = raw.as_str().ok_or_else(|| {
+            anyhow!(
+                "migrations.policy.lock_risk must be a string (deny|require-flag|allow) in {}",
+                path.display()
+            )
+        })?;
+        policy.lock_risk = EnforcementMode::parse(s, "lock_risk", path)?;
+    }
+
+    if let Some(raw) = policy_tbl
+        .get("lock_risk_max_score")
+        .or_else(|| policy_tbl.get("max_lock_risk_score"))
+    {
+        let score = raw.as_integer().ok_or_else(|| {
+            anyhow!(
+                "migrations.policy.lock_risk_max_score must be an integer in {}",
+                path.display()
+            )
+        })?;
+        if !(0..=100).contains(&score) {
+            bail!(
+                "migrations.policy.lock_risk_max_score must be between 0 and 100 (got {}) in {}",
+                score,
+                path.display()
+            );
+        }
+        policy.lock_risk_max_score = u8::try_from(score).unwrap_or(100);
+    }
+
+    if let Some(raw) = policy_tbl.get("require_shadow_receipt") {
+        policy.require_shadow_receipt = raw.as_bool().ok_or_else(|| {
+            anyhow!(
+                "migrations.policy.require_shadow_receipt must be true/false in {}",
+                path.display()
+            )
+        })?;
+    }
+
+    if let Some(raw) = policy_tbl
+        .get("allow_no_shadow_receipt")
+        .or_else(|| policy_tbl.get("allow_shadow_receipt_bypass"))
