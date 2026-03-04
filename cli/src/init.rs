@@ -106,3 +106,111 @@ fn detect_container_dbs(runtime: &str, found: &mut Vec<DetectedDb>) {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     for line in stdout.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let name = parts[0];
+        let image = parts[1].to_lowercase();
+        let ports = parts[2];
+
+        // Check if the image is postgres-related
+        let is_pg = image.contains("postgres")
+            || image.contains("postgis")
+            || image.contains("timescale")
+            || image.contains("supabase");
+        if !is_pg {
+            continue;
+        }
+
+        // Parse port mappings like "0.0.0.0:5433->5432/tcp, :::5433->5432/tcp"
+        for mapping in ports.split(',') {
+            let mapping = mapping.trim();
+            if let Some(host_port) = parse_container_port(mapping)
+                && !found
+                    .iter()
+                    .any(|d| d.port == host_port && d.source == runtime)
+            {
+                found.push(DetectedDb {
+                    source: runtime.into(),
+                    name: name.into(),
+                    host: "localhost".into(),
+                    port: host_port,
+                });
+            }
+        }
+    }
+}
+
+/// Parse host port from container port mapping like "0.0.0.0:5433->5432/tcp"
+fn parse_container_port(mapping: &str) -> Option<u16> {
+    // Format: "host_ip:host_port->container_port/proto"
+    let arrow = mapping.find("->")?;
+    let before_arrow = &mapping[..arrow];
+    // host_port is after the last ":"
+    let colon = before_arrow.rfind(':')?;
+    let port_str = &before_arrow[colon + 1..];
+    port_str.parse::<u16>().ok()
+}
+
+/// Prompt user to select a detected database or enter URL manually.
+fn prompt_db_url(mode_label: &str, default: &str) -> Result<String> {
+    println!(
+        "\n{}",
+        format!("Scanning for {} instances...", mode_label).dimmed()
+    );
+
+    let detected = detect_databases();
+
+    if detected.is_empty() {
+        println!("  {} No running instances detected", "⚠".yellow());
+        return prompt(&format!("{} URL", mode_label), default);
+    }
+
+    println!("  {} Found {} instance(s):\n", "✓".green(), detected.len());
+
+    for (i, db) in detected.iter().enumerate() {
+        let label = match db.source.as_str() {
+            "host" => "🖥  host".to_string(),
+            "docker" => "🐳 docker".to_string(),
+            "podman" => "🦭 podman".to_string(),
+            _ => db.source.clone(),
+        };
+        println!("    {}  {} {}", format!("{}.", i + 1).cyan(), label, db);
+    }
+    println!(
+        "    {}  Enter URL manually",
+        format!("{}.", detected.len() + 1).cyan()
+    );
+    println!();
+
+    let choice = prompt(&format!("Select [1-{}]", detected.len() + 1), "1")?;
+
+    let idx: usize = choice.parse().unwrap_or(1);
+    if idx >= 1 && idx <= detected.len() {
+        let db = &detected[idx - 1];
+        // Build a URL template for them to fill in user/db
+        let url = format!("postgres://postgres@{}:{}/postgres", db.host, db.port);
+        println!("  {} {}", "→".dimmed(), url.yellow());
+
+        // Let them optionally customize the detected URL
+        let final_url = prompt("Customize URL (or press Enter)", &url)?;
+        Ok(final_url)
+    } else {
+        prompt(&format!("{} URL", mode_label), default)
+    }
+}
+
+/// Database mode for the project.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mode {
+    Postgres,
+    Qdrant,
+    Hybrid,
+}
+
+impl Mode {
+    fn from_str(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "postgres" | "pg" | "1" => Some(Mode::Postgres),
+            "qdrant" | "q" | "2" => Some(Mode::Qdrant),

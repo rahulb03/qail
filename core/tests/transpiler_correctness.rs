@@ -426,3 +426,110 @@ fn aggregate_sum_with_alias() {
         table: "line_items".to_string(),
         columns: vec![Expr::Aggregate {
             col: "amount".to_string(),
+            func: AggregateFunc::Sum,
+            distinct: false,
+            filter: None,
+            alias: Some("total_amount".to_string()),
+            args: vec![],
+            order_by: vec![],
+            within_group: vec![],
+        }],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.contains("SUM("), "Must contain SUM(: {}", sql);
+    assert!(sql.contains("total_amount"), "Must contain alias: {}", sql);
+}
+
+#[test]
+fn aggregate_count_distinct() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "orders".to_string(),
+        columns: vec![Expr::Aggregate {
+            col: "user_id".to_string(),
+            func: AggregateFunc::Count,
+            distinct: true,
+            filter: None,
+            alias: None,
+            args: vec![],
+            order_by: vec![],
+            within_group: vec![],
+        }],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.contains("DISTINCT"), "Must contain DISTINCT: {}", sql);
+    assert!(sql.contains("COUNT("), "Must contain COUNT(: {}", sql);
+}
+
+// ============================================================================
+// SQL Injection Safety
+// ============================================================================
+
+#[test]
+fn table_name_with_semicolons_quoted() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users; DROP TABLE users; --".to_string(),
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    // The table name should be quoted, wrapping the injection in an identifier
+    assert!(
+        sql.contains("\"users; DROP TABLE users; --\"") || !sql.contains("DROP TABLE"),
+        "Injection in table name must be neutralized by quoting: {}",
+        sql
+    );
+}
+
+#[test]
+fn value_with_single_quotes_escaped() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        cages: vec![filter_cage(vec![cond(
+            "name",
+            Operator::Eq,
+            Value::String("O'Brien".to_string()),
+        )])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    // Single quotes in values must be escaped via '' or other mechanism
+    assert!(
+        !sql.contains("O'B") || sql.contains("O''Brien") || sql.contains("O\\'Brien"),
+        "Single quotes in values must be escaped: {}",
+        sql
+    );
+}
+
+#[test]
+fn null_byte_in_identifier() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users\0injected".to_string(),
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    // Null bytes must not be silently stripped from identifiers. Preserving the
+    // byte lets protocol encoders and FFI output conversion reject invalid SQL
+    // instead of executing a mutated identifier.
+    let has_null = sql.as_bytes().contains(&0u8);
+    assert!(
+        has_null,
+        "Null bytes must reach downstream rejection: {:?}",
+        sql.as_bytes()
+    );
+}
+
+// ============================================================================
+// Parameterized Queries
+// ============================================================================
+
+#[test]
+fn parameterized_select_has_positional_params() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        cages: vec![filter_cage(vec![cond(
