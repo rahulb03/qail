@@ -305,3 +305,105 @@ fn legacy_receipt_material(receipt: &MigrationReceipt) -> String {
 }
 
 pub fn now_epoch_ms() -> i64 {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+pub fn runtime_actor() -> Option<String> {
+    let candidates = [
+        "QAIL_ACTOR",
+        "GIT_AUTHOR_NAME",
+        "USER",
+        "USERNAME",
+        "SUDO_USER",
+    ];
+    for key in candidates {
+        if let Ok(v) = std::env::var(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn runtime_git_sha() -> Option<String> {
+    let candidates = [
+        "QAIL_GIT_SHA",
+        "GIT_SHA",
+        "GITHUB_SHA",
+        "CI_COMMIT_SHA",
+        "BUILDKITE_COMMIT",
+    ];
+    for key in candidates {
+        if let Ok(v) = std::env::var(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.chars().take(12).collect());
+            }
+        }
+    }
+
+    if let Ok(out) = Command::new("git")
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .output()
+        && out.status.success()
+    {
+        let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !sha.is_empty() {
+            return Some(sha);
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MigrationReceipt, ReceiptSignatureStatus, StoredMigrationReceipt,
+        canonical_receipt_material, compute_legacy_receipt_hmac, compute_receipt_hmac,
+        receipt_column_add_sql, verify_stored_receipt_signature,
+        verify_stored_receipt_signature_with_key,
+    };
+
+    fn sample_receipt() -> MigrationReceipt {
+        MigrationReceipt {
+            version: "001_add_users.up.qail".to_string(),
+            name: "001_add_users.up.qail".to_string(),
+            checksum: "abc123".to_string(),
+            sql_up: "CREATE TABLE users (id int);".to_string(),
+            git_sha: Some("deadbeef".to_string()),
+            qail_version: "0.25.0".to_string(),
+            actor: Some("tester".to_string()),
+            started_at_ms: Some(1000),
+            finished_at_ms: Some(1100),
+            duration_ms: Some(100),
+            affected_rows_est: Some(0),
+            risk_summary: Some("source=test".to_string()),
+            shadow_checksum: None,
+        }
+    }
+
+    fn sample_stored_receipt(receipt_sig: Option<String>) -> StoredMigrationReceipt {
+        StoredMigrationReceipt {
+            version: "001_add_users.up.qail".to_string(),
+            name: Some("001_add_users.up.qail".to_string()),
+            checksum: Some("abc123".to_string()),
+            sql_up: Some("CREATE TABLE users (id int);".to_string()),
+            git_sha: Some("deadbeef".to_string()),
+            qail_version: Some("0.25.0".to_string()),
+            actor: Some("tester".to_string()),
+            started_at_ms: Some(1000),
+            finished_at_ms: Some(1100),
+            duration_ms: Some(100),
+            affected_rows_est: Some(0),
+            risk_summary: Some("source=test".to_string()),
+            shadow_checksum: None,
+            receipt_sig,
+        }
+    }
+

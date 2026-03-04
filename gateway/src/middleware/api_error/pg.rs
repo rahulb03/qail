@@ -104,3 +104,110 @@ impl ApiError {
                 })
             }
             "23503" | "23502" | "23514" => {
+                tracing::warn!(sqlstate = %sqlstate, message = %server.message, "pg_validation_violation");
+                let hint = match sqlstate {
+                    "23503" => "Ensure the referenced ID exists before inserting",
+                    "23502" => "Provide all required fields",
+                    "23514" => "Ensure values satisfy database constraints",
+                    _ => "Check request payload values",
+                };
+                let column = if sqlstate == "23502" {
+                    extract_column_from_pg_null_error(&server.message)
+                } else {
+                    extract_column_from_constraint(&server.message)
+                };
+                Self::new(ApiErrorData {
+                    code: "VALIDATION_ERROR".to_string(),
+                    message: "Input violates a database constraint.".to_string(),
+                    details: None,
+                    request_id: None,
+                    hint: Some(hint.to_string()),
+                    table: table_name.map(|s| s.to_string()),
+                    column,
+                })
+            }
+            "42501" => {
+                tracing::warn!(sqlstate = %sqlstate, message = %server.message, "pg_insufficient_privilege");
+                Self::new(ApiErrorData {
+                    code: "FORBIDDEN".to_string(),
+                    message: "Access denied by database policy.".to_string(),
+                    details: None,
+                    request_id: None,
+                    hint: Some(
+                        "Your session does not have permission for this operation".to_string(),
+                    ),
+                    table: table_name.map(|s| s.to_string()),
+                    column: None,
+                })
+            }
+            "57014" => {
+                tracing::warn!(sqlstate = %sqlstate, message = %server.message, "pg_query_canceled");
+                Self::timeout()
+            }
+            "57P03" | "53300" | "08000" | "08001" | "08003" | "08004" | "08006" => {
+                tracing::error!(sqlstate = %sqlstate, message = %server.message, "pg_connection_failure");
+                Self::connection_error(format!("[{}] {}", server.code, server.message))
+            }
+            _ => match class {
+                "22" | "23" => {
+                    tracing::warn!(sqlstate = %sqlstate, message = %server.message, "pg_data_exception");
+                    Self::new(ApiErrorData {
+                        code: "VALIDATION_ERROR".to_string(),
+                        message: "Input violates a database constraint.".to_string(),
+                        details: None,
+                        request_id: None,
+                        hint: Some("Check request payload and field values".to_string()),
+                        table: table_name.map(|s| s.to_string()),
+                        column: None,
+                    })
+                }
+                "40" => {
+                    tracing::warn!(sqlstate = %sqlstate, message = %server.message, "pg_txn_retryable");
+                    Self::new(ApiErrorData {
+                        code: "QUERY_ERROR".to_string(),
+                        message: "Transaction conflict occurred.".to_string(),
+                        details: None,
+                        request_id: None,
+                        hint: Some("Retry the request".to_string()),
+                        table: table_name.map(|s| s.to_string()),
+                        column: None,
+                    })
+                }
+                _ => Self::query_error(format!("[{}] {}", server.code, server.message)),
+            },
+        }
+    }
+}
+
+/// Extract column name from a PG constraint error message.
+///
+/// Example: `duplicate key value violates unique constraint "users_email_key"` -> `email`.
+fn extract_column_from_constraint(err: &str) -> Option<String> {
+    if let Some(start) = err.find('"')
+        && let Some(end) = err[start + 1..].find('"')
+    {
+        let constraint = &err[start + 1..start + 1 + end];
+        let parts: Vec<&str> = constraint.rsplitn(2, '_').collect();
+        if parts.len() == 2 {
+            let prefix = parts[1];
+            if let Some(col_start) = prefix.find('_') {
+                return Some(prefix[col_start + 1..].to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extract column name from a PG NOT NULL violation.
+///
+/// Example: `null value in column "email" of relation "users" violates not-null constraint`.
+fn extract_column_from_pg_null_error(err: &str) -> Option<String> {
+    let marker = "column \"";
+    if let Some(start) = err.find(marker) {
+        let rest = &err[start + marker.len()..];
+        if let Some(end) = rest.find('"') {
+            return Some(rest[..end].to_string());
+        }
+    }
+    None
+}
