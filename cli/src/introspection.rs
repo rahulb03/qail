@@ -403,3 +403,409 @@ pub(crate) fn constraint_catalog_cmd(public_namespace_oid: String, version_num: 
         Expr::Named("con.convalidated".to_string()),
         Expr::Named("con.connoinherit".to_string()),
         Expr::Named("con.confmatchtype".to_string()),
+        Expr::FunctionCall {
+            name: "pg_catalog.pg_get_constraintdef".to_string(),
+            args: vec![Expr::Named("con.oid".to_string())],
+            alias: None,
+        },
+    ];
+    if version_num >= 150_000 {
+        columns.push(Expr::Named("con.confdelsetcols".to_string()));
+    }
+    if version_num >= 180_000 {
+        columns.push(Expr::Named("con.conenforced".to_string()));
+    }
+    Qail::get("pg_catalog.pg_constraint")
+        .table_alias("con")
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class src",
+            "src.oid",
+            "con.conrelid",
+        )
+        .columns_expr(columns)
+        .filter("con.connamespace", Operator::Eq, public_namespace_oid)
+}
+
+pub(crate) async fn fetch_constraint_catalog(
+    driver: &mut PgDriver,
+    public_namespace_oid: &str,
+    version_num: i32,
+    tables: &std::collections::HashSet<String>,
+    attnum_columns: &std::collections::HashMap<(String, i32), String>,
+) -> Result<ConstraintCatalog> {
+    let cmd = constraint_catalog_cmd(public_namespace_oid.to_string(), version_num);
+    let rows = driver
+        .fetch_all(&cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query constraint state metadata: {}", e))?;
+
+    let mut catalog = ConstraintCatalog::default();
+    for row in rows {
+        let name = row.text(0);
+        let table = row.text(1);
+        if !tables.contains(&table) {
+            continue;
+        }
+        let contype = row.text(2);
+        let validated = row.text(3) == "t";
+        let no_inherit = row.text(4) == "t";
+        let match_type = row.text(5);
+        let definition = row.text(6);
+        let mut next = 7;
+        let delete_set_attnums = if version_num >= 150_000 {
+            next += 1;
+            row.get_string(next - 1)
+                .filter(|raw| !raw.trim().is_empty())
+        } else {
+            None
+        };
+        // Before PostgreSQL 18 every constraint is enforced.
+        let enforced = version_num < 180_000 || row.text(next) == "t";
+        // NOT ENFORCED implies not validated; recording both would ask for an
+        // ALTER-only NOT VALID the server sets on its own.
+        let not_enforced = !enforced;
+        let not_valid = enforced && !validated;
+
+        match contype.as_str() {
+            "c" => {
+                if no_inherit {
+                    catalog.unsupported.push(format!(
+                        "CHECK constraint {name} on {table} is NO INHERIT; schema.qail cannot express it"
+                    ));
+                }
+                catalog
+                    .check_states
+                    .insert((table, name), (not_valid, not_enforced));
+            }
+            "f" => {
+                let mut options = ForeignKeyOptions {
+                    match_full: match_type == "f",
+                    not_valid,
+                    not_enforced,
+                    ..ForeignKeyOptions::default()
+                };
+                if match_type == "p" {
+                    catalog.unsupported.push(format!(
+                        "foreign key {name} on {table} uses MATCH PARTIAL; schema.qail cannot express it"
+                    ));
+                }
+                if let Some(raw) = delete_set_attnums {
+                    for attnum in parse_pg_attnum_array(&raw, "pg_constraint.confdelsetcols")? {
+                        let column = attnum_columns.get(&(table.clone(), attnum)).ok_or_else(
+                            || {
+                                anyhow!(
+                                    "foreign key {} on {} names unknown ON DELETE column attnum {}",
+                                    name,
+                                    table,
+                                    attnum
+                                )
+                            },
+                        )?;
+                        options.on_delete_columns.push(column.clone());
+                    }
+                }
+                catalog.fk_options.insert((table, name), options);
+            }
+            "x" => {
+                catalog
+                    .exclusions
+                    .entry(table)
+                    .or_default()
+                    .push(ExclusionConstraint { name, definition });
+            }
+            "n" if !validated || no_inherit => {
+                catalog.unsupported.push(format!(
+                    "NOT NULL constraint {name} on {table} is NOT VALID or NO INHERIT; schema.qail cannot express it"
+                ));
+            }
+            _ => {}
+        }
+    }
+    for exclusions in catalog.exclusions.values_mut() {
+        exclusions.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    catalog.unsupported.sort();
+    Ok(catalog)
+}
+
+/// Unique indexes (constraint-backed or not) declared NULLS NOT DISTINCT.
+pub(crate) async fn fetch_nulls_not_distinct_indexes(
+    driver: &mut PgDriver,
+    public_namespace_oid: &str,
+    version_num: i32,
+) -> Result<std::collections::HashSet<String>> {
+    if version_num < 150_000 {
+        return Ok(std::collections::HashSet::new());
+    }
+    let cmd = Qail::get("pg_catalog.pg_index")
+        .table_alias("i")
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class c",
+            "c.oid",
+            "i.indexrelid",
+        )
+        .columns(["c.relname", "i.indnullsnotdistinct"])
+        .filter(
+            "c.relnamespace",
+            Operator::Eq,
+            public_namespace_oid.to_string(),
+        );
+    let rows = driver
+        .fetch_all(&cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query index NULLS NOT DISTINCT metadata: {}", e))?;
+    Ok(rows
+        .iter()
+        .filter(|row| row.text(1) == "t")
+        .map(|row| row.text(0))
+        .collect())
+}
+
+/// A NULLS NOT DISTINCT unique constraint cannot be a plain column `unique`
+/// flag, so it is carried as a unique index with the flag set.
+pub(crate) fn unique_constraint_with_nulls_not_distinct(
+    constraint_name: &str,
+    unique: IntrospectedUniqueConstraint,
+    nulls_not_distinct: bool,
+) -> IntrospectedUniqueConstraint {
+    if !nulls_not_distinct {
+        return unique;
+    }
+    match unique {
+        IntrospectedUniqueConstraint::Single { table, column } => {
+            IntrospectedUniqueConstraint::Multi(Box::new(
+                Index::new(constraint_name, table, vec![column])
+                    .unique()
+                    .nulls_not_distinct(),
+            ))
+        }
+        IntrospectedUniqueConstraint::Multi(index) => {
+            IntrospectedUniqueConstraint::Multi(Box::new(index.nulls_not_distinct()))
+        }
+    }
+}
+
+/// Apply CHECK states from pg_constraint onto checks attached to columns.
+pub(crate) fn apply_check_states<'a>(
+    tables: impl Iterator<Item = (&'a String, &'a mut Vec<Column>)>,
+    check_states: &std::collections::HashMap<(String, String), (bool, bool)>,
+) {
+    for (table, columns) in tables {
+        for column in columns.iter_mut() {
+            let checks = column
+                .check
+                .iter_mut()
+                .chain(column.extra_checks.iter_mut());
+            for check in checks {
+                let Some(name) = check.name.clone() else {
+                    continue;
+                };
+                if let Some((not_valid, not_enforced)) = check_states.get(&(table.clone(), name)) {
+                    check.not_valid = *not_valid;
+                    check.not_enforced = *not_enforced;
+                }
+            }
+        }
+    }
+}
+
+/// Decode a PostgreSQL `name[]` text rendering (`{a,"b c"}`) into its elements.
+pub(crate) fn parse_pg_name_array(raw: &str) -> Result<Vec<String>> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or_else(|| anyhow!("Invalid PostgreSQL array {:?}", raw))?;
+    let mut out = Vec::new();
+    if inner.is_empty() {
+        return Ok(out);
+    }
+    let mut chars = inner.chars().peekable();
+    loop {
+        let mut item = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            let mut closed = false;
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '\\' => {
+                        let escaped = chars
+                            .next()
+                            .ok_or_else(|| anyhow!("Invalid PostgreSQL array {:?}", raw))?;
+                        item.push(escaped);
+                    }
+                    '"' => {
+                        closed = true;
+                        break;
+                    }
+                    other => item.push(other),
+                }
+            }
+            if !closed {
+                return Err(anyhow!("Invalid PostgreSQL array {:?}", raw));
+            }
+        } else {
+            while let Some(&ch) = chars.peek() {
+                if ch == ',' {
+                    break;
+                }
+                item.push(ch);
+                chars.next();
+            }
+        }
+        out.push(item);
+        match chars.next() {
+            None => break,
+            Some(',') => continue,
+            Some(_) => return Err(anyhow!("Invalid PostgreSQL array {:?}", raw)),
+        }
+    }
+    Ok(out)
+}
+
+/// `pg_policies.roles` → policy roles. `{public}` is PUBLIC (no `TO`).
+pub(crate) fn policy_roles_from_pg(raw: &str) -> Result<Vec<String>> {
+    let roles = parse_pg_name_array(raw)?;
+    if roles.len() == 1 && roles[0] == "public" {
+        return Ok(Vec::new());
+    }
+    Ok(roles)
+}
+
+/// View storage options from `pg_class.reloptions`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ViewOptions {
+    pub security_invoker: bool,
+    pub security_barrier: bool,
+    pub check_option: Option<qail_core::ast::ViewCheckOption>,
+}
+
+pub(crate) fn parse_view_reloptions(raw: Option<&str>) -> Result<ViewOptions> {
+    let mut options = ViewOptions::default();
+    let Some(raw) = raw.filter(|raw| !raw.trim().is_empty()) else {
+        return Ok(options);
+    };
+    for entry in parse_pg_name_array(raw)? {
+        let (key, value) = entry
+            .split_once('=')
+            .ok_or_else(|| anyhow!("Invalid view reloption {:?}", entry))?;
+        let value = value.trim().to_ascii_lowercase();
+        let as_bool = || match value.as_str() {
+            "true" | "on" | "yes" | "1" => Ok(true),
+            "false" | "off" | "no" | "0" => Ok(false),
+            _ => Err(anyhow!("Invalid boolean view reloption {:?}", entry)),
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "security_invoker" => options.security_invoker = as_bool()?,
+            "security_barrier" => options.security_barrier = as_bool()?,
+            "check_option" => {
+                options.check_option = Some(match value.as_str() {
+                    "local" => qail_core::ast::ViewCheckOption::Local,
+                    "cascaded" => qail_core::ast::ViewCheckOption::Cascaded,
+                    _ => return Err(anyhow!("Invalid view check_option {:?}", entry)),
+                });
+            }
+            _ => {
+                return Err(anyhow!(
+                    "View reloption {:?} is not modelled; refusing a lossy pull",
+                    entry
+                ));
+            }
+        }
+    }
+    Ok(options)
+}
+
+/// Partitioned parents, partitions, and INHERITS children. The table model has
+/// no partitioning or inheritance, so each becomes an `unsupported` marker.
+pub(crate) fn table_hierarchy_cmd(public_namespace_oid: String) -> Qail {
+    Qail::get("pg_catalog.pg_class")
+        .table_alias("c")
+        .left_join_conds(
+            "pg_catalog.pg_inherits i",
+            vec![join_column_eq("i.inhrelid", "c.oid")],
+        )
+        .left_join_conds(
+            "pg_catalog.pg_class p",
+            vec![join_column_eq("p.oid", "i.inhparent")],
+        )
+        .columns_expr([
+            Expr::Named("c.relname".to_string()),
+            Expr::Named("c.relkind".to_string()),
+            Expr::Named("c.relispartition".to_string()),
+            Expr::Named("p.relname".to_string()),
+            Expr::FunctionCall {
+                name: "pg_catalog.pg_get_partkeydef".to_string(),
+                args: vec![Expr::Named("c.oid".to_string())],
+                alias: None,
+            },
+            Expr::FunctionCall {
+                name: "pg_catalog.pg_get_expr".to_string(),
+                args: vec![
+                    Expr::Named("c.relpartbound".to_string()),
+                    Expr::Named("c.oid".to_string()),
+                ],
+                alias: None,
+            },
+        ])
+        .filter("c.relnamespace", Operator::Eq, public_namespace_oid)
+        .filter(
+            "c.relkind",
+            Operator::In,
+            Value::Array(vec![Value::String("r".into()), Value::String("p".into())]),
+        )
+}
+
+pub(crate) fn table_hierarchy_marker(
+    table: &str,
+    relkind: &str,
+    is_partition: bool,
+    parent: Option<&str>,
+    partition_key: Option<&str>,
+    partition_bound: Option<&str>,
+) -> Option<String> {
+    if relkind == "p" {
+        return Some(format!(
+            "table {table} is partitioned ({}); partitioning is not modelled",
+            partition_key.unwrap_or("unknown key")
+        ));
+    }
+    if is_partition {
+        return Some(format!(
+            "table {table} is a partition of {} ({}); partitioning is not modelled",
+            parent.unwrap_or("unknown parent"),
+            partition_bound.unwrap_or("unknown bound")
+        ));
+    }
+    parent.map(|parent| {
+        format!("table {table} inherits from {parent}; table inheritance is not modelled")
+    })
+}
+
+/// Output format for schema generation
+#[derive(Clone, Default)]
+pub enum SchemaOutputFormat {
+    #[default]
+    Qail,
+}
+
+pub async fn pull_schema(url_str: &str, _format: SchemaOutputFormat) -> Result<()> {
+    println!(
+        "{} {}",
+        "→ Connecting to:".dimmed(),
+        redact_url(url_str).yellow()
+    );
+
+    let scheme = url_str.split("://").next().unwrap_or("");
+
+    let (schema, lossy) = match scheme {
+        "postgres" | "postgresql" => inspect_postgres(url_str).await?,
+        _ => {
+            return Err(anyhow!(
+                "Unsupported database scheme: {} (CLI introspection supports postgres:// and postgresql:// only)",
+                scheme
+            ));
+        }
+    };

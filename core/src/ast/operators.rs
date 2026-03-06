@@ -235,3 +235,122 @@ impl std::fmt::Display for Action {
             Action::AlterDisableRls => write!(f, "ALTER_DISABLE_RLS"),
             Action::AlterForceRls => write!(f, "ALTER_FORCE_RLS"),
             Action::AlterNoForceRls => write!(f, "ALTER_NO_FORCE_RLS"),
+            Action::Call => write!(f, "CALL"),
+            Action::Do => write!(f, "DO"),
+            Action::SessionSet => write!(f, "SESSION_SET"),
+            Action::SessionShow => write!(f, "SESSION_SHOW"),
+            Action::SessionReset => write!(f, "SESSION_RESET"),
+            Action::CreateDatabase => write!(f, "CREATE_DATABASE"),
+            Action::DropDatabase => write!(f, "DROP_DATABASE"),
+            Action::Grant => write!(f, "GRANT"),
+            Action::Revoke => write!(f, "REVOKE"),
+            Action::CreatePolicy => write!(f, "CREATE_POLICY"),
+            Action::DropPolicy => write!(f, "DROP_POLICY"),
+        }
+    }
+}
+
+/// Logical operator between conditions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum LogicalOp {
+    #[default]
+    /// Logical AND.
+    And,
+    /// Logical OR.
+    Or,
+}
+
+/// Sort direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SortOrder {
+    /// Ascending.
+    Asc,
+    /// Descending.
+    Desc,
+    /// Ascending, NULLs first.
+    AscNullsFirst,
+    /// Ascending, NULLs last.
+    AscNullsLast,
+    /// Descending, NULLs first.
+    DescNullsFirst,
+    /// Descending, NULLs last.
+    DescNullsLast,
+}
+
+/// Comparison / filtering operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Operator {
+    /// `=`
+    Eq,
+    /// `!=`
+    Ne,
+    /// `>`
+    Gt,
+    /// `>=`
+    Gte,
+    /// `<`
+    Lt,
+    /// `<=`
+    Lte,
+    /// Case-insensitive LIKE (legacy alias for [`ILike`](Operator::ILike)).
+    Fuzzy,
+    /// IN (list).
+    In,
+    /// NOT IN (list).
+    NotIn,
+    /// IS NULL.
+    IsNull,
+    /// IS NOT NULL.
+    IsNotNull,
+    /// JSONB `@>` containment.
+    Contains,
+    /// JSONB `?` key existence.
+    KeyExists,
+    /// JSON_EXISTS path check.
+    JsonExists,
+    /// JSON_QUERY path extraction.
+    JsonQuery,
+    /// JSON_VALUE scalar extraction.
+    JsonValue,
+    /// LIKE pattern match.
+    Like,
+    /// NOT LIKE.
+    NotLike,
+    /// ILIKE (case-insensitive).
+    ILike,
+    /// NOT ILIKE.
+    NotILike,
+    /// BETWEEN low AND high.
+    Between,
+    /// NOT BETWEEN.
+    NotBetween,
+    /// EXISTS (subquery).
+    Exists,
+    /// NOT EXISTS (subquery).
+    NotExists,
+    /// POSIX regex `~`.
+    Regex,
+    /// Case-insensitive regex `~*`.
+    RegexI,
+    /// SIMILAR TO.
+    SimilarTo,
+    /// JSONB `<@` contained-by.
+    ContainedBy,
+    /// Array `&&` overlap.
+    Overlaps,
+    /// Range `-|-`: adjacent to.
+    Adjacent,
+    /// `<<`: range strictly left of; inet strictly contained by.
+    StrictlyLeft,
+    /// `>>`: range strictly right of; inet strictly contains.
+    StrictlyRight,
+    /// Range `&<`: does not extend to the right of.
+    NotExtendsRight,
+    /// Range `&>`: does not extend to the left of.
+    NotExtendsLeft,
+    /// inet `<<=`: contained by or equal.
+    SubnetOrEqual,
+    /// inet `>>=`: contains or equal.
+    SupernetOrEqual,
+    /// JSONPath `@?`: the path returns at least one item.
+    /// The path is cast to `jsonpath`, so a non-jsonb left side fails.
