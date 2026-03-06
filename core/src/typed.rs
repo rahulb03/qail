@@ -235,3 +235,121 @@ impl<T, P: Policy> From<&TypedColumn<T, P>> for String {
     }
 }
 
+/// Trait for types that can be used as column references.
+pub trait IntoColumn {
+    /// Get the column name as a string slice.
+    fn column_name(&self) -> &str;
+}
+
+impl IntoColumn for &str {
+    fn column_name(&self) -> &str {
+        self
+    }
+}
+
+impl IntoColumn for String {
+    fn column_name(&self) -> &str {
+        self
+    }
+}
+
+impl<T, P: Policy> IntoColumn for TypedColumn<T, P> {
+    fn column_name(&self) -> &str {
+        self.name
+    }
+}
+
+impl<T, P: Policy> IntoColumn for &TypedColumn<T, P> {
+    fn column_name(&self) -> &str {
+        self.name
+    }
+}
+
+// =============================================================================
+// Compile-Time Relationship Safety (Scenario B)
+// =============================================================================
+
+/// Trait for compile-time relationship checking between tables.
+///
+/// When codegen finds `ref:` annotations in schema.qail, it generates:
+/// ```ignore
+/// impl RelatedTo<posts::Posts> for users::Users {
+///     fn join_columns() -> (&'static str, &'static str) {
+///         ("id", "user_id")  // users.id = posts.user_id
+///     }
+/// }
+/// ```
+///
+/// This enables compile-time checked joins:
+/// ```ignore
+/// // Compiles ✓
+/// Qail::get(users::table).join_related(posts::table)
+///
+/// // Compile ERROR: "Users: RelatedTo<Products> is not satisfied"
+/// Qail::get(users::table).join_related(products::table)
+/// ```
+pub trait RelatedTo<Target: Table> {
+    /// Returns (self_column, target_column) for the join condition.
+    fn join_columns() -> (&'static str, &'static str);
+}
+
+/// Marker trait for value types that match a column type.
+pub trait ColumnValue<C> {}
+
+// Implement ColumnValue for matching types
+impl ColumnValue<i64> for i64 {}
+impl ColumnValue<i64> for i32 {}
+impl ColumnValue<i64> for &i64 {}
+impl ColumnValue<i32> for i32 {}
+impl ColumnValue<i32> for &i32 {}
+
+impl ColumnValue<f64> for f64 {}
+impl ColumnValue<f64> for f32 {}
+impl ColumnValue<f64> for &f64 {}
+
+impl ColumnValue<String> for String {}
+impl ColumnValue<String> for &str {}
+impl ColumnValue<String> for &String {}
+
+impl ColumnValue<bool> for bool {}
+impl ColumnValue<bool> for &bool {}
+
+impl ColumnValue<uuid::Uuid> for uuid::Uuid {}
+impl ColumnValue<uuid::Uuid> for &uuid::Uuid {}
+
+// JSON accepts many types
+impl<T> ColumnValue<serde_json::Value> for T {}
+
+impl ColumnValue<chrono::DateTime<chrono::Utc>> for chrono::DateTime<chrono::Utc> {}
+impl ColumnValue<chrono::DateTime<chrono::Utc>> for &str {} // String dates
+impl ColumnValue<chrono::DateTime<chrono::Utc>> for String {}
+
+// =============================================================================
+// CapQuery: Capability-Aware Query Builder
+// =============================================================================
+
+use crate::ast::Qail;
+
+/// A capability-aware query wrapper.
+///
+/// This wraps a `Qail` query with a capability level, enabling compile-time
+/// enforcement of data access policies.
+///
+/// # Example
+/// ```ignore
+/// use qail_core::typed::{CapQuery, AdminCap};
+///
+/// // Create a capability-aware query
+/// let query = CapQuery::new(Qail::get("users"))
+///     .with_cap(&AdminCap)              // Upgrade to AdminCap
+///     .column_protected(users::password_hash)  // Now allowed!
+///     .build();
+/// ```
+#[derive(Debug, Clone)]
+pub struct CapQuery<C: Capability = NoCap> {
+    inner: Qail,
+    _cap: PhantomData<C>,
+}
+
+impl CapQuery<NoCap> {
+    /// Create a new capability-aware query from a Qail instance.

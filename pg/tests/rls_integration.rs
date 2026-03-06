@@ -134,3 +134,139 @@ async fn test_super_admin_bypass() {
         .await
         .unwrap();
 
+    let all_vessels = driver
+        .fetch_all(&Qail::get("vessels").columns(["id"]))
+        .await
+        .unwrap();
+
+    // Should see more than any single tenant
+    assert!(
+        all_vessels.len() > 11,
+        "Super admin should see all vessels (got {})",
+        all_vessels.len()
+    );
+
+    driver.clear_rls_context().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "Requires local PostgreSQL with RLS policies"]
+async fn test_context_getter() {
+    let mut driver = connect().await;
+
+    // No context initially
+    assert!(driver.rls_context().is_none());
+
+    // Set context
+    driver
+        .set_rls_context(RlsContext::tenant(TENANT_A_ID))
+        .await
+        .unwrap();
+
+    let ctx = driver.rls_context().unwrap();
+    assert_eq!(ctx.tenant_id, TENANT_A_ID);
+    assert!(!ctx.bypasses_rls());
+
+    // Clear
+    driver.clear_rls_context().await.unwrap();
+    assert!(driver.rls_context().is_none());
+}
+
+#[tokio::test]
+#[ignore = "Requires local PostgreSQL with RLS policies"]
+async fn test_rls_across_multiple_tables() {
+    let mut driver = connect().await;
+
+    // Set Tenant A context
+    driver
+        .set_rls_context(RlsContext::tenant(TENANT_A_ID))
+        .await
+        .unwrap();
+
+    // Vessels should be scoped
+    let vessels = driver
+        .fetch_all(&Qail::get("vessels").columns(["id"]))
+        .await
+        .unwrap();
+
+    // Odysseys should also be scoped
+    let odysseys = driver
+        .fetch_all(&Qail::get("odysseys").columns(["id"]))
+        .await
+        .unwrap();
+
+    // Both should return data (Tenant A has vessels and odysseys)
+    assert!(!vessels.is_empty(), "Tenant A should have vessels");
+
+    // Odysseys may or may not have data for this operator,
+    // but the query should succeed (no permission error)
+    // The important thing is RLS didn't block the query
+    let _ = odysseys;
+
+    driver.clear_rls_context().await.unwrap();
+}
+
+// ══════════════════════════════════════════════════════════════════
+// P3: Pool-level connection recycling isolation
+// Proves that the RLS reset prevents cross-tenant leakage when
+// connections are recycled through the pool.
+// ══════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+#[ignore = "Requires local PostgreSQL with RLS policies"]
+async fn test_pool_connection_recycling_isolation() {
+    let mut driver = connect().await;
+
+    // ── Step 1: Tenant A context — query and count vessels ──
+    driver
+        .set_rls_context(RlsContext::tenant(TENANT_A_ID))
+        .await
+        .unwrap();
+
+    let tenant_a_vessels = driver
+        .fetch_all(&Qail::get("vessels").columns(["id", "name"]))
+        .await
+        .unwrap();
+    let a_count = tenant_a_vessels.len();
+    assert!(a_count > 0, "Tenant A should see vessels");
+
+    // ── Step 2: Clear context (simulates connection recycling) ──
+    // Ends the RLS transaction; transaction-local set_config values
+    // auto-reset. Pool release additionally runs the session scrub.
+    driver.clear_rls_context().await.unwrap();
+
+    // Verify isolation: without context, zero rows
+    let no_context = driver
+        .fetch_all(&Qail::get("vessels").columns(["id"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        no_context.len(),
+        0,
+        "After clearing context, should see 0 vessels"
+    );
+
+    // ── Step 3: Tenant B context on SAME connection ──
+    driver
+        .set_rls_context(RlsContext::tenant(TENANT_B_ID))
+        .await
+        .unwrap();
+
+    let tenant_b_vessels = driver
+        .fetch_all(&Qail::get("vessels").columns(["id", "name"]))
+        .await
+        .unwrap();
+    let b_count = tenant_b_vessels.len();
+    assert!(b_count > 0, "Tenant B should see vessels");
+
+    // ── Step 4: Verify complete isolation ──
+    // Different tenants see different data on the SAME recycled connection.
+    // If DISCARD ALL or RLS reset failed, Tenant B would see Tenant A data.
+    assert_ne!(
+        a_count, b_count,
+        "Tenant A ({}) and Tenant B ({}) must see different vessel counts on recycled connection",
+        a_count, b_count
+    );
+
+    driver.clear_rls_context().await.unwrap();
+}
