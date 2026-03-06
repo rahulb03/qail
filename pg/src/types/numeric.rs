@@ -125,3 +125,131 @@ fn decode_numeric_binary(bytes: &[u8]) -> Result<Numeric, TypeError> {
 
     let mut digits = Vec::with_capacity(ndigits);
     for i in 0..ndigits {
+        let d = u16::from_be_bytes([bytes[8 + i * 2], bytes[9 + i * 2]]);
+        if d > 9999 {
+            return Err(TypeError::InvalidData(format!(
+                "NUMERIC digit out of range: {}",
+                d
+            )));
+        }
+        digits.push(d);
+    }
+
+    let mut result = String::new();
+    if sign == 0x4000 {
+        result.push('-');
+    }
+
+    // Integer part. A negative weight means every stored base-10000 digit is
+    // fractional; do not cast it to usize or it wraps to a huge group count.
+    let int_digits = i32::from(weight) + 1;
+    if int_digits > 0 {
+        let int_digits = int_digits as usize;
+        for i in 0..int_digits {
+            let digit = digits.get(i).copied().unwrap_or(0);
+            if i == 0 {
+                result.push_str(&digit.to_string());
+            } else {
+                result.push_str(&format!("{:04}", digit));
+            }
+        }
+    }
+
+    if result.is_empty() || result == "-" {
+        result.push('0');
+    }
+
+    // Decimal part
+    if dscale > 0 {
+        result.push('.');
+        let mut fractional = String::new();
+        if int_digits < 0 {
+            for _ in 0..(-int_digits) {
+                fractional.push_str("0000");
+            }
+        }
+
+        let start = int_digits.max(0) as usize;
+        for digit in digits.iter().skip(start) {
+            fractional.push_str(&format!("{:04}", digit));
+        }
+
+        if fractional.len() < dscale {
+            fractional.extend(std::iter::repeat_n('0', dscale - fractional.len()));
+        } else {
+            fractional.truncate(dscale);
+        }
+        result.push_str(&fractional);
+    }
+
+    Ok(Numeric(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_numeric_from_text() {
+        let n = Numeric::from_pg(b"123.456", oid::NUMERIC, 0).unwrap();
+        assert_eq!(n.0, "123.456");
+        assert!((n.to_f64().unwrap() - 123.456).abs() < 0.0001);
+    }
+
+    #[test]
+    fn test_numeric_to_i64() {
+        let n = Numeric::new("12345.67");
+        assert_eq!(n.to_i64().unwrap(), 12345);
+    }
+
+    #[test]
+    fn test_numeric_to_i64_exact_rejects_fractional_values() {
+        assert_eq!(Numeric::new("12345.00").to_i64_exact().unwrap(), 12345);
+        assert!(Numeric::new("12345.67").to_i64_exact().is_err());
+    }
+
+    #[test]
+    fn test_numeric_negative() {
+        let n = Numeric::new("-999.99");
+        assert_eq!(n.to_f64().unwrap(), -999.99);
+    }
+
+    #[test]
+    fn test_numeric_binary_decodes_negative_weight() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u16.to_be_bytes()); // ndigits
+        bytes.extend_from_slice(&(-2i16).to_be_bytes()); // weight
+        bytes.extend_from_slice(&0u16.to_be_bytes()); // sign
+        bytes.extend_from_slice(&8u16.to_be_bytes()); // dscale
+        bytes.extend_from_slice(&1u16.to_be_bytes()); // digit
+
+        let n = Numeric::from_pg(&bytes, oid::NUMERIC, 1).unwrap();
+        assert_eq!(n.as_str(), "0.00000001");
+    }
+
+    #[test]
+    fn test_numeric_binary_rejects_out_of_range_digits() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u16.to_be_bytes()); // ndigits
+        bytes.extend_from_slice(&0i16.to_be_bytes()); // weight
+        bytes.extend_from_slice(&0u16.to_be_bytes()); // sign
+        bytes.extend_from_slice(&0u16.to_be_bytes()); // dscale
+        bytes.extend_from_slice(&10000u16.to_be_bytes()); // invalid base-10000 digit
+
+        let err = Numeric::from_pg(&bytes, oid::NUMERIC, 1).unwrap_err();
+        assert!(matches!(err, TypeError::InvalidData(msg) if msg.contains("out of range")));
+    }
+
+    #[test]
+    fn test_numeric_binary_rejects_unknown_sign_code() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u16.to_be_bytes()); // ndigits
+        bytes.extend_from_slice(&0i16.to_be_bytes()); // weight
+        bytes.extend_from_slice(&0x2000u16.to_be_bytes()); // invalid sign
+        bytes.extend_from_slice(&0u16.to_be_bytes()); // dscale
+        bytes.extend_from_slice(&123u16.to_be_bytes()); // digit
+
+        let err = Numeric::from_pg(&bytes, oid::NUMERIC, 1).unwrap_err();
+        assert!(matches!(err, TypeError::InvalidData(msg) if msg.contains("sign out of range")));
+    }
+}
