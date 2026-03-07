@@ -420,3 +420,109 @@ mod fuzz {
             }
         }
 
+        #[test]
+        fn fuzz_reserved_params_filtered(
+            col in prop_oneof![
+                Just("limit"), Just("offset"), Just("sort"),
+                Just("select"), Just("expand"), Just("cursor"),
+                Just("distinct"), Just("returning"),
+            ],
+            val in "[a-z0-9]{1,10}"
+        ) {
+            let qs = format!("{}={}", col, val);
+            let filters = parse_filters(&qs);
+            prop_assert!(filters.is_empty(), "Reserved param '{}' should not become a filter", col);
+        }
+
+        #[test]
+        fn fuzz_scalar_value_is_valid(s in "[^\\u{0}]{0,1000}") {
+            let val = parse_scalar_value(&s);
+            let _ = val;
+        }
+    }
+}
+
+#[test]
+fn test_parse_filters_value_style() {
+    let filters = parse_filters(
+        "status=ne.cancelled&total=gt.100&notes=is_null&tags=contains.premium&name=like.*ferry*",
+    );
+    assert_eq!(filters.len(), 5);
+
+    assert_eq!(filters[0].0, "status");
+    assert!(matches!(filters[0].1, Operator::Ne));
+    assert!(matches!(filters[0].2, QailValue::String(_)));
+
+    assert_eq!(filters[1].0, "total");
+    assert!(matches!(filters[1].1, Operator::Gt));
+    assert!(matches!(filters[1].2, QailValue::Int(100)));
+
+    assert_eq!(filters[2].0, "notes");
+    assert!(matches!(filters[2].1, Operator::IsNull));
+    assert!(matches!(filters[2].2, QailValue::Null));
+
+    assert_eq!(filters[3].0, "tags");
+    assert!(matches!(filters[3].1, Operator::Contains));
+    assert!(matches!(filters[3].2, QailValue::String(_)));
+
+    assert_eq!(filters[4].0, "name");
+    assert!(matches!(filters[4].1, Operator::Like));
+    match &filters[4].2 {
+        QailValue::String(s) => assert_eq!(s, "%ferry%"),
+        _ => panic!("Expected LIKE pattern as string"),
+    }
+}
+
+#[test]
+fn test_parse_filters_value_style_in_parentheses() {
+    let filters = parse_filters("status=in.(active,pending,closed)");
+    assert_eq!(filters.len(), 1);
+    assert!(matches!(filters[0].1, Operator::In));
+    match &filters[0].2 {
+        QailValue::Array(vals) => assert_eq!(vals.len(), 3),
+        _ => panic!("Expected Array value for IN filter"),
+    }
+}
+
+#[test]
+fn test_apply_sorting_supports_prefix_desc() {
+    use qail_core::transpiler::ToSql;
+
+    let cmd = qail_core::ast::Qail::get("orders");
+    let cmd = apply_sorting(cmd, "-total,created_at").unwrap();
+    let sql = cmd.to_sql();
+    assert_eq!(
+        sql,
+        "SELECT * FROM orders ORDER BY total DESC, created_at ASC"
+    );
+}
+
+#[test]
+fn test_apply_sorting_rejects_invalid_sort_inputs() {
+    let cmd = qail_core::ast::Qail::get("orders");
+    assert!(apply_sorting(cmd.clone(), "total:sideways").is_err());
+    assert!(apply_sorting(cmd.clone(), "total,").is_err());
+    assert!(apply_sorting(cmd.clone(), "total;drop").is_err());
+    assert!(apply_sorting(cmd, "-").is_err());
+}
+
+#[test]
+fn test_apply_sorting_rejects_oversized_sort_lists() {
+    let cmd = qail_core::ast::Qail::get("orders");
+    let sort = (0..33)
+        .map(|i| format!("col_{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let err = apply_sorting(cmd, &sort).unwrap_err();
+    assert!(err.contains("more than 32 columns"));
+}
+
+#[test]
+fn test_apply_returning_rejects_invalid_projection_inputs() {
+    let cmd = qail_core::ast::Qail::set("orders");
+    assert!(apply_returning(cmd.clone(), Some("id,")).is_err());
+    assert!(apply_returning(cmd.clone(), Some("id;drop")).is_err());
+    assert!(apply_returning(cmd.clone(), Some("*,id")).is_err());
+    assert!(apply_returning(cmd, Some("")).is_err());
+}
