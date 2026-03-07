@@ -569,3 +569,117 @@ impl PooledConnection {
         let rows = self
             .fetch_all_cached_with_format(cmd, result_format)
             .await?;
+        Ok(rows.first().map(T::from_row))
+    }
+
+    async fn fetch_all_cached_with_format_once(
+        &mut self,
+        cmd: &qail_core::ast::Qail,
+        result_format: ResultFormat,
+    ) -> PgResult<Vec<crate::driver::PgRow>> {
+        use crate::driver::ColumnInfo;
+
+        let pool = std::sync::Arc::clone(&self.pool);
+        let conn = self.conn.as_mut().ok_or_else(|| {
+            PgError::Connection("Connection already released back to pool".into())
+        })?;
+
+        conn.sql_buf.clear();
+        conn.params_buf.clear();
+
+        // Encode SQL + params to reusable buffers
+        match cmd.action {
+            qail_core::ast::Action::Get | qail_core::ast::Action::With => {
+                crate::protocol::ast_encoder::dml::encode_select_statement(
+                    cmd,
+                    &mut conn.sql_buf,
+                    &mut conn.params_buf,
+                )?;
+            }
+            qail_core::ast::Action::Add => {
+                crate::protocol::ast_encoder::dml::encode_insert(
+                    cmd,
+                    &mut conn.sql_buf,
+                    &mut conn.params_buf,
+                )?;
+            }
+            qail_core::ast::Action::Set => {
+                crate::protocol::ast_encoder::dml::encode_update(
+                    cmd,
+                    &mut conn.sql_buf,
+                    &mut conn.params_buf,
+                )?;
+            }
+            qail_core::ast::Action::Del => {
+                crate::protocol::ast_encoder::dml::encode_delete(
+                    cmd,
+                    &mut conn.sql_buf,
+                    &mut conn.params_buf,
+                )?;
+            }
+            _ => {
+                // Fallback: unsupported actions go through uncached path
+                return self
+                    .fetch_all_uncached_with_format(cmd, result_format)
+                    .await;
+            }
+        }
+
+        let sql_hash = crate::driver::prepared::sql_bytes_hash(&conn.sql_buf);
+        let slot = conn.resolve_cached_statement_for_sql_buf(
+            sql_hash,
+            crate::driver::prepared::ast_stmt_name_from_hash,
+            RecordedName::Reparse,
+        );
+        // Parse + Describe go out unless the name is reused. Only a named
+        // Parse is registered, so only it is rolled back on failure.
+        let is_cache_miss = !matches!(slot, StatementSlot::Reuse(_));
+        let registers = matches!(slot, StatementSlot::Parse(_));
+
+        conn.write_buf.clear();
+
+        let stmt_name = write_cached_statement_parse(conn, slot, sql_hash)?;
+
+        use crate::protocol::PgEncoder;
+        if let Err(e) = PgEncoder::encode_bind_to_with_result_format(
+            &mut conn.write_buf,
+            &stmt_name,
+            &conn.params_buf,
+            result_format.as_wire_code(),
+        ) {
+            rollback_cache_miss_statement_registration(conn, registers, sql_hash, &stmt_name);
+            return Err(PgError::Encode(e.to_string()));
+        }
+        PgEncoder::encode_execute_to(&mut conn.write_buf);
+        PgEncoder::encode_sync_to(&mut conn.write_buf);
+
+        if let Err(err) = conn.flush_write_buf().await {
+            rollback_cache_miss_statement_registration(conn, registers, sql_hash, &stmt_name);
+            return Err(err);
+        }
+
+        // A Parse gets a fresh RowDescription; the key's entry may describe
+        // other SQL.
+        let cached_column_info = if is_cache_miss {
+            None
+        } else {
+            conn.column_info_cache.get(&sql_hash).cloned()
+        };
+
+        let mut rows: Vec<crate::driver::PgRow> = Vec::with_capacity(32);
+        let mut column_info: Option<Arc<ColumnInfo>> = cached_column_info;
+        let mut error: Option<PgError> = None;
+        let mut flow = ExtendedFlowTracker::new(
+            ExtendedFlowConfig::parse_describe_statement_bind_execute(is_cache_miss),
+        );
+
+        loop {
+            let msg = match conn.recv().await {
+                Ok(msg) => msg,
+                Err(err) => {
+                    if !flow.saw_parse_complete() {
+                        rollback_cache_miss_statement_registration(
+                            conn, registers, sql_hash, &stmt_name,
+                        );
+                    }
+                    return Err(err);
