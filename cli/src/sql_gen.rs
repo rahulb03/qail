@@ -224,3 +224,116 @@ pub fn cmd_to_sql(cmd: &Qail) -> String {
                     sql.push_str(" INCLUDE (");
                     sql.push_str(&idx.include.join(", "));
                     sql.push(')');
+                }
+                if let Some(where_clause) = &idx.where_clause
+                    && !where_clause.trim().is_empty()
+                {
+                    sql.push_str(" WHERE ");
+                    sql.push_str(where_clause.trim());
+                }
+                return sql;
+            }
+            format!("CREATE INDEX ON {} (...)", cmd.table)
+        }
+        Action::DropIndex => {
+            if let Some(ref idx) = cmd.index_def {
+                return format!("DROP INDEX IF EXISTS {}", idx.name);
+            }
+            if !cmd.table.trim().is_empty() {
+                return format!("DROP INDEX IF EXISTS {}", cmd.table);
+            }
+            "DROP INDEX ...".to_string()
+        }
+        Action::Mod => {
+            // RENAME COLUMN
+            format!("ALTER TABLE {} RENAME COLUMN ... TO ...", cmd.table)
+        }
+        Action::AlterType => {
+            // ALTER COLUMN TYPE
+            if let Some(Expr::Def {
+                name, data_type, ..
+            }) = cmd.columns.first()
+            {
+                return format!(
+                    "ALTER TABLE {} ALTER COLUMN {} TYPE {}",
+                    cmd.table, name, data_type
+                );
+            }
+            format!("ALTER TABLE {} ALTER COLUMN ... TYPE ...", cmd.table)
+        }
+        Action::AlterSetNotNull => {
+            if let Some(Expr::Named(col)) = cmd.columns.first() {
+                format!(
+                    "ALTER TABLE {} ALTER COLUMN {} SET NOT NULL",
+                    cmd.table, col
+                )
+            } else {
+                format!("ALTER TABLE {} ALTER COLUMN ... SET NOT NULL", cmd.table)
+            }
+        }
+        Action::AlterDropNotNull => {
+            if let Some(Expr::Named(col)) = cmd.columns.first() {
+                format!(
+                    "ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL",
+                    cmd.table, col
+                )
+            } else {
+                format!("ALTER TABLE {} ALTER COLUMN ... DROP NOT NULL", cmd.table)
+            }
+        }
+        Action::AlterSetDefault => {
+            if let Some(Expr::Named(col)) = cmd.columns.first() {
+                let default_expr = cmd.payload.as_deref().unwrap_or("NULL");
+                format!(
+                    "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {}",
+                    cmd.table, col, default_expr
+                )
+            } else {
+                format!("ALTER TABLE {} ALTER COLUMN ... SET DEFAULT ...", cmd.table)
+            }
+        }
+        Action::AlterDropDefault => {
+            if let Some(Expr::Named(col)) = cmd.columns.first() {
+                format!(
+                    "ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT",
+                    cmd.table, col
+                )
+            } else {
+                format!("ALTER TABLE {} ALTER COLUMN ... DROP DEFAULT", cmd.table)
+            }
+        }
+        Action::AlterEnableRls => {
+            format!("ALTER TABLE {} ENABLE ROW LEVEL SECURITY", cmd.table)
+        }
+        Action::AlterDisableRls => {
+            format!("ALTER TABLE {} DISABLE ROW LEVEL SECURITY", cmd.table)
+        }
+        Action::AlterForceRls => {
+            format!("ALTER TABLE {} FORCE ROW LEVEL SECURITY", cmd.table)
+        }
+        Action::AlterNoForceRls => {
+            format!("ALTER TABLE {} NO FORCE ROW LEVEL SECURITY", cmd.table)
+        }
+        _ => format!("-- Unsupported action: {:?}", cmd.action),
+    }
+}
+
+/// Generate rollback SQL for a command.
+pub fn generate_rollback_sql(cmd: &Qail) -> String {
+    match cmd.action {
+        Action::Make => {
+            format!("DROP TABLE IF EXISTS {}", cmd.table)
+        }
+        Action::Drop => {
+            format!(
+                "-- Cannot auto-rollback DROP TABLE {} (data lost)",
+                cmd.table
+            )
+        }
+        Action::Alter => {
+            // ADD COLUMN -> DROP COLUMN
+            if let Some(col) = cmd.columns.first()
+                && let Expr::Def { name, .. } = col
+            {
+                return format!("ALTER TABLE {} DROP COLUMN {}", cmd.table, name);
+            }
