@@ -227,3 +227,118 @@ Comma-separated expressions, or `*`. Expressions are allowed, not just column na
 
 ```qail
 get users fields COALESCE(name, 'fallback'), CASE WHEN active = true THEN 1 ELSE 0 END
+```
+```sql
+SELECT COALESCE(name, 'fallback'), CASE WHEN active = true THEN 1 ELSE 0 END FROM users
+```
+
+### 4.3 `where` — filtering
+
+`where col op value [and|or col op value ...]`.
+
+```qail
+get users fields * where active = true
+```
+```sql
+SELECT * FROM users WHERE active = true
+```
+
+```qail
+get users fields * where active = true and role = "admin"
+```
+```sql
+SELECT * FROM users WHERE active = true AND role = 'admin'
+```
+
+`or` groups are parenthesised in the output:
+
+```qail
+get users fields * where active = true or role = "admin"
+```
+```sql
+SELECT * FROM users WHERE (active = true OR role = 'admin')
+```
+
+**Mixing `and` and `or` in one flat chain is not supported.** See §6.
+
+### 4.4 `order by`, `limit`, `offset`
+
+Sort direction defaults to `ASC` when omitted.
+
+```qail
+get users fields * order by name
+```
+```sql
+SELECT * FROM users ORDER BY name ASC
+```
+
+```qail
+get users fields * order by created_at desc
+```
+```sql
+SELECT * FROM users ORDER BY created_at DESC
+```
+
+```qail
+get users fields * order by id asc
+```
+```sql
+SELECT * FROM users ORDER BY id ASC
+```
+
+```qail
+get users fields * limit 10
+```
+```sql
+SELECT * FROM users LIMIT 10
+```
+
+```qail
+get users fields * offset 20
+```
+```sql
+SELECT * FROM users OFFSET 20
+```
+
+```qail
+get users fields * limit 10 offset 20
+```
+```sql
+SELECT * FROM users LIMIT 10 OFFSET 20
+```
+
+### 4.5 Joins
+
+`[left|right|inner] join <table> on <col> = <col>`. **A bare `join` means `LEFT JOIN`.**
+
+```qail
+get users join posts on users.id = posts.user_id fields id, title
+```
+```sql
+SELECT id, title FROM users LEFT JOIN posts ON users.id = posts.user_id
+```
+
+```qail
+get users inner join posts on users.id = posts.user_id fields id, title
+```
+```sql
+SELECT id, title FROM users INNER JOIN posts ON users.id = posts.user_id
+```
+
+```qail
+get orders right join customers on orders.customer_id = customers.id
+```
+```sql
+SELECT * FROM orders RIGHT JOIN customers ON orders.customer_id = customers.id
+```
+
+### 4.6 `set` — UPDATE
+
+`set <table> values col = val, col2 = val2 where ...`. The `values` clause carries the
+assignments and must come before `where`.
+
+```qail
+set users values verified = true where id = $1
+```
+```sql
+UPDATE users SET verified = true WHERE id = $1
