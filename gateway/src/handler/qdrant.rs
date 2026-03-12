@@ -651,3 +651,329 @@ fn qdrant_point_id_to_json(id: &qail_qdrant::PointId) -> serde_json::Value {
 fn qdrant_scroll_metadata(next_offset: Option<&qail_qdrant::PointId>) -> Option<ResponseMetadata> {
     next_offset.map(|offset| ResponseMetadata {
         request_id: String::new(),
+        duration_ms: None,
+        next_page_offset: Some(qdrant_point_id_to_json(offset)),
+    })
+}
+
+fn verify_existing_qdrant_points_tenant_boundary(
+    points: &[qail_qdrant::ScoredPoint],
+    expected_tenant_id: &str,
+    tenant_col: &str,
+    collection: &str,
+) -> Result<(), ApiError> {
+    for (idx, point) in points.iter().enumerate() {
+        let Some(value) = point.payload.get(tenant_col) else {
+            tracing::error!(
+                collection = %collection,
+                row = idx,
+                tenant_col = %tenant_col,
+                "TENANT_BOUNDARY_VIOLATION - existing Qdrant point missing tenant payload before upsert"
+            );
+            return Err(ApiError::with_code(
+                "TENANT_BOUNDARY_VIOLATION",
+                "Data integrity error",
+            ));
+        };
+
+        if !matches!(value, qail_qdrant::PayloadValue::String(actual) if actual == expected_tenant_id)
+        {
+            tracing::error!(
+                collection = %collection,
+                row = idx,
+                tenant_col = %tenant_col,
+                expected = %expected_tenant_id,
+                actual = ?value,
+                "TENANT_BOUNDARY_VIOLATION - existing Qdrant point tenant mismatch before upsert"
+            );
+            return Err(ApiError::with_code(
+                "TENANT_BOUNDARY_VIOLATION",
+                "Data integrity error",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn qdrant_point_id_fingerprint(id: &qail_qdrant::PointId) -> String {
+    match id {
+        qail_qdrant::PointId::Num(id) => format!("n:{id}"),
+        qail_qdrant::PointId::Uuid(id) => format!("u:{id}"),
+    }
+}
+
+fn tenant_scoped_qdrant_point_id(
+    id: &qail_qdrant::PointId,
+    tenant_id: &str,
+) -> qail_qdrant::PointId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"qail:qdrant:tenant-point-id:v1");
+    hasher.update([0]);
+    hasher.update(tenant_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(qdrant_point_id_fingerprint(id).as_bytes());
+    let digest = hasher.finalize();
+
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    qail_qdrant::PointId::Uuid(uuid::Uuid::from_bytes(bytes).to_string())
+}
+
+fn qdrant_point_id_payload_value(id: &qail_qdrant::PointId) -> qail_qdrant::PayloadValue {
+    match id {
+        qail_qdrant::PointId::Num(id) if *id <= i64::MAX as u64 => {
+            qail_qdrant::PayloadValue::Integer(*id as i64)
+        }
+        qail_qdrant::PointId::Num(id) => qail_qdrant::PayloadValue::String(id.to_string()),
+        qail_qdrant::PointId::Uuid(id) => qail_qdrant::PayloadValue::String(id.clone()),
+    }
+}
+
+fn prepare_tenant_scoped_qdrant_upsert_point(
+    point: &mut qail_qdrant::Point,
+    tenant_id: &str,
+    tenant_col: &str,
+) {
+    let original_id = point.id.clone();
+    point.payload.insert(
+        ORIGINAL_POINT_ID_PAYLOAD_KEY.to_string(),
+        qdrant_point_id_payload_value(&original_id),
+    );
+    point.payload.insert(
+        tenant_col.to_string(),
+        qail_qdrant::PayloadValue::String(tenant_id.to_string()),
+    );
+    point.id = tenant_scoped_qdrant_point_id(&original_id, tenant_id);
+}
+
+fn set_upsert_point_id(
+    id: &mut Option<qail_qdrant::PointId>,
+    next: qail_qdrant::PointId,
+) -> Result<(), ApiError> {
+    if id.as_ref().is_some_and(|existing| existing != &next) {
+        return Err(ApiError::bad_request(
+            "AMBIGUOUS_POINT_ID",
+            "Qdrant upsert received conflicting point id values",
+        ));
+    }
+    *id = Some(next);
+    Ok(())
+}
+
+fn set_payload_upsert_point_id(
+    id: &mut Option<qail_qdrant::PointId>,
+    next: qail_qdrant::PointId,
+) -> Result<(), ApiError> {
+    if id.is_some() {
+        return Err(ApiError::bad_request(
+            "AMBIGUOUS_POINT_ID",
+            "Qdrant upsert received duplicate point id values",
+        ));
+    }
+    *id = Some(next);
+    Ok(())
+}
+
+fn set_upsert_vector(vector: &mut Option<Vec<f32>>, next: Vec<f32>) -> Result<(), ApiError> {
+    if vector.as_ref().is_some_and(|existing| existing != &next) {
+        return Err(ApiError::bad_request(
+            "AMBIGUOUS_VECTOR",
+            "Qdrant upsert received conflicting vector values",
+        ));
+    }
+    *vector = Some(next);
+    Ok(())
+}
+
+fn set_payload_upsert_vector(
+    vector: &mut Option<Vec<f32>>,
+    next: Vec<f32>,
+) -> Result<(), ApiError> {
+    if vector.is_some() {
+        return Err(ApiError::bad_request(
+            "AMBIGUOUS_VECTOR",
+            "Qdrant upsert received duplicate vector values",
+        ));
+    }
+    *vector = Some(next);
+    Ok(())
+}
+
+fn extract_upsert_point_with_filter_fallback(
+    cmd: &qail_core::ast::Qail,
+    initial_vector: Option<Vec<f32>>,
+    id_filter_cages: &[qail_core::ast::Cage],
+) -> Result<qail_qdrant::Point, ApiError> {
+    use qail_core::ast::{CageKind, Expr, LogicalOp, Operator};
+
+    let mut id = None;
+    let mut vector = initial_vector;
+    let mut payload = qail_qdrant::Payload::new();
+    let mut payload_fields = HashSet::new();
+
+    for cage in cmd
+        .cages
+        .iter()
+        .filter(|c| matches!(c.kind, CageKind::Payload))
+    {
+        for cond in &cage.conditions {
+            if cond.op != Operator::Eq {
+                return Err(ApiError::bad_request(
+                    "INVALID_QDRANT_PAYLOAD",
+                    "Qdrant upsert payload fields require equality values",
+                ));
+            }
+
+            let field = match &cond.left {
+                Expr::Named(name) => name.as_str(),
+                Expr::Aliased { name, .. } => name.as_str(),
+                _ => {
+                    return Err(ApiError::bad_request(
+                        "INVALID_QDRANT_PAYLOAD",
+                        "Qdrant payload fields must be named",
+                    ));
+                }
+            };
+
+            let field = normalize_qdrant_field_name(field);
+            if field.is_empty() {
+                return Err(ApiError::bad_request(
+                    "INVALID_QDRANT_PAYLOAD",
+                    "Qdrant payload field cannot be empty",
+                ));
+            }
+
+            if qdrant_reserved_field_matches(field, "id") {
+                let next = point_id_from_value(&cond.value).ok_or_else(|| {
+                    ApiError::bad_request(
+                        "INVALID_POINT_ID",
+                        "Upsert point id must be integer or string UUID",
+                    )
+                })?;
+                set_payload_upsert_point_id(&mut id, next)?;
+            } else if qdrant_reserved_field_matches(field, "vector") {
+                let next = vector_from_value(&cond.value).ok_or_else(|| {
+                    ApiError::bad_request(
+                        "INVALID_VECTOR",
+                        "Upsert vector must be an array of numeric values",
+                    )
+                })?;
+                set_payload_upsert_vector(&mut vector, next)?;
+            } else if qdrant_reserved_field_matches(field, ORIGINAL_POINT_ID_PAYLOAD_KEY) {
+            } else {
+                if !payload_fields.insert(field.to_string()) {
+                    return Err(ApiError::bad_request(
+                        "INVALID_QDRANT_PAYLOAD",
+                        format!("Duplicate Qdrant upsert payload field `{field}` is not supported"),
+                    ));
+                }
+                payload.insert(field.to_string(), payload_value_from_ast(&cond.value)?);
+            }
+        }
+    }
+
+    for cage in id_filter_cages {
+        let can_infer_identity =
+            matches!(cage.logical_op, LogicalOp::And) || cage.conditions.len() == 1;
+        for cond in &cage.conditions {
+            let field = match &cond.left {
+                Expr::Named(name) | Expr::Aliased { name, .. } => name.as_str(),
+                _ => continue,
+            };
+
+            if qdrant_reserved_field_matches(field, "id") {
+                if !can_infer_identity {
+                    if id.is_none() {
+                        return Err(ApiError::bad_request(
+                            "AMBIGUOUS_POINT_ID",
+                            "Upsert point id cannot be inferred from a multi-condition OR filter",
+                        ));
+                    }
+                    continue;
+                }
+                let next = point_id_from_value(&cond.value).ok_or_else(|| {
+                    ApiError::bad_request(
+                        "INVALID_POINT_ID",
+                        "Upsert point id filter must be integer or string UUID",
+                    )
+                })?;
+                set_upsert_point_id(&mut id, next)?;
+            } else if qdrant_reserved_field_matches(field, "vector") {
+                if !can_infer_identity {
+                    if vector.is_none() {
+                        return Err(ApiError::bad_request(
+                            "AMBIGUOUS_VECTOR",
+                            "Upsert vector cannot be inferred from a multi-condition OR filter",
+                        ));
+                    }
+                    continue;
+                }
+                let next = vector_from_value(&cond.value).ok_or_else(|| {
+                    ApiError::bad_request(
+                        "INVALID_VECTOR",
+                        "Upsert vector filter must be an array of numeric values",
+                    )
+                })?;
+                set_upsert_vector(&mut vector, next)?;
+            }
+        }
+    }
+
+    let id = id.ok_or_else(|| {
+        ApiError::bad_request(
+            "MISSING_POINT_ID",
+            "Upsert requires payload/filter field 'id'",
+        )
+    })?;
+    let vector = vector.ok_or_else(|| {
+        ApiError::bad_request(
+            "MISSING_VECTOR",
+            "Upsert requires vector payload field 'vector' or cmd.vector",
+        )
+    })?;
+    if vector.is_empty() {
+        return Err(ApiError::bad_request(
+            "INVALID_VECTOR",
+            "Upsert vector must not be empty",
+        ));
+    }
+
+    Ok(qail_qdrant::Point {
+        id,
+        vector,
+        payload,
+    })
+}
+
+#[cfg(test)]
+fn extract_upsert_point(cmd: &qail_core::ast::Qail) -> Result<qail_qdrant::Point, ApiError> {
+    let filter_cages = qdrant_upsert_filter_cages(cmd);
+    extract_upsert_point_with_filter_fallback(cmd, cmd.vector.clone(), &filter_cages)
+}
+
+fn ensure_qdrant_vector_finite(vector: &[f32]) -> Result<(), ApiError> {
+    if vector.is_empty() {
+        return Err(ApiError::bad_request(
+            "INVALID_VECTOR",
+            "Qdrant vector must not be empty",
+        ));
+    }
+    if vector.iter().any(|value| !value.is_finite()) {
+        return Err(ApiError::bad_request(
+            "INVALID_VECTOR",
+            "Qdrant vector values must be finite numbers",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_qdrant_vector_size(vector_size: u64) -> Result<(), ApiError> {
+    if vector_size == 0 {
+        return Err(ApiError::bad_request(
+            "INVALID_VECTOR_SIZE",
+            "Qdrant collection vector_size must be greater than zero",
+        ));
+    }

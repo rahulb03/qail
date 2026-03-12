@@ -122,3 +122,127 @@ mod tests {
         assert_eq!(LOCK_OBJECT_SEED, 19_783);
     }
 
+    #[test]
+    fn scoped_lock_id_is_stable_and_distinct() {
+        let users_db = scoped_lock_object_id(Some("users_db"));
+        let inventory_db = scoped_lock_object_id(Some("inventory_db"));
+        assert_eq!(users_db, scoped_lock_object_id(Some("users_db")));
+        assert_ne!(users_db, inventory_db);
+        assert_eq!(LOCK_OBJECT_SEED, scoped_lock_object_id(Some("")));
+        assert_eq!(LOCK_OBJECT_SEED, scoped_lock_object_id(None));
+    }
+
+    #[test]
+    fn scoped_lock_url_scope_redacts_password_before_display_and_hashing() {
+        let url = "postgres://qail_lab:s3cret@127.0.0.1:55432/qail_engine_lab";
+        let rotated_password_url = "postgres://qail_lab:new_secret@127.0.0.1:55432/qail_engine_lab";
+
+        let normalized = normalize_scope(Some(url)).expect("non-empty scope");
+        assert_eq!(
+            normalized,
+            "postgres://qail_lab:***@127.0.0.1:55432/qail_engine_lab"
+        );
+        assert!(!normalized.contains("s3cret"));
+        assert_eq!(
+            scoped_lock_object_id(Some(url)),
+            scoped_lock_object_id(Some(rotated_password_url))
+        );
+    }
+
+    fn lock_test_db_url() -> Option<String> {
+        std::env::var("QAIL_TEST_DB_URL").ok()
+    }
+
+    async fn connect_test_driver(url: &str) -> PgDriver {
+        PgDriver::connect_url(url)
+            .await
+            .expect("Failed to connect test driver using QAIL_TEST_DB_URL")
+    }
+
+    #[tokio::test]
+    async fn advisory_lock_real_db_contention_and_timeout() {
+        let Some(url) = lock_test_db_url() else {
+            eprintln!("Skipping advisory lock DB test (set QAIL_TEST_DB_URL)");
+            return;
+        };
+
+        // Scenario 1: fail fast when lock is already held.
+        let mut holder = connect_test_driver(&url).await;
+        let mut contender = connect_test_driver(&url).await;
+        acquire_migration_lock(&mut holder, "test holder", true, Some(5), Some(&url))
+            .await
+            .expect("holder should acquire lock");
+        let err = acquire_migration_lock(&mut contender, "test contender", false, None, Some(&url))
+            .await
+            .expect_err("contender should fail fast while lock is held");
+        assert!(
+            err.to_string()
+                .contains("Another migration operation is already running"),
+            "unexpected fast-fail error: {err}"
+        );
+        drop(contender);
+        drop(holder);
+
+        // Scenario 2: waiting contender times out.
+        let mut holder = connect_test_driver(&url).await;
+        let mut waiter = connect_test_driver(&url).await;
+        acquire_migration_lock(
+            &mut holder,
+            "test timeout holder",
+            true,
+            Some(5),
+            Some(&url),
+        )
+        .await
+        .expect("timeout holder should acquire lock");
+        let started = Instant::now();
+        let timeout_err = acquire_migration_lock(
+            &mut waiter,
+            "test timeout waiter",
+            true,
+            Some(1),
+            Some(&url),
+        )
+        .await
+        .expect_err("waiter should time out while holder retains lock");
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "wait timeout returned too quickly: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            timeout_err
+                .to_string()
+                .contains("Timed out waiting for migration lock"),
+            "unexpected timeout error: {timeout_err}"
+        );
+        drop(waiter);
+        drop(holder);
+
+        // Scenario 3: waiter succeeds once holder releases lock.
+        let mut holder = connect_test_driver(&url).await;
+        let mut waiter = connect_test_driver(&url).await;
+        acquire_migration_lock(
+            &mut holder,
+            "test eventual holder",
+            true,
+            Some(5),
+            Some(&url),
+        )
+        .await
+        .expect("eventual holder should acquire lock");
+        let waiter_fut = acquire_migration_lock(
+            &mut waiter,
+            "test eventual waiter",
+            true,
+            Some(5),
+            Some(&url),
+        );
+        let release_fut = async move {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            drop(holder);
+        };
+        let ((), wait_result) = tokio::join!(release_fut, waiter_fut);
+        wait_result.expect("waiter should acquire lock after holder is released");
+    }
+}
