@@ -127,3 +127,132 @@ pub fn extract_auth_from_headers_with_jwks(
                     tracing::warn!("JWT validation failed: {}", e);
                     // F1: Hard-fail — invalid Bearer token must NOT degrade to anonymous
                     return AuthContext::denied();
+                }
+            }
+        }
+
+        // No JWT_SECRET and no JWKS — Bearer token present but no validation config
+        tracing::warn!("Bearer token present but no JWT_SECRET or JWKS_URL configured");
+        return AuthContext::denied();
+    }
+
+    // Header-based auth (for development/testing ONLY)
+    // SECURITY: This path allows arbitrary role spoofing via request headers.
+    // In production, QAIL_DEV_MODE must NOT be set.
+    let dev_mode = std::env::var("QAIL_DEV_MODE")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+
+    if !dev_mode {
+        return AuthContext::anonymous();
+    }
+
+    tracing::warn!("DEV MODE: using header-based auth (X-User-ID/X-User-Role)");
+
+    let user_id = headers
+        .get("x-user-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("anonymous")
+        .to_string();
+
+    let role = headers
+        .get("x-user-role")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("anonymous")
+        .to_string();
+
+    let tenant_id = headers
+        .get("x-tenant-id")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+
+    let mut claims = HashMap::new();
+    // Preserve existing dev-mode ergonomics while production JWT auth remains
+    // fail-closed via explicit platform-admin claims.
+    if role.eq_ignore_ascii_case("administrator") && tenant_id.as_deref().is_none_or(str::is_empty)
+    {
+        claims.insert("platform_admin".to_string(), serde_json::Value::Bool(true));
+    }
+
+    AuthContext {
+        user_id,
+        role,
+        tenant_id,
+        claims,
+    }
+}
+
+fn bearer_token_from_auth_header(value: &str) -> Option<&str> {
+    if value.len() < "Bearer".len() || !value[.."Bearer".len()].eq_ignore_ascii_case("Bearer") {
+        return None;
+    }
+
+    let rest = &value["Bearer".len()..];
+    if rest.is_empty() {
+        return Some("");
+    }
+    if !rest.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    Some(rest.trim())
+}
+
+/// Extract auth using state-aware JWT/JWKS settings and enrich tenant_id from cache.
+///
+/// **Impersonation:** If the `X-Impersonate-Tenant` header is present and the
+/// caller is a platform `administrator`, the auth context is scoped to the
+/// requested tenant. The role is downgraded to `operator` so that
+/// `to_rls_context()` applies tenant-scoped RLS instead of super-admin bypass.
+pub async fn extract_auth_for_state(
+    headers: &HeaderMap,
+    state: &crate::GatewayState,
+) -> AuthContext {
+    let mut auth = extract_auth_from_headers_with_jwks(
+        headers,
+        state.jwks_store.as_ref(),
+        &state.jwt_allowed_algorithms,
+    );
+    auth.enrich_with_tenant_map(&state.user_tenant_map).await;
+
+    // SECURITY: do not infer platform admin from a missing tenant map entry.
+    if auth.role.eq_ignore_ascii_case("administrator")
+        && auth.tenant_id.as_deref().is_none_or(str::is_empty)
+        && !auth.has_platform_admin_claim()
+    {
+        tracing::warn!(
+            user_id = %auth.user_id,
+            role = %auth.role,
+            event = "administrator_without_platform_claim_denied",
+            "Rejecting administrator auth without explicit platform-admin claim"
+        );
+        return AuthContext::denied();
+    }
+
+    if let Some(impersonate_header) = headers.get("x-impersonate-tenant")
+        && let Ok(target_tenant) = impersonate_header.to_str()
+    {
+        let target_tenant = target_tenant.trim();
+        if !target_tenant.is_empty() {
+            if auth.is_platform_admin() {
+                tracing::warn!(
+                    user_id = %auth.user_id,
+                    target_tenant = %target_tenant,
+                    event = "impersonation_active",
+                    "Platform admin impersonating tenant"
+                );
+                auth.tenant_id = Some(target_tenant.to_string());
+                auth.role = "operator".to_string();
+            } else {
+                tracing::warn!(
+                    user_id = %auth.user_id,
+                    role = %auth.role,
+                    target_tenant = %target_tenant,
+                    event = "impersonation_denied",
+                    "Non-administrator attempted tenant impersonation"
+                );
+            }
+        }
+    }
+
+    auth
+}
