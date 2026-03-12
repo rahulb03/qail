@@ -328,3 +328,113 @@ fn decode_inet_like_binary(bytes: &[u8], force_prefix: bool) -> Result<String, T
     // 1 byte family (2 = IPv4, 3 = IPv6)
     // 1 byte bits (netmask length)
     // 1 byte is_cidr (0 = inet, 1 = cidr)
+    // 1 byte addr_len
+    // N bytes address
+    if bytes.len() < 4 {
+        return Err(TypeError::InvalidData(
+            "inet/cidr binary payload too short".to_string(),
+        ));
+    }
+
+    let family = bytes[0];
+    let bits = bytes[1];
+    let is_cidr = bytes[2];
+    let addr_len = bytes[3] as usize;
+
+    if bytes.len() != 4 + addr_len {
+        return Err(TypeError::InvalidData(
+            "inet/cidr binary payload length mismatch".to_string(),
+        ));
+    }
+    if is_cidr > 1 {
+        return Err(TypeError::InvalidData(
+            "invalid inet/cidr is_cidr flag".to_string(),
+        ));
+    }
+
+    let addr = &bytes[4..];
+    match family {
+        2 => {
+            if addr_len != 4 {
+                return Err(TypeError::InvalidData(
+                    "invalid IPv4 inet/cidr address length".to_string(),
+                ));
+            }
+            if bits > 32 {
+                return Err(TypeError::InvalidData(
+                    "invalid IPv4 inet/cidr prefix length".to_string(),
+                ));
+            }
+            let ip = std::net::Ipv4Addr::from([addr[0], addr[1], addr[2], addr[3]]);
+            let include_prefix = force_prefix || is_cidr != 0 || bits != 32;
+            if include_prefix {
+                Ok(format!("{}/{}", ip, bits))
+            } else {
+                Ok(ip.to_string())
+            }
+        }
+        3 => {
+            if addr_len != 16 {
+                return Err(TypeError::InvalidData(
+                    "invalid IPv6 inet/cidr address length".to_string(),
+                ));
+            }
+            if bits > 128 {
+                return Err(TypeError::InvalidData(
+                    "invalid IPv6 inet/cidr prefix length".to_string(),
+                ));
+            }
+            let mut full = [0u8; 16];
+            full.copy_from_slice(addr);
+            let ip = std::net::Ipv6Addr::from(full);
+            let include_prefix = force_prefix || is_cidr != 0 || bits != 128;
+            if include_prefix {
+                Ok(format!("{}/{}", ip, bits))
+            } else {
+                Ok(ip.to_string())
+            }
+        }
+        _ => Err(TypeError::InvalidData(format!(
+            "unsupported inet/cidr address family: {}",
+            family
+        ))),
+    }
+}
+
+/// IPv4/IPv6 host/network address (`inet`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inet(pub String);
+
+impl Inet {
+    /// Create a new `Inet` value from text representation.
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+
+    /// Borrow the underlying textual representation.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromPg for Inet {
+    fn from_pg(bytes: &[u8], oid_val: u32, format: i16) -> Result<Self, TypeError> {
+        if oid_val != oid::INET {
+            return Err(TypeError::UnexpectedOid {
+                expected: "inet",
+                got: oid_val,
+            });
+        }
+
+        let s = if format == 1 {
+            decode_inet_like_binary(bytes, false)?
+        } else {
+            from_utf8_string(bytes)?
+        };
+        Ok(Inet(s))
+    }
+}
+
+impl ToPg for Inet {
+    fn to_pg(&self) -> (Vec<u8>, u32, i16) {
+        (self.0.as_bytes().to_vec(), oid::INET, 0)
