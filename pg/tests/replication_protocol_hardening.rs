@@ -223,3 +223,116 @@ async fn start_logical_replication_rejects_second_start() {
     conn.start_logical_replication("slot_a", "0/16B6C50", &[])
         .await
         .unwrap();
+
+    let err = conn
+        .start_logical_replication("slot_b", "0/16B6C50", &[])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("already active"),
+        "unexpected error: {}",
+        err
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn recv_terminal_message_clears_active_state() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, _payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+        sock.write_all(&copy_both_response_text_zero_cols())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        // Immediately terminate stream from server side.
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn = connect_replication_mode(port).await;
+
+    conn.start_logical_replication("slot_a", "0/16B6C50", &[])
+        .await
+        .unwrap();
+
+    let err = conn.recv_replication_message().await.unwrap_err();
+    assert!(
+        err.to_string().contains("ended with ReadyForQuery"),
+        "unexpected recv error: {}",
+        err
+    );
+
+    let err2 = conn
+        .send_standby_status_update(0, 0, 0, false)
+        .await
+        .unwrap_err();
+    assert!(
+        err2.to_string().contains("stream is not active"),
+        "unexpected post-terminal error: {}",
+        err2
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn send_standby_status_update_sends_copydata_when_active() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, _payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+        sock.write_all(&copy_both_response_text_zero_cols())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        let (copy_type, payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(copy_type, b'd', "standby update must be sent as CopyData");
+        assert_eq!(payload.first().copied(), Some(b'r'));
+    });
+
+    let mut conn = connect_replication_mode(port).await;
+
+    conn.start_logical_replication("slot_a", "0/16B6C50", &[])
+        .await
+        .unwrap();
+    conn.send_standby_status_update(10, 10, 10, false)
+        .await
+        .unwrap();
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn standby_status_update_rejects_invalid_lsn_order_without_sending_frame() {
+    let (listener, port) = mock_listener().await;
+    let (checked_tx, checked_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, _payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+        sock.write_all(&copy_both_response_text_zero_cols())
