@@ -354,3 +354,122 @@ pub enum Operator {
     SupernetOrEqual,
     /// JSONPath `@?`: the path returns at least one item.
     /// The path is cast to `jsonpath`, so a non-jsonb left side fails.
+    JsonPathExists,
+    /// JSONPath `@@`: result of a JSONPath predicate. Not
+    /// [`TextSearch`](Operator::TextSearch), which owns the bare `@@` token.
+    JsonPathMatch,
+    /// Full-text search `@@`.
+    TextSearch,
+    /// `?|` — does JSONB contain ANY of the given keys?
+    KeyExistsAny,
+    /// `?&` — does JSONB contain ALL of the given keys?
+    KeyExistsAll,
+    /// `#>` — JSONB path extraction → jsonb
+    JsonPath,
+    /// `#>>` — JSONB path extraction → text
+    JsonPathText,
+    /// `LOWER(text) LIKE '%' || LOWER(array_element) || '%'` over `unnest(array_column)`.
+    /// Used for "does input text contain any keyword token?" matching.
+    ArrayElemContainedInText,
+    /// `IS DISTINCT FROM` — null-safe `<>`: `NULL IS DISTINCT FROM NULL` is false.
+    IsDistinctFrom,
+    /// `IS NOT DISTINCT FROM` — null-safe `=`: `NULL IS NOT DISTINCT FROM NULL` is true.
+    IsNotDistinctFrom,
+    /// `IS TRUE` (false for NULL).
+    IsTrue,
+    /// `IS NOT TRUE` (true for NULL).
+    IsNotTrue,
+    /// `IS FALSE` (false for NULL).
+    IsFalse,
+    /// `IS NOT FALSE` (true for NULL).
+    IsNotFalse,
+    /// `IS UNKNOWN` (boolean IS NULL).
+    IsUnknown,
+    /// `IS NOT UNKNOWN`.
+    IsNotUnknown,
+    /// `BETWEEN SYMMETRIC low AND high` — bounds may come in either order.
+    BetweenSymmetric,
+    /// `NOT BETWEEN SYMMETRIC low AND high`.
+    NotBetweenSymmetric,
+}
+
+impl Operator {
+    /// Range/network infix predicates rendered as `left <symbol> right`.
+    pub fn is_range_or_network(&self) -> bool {
+        matches!(
+            self,
+            Operator::Adjacent
+                | Operator::StrictlyLeft
+                | Operator::StrictlyRight
+                | Operator::NotExtendsRight
+                | Operator::NotExtendsLeft
+                | Operator::SubnetOrEqual
+                | Operator::SupernetOrEqual
+        )
+    }
+
+    /// JSONPath predicates (`@?`, `@@`) whose right side is cast to `jsonpath`.
+    pub fn is_jsonpath(&self) -> bool {
+        matches!(self, Operator::JsonPathExists | Operator::JsonPathMatch)
+    }
+
+    /// `left <symbol> right` for a plain infix operator. JSONPath operators
+    /// wrap `right` in `CAST(.. AS jsonpath)`: an untyped `@@` operand would
+    /// otherwise resolve to text search on a text left side.
+    pub fn infix_sql(&self, left: &str, right: &str) -> String {
+        if self.is_jsonpath() {
+            format!("{left} {} CAST({right} AS jsonpath)", self.sql_symbol())
+        } else {
+            format!("{left} {} {right}", self.sql_symbol())
+        }
+    }
+
+    /// For simple operators, returns the symbol directly.
+    /// For complex operators (BETWEEN, EXISTS), returns the keyword.
+    pub fn sql_symbol(&self) -> &'static str {
+        match self {
+            Operator::Eq => "=",
+            Operator::Ne => "!=",
+            Operator::Gt => ">",
+            Operator::Gte => ">=",
+            Operator::Lt => "<",
+            Operator::Lte => "<=",
+            Operator::Fuzzy => "ILIKE",
+            Operator::In => "IN",
+            Operator::NotIn => "NOT IN",
+            Operator::IsNull => "IS NULL",
+            Operator::IsNotNull => "IS NOT NULL",
+            Operator::Contains => "@>",
+            Operator::KeyExists => "?",
+            Operator::JsonExists => "JSON_EXISTS",
+            Operator::JsonQuery => "JSON_QUERY",
+            Operator::JsonValue => "JSON_VALUE",
+            Operator::Like => "LIKE",
+            Operator::NotLike => "NOT LIKE",
+            Operator::ILike => "ILIKE",
+            Operator::NotILike => "NOT ILIKE",
+            Operator::Between => "BETWEEN",
+            Operator::NotBetween => "NOT BETWEEN",
+            Operator::Exists => "EXISTS",
+            Operator::NotExists => "NOT EXISTS",
+            Operator::Regex => "~",
+            Operator::RegexI => "~*",
+            Operator::SimilarTo => "SIMILAR TO",
+            Operator::ContainedBy => "<@",
+            Operator::Overlaps => "&&",
+            Operator::Adjacent => "-|-",
+            Operator::StrictlyLeft => "<<",
+            Operator::StrictlyRight => ">>",
+            Operator::NotExtendsRight => "&<",
+            Operator::NotExtendsLeft => "&>",
+            Operator::SubnetOrEqual => "<<=",
+            Operator::SupernetOrEqual => ">>=",
+            Operator::JsonPathExists => "@?",
+            Operator::JsonPathMatch => "@@",
+            Operator::TextSearch => "@@",
+            Operator::KeyExistsAny => "?|",
+            Operator::KeyExistsAll => "?&",
+            Operator::JsonPath => "#>",
+            Operator::JsonPathText => "#>>",
+            Operator::ArrayElemContainedInText => "CONTAINS_ANY_TOKEN",
+            Operator::IsDistinctFrom => "IS DISTINCT FROM",

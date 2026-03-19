@@ -353,3 +353,122 @@ pub struct CapQuery<C: Capability = NoCap> {
 
 impl CapQuery<NoCap> {
     /// Create a new capability-aware query from a Qail instance.
+    pub fn new(qail: Qail) -> Self {
+        Self {
+            inner: qail,
+            _cap: PhantomData,
+        }
+    }
+}
+
+impl<C: Capability> CapQuery<C> {
+    /// Upgrade capability level with a witness.
+    ///
+    /// This enables accessing protected columns:
+    /// ```ignore
+    /// let query = CapQuery::new(Qail::get("users"))
+    ///     .with_cap(&AdminCap)  // Now can access Protected columns
+    ///     .column_protected(users::password_hash);
+    /// ```
+    pub fn with_cap<NewC: Capability>(self, _witness: &NewC) -> CapQuery<NewC> {
+        CapQuery {
+            inner: self.inner,
+            _cap: PhantomData,
+        }
+    }
+
+    /// Add a column that requires policy check.
+    ///
+    /// Only compiles if the capability is sufficient for the column's policy.
+    pub fn column_protected<T, P: Policy + PolicyAllowedBy<C>>(
+        mut self,
+        col: TypedColumn<T, P>,
+    ) -> Self {
+        use crate::ast::Expr;
+        self.inner.columns.push(Expr::Named(col.name().to_string()));
+        self
+    }
+
+    /// Add a public column (always allowed).
+    pub fn column<T>(mut self, col: TypedColumn<T, Public>) -> Self {
+        use crate::ast::Expr;
+        self.inner.columns.push(Expr::Named(col.name().to_string()));
+        self
+    }
+
+    /// Finish building and return the inner Qail.
+    pub fn build(self) -> Qail {
+        self.inner
+    }
+
+    /// Get a reference to the inner Qail.
+    pub fn inner(&self) -> &Qail {
+        &self.inner
+    }
+}
+
+/// Extension trait to add `with_cap` to Qail.
+pub trait WithCap {
+    /// Start building a capability-aware query.
+    fn with_cap<C: Capability>(self, cap: &C) -> CapQuery<C>;
+}
+
+impl WithCap for Qail {
+    fn with_cap<C: Capability>(self, _cap: &C) -> CapQuery<C> {
+        CapQuery {
+            inner: self,
+            _cap: PhantomData,
+        }
+    }
+}
+
+// =============================================================================
+// TypedQail: Table-Typed Query Builder (Compile-Time Relation Safety)
+// =============================================================================
+
+/// A table-typed query wrapper that carries the source table type `T`.
+///
+/// This enables compile-time relationship checking via `RelatedTo<Target>`
+/// trait bounds, preventing invalid joins at the type level.
+///
+/// # Example
+/// ```ignore
+/// use schema::{users, posts, products};
+///
+/// // Compiles ✓ — users RelatedTo posts (via ref:users.id)
+/// Qail::typed(users::table).join_related(posts::table).build()
+///
+/// // Compile ERROR — "Users: RelatedTo<Products> is not satisfied"
+/// Qail::typed(users::table).join_related(products::table).build()
+/// ```
+#[derive(Debug, Clone)]
+pub struct TypedQail<T: Table> {
+    inner: Qail,
+    _table: PhantomData<T>,
+}
+
+impl Qail {
+    /// Create a typed query builder that carries the table type.
+    ///
+    /// This enables `join_related()` with compile-time relationship checking.
+    ///
+    /// ```ignore
+    /// Qail::typed(users::table)
+    ///     .join_related(posts::table)     // Compiles ✓
+    ///     .typed_eq(users::age(), 25)
+    ///     .build()
+    /// ```
+    pub fn typed<T: Table + Into<String>>(table: T) -> TypedQail<T> {
+        TypedQail {
+            inner: Qail::get(table),
+            _table: PhantomData,
+        }
+    }
+}
+
+impl<T: Table> TypedQail<T> {
+    /// Join a related table with compile-time relationship checking.
+    ///
+    /// Only compiles if `T: RelatedTo<U>` is satisfied.
+    /// The `RelatedTo` impls are generated from `ref:` annotations in schema.qail.
+    ///
