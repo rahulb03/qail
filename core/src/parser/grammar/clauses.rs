@@ -148,3 +148,153 @@ pub fn parse_having_clause(input: &str) -> IResult<&str, Vec<Condition>> {
     conditions.extend(rest.into_iter().map(|(_, cond)| cond));
 
     Ok((input, conditions))
+}
+
+fn parse_condition_chain(input: &str) -> IResult<&str, ConditionChain> {
+    let (input, first) = parse_condition(input)?;
+    let (input, rest) = many0((
+        multispace0,
+        alt((
+            value(LogicalOp::And, tag_no_case("and")),
+            value(LogicalOp::Or, tag_no_case("or")),
+        )),
+        multispace1,
+        parse_condition,
+    ))
+    .parse(input)?;
+
+    let chain = rest
+        .into_iter()
+        .map(|(_, op, _, cond)| (op, cond))
+        .collect();
+    Ok((input, (first, chain)))
+}
+
+/// Parse conditions with and/or
+pub fn parse_conditions(input: &str) -> IResult<&str, Vec<Condition>> {
+    let (input, first) = parse_condition(input)?;
+    // Use multispace0 before and/or to handle IS NULL case (trailing space already consumed)
+    let (input, rest) = many0(preceded(
+        (
+            multispace0,
+            alt((tag_no_case("and"), tag_no_case("or"))),
+            multispace1,
+        ),
+        parse_condition,
+    ))
+    .parse(input)?;
+
+    let mut conditions = vec![first];
+    conditions.extend(rest);
+    Ok((input, conditions))
+}
+
+/// Parse single condition: column op value OR exists (subquery) OR not exists (subquery)
+pub fn parse_condition(input: &str) -> IResult<&str, Condition> {
+    // Special case: EXISTS (subquery) and NOT EXISTS (subquery) - unary operators
+    if let Ok((input, _)) = tag_no_case::<_, _, nom::error::Error<&str>>("not exists")(input) {
+        let (input, _) = multispace0(input)?;
+        let (input, _) = char('(').parse(input)?;
+        let (input, _) = multispace0(input)?;
+        let (input, subquery) = super::parse_root(input)?;
+        let (input, _) = multispace0(input)?;
+        let (input, _) = char(')').parse(input)?;
+        return Ok((
+            input,
+            Condition {
+                left: Expr::Named("".to_string()),
+                op: Operator::NotExists,
+                value: Value::Subquery(Box::new(subquery)),
+                is_array_unnest: false,
+            },
+        ));
+    }
+    if let Ok((input, _)) = tag_no_case::<_, _, nom::error::Error<&str>>("exists")(input) {
+        let (input, _) = multispace0(input)?;
+        let (input, _) = char('(').parse(input)?;
+        let (input, _) = multispace0(input)?;
+        let (input, subquery) = super::parse_root(input)?;
+        let (input, _) = multispace0(input)?;
+        let (input, _) = char(')').parse(input)?;
+        return Ok((
+            input,
+            Condition {
+                left: Expr::Named("".to_string()),
+                op: Operator::Exists,
+                value: Value::Subquery(Box::new(subquery)),
+                is_array_unnest: false,
+            },
+        ));
+    }
+
+    // Normal case: column op value
+    let (input, left_expr) = parse_expression(input)?;
+    let (input, _) = multispace0(input)?;
+
+    let (input, op) = parse_operator(input)?;
+    let (input, _) = multispace0(input)?;
+
+    let (input, value) = if op.is_postfix() {
+        (input, Value::Null)
+    } else if op.is_range() {
+        let (input, min_val) = parse_value(input)?;
+        let (input, _) = multispace1(input)?;
+        let (input, _) = tag_no_case("and").parse(input)?;
+        let (input, _) = multispace1(input)?;
+        let (input, max_val) = parse_value(input)?;
+        // Store as array with 2 elements [min, max]
+        (input, Value::Array(vec![min_val, max_val]))
+    } else if matches!(op, Operator::In | Operator::NotIn) {
+        let (input, _) = multispace0(input)?;
+        if let Ok((input, _)) = char::<_, nom::error::Error<&str>>('(').parse(input) {
+            let (input, _) = multispace0(input)?;
+            let (input, values) =
+                separated_list0((multispace0, char(','), multispace0), parse_value).parse(input)?;
+            let (input, _) = multispace0(input)?;
+            let (input, _) = char(')').parse(input)?;
+            if values.is_empty() {
+                return Err(nom::Err::Error(nom::error::Error::new(
+                    input,
+                    nom::error::ErrorKind::SeparatedList,
+                )));
+            }
+            (input, Value::Array(values))
+        } else {
+            parse_value(input)?
+        }
+    } else if let Ok((i, val)) = parse_value(input) {
+        (i, val)
+    } else {
+        let trimmed = input.trim_start();
+        if trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return Err(nom::Err::Error(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::Digit,
+            )));
+        }
+        let (i, col_name) = parse_identifier(input)?;
+        (i, Value::Column(col_name.to_string()))
+    };
+
+    Ok((
+        input,
+        Condition {
+            left: left_expr,
+            op,
+            value,
+            is_array_unnest: false,
+        },
+    ))
+}
+
+/// Parse: order by col [asc|desc], col2 [asc|desc]
+pub fn parse_order_by_clause(input: &str) -> IResult<&str, Vec<Cage>> {
+    let (input, _) = tag_no_case("order").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, _) = tag_no_case("by").parse(input)?;
+    let (input, _) = multispace1(input)?;
+
+    let (input, sorts) =
+        separated_list1((multispace0, char(','), multispace0), parse_sort_column).parse(input)?;
+
+    Ok((input, sorts))
