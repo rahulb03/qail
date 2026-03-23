@@ -284,3 +284,147 @@ fn parse_endpoint_host_port(input: &str, default_port: u16) -> (String, u16) {
             default_port
         } else if let Some(port_str) = suffix.strip_prefix(':') {
             match port_str.parse::<u16>() {
+                Ok(port) => port,
+                Err(_) => return (raw.to_string(), default_port),
+            }
+        } else {
+            return (raw.to_string(), default_port);
+        };
+        return (host.to_string(), port);
+    }
+
+    if let Some((host, port_str)) = raw.rsplit_once(':')
+        && !host.is_empty()
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return (host.to_string(), port);
+    }
+
+    (raw.to_string(), default_port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pool_config_builder() {
+        let config = PoolConfig::new("localhost", 6334).max_connections(20);
+
+        assert_eq!(config.max_connections, 20);
+        assert_eq!(config.host, "localhost");
+        assert_eq!(config.port, 6334);
+        assert!(!config.tls);
+
+        // With TLS
+        let tls_config = PoolConfig::new("cloud.qdrant.io", 6334).tls(true);
+        assert!(tls_config.tls);
+    }
+
+    #[test]
+    fn test_pool_config_default() {
+        let config = PoolConfig::default();
+        assert_eq!(config.max_connections, 10);
+        assert_eq!(config.host, "localhost");
+        assert_eq!(config.port, 6334);
+    }
+
+    #[tokio::test]
+    async fn pool_rejects_zero_max_connections_instead_of_deadlocking() {
+        let config = PoolConfig::new("localhost", 6334).max_connections(0);
+
+        let err = match QdrantPool::new(config).await {
+            Ok(_) => panic!("zero max_connections must fail during construction"),
+            Err(err) => err,
+        };
+
+        assert!(
+            matches!(err, QdrantError::Connection(message) if message.contains("max_connections"))
+        );
+    }
+
+    #[test]
+    fn test_parse_endpoint_host_port() {
+        assert_eq!(
+            parse_endpoint_host_port("localhost:6334", 6334),
+            ("localhost".to_string(), 6334)
+        );
+        assert_eq!(
+            parse_endpoint_host_port("https://cloud.qdrant.io:443", 6334),
+            ("cloud.qdrant.io".to_string(), 443)
+        );
+        assert_eq!(
+            parse_endpoint_host_port("[::1]:6334", 6334),
+            ("::1".to_string(), 6334)
+        );
+        assert_eq!(
+            parse_endpoint_host_port("qdrant.internal", 6334),
+            ("qdrant.internal".to_string(), 6334)
+        );
+    }
+
+    #[test]
+    fn test_parse_endpoint_host_port_does_not_default_malformed_url_to_localhost() {
+        assert_eq!(
+            parse_endpoint_host_port("http://:6334", 6334),
+            ("http://:6334".to_string(), 6334)
+        );
+        assert_eq!(
+            parse_endpoint_host_port("[]:6334", 6334),
+            ("[]:6334".to_string(), 6334)
+        );
+        assert_eq!(
+            parse_endpoint_host_port("[::1]:bad", 6334),
+            ("[::1]:bad".to_string(), 6334)
+        );
+    }
+
+    #[test]
+    fn test_from_qail_config_ref_defaults_grpc_port_when_url_uses_rest_port() {
+        let cfg = qail_core::config::QdrantConfig {
+            url: "http://localhost:6333".to_string(),
+            grpc: None,
+            max_connections: 7,
+            tls: None,
+        };
+        let pool = PoolConfig::from_qail_config_ref(&cfg);
+        assert_eq!(pool.host, "localhost");
+        assert_eq!(pool.port, 6334);
+        assert_eq!(pool.max_connections, 7);
+        assert!(!pool.tls);
+    }
+
+    #[test]
+    fn test_from_qail_config_ref_autodetects_tls_from_explicit_grpc_endpoint() {
+        let cfg = qail_core::config::QdrantConfig {
+            url: "https://cloud.qdrant.io:443".to_string(),
+            grpc: Some("http://localhost:6334".to_string()),
+            max_connections: 7,
+            tls: None,
+        };
+        let pool = PoolConfig::from_qail_config_ref(&cfg);
+        assert_eq!(pool.host, "localhost");
+        assert_eq!(pool.port, 6334);
+        assert!(!pool.tls, "explicit grpc http endpoint should stay plain");
+
+        let cfg = qail_core::config::QdrantConfig {
+            url: "http://localhost:6333".to_string(),
+            grpc: Some("https://cloud.qdrant.io:443".to_string()),
+            max_connections: 7,
+            tls: None,
+        };
+        let pool = PoolConfig::from_qail_config_ref(&cfg);
+        assert_eq!(pool.host, "cloud.qdrant.io");
+        assert_eq!(pool.port, 443);
+        assert!(pool.tls, "explicit grpc https endpoint should enable TLS");
+
+        let cfg = qail_core::config::QdrantConfig {
+            url: "https://cloud.qdrant.io:443".to_string(),
+            grpc: Some("cloud.qdrant.io:6334".to_string()),
+            max_connections: 7,
+            tls: None,
+        };
+        let pool = PoolConfig::from_qail_config_ref(&cfg);
+        assert!(pool.tls, "schemeless grpc endpoint inherits https URL TLS");
+    }
+}
