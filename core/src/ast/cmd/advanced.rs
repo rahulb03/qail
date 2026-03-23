@@ -114,3 +114,119 @@ impl Qail {
     /// Used for concurrent job claiming (e.g. outbox dispatch).
     pub fn for_update_skip_locked(mut self) -> Self {
         self.lock_mode = Some(LockMode::Update);
+        self.skip_locked = true;
+        self
+    }
+
+    /// FOR NO KEY UPDATE row lock.
+    pub fn for_no_key_update(mut self) -> Self {
+        self.lock_mode = Some(LockMode::NoKeyUpdate);
+        self
+    }
+
+    /// FOR SHARE row lock.
+    pub fn for_share(mut self) -> Self {
+        self.lock_mode = Some(LockMode::Share);
+        self
+    }
+
+    /// FOR KEY SHARE row lock.
+    pub fn for_key_share(mut self) -> Self {
+        self.lock_mode = Some(LockMode::KeyShare);
+        self
+    }
+
+    /// SKIP LOCKED on the row lock set by a `for_*` method.
+    pub fn skip_locked(mut self) -> Self {
+        self.skip_locked = true;
+        self
+    }
+
+    /// NOWAIT on the row lock set by a `for_*` method: error instead of waiting.
+    pub fn nowait(mut self) -> Self {
+        self.lock_nowait = true;
+        self
+    }
+
+    /// `OF name, ...` on the row lock: lock only rows of these FROM entries
+    /// (unqualified table names or aliases).
+    pub fn lock_of<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.lock_of
+            .extend(names.into_iter().map(|name| name.as_ref().to_string()));
+        self
+    }
+
+    /// FETCH FIRST n ROWS ONLY.
+    pub fn fetch_first(mut self, count: u64) -> Self {
+        self.fetch = Some((count, false));
+        self
+    }
+
+    /// FETCH FIRST n ROWS WITH TIES.
+    pub fn fetch_with_ties(mut self, count: u64) -> Self {
+        self.fetch = Some((count, true));
+        self
+    }
+
+    /// INSERT with DEFAULT VALUES.
+    pub fn default_values(mut self) -> Self {
+        self.default_values = true;
+        self
+    }
+
+    /// OVERRIDING SYSTEM VALUE.
+    pub fn overriding_system_value(mut self) -> Self {
+        self.overriding = Some(OverridingKind::SystemValue);
+        self
+    }
+
+    /// OVERRIDING USER VALUE.
+    pub fn overriding_user_value(mut self) -> Self {
+        self.overriding = Some(OverridingKind::UserValue);
+        self
+    }
+
+    /// TABLESAMPLE BERNOULLI(percent).
+    pub fn tablesample_bernoulli(mut self, percent: f64) -> Self {
+        self.sample = Some((SampleMethod::Bernoulli, percent, None));
+        self
+    }
+
+    /// TABLESAMPLE SYSTEM(percent).
+    pub fn tablesample_system(mut self, percent: f64) -> Self {
+        self.sample = Some((SampleMethod::System, percent, None));
+        self
+    }
+
+    /// REPEATABLE(seed) for TABLESAMPLE.
+    pub fn repeatable(mut self, seed: u64) -> Self {
+        if let Some((method, percent, _)) = self.sample {
+            self.sample = Some((method, percent, Some(seed)));
+        }
+        self
+    }
+
+    /// ONLY on the SELECT/UPDATE/DELETE/MERGE target (exclude child tables).
+    pub fn only(mut self) -> Self {
+        self.only_table = true;
+        self
+    }
+
+    /// LEFT JOIN with alias.
+    pub fn left_join_as(
+        mut self,
+        table: impl AsRef<str>,
+        alias: impl AsRef<str>,
+        left_col: impl AsRef<str>,
+        right_col: impl AsRef<str>,
+    ) -> Self {
+        self.joins.push(Join {
+            kind: JoinKind::Left,
+            table: format!("{} {}", table.as_ref(), alias.as_ref()),
+            on: Some(vec![Condition {
+                left: Expr::Named(left_col.as_ref().to_string()),
+                op: Operator::Eq,

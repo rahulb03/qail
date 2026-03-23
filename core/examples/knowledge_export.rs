@@ -198,3 +198,103 @@ fn extract_grammar(root: &Path) -> Vec<Production> {
     productions
 }
 
+/// Group a production under a user-facing construct name, so an agent can ask
+/// for "where" rather than needing to know it maps to `parse_where_clause`.
+fn construct_of(fn_name: &str, file_stem: &str) -> String {
+    let base = fn_name
+        .strip_prefix("parse_")
+        .unwrap_or(fn_name)
+        .trim_end_matches("_clause")
+        .trim_end_matches("_expr")
+        .to_string();
+
+    if base.is_empty() {
+        file_stem.to_string()
+    } else {
+        base
+    }
+}
+
+fn doc_comment(attrs: &[syn::Attribute]) -> Option<String> {
+    let mut lines = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident("doc") {
+            continue;
+        }
+        if let syn::Meta::NameValue(nv) = &attr.meta
+            && let syn::Expr::Lit(lit) = &nv.value
+            && let syn::Lit::Str(s) = &lit.lit
+        {
+            lines.push(s.value().trim().to_string());
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+// ---------------------------------------------------------------------------
+// Stage B: example mining
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct VerifiedExample {
+    input: String,
+    sql: String,
+    action: String,
+    table: String,
+    source: String,
+}
+
+#[derive(Debug)]
+struct InvalidExample {
+    input: String,
+    error: String,
+    source: String,
+}
+
+/// Every `parse("...")` string literal in a Rust file, found via AST walk so
+/// multi-line calls and raw strings are captured (grep misses both).
+#[derive(Default)]
+struct ParseCallCollector {
+    inputs: Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for ParseCallCollector {
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(path) = &*call.func
+            && path
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "parse")
+            && let Some(syn::Expr::Lit(lit)) = call.args.first()
+            && let syn::Lit::Str(s) = &lit.lit
+        {
+            self.inputs.push(s.value());
+        }
+        syn::visit::visit_expr_call(self, call);
+    }
+}
+
+type DocFailures = Vec<(String, String, String)>;
+
+fn mine_examples(root: &Path) -> (Vec<VerifiedExample>, Vec<InvalidExample>, DocFailures) {
+    // Keyed by normalized input so the same query mined from several places
+    // yields one example. BTreeMap keeps output stable across runs.
+    let mut candidates: BTreeMap<String, (String, String)> = BTreeMap::new();
+
+    // Source 1: the parser test suite. Ground truth by construction.
+    let test_dir = root.join("core/src/parser/tests");
+    if test_dir.is_dir() {
+        let mut files: Vec<PathBuf> = fs::read_dir(&test_dir)
+            .expect("read tests directory")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+            .collect();
+        files.sort();
+
+        for path in files {
+            let src = fs::read_to_string(&path).expect("read test file");
+            let Ok(file) = syn::parse_file(&src) else {
+                continue;
+            };
+            let rel = relative(root, &path);
