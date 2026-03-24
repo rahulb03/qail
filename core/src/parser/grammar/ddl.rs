@@ -244,3 +244,127 @@ pub fn parse_constraint(input: &str) -> IResult<&str, Constraint> {
             preceded(
                 alt((tag_no_case("default="), tag_no_case("def="))),
                 parse_default_value,
+            ),
+            |val: &str| Constraint::Default(val.to_string()),
+        ),
+        map(
+            preceded(
+                tag_no_case("check="),
+                recognize(take_while1(|c: char| c != ',' && c != ':' && c != ' ')),
+            ),
+            |expr: &str| Constraint::Check(vec![expr.to_string()]),
+        ),
+    ))
+    .parse(input)
+}
+
+fn parse_default_value(input: &str) -> IResult<&str, &str> {
+    let mut end = 0usize;
+    let mut chars = input.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        if ch == ':' {
+            if let Some(&(next_idx, ':')) = chars.peek() {
+                chars.next();
+                end = next_idx + 1;
+                continue;
+            }
+            break;
+        }
+        if ch == ',' || ch.is_whitespace() {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+
+    if end == 0 {
+        return Err(column_definition_error(input));
+    }
+
+    Ok((&input[end..], &input[..end]))
+}
+
+/// Parse CREATE INDEX: `index idx_name on table_name col1, col2 [unique]`
+pub fn parse_create_index(input: &str) -> IResult<&str, Qail> {
+    let (input, _) = tag_no_case("index").parse(input)?;
+    let (input, _) = multispace1(input)?;
+
+    let (input, index_name) = parse_identifier(input)?;
+    let (input, _) = multispace1(input)?;
+
+    let (input, _) = tag_no_case("on").parse(input)?;
+    let (input, _) = multispace1(input)?;
+
+    let (input, table_name) = parse_identifier(input)?;
+    let (input, _) = multispace1(input)?;
+
+    let (input, columns) =
+        separated_list1((multispace0, char(','), multispace0), parse_identifier).parse(input)?;
+    let (input, _) = multispace0(input)?;
+
+    let (input, unique) = opt(tag_no_case("unique")).parse(input)?;
+
+    Ok((
+        input,
+        Qail {
+            action: Action::Index,
+            table: String::new(),
+            columns: vec![],
+            joins: vec![],
+            cages: vec![],
+            distinct: false,
+            distinct_on: vec![],
+            index_def: Some(Box::new(IndexDef {
+                name: index_name.to_string(),
+                table: table_name.to_string(),
+                columns: columns.iter().map(|s| s.to_string()).collect(),
+                unique: unique.is_some(),
+                index_type: None,
+                include: vec![],
+                concurrently: false,
+                where_clause: None,
+                nulls_not_distinct: false,
+                storage_params: vec![],
+            })),
+            table_constraints: vec![],
+            set_ops: vec![],
+            having: vec![],
+            group_by_mode: GroupByMode::default(),
+            ctes: vec![],
+            returning: None,
+            returning_aliases: None,
+            from_source: None,
+            on_conflict: None,
+            conflict_update_scope: Vec::new(),
+            merge: None,
+            source_query: None,
+            channel: None,
+            payload: None,
+            savepoint_name: None,
+            from_tables: vec![],
+            using_tables: vec![],
+            lock_mode: None,
+            skip_locked: false,
+            lock_nowait: false,
+            lock_of: vec![],
+            fetch: None,
+            default_values: false,
+            overriding: None,
+            sample: None,
+            only_table: false,
+            vector: None,
+            score_threshold: None,
+            vector_name: None,
+            with_vector: false,
+            vector_size: None,
+            distance: None,
+            on_disk: None,
+            function_def: None,
+            trigger_def: None,
+            policy_def: None,
+            view_security_invoker: false,
+            view_security_barrier: false,
+            view_check_option: None,
+        },
+    ))
+}

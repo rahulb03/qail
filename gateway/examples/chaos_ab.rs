@@ -1,0 +1,146 @@
+//! A/B Chaos Test — Engine REST API vs Qail Gateway
+//!
+//! Hits both servers with identical HTTP requests to the same endpoint
+//! and compares throughput + latency under concurrent load.
+//!
+//! Requires:
+//!   - Engine running on ENGINE_URL (default: http://localhost:8080)
+//!   - Qail Gateway running on GATEWAY_URL (default: http://localhost:9090)
+//!
+//! Run:
+//!   ENGINE_URL=http://localhost:8080 \
+//!   GATEWAY_URL=http://localhost:9090 \
+//!   CONCURRENCY=20 DURATION=10 \
+//!   cargo run -p qail-gateway --example chaos_ab --release
+
+use reqwest::Client;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+// ============================================================================
+// Configuration
+// ============================================================================
+
+struct Config {
+    engine_url: String,
+    gateway_url: String,
+    concurrency: usize,
+    duration: Duration,
+}
+
+impl Config {
+    fn from_env() -> Self {
+        Self {
+            engine_url: std::env::var("ENGINE_URL")
+                .unwrap_or_else(|_| "http://localhost:8080".to_string()),
+            gateway_url: std::env::var("GATEWAY_URL")
+                .unwrap_or_else(|_| "http://localhost:9090".to_string()),
+            concurrency: std::env::var("CONCURRENCY")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(20),
+            duration: Duration::from_secs(
+                std::env::var("DURATION")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(10),
+            ),
+        }
+    }
+}
+
+// ============================================================================
+// Metrics
+// ============================================================================
+
+struct Metrics {
+    latencies: std::sync::Mutex<Vec<Duration>>,
+    success: AtomicU64,
+    errors_4xx: AtomicU64,
+    errors_5xx: AtomicU64,
+    errors_net: AtomicU64,
+}
+
+impl Metrics {
+    fn new() -> Self {
+        Self {
+            latencies: std::sync::Mutex::new(Vec::with_capacity(100_000)),
+            success: AtomicU64::new(0),
+            errors_4xx: AtomicU64::new(0),
+            errors_5xx: AtomicU64::new(0),
+            errors_net: AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self, d: Duration, status: Option<u16>) {
+        self.latencies.lock().unwrap().push(d);
+        match status {
+            Some(s) if (200..400).contains(&s) => {
+                self.success.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(s) if (400..500).contains(&s) => {
+                self.errors_4xx.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(_) => {
+                self.errors_5xx.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {
+                self.errors_net.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn report(&self, label: &str, wall_time: Duration) -> Stats {
+        let mut times = self.latencies.lock().unwrap().clone();
+        times.sort();
+        let total = times.len();
+        let ok = self.success.load(Ordering::Relaxed);
+        let e4 = self.errors_4xx.load(Ordering::Relaxed);
+        let e5 = self.errors_5xx.load(Ordering::Relaxed);
+        let en = self.errors_net.load(Ordering::Relaxed);
+        let qps = total as f64 / wall_time.as_secs_f64();
+
+        let (p50, p95, p99, min, max) = if !times.is_empty() {
+            (
+                times[total / 2],
+                times[std::cmp::min((total as f64 * 0.95) as usize, total - 1)],
+                times[std::cmp::min((total as f64 * 0.99) as usize, total - 1)],
+                times[0],
+                times[total - 1],
+            )
+        } else {
+            (
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+        };
+
+        println!("\n  ━━━ {} ━━━", label);
+        println!(
+            "  Requests: {} | ok={} | 4xx={} | 5xx={} | net-err={}",
+            total, ok, e4, e5, en
+        );
+        println!(
+            "  p50={:.2}ms | p95={:.2}ms | p99={:.2}ms",
+            p50.as_secs_f64() * 1000.0,
+            p95.as_secs_f64() * 1000.0,
+            p99.as_secs_f64() * 1000.0
+        );
+        println!(
+            "  min={:.2}ms | max={:.2}ms",
+            min.as_secs_f64() * 1000.0,
+            max.as_secs_f64() * 1000.0
+        );
+        println!(
+            "  Throughput: {:.0} QPS | Wall: {:.2}s",
+            qps,
+            wall_time.as_secs_f64()
+        );
+
+        Stats {
+            label: label.to_string(),
+            qps,
