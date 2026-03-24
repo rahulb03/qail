@@ -224,3 +224,116 @@ impl ToPg for chrono::DateTime<chrono::Utc> {
 fn parse_timestamp_text(s: &str) -> Result<Timestamp, TypeError> {
     parse_timestamp_text_with_zone(s).map(|(ts, _)| ts)
 }
+
+/// Parse text timestamp output; the flag reports an explicit `Z` or numeric offset.
+fn parse_timestamp_text_with_zone(s: &str) -> Result<(Timestamp, bool), TypeError> {
+    // ISO: "2024-12-25 17:30:00[.ffffff][+hh[:mm[:ss]]][ BC]"
+    // German: "25.12.2024 17:30:00[.ffffff][ +hh...][ BC]"
+    match s {
+        "infinity" => return Ok((Timestamp::INFINITY, false)),
+        "-infinity" => return Ok((Timestamp::NEG_INFINITY, false)),
+        _ => {}
+    }
+    if s.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        // Postgres style: "Wed Sep 30 14:05:06.5 2026 IST".
+        return Err(TypeError::InvalidData(format!(
+            "timestamp text {:?} depends on the session DateStyle; {}",
+            s, DATESTYLE_HINT
+        )));
+    }
+    let (s, bc) = strip_bc_suffix(s);
+
+    let parts: Vec<&str> = s.splitn(2, &[' ', 'T'][..]).collect();
+    if parts.len() != 2 {
+        return Err(TypeError::InvalidData(format!("Invalid timestamp: {}", s)));
+    }
+
+    let (year, month, day) = parse_date_components(parts[0], bc)?;
+    let (time_str, timezone_offset_usec) = split_timezone_suffix(parts[1])?;
+    let has_zone = timezone_offset_usec.is_some();
+    let timezone_offset_usec = timezone_offset_usec.unwrap_or(0);
+    if time_str.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return Err(TypeError::InvalidData(format!(
+            "time zone abbreviation in {:?} cannot be resolved to an offset; {}",
+            s, DATESTYLE_HINT
+        )));
+    }
+    let (hour, minute, second, usec) = parse_time_components(time_str)?;
+    let days_since_epoch = days_from_ymd_checked(year, month, day)?;
+
+    let out_of_range = || TypeError::InvalidData(format!("Timestamp out of range: {}", s));
+    let total_usec = i64::from(days_since_epoch)
+        .checked_mul(USEC_PER_DAY)
+        .and_then(|v| {
+            v.checked_add(
+                hour as i64 * 3_600_000_000
+                    + minute as i64 * 60_000_000
+                    + second as i64 * 1_000_000
+                    + usec,
+            )
+        })
+        .and_then(|v| v.checked_sub(timezone_offset_usec))
+        .ok_or_else(out_of_range)?;
+    let ts = Timestamp::from_pg_usec(total_usec);
+    if !ts.is_finite() {
+        // A finite text value must not alias the infinity sentinels.
+        return Err(out_of_range());
+    }
+    Ok((ts, has_zone))
+}
+
+/// Split a trailing ` BC` era marker.
+fn strip_bc_suffix(s: &str) -> (&str, bool) {
+    match s.strip_suffix(" BC") {
+        Some(rest) => (rest, true),
+        None => (s, false),
+    }
+}
+
+/// Year, month, day from ISO (`YYYY-MM-DD`) or German (`DD.MM.YYYY`) text.
+/// `bc` converts the year to astronomical numbering (1 BC is year 0).
+fn parse_date_components(s: &str, bc: bool) -> Result<(i32, i32, i32), TypeError> {
+    if s.starts_with(|c: char| c.is_ascii_alphabetic()) || s.contains('/') {
+        // Postgres style ("Wed Sep 30 ...") or SQL style ("09/30/2026").
+        return Err(TypeError::InvalidData(format!(
+            "date text {:?} depends on the session DateStyle; {}",
+            s, DATESTYLE_HINT
+        )));
+    }
+
+    let (year, month, day) = if s.contains('.') {
+        let parts: Vec<&str> = s.split('.').collect();
+        if parts.len() != 3 {
+            return Err(TypeError::InvalidData(format!("Invalid date: {}", s)));
+        }
+        (parts[2], parts[1], parts[0])
+    } else {
+        let parts: Vec<&str> = s.split('-').collect();
+        if parts.len() != 3 {
+            return Err(TypeError::InvalidData(format!("Invalid date: {}", s)));
+        }
+        // ISO years have at least 4 digits; Postgres style prints
+        // MM-DD-YYYY or DD-MM-YYYY, which cannot be told apart.
+        if parts[0].len() == 2 && parts[2].len() >= 4 {
+            return Err(TypeError::InvalidData(format!(
+                "date text {:?} depends on the session DateStyle; {}",
+                s, DATESTYLE_HINT
+            )));
+        }
+        (parts[0], parts[1], parts[2])
+    };
+    let mut year = parse_i32_part(year, "year")?;
+    let month = parse_i32_part(month, "month")?;
+    let day = parse_i32_part(day, "day")?;
+    if bc {
+        if year < 1 {
+            return Err(TypeError::InvalidData(format!("Invalid BC year: {}", s)));
+        }
+        year = 1 - year;
+    }
+    validate_ymd(year, month, day)?;
+    Ok((year, month, day))
+}
+
+/// Parse PostgreSQL text date output (ISO or German DateStyle).
+fn parse_date_text(s: &str) -> Result<Date, TypeError> {
