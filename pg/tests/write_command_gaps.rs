@@ -297,3 +297,102 @@ fn update_targets_outside_the_model_fail_loudly() {
     let preview = cmd.to_sql();
     assert!(
         preview.starts_with("/* ERROR: update.payload.column must be a column"),
+        "{preview}"
+    );
+
+    // A table-qualified base would read as a composite field selection.
+    let qualified = Qail::set("people").set_target(subscript("people.names", 1), "x");
+    assert!(native_err(&qualified).contains("unsafe identifier"));
+    let preview = qualified.to_sql();
+    assert!(
+        preview.starts_with("/* ERROR: update.payload.column must be a column"),
+        "{preview}"
+    );
+
+    let param_index = Expr::Subscript {
+        expr: Box::new(Expr::Named("names".into())),
+        index: Box::new(Expr::Literal(Value::String("1".into()))),
+        alias: None,
+    };
+    let cmd = Qail::set("people").set_target(param_index, "x");
+    assert!(native_err(&cmd).contains("must be a column"));
+}
+
+#[test]
+fn scoped_update_cannot_write_an_element_of_the_tenant_column() {
+    qail_core::rls::init_scope_registries_from_tables(&[("_gap_scoped_people", "tenant_id")], &[])
+        .expect("register tenant table");
+    let err = Qail::set("_gap_scoped_people")
+        .set_target(subscript("tenant_id", 1), "other")
+        .with_rls(&qail_core::rls::RlsContext::tenant("t-1"))
+        .expect_err("element write to the tenant column must be refused");
+    assert!(
+        matches!(
+            err,
+            qail_core::error::QailBuildError::RlsTenantColumnMutationDenied { .. }
+        ),
+        "{err:?}"
+    );
+}
+
+// ── E3 continued: scope, nesting, and RLS ───────────────────────────
+
+#[test]
+fn nested_write_cte_inside_a_write_body_is_rejected() {
+    let body = Qail::del("orders")
+        .with("inner_d", Qail::del("items").returning(["id"]))
+        .returning(["id"]);
+    let cmd = Qail::get("d").with("d", body);
+    let err = native_err(&cmd);
+    assert!(err.contains("top-level statement"), "{err}");
+}
+
+#[test]
+fn write_cte_is_rejected_where_postgres_or_execution_forbids_it() {
+    let del = || Qail::del("orders").returning(["id"]);
+
+    // COUNT, MERGE, EXPLAIN ANALYZE, and CREATE VIEW keep read-only WITH bodies.
+    let mut cnt = Qail::get("d").with("d", del());
+    cnt.action = qail_core::ast::Action::Cnt;
+    assert!(native_err(&cnt).contains("top-level statement"));
+
+    let explain = Qail::explain_analyze("d").with("d", del());
+    assert!(native_err(&explain).contains("read-only"));
+
+    let recursive = Qail::get("d").with("d", del()).recursive(Qail::get("d"));
+    assert!(native_err(&recursive).contains("recursive arm"));
+    assert!(recursive.to_sql().contains("/* ERROR: data-modifying CTE"));
+}
+
+#[test]
+fn read_cte_on_insert_binds_before_values() {
+    let cmd = Qail::add("orders")
+        .set_value("note", "first")
+        .with("chosen", pending_items());
+    let (sql, params) = native(&cmd);
+    assert_eq!(
+        sql,
+        "WITH chosen(id) AS (SELECT id FROM items WHERE status = $1) \
+         INSERT INTO orders (note) VALUES ($2)"
+    );
+    assert_eq!(text_params(&params), ["pending", "first"]);
+}
+
+#[test]
+fn write_cte_body_on_a_registered_table_is_scoped() {
+    qail_core::rls::init_scope_registries_from_tables(&[("_gap_scoped_orders", "tenant_id")], &[])
+        .expect("register tenant table");
+    let ctx = qail_core::rls::RlsContext::tenant("t-1");
+
+    // The outer relation is the CTE alias (unregistered); only the body
+    // touches the registered table.
+    let cmd = Qail::get("gone")
+        .with(
+            "gone",
+            Qail::del("_gap_scoped_orders")
+                .eq("status", "void")
+                .returning(["id"]),
+        )
+        .with_rls(&ctx)
+        .expect("scope nested write body");
+    let (sql, params) = native(&cmd);
