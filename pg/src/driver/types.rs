@@ -131,3 +131,137 @@ pub struct PgServerError {
 
 impl From<crate::protocol::ErrorFields> for PgServerError {
     fn from(value: crate::protocol::ErrorFields) -> Self {
+        Self {
+            severity: value.severity,
+            code: value.code,
+            message: value.message,
+            detail: value.detail,
+            hint: value.hint,
+        }
+    }
+}
+
+impl std::fmt::Display for PgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PgError::Connection(e) => write!(f, "Connection error: {}", e),
+            PgError::Protocol(e) => write!(f, "Protocol error: {}", e),
+            PgError::Auth(e) => write!(f, "Auth error: {}", e),
+            PgError::Query(e) => write!(f, "Query error: {}", e),
+            PgError::QueryServer(e) => write!(f, "Query error [{}]: {}", e.code, e.message),
+            PgError::NoRows => write!(f, "No rows returned"),
+            PgError::Io(e) => write!(f, "I/O error: {}", e),
+            PgError::Encode(e) => write!(f, "Encode error: {}", e),
+            PgError::Timeout(ctx) => write!(f, "Timeout: {}", ctx),
+            PgError::PoolExhausted { max } => write!(f, "Pool exhausted ({} max connections)", max),
+            PgError::PoolClosed => write!(f, "Connection pool is closed"),
+        }
+    }
+}
+
+impl std::error::Error for PgError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            PgError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for PgError {
+    fn from(e: std::io::Error) -> Self {
+        PgError::Io(e)
+    }
+}
+
+impl From<crate::protocol::EncodeError> for PgError {
+    fn from(e: crate::protocol::EncodeError) -> Self {
+        PgError::Encode(e.to_string())
+    }
+}
+
+impl PgError {
+    /// Return structured server error fields when available.
+    pub fn server_error(&self) -> Option<&PgServerError> {
+        match self {
+            PgError::QueryServer(err) => Some(err),
+            _ => None,
+        }
+    }
+
+    /// Return SQLSTATE code when available.
+    pub fn sqlstate(&self) -> Option<&str> {
+        self.server_error().map(|e| e.code.as_str())
+    }
+
+    /// True when a cached prepared statement can be self-healed by clearing
+    /// local statement state and retrying once.
+    pub fn is_prepared_statement_retryable(&self) -> bool {
+        let Some(err) = self.server_error() else {
+            return false;
+        };
+
+        let code = err.code.as_str();
+        let message = err.message.to_ascii_lowercase();
+
+        // invalid_sql_statement_name
+        if code.eq_ignore_ascii_case("26000")
+            && message.contains("prepared statement")
+            && message.contains("does not exist")
+        {
+            return true;
+        }
+
+        // feature_not_supported + message heuristic used by PostgreSQL replans.
+        if code.eq_ignore_ascii_case("0A000") && message.contains("cached plan must be replanned") {
+            return true;
+        }
+
+        // Defensive message-only fallback for proxy/failover rewrites.
+        message.contains("cached plan must be replanned")
+    }
+
+    /// True when server reports the prepared statement name already exists.
+    ///
+    /// This typically means local cache eviction drifted from server state
+    /// (e.g. local entry dropped while backend statement still exists).
+    /// Callers can retry once without Parse after preserving local mapping.
+    pub fn is_prepared_statement_already_exists(&self) -> bool {
+        let Some(err) = self.server_error() else {
+            return false;
+        };
+        if !err.code.eq_ignore_ascii_case("42P05") {
+            return false;
+        }
+        let message = err.message.to_ascii_lowercase();
+        message.contains("prepared statement") && message.contains("already exists")
+    }
+
+    /// True when the error is a transient server condition that may succeed
+    /// on retry. Covers serialization failures, deadlocks, standby
+    /// unavailability, connection exceptions, and prepared-statement staleness.
+    ///
+    /// Callers should pair this with a bounded retry loop and backoff.
+    pub fn is_transient_server_error(&self) -> bool {
+        // Non-server errors that are inherently transient.
+        match self {
+            PgError::Timeout(_) => return true,
+            PgError::Io(io) => {
+                return matches!(
+                    io.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::Interrupted
+                );
+            }
+            PgError::Connection(_) => return true,
+            _ => {}
+        }
+
+        // Prepared-statement staleness is a subset of transient errors.
+        if self.is_prepared_statement_retryable() {
+            return true;
+        }
+
