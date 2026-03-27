@@ -117,3 +117,122 @@ fn count_keeps_having() {
     };
 
     let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+    assert_eq!(
+        sql,
+        "SELECT COUNT(*) FROM orders GROUP BY department HAVING COUNT(*) > $1"
+    );
+    assert_eq!(params, vec![bind("1")]);
+}
+
+#[test]
+fn rollup_applies_to_explicit_group_by_keys() {
+    let mut cmd = Qail::get("orders")
+        .columns(["department"])
+        .column_expr(count_star())
+        .group_by_expr([Expr::Named("department".to_string())]);
+    cmd.group_by_mode = GroupByMode::Rollup;
+
+    let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+    assert_eq!(
+        sql,
+        "SELECT department, COUNT(*) FROM orders GROUP BY ROLLUP(department)"
+    );
+    assert!(params.is_empty());
+}
+
+#[test]
+fn cube_applies_to_explicit_group_by_expressions() {
+    let mut cmd = Qail::get("orders")
+        .column_expr(lower_name())
+        .column_expr(count_star())
+        .group_by_expr([lower_name()]);
+    cmd.group_by_mode = GroupByMode::Cube;
+
+    let (sql, _) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+    assert_eq!(
+        sql,
+        "SELECT LOWER(name), COUNT(*) FROM orders GROUP BY CUBE(LOWER(name))"
+    );
+}
+
+#[test]
+fn grouping_mode_without_projected_aggregate_is_encoded() {
+    let mut rollup = Qail::get("orders").columns(["department", "region"]);
+    rollup.group_by_mode = GroupByMode::Rollup;
+    let (sql, _) = AstEncoder::encode_cmd_sql(&rollup).unwrap();
+    assert_eq!(
+        sql,
+        "SELECT department, region FROM orders GROUP BY ROLLUP(department, region)"
+    );
+
+    let mut sets = Qail::get("orders").columns(["department"]);
+    sets.group_by_mode = GroupByMode::GroupingSets(vec![vec!["department".to_string()], vec![]]);
+    let (sql, _) = AstEncoder::encode_cmd_sql(&sets).unwrap();
+    assert_eq!(
+        sql,
+        "SELECT department FROM orders GROUP BY GROUPING SETS ((department), ())"
+    );
+}
+
+#[test]
+fn grouping_mode_without_keys_is_rejected() {
+    let mut cmd = Qail::get("orders").column_expr(count_star());
+    cmd.group_by_mode = GroupByMode::Cube;
+
+    let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("CUBE without keys must fail closed");
+    assert!(
+        err.to_string()
+            .contains("CUBE requires at least one grouping key"),
+        "{err}"
+    );
+}
+
+#[test]
+fn grouping_sets_with_explicit_keys_is_rejected() {
+    let mut cmd = Qail::get("orders")
+        .columns(["department"])
+        .group_by(["department"]);
+    cmd.group_by_mode = GroupByMode::GroupingSets(vec![vec!["department".to_string()]]);
+
+    let err = AstEncoder::encode_cmd_sql(&cmd)
+        .expect_err("GROUPING SETS plus explicit keys must fail closed");
+    assert!(
+        err.to_string()
+            .contains("GROUPING SETS cannot be combined with explicit GROUP BY keys"),
+        "{err}"
+    );
+}
+
+#[test]
+fn every_group_by_cage_contributes_keys() {
+    let cmd = Qail::get("orders")
+        .columns(["department"])
+        .column_expr(count_star())
+        .group_by(["department"])
+        .group_by(["region"]);
+
+    let (sql, _) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+    assert_eq!(
+        sql,
+        "SELECT department, COUNT(*) FROM orders GROUP BY department, region"
+    );
+}
+
+#[test]
+fn explicit_group_by_expression_matches_preview() {
+    use qail_core::transpiler::ToSql;
+
+    let cmd = Qail::get("orders")
+        .column_expr(lower_name())
+        .group_by_expr([lower_name()]);
+
+    let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+    assert_eq!(sql, "SELECT LOWER(name) FROM orders GROUP BY LOWER(name)");
+    assert!(params.is_empty());
+    assert_eq!(cmd.to_sql(), sql);
+}

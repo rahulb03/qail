@@ -298,3 +298,153 @@ pub fn parse_order_by_clause(input: &str) -> IResult<&str, Vec<Cage>> {
         separated_list1((multispace0, char(','), multispace0), parse_sort_column).parse(input)?;
 
     Ok((input, sorts))
+}
+
+/// Parse single sort column: col [asc|desc]
+pub fn parse_sort_column(input: &str) -> IResult<&str, Cage> {
+    let (input, expr) = parse_expression(input)?;
+    let (input, _) = multispace0(input)?;
+
+    let (input, order) = opt(alt((
+        value(SortOrder::Desc, tag_no_case("desc")),
+        value(SortOrder::Asc, tag_no_case("asc")),
+    )))
+    .parse(input)?;
+
+    Ok((
+        input,
+        Cage {
+            kind: CageKind::Sort(order.unwrap_or(SortOrder::Asc)),
+            conditions: vec![Condition {
+                left: expr,
+                op: Operator::Eq,
+                value: Value::Null,
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::And,
+        },
+    ))
+}
+
+/// Parse: limit N
+pub fn parse_limit_clause(input: &str) -> IResult<&str, Cage> {
+    let (input, _) = tag_no_case("limit").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, n) = map_res(digit1, str::parse::<usize>).parse(input)?;
+
+    Ok((
+        input,
+        Cage {
+            kind: CageKind::Limit(n),
+            conditions: vec![],
+            logical_op: LogicalOp::And,
+        },
+    ))
+}
+
+/// Parse: offset N
+pub fn parse_offset_clause(input: &str) -> IResult<&str, Cage> {
+    let (input, _) = tag_no_case("offset").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, n) = map_res(digit1, str::parse::<usize>).parse(input)?;
+
+    Ok((
+        input,
+        Cage {
+            kind: CageKind::Offset(n),
+            conditions: vec![],
+            logical_op: LogicalOp::And,
+        },
+    ))
+}
+
+/// Parsed `FOR <strength> [OF ...] [NOWAIT | SKIP LOCKED]` row-lock clause.
+#[derive(Debug, Default)]
+pub struct LockClause {
+    /// Lock strength; `None` when no clause was written.
+    pub mode: Option<LockMode>,
+    /// `OF` names.
+    pub of: Vec<String>,
+    /// `NOWAIT`.
+    pub nowait: bool,
+    /// `SKIP LOCKED`.
+    pub skip_locked: bool,
+}
+
+/// Parse: for update | for no key update | for share | for key share
+/// [of name, ...] [nowait | skip locked]
+pub fn parse_lock_clause(input: &str) -> IResult<&str, LockClause> {
+    let (input, _) = tag_no_case("for").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, mode) = alt((
+        value(
+            LockMode::NoKeyUpdate,
+            (
+                tag_no_case("no"),
+                multispace1,
+                tag_no_case("key"),
+                multispace1,
+                tag_no_case("update"),
+            ),
+        ),
+        value(
+            LockMode::KeyShare,
+            (tag_no_case("key"), multispace1, tag_no_case("share")),
+        ),
+        value(LockMode::Update, tag_no_case("update")),
+        value(LockMode::Share, tag_no_case("share")),
+    ))
+    .parse(input)?;
+
+    let (input, of) = opt(preceded(
+        (multispace1, tag_no_case("of"), multispace1),
+        separated_list1(
+            (multispace0, char(','), multispace0),
+            map(super::base::parse_bare_identifier, str::to_string),
+        ),
+    ))
+    .parse(input)?;
+
+    let (input, wait) = opt(preceded(
+        multispace1,
+        alt((
+            value(false, tag_no_case("nowait")),
+            value(
+                true,
+                (tag_no_case("skip"), multispace1, tag_no_case("locked")),
+            ),
+        )),
+    ))
+    .parse(input)?;
+
+    Ok((
+        input,
+        LockClause {
+            mode: Some(mode),
+            of: of.unwrap_or_default(),
+            nowait: wait == Some(false),
+            skip_locked: wait == Some(true),
+        },
+    ))
+}
+
+/// Parse: DISTINCT ON (col1, col2, ...)
+/// Returns list of column names for DISTINCT ON
+pub fn parse_distinct_on(input: &str) -> IResult<&str, Vec<String>> {
+    let (input, _) = tag_no_case("distinct").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, _) = tag_no_case("on").parse(input)?;
+    let (input, _) = multispace0(input)?;
+
+    let (input, cols) = delimited(
+        char('('),
+        separated_list1(
+            (multispace0, char(','), multispace0),
+            map(parse_identifier, |s| s.to_string()),
+        ),
+        char(')'),
+    )
+    .parse(input)?;
+
+    Ok((input, cols))
+}
