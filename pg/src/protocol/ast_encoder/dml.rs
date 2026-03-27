@@ -629,3 +629,213 @@ pub(crate) fn validate_expr_ref(
         }
         Expr::Subscript { expr, index, alias } => {
             validate_expr_ref(&format!("{field}.subscript"), expr)?;
+            validate_expr_ref(&format!("{field}.index"), index)?;
+            if let Some(alias) = alias {
+                validate_ident_atom(&format!("{field}.alias"), alias)?;
+            }
+            Ok(())
+        }
+        Expr::ArraySlice {
+            expr,
+            lower,
+            upper,
+            alias,
+        } => {
+            validate_expr_ref(&format!("{field}.slice"), expr)?;
+            for bound in [lower, upper].into_iter().flatten() {
+                validate_expr_ref(&format!("{field}.slice_bound"), bound)?;
+            }
+            if let Some(alias) = alias {
+                validate_ident_atom(&format!("{field}.alias"), alias)?;
+            }
+            Ok(())
+        }
+        Expr::Collate {
+            expr,
+            collation,
+            alias,
+        } => {
+            validate_expr_ref(&format!("{field}.collate"), expr)?;
+            validate_qualified_ident(&format!("{field}.collation"), collation, false)?;
+            if let Some(alias) = alias {
+                validate_ident_atom(&format!("{field}.alias"), alias)?;
+            }
+            Ok(())
+        }
+        Expr::FieldAccess {
+            expr,
+            field: field_name,
+            alias,
+        } => {
+            validate_expr_ref(&format!("{field}.field_access"), expr)?;
+            validate_ident_atom(&format!("{field}.field"), field_name)?;
+            if let Some(alias) = alias {
+                validate_ident_atom(&format!("{field}.alias"), alias)?;
+            }
+            Ok(())
+        }
+        Expr::Subquery { query, alias } | Expr::Exists { query, alias, .. } => {
+            validate_dml_command(query, &query.columns)?;
+            if let Some(alias) = alias {
+                validate_ident_atom(&format!("{field}.alias"), alias)?;
+            }
+            Ok(())
+        }
+        Expr::Default => Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "{field}: {DEFAULT_POSITION_ERROR}"
+        ))),
+    }
+}
+
+pub(crate) const DEFAULT_POSITION_ERROR: &str =
+    "DEFAULT is only valid as a whole MERGE assignment or INSERT value";
+
+/// Validate a whole MERGE UPDATE assignment value or INSERT value, the only places `DEFAULT` is valid.
+fn validate_write_value_ref(field: &str, expr: &Expr) -> Result<(), crate::protocol::EncodeError> {
+    match expr {
+        Expr::Default => Ok(()),
+        expr => validate_expr_ref(field, expr),
+    }
+}
+
+fn encode_write_value(
+    expr: &Expr,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    match expr {
+        Expr::Default => {
+            buf.extend_from_slice(b"DEFAULT");
+            Ok(())
+        }
+        expr => encode_expr_with_params(expr, buf, params),
+    }
+}
+
+fn validate_value_ref(field: &str, value: &Value) -> Result<(), crate::protocol::EncodeError> {
+    match value {
+        Value::Column(column) => validate_qualified_ident(field, column, false),
+        Value::Expr(expr) => validate_expr_ref(field, expr),
+        Value::Subquery(query) => validate_dml_command(query, &query.columns),
+        Value::Array(values) => {
+            for value in values {
+                validate_value_ref(field, value)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_condition(
+    field: &str,
+    condition: &Condition,
+) -> Result<(), crate::protocol::EncodeError> {
+    validate_condition_left(field, condition)?;
+    validate_value_ref(&format!("{field}.value"), &condition.value)
+}
+
+/// The left side as `encode_condition` reads it: a column list for text
+/// search, ignored for EXISTS (the parser leaves it empty), else an expression.
+fn validate_condition_left(
+    field: &str,
+    condition: &Condition,
+) -> Result<(), crate::protocol::EncodeError> {
+    match condition.op {
+        Operator::TextSearch => {
+            validate_text_search_columns(&format!("{field}.left"), &condition.left)
+        }
+        Operator::Exists | Operator::NotExists => Ok(()),
+        _ => validate_expr_ref(&format!("{field}.left"), &condition.left),
+    }
+}
+
+pub(crate) fn validate_text_search_columns(
+    field: &str,
+    expr: &Expr,
+) -> Result<(), crate::protocol::EncodeError> {
+    let Expr::Named(columns) = expr else {
+        return Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "text search left side must be a comma-separated identifier list in {field}"
+        )));
+    };
+
+    let mut saw_column = false;
+    for raw_column in columns.split(',') {
+        let column = raw_column.trim();
+        if column.is_empty() {
+            return Err(invalid_identifier(
+                field,
+                columns,
+                "text search column list contains an empty entry",
+            ));
+        }
+        validate_qualified_ident(field, column, false)?;
+        saw_column = true;
+    }
+
+    if !saw_column {
+        return Err(invalid_identifier(
+            field,
+            columns,
+            "text search column list cannot be empty",
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_conditions(
+    field: &str,
+    conditions: &[Condition],
+) -> Result<(), crate::protocol::EncodeError> {
+    for condition in conditions {
+        validate_condition(field, condition)?;
+    }
+    Ok(())
+}
+
+fn validate_cage_conditions(
+    field: &str,
+    skip_placeholders: bool,
+    conditions: &[Condition],
+) -> Result<(), crate::protocol::EncodeError> {
+    for condition in conditions {
+        if !(skip_placeholders && is_positional_placeholder(&condition.left)) {
+            validate_condition_left(field, condition)?;
+        }
+        validate_value_ref(&format!("{field}.value"), &condition.value)?;
+    }
+    Ok(())
+}
+
+fn validate_dml_command(
+    cmd: &Qail,
+    projection_columns: &[Expr],
+) -> Result<(), crate::protocol::EncodeError> {
+    cmd.validate_applied_insert_scope()
+        .map_err(|error| crate::protocol::EncodeError::InvalidAst(error.to_string()))?;
+    if !cmd.table.is_empty() {
+        validate_table_ref("table", &cmd.table)?;
+    }
+    validate_from_source(cmd)?;
+
+    if let Some((_, percent, _)) = cmd.sample
+        && (!percent.is_finite() || !(0.0..=100.0).contains(&percent))
+    {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "TABLESAMPLE percent must be finite and between 0 and 100".to_string(),
+        ));
+    }
+    for cage in &cmd.cages {
+        if let CageKind::Sample(percent) = cage.kind
+            && percent > 100
+        {
+            return Err(crate::protocol::EncodeError::InvalidAst(
+                "TABLESAMPLE percent must be between 0 and 100".to_string(),
+            ));
+        }
+    }
+
+    if cmd.skip_locked && cmd.lock_mode.is_none() {
+        return Err(crate::protocol::EncodeError::InvalidAst(

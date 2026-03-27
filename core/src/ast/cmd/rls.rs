@@ -320,3 +320,326 @@ impl Qail {
     ///
     /// Views are the sharp edge: they cannot carry RLS of their own, and unless
     /// declared `security_invoker` Postgres evaluates their base tables with the
+    /// view OWNER's rights — bypassing those tables' policies as well. A view
+    /// read under `with_rls` has neither layer.
+    ///
+    /// Assert it where scoping is load-bearing, with
+    /// [`crate::rls::tenant::scoping_applies`].
+    ///
+    /// # Example
+    /// ```ignore
+    /// let ctx = RlsContext::tenant("tenant-uuid");
+    /// let query = Qail::get("orders").with_rls(&ctx)?;
+    /// ```
+    /// INSERT SELECT stamping supports explicit simple lowercase target columns
+    /// and a single ungrouped source with named/scalar projections and filters.
+    /// Both relations must use canonical registered names, and the target must
+    /// retain every source scope dimension. Ambiguous shapes return
+    /// `RlsInsertSelectUnsupported`. SQL renderers reject subsequent mutations
+    /// that invalidate applied scope; callers may explicitly reapply scoping.
+    /// Conflict builders retain applied guards in either order.
+    pub fn with_rls(self, ctx: &RlsContext) -> QailBuildResult<Self> {
+        let scoped = self.apply_rls_context(ctx)?;
+        if scoped.action == Action::Add && scoped.source_query.is_some() {
+            scoped.validate_applied_insert_scope()?;
+        }
+        Ok(scoped)
+    }
+
+    fn apply_rls_context(self, ctx: &RlsContext) -> QailBuildResult<Self> {
+        if ctx.bypasses_rls() {
+            return Ok(self);
+        }
+
+        match crate::rls::scope_registry_state() {
+            crate::rls::ScopeRegistryState::Initialized => {}
+            // Declared: DB policies carry isolation, AST injects nothing.
+            crate::rls::ScopeRegistryState::PolicyOnly => return Ok(self),
+            // Undeclared: refusing beats the silent no-op this used to be.
+            crate::rls::ScopeRegistryState::Uninitialized => {
+                return Err(QailBuildError::RlsRegistryUninitialized { table: self.table });
+            }
+        }
+
+        let (base_table, _) = split_table_reference(&self.table);
+        let tenant_col = tenant_column_for(base_table)?;
+        let owner_col = owner_column_for(base_table)?;
+
+        if self.action == Action::Add
+            && self.source_query.is_some()
+            && tenant_col.is_none()
+            && owner_col.is_none()
+        {
+            return Err(QailBuildError::RlsInsertSelectUnsupported {
+                table: self.table,
+                column: String::new(),
+                reason: "requires a registered INSERT target to retain the applied scope",
+            });
+        }
+
+        // Fail closed: a registered table demands the scope it registered for.
+        // Returning the query untouched here would be the exact false-green
+        // the build audit exists to prevent — `.with_rls()` present, nothing
+        // injected.
+        Self::ensure_scope_present(
+            &self.table,
+            tenant_col.as_deref(),
+            owner_col.as_deref(),
+            ctx,
+        )?;
+
+        if matches!(self.action, Action::Truncate | Action::Lock)
+            && (tenant_col.is_some() || owner_col.is_some())
+        {
+            return Err(QailBuildError::RlsWholeTableActionDenied {
+                table: self.table,
+                action: self.action,
+            });
+        }
+
+        // Nested relations FIRST, unconditionally. An unregistered outer
+        // relation (a CTE alias, a wrapper view) can embed a registered
+        // table; deciding "nothing to do" before visiting it would let that
+        // inner table run unscoped.
+        let mut scoped = self.scope_nested_rls(ctx)?;
+        scoped = scoped.scope_joined_relations(ctx)?;
+
+        if let Some(tenant_col) = tenant_col {
+            scoped = scoped.scope_tenant_dimension(&tenant_col, ctx)?;
+            scoped = scoped.scope_conflict_update(&tenant_col, Self::tenant_scope_value(ctx))?;
+        }
+        if let Some(owner_col) = owner_col {
+            scoped = scoped.scope_owner_dimension(&owner_col, ctx)?;
+            scoped = scoped.scope_conflict_update(
+                &owner_col,
+                Some(Value::String(ctx.user_id().to_string())),
+            )?;
+        }
+        Ok(scoped)
+    }
+
+    fn ensure_scope_present(
+        table: &str,
+        tenant_col: Option<&str>,
+        owner_col: Option<&str>,
+        ctx: &RlsContext,
+    ) -> QailBuildResult<()> {
+        if let Some(col) = tenant_col
+            && !ctx.is_global()
+            && !ctx.has_tenant()
+        {
+            return Err(QailBuildError::RlsScopeMissing {
+                table: table.to_string(),
+                scope: "tenant",
+                column: col.to_string(),
+            });
+        }
+        if let Some(col) = owner_col
+            && !ctx.has_user()
+        {
+            return Err(QailBuildError::RlsScopeMissing {
+                table: table.to_string(),
+                scope: "user",
+                column: col.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// `Some(tenant)` for tenant contexts, `None` for global (rendered as
+    /// `IS NULL`).
+    fn tenant_scope_value(ctx: &RlsContext) -> Option<Value> {
+        if ctx.is_global() {
+            None
+        } else {
+            Some(Value::String(ctx.tenant_id.clone()))
+        }
+    }
+
+    fn scope_condition(col: &str, value: Option<Value>) -> Condition {
+        match value {
+            Some(value) => make_named_condition(col, value),
+            None => Condition {
+                left: Expr::Named(col.to_string()),
+                op: Operator::IsNull,
+                value: Value::Null,
+                is_array_unnest: false,
+            },
+        }
+    }
+
+    /// Scope every JOINed relation that is registered for tenant or owner
+    /// isolation. The predicate goes into the join's ON clause (INNER/LEFT/
+    /// LATERAL) or the WHERE cage (CROSS); RIGHT/FULL cannot isolate and are
+    /// refused. Fails closed like the primary relation.
+    fn scope_joined_relations(mut self, ctx: &RlsContext) -> QailBuildResult<Self> {
+        let mut extra_filters: Vec<Condition> = Vec::new();
+        for join in &mut self.joins {
+            let (base, alias) = split_table_reference(&join.table);
+            let tenant_col = tenant_column_for(base)?;
+            let owner_col = owner_column_for(base)?;
+            if tenant_col.is_none() && owner_col.is_none() {
+                continue;
+            }
+            Self::ensure_scope_present(
+                &join.table,
+                tenant_col.as_deref(),
+                owner_col.as_deref(),
+                ctx,
+            )?;
+            let qualifier = alias.unwrap_or(base);
+            let mut conditions = Vec::new();
+            if let Some(col) = tenant_col {
+                conditions.push(Self::scope_condition(
+                    &format!("{qualifier}.{col}"),
+                    Self::tenant_scope_value(ctx),
+                ));
+            }
+            if let Some(col) = owner_col {
+                conditions.push(Self::scope_condition(
+                    &format!("{qualifier}.{col}"),
+                    Some(Value::String(ctx.user_id().to_string())),
+                ));
+            }
+            match join.kind {
+                JoinKind::Inner | JoinKind::Left | JoinKind::Lateral => {
+                    join.on_true = false;
+                    join.on.get_or_insert_with(Vec::new).extend(conditions);
+                }
+                JoinKind::Cross => extra_filters.extend(conditions),
+                JoinKind::Right | JoinKind::Full => {
+                    return Err(QailBuildError::RlsJoinKindUnsupported {
+                        table: join.table.clone(),
+                        join_kind: format!("{:?}", join.kind),
+                    });
+                }
+            }
+        }
+        for condition in extra_filters {
+            self = self.scope_to_condition(condition);
+        }
+        Ok(self)
+    }
+
+    /// `ON CONFLICT DO UPDATE` is an UPDATE of an existing row: it must be
+    /// gated by the same scope as the insert payload, and must not be able
+    /// to move the row to another scope.
+    fn scope_conflict_update(mut self, col: &str, value: Option<Value>) -> QailBuildResult<Self> {
+        let condition_col = self.primary_tenant_condition_col(col);
+        let primary = self.primary_relation_qualifier();
+        let joined = self.join_qualifiers();
+        let condition = Self::scope_condition(&condition_col, value);
+        if matches!(self.action, Action::Add | Action::Upsert | Action::Put) {
+            self.conflict_update_scope.retain(|c| {
+                !matches!(&c.left, Expr::Named(existing)
+                    if same_scoped_column(existing, &condition_col, &primary, &joined))
+            });
+            self.conflict_update_scope.push(condition.clone());
+        }
+        let table = self.table.clone();
+        let Some(on_conflict) = self.on_conflict.as_mut() else {
+            return Ok(self);
+        };
+        if let ConflictAction::DoUpdate { assignments } = &on_conflict.action
+            && assignments
+                .iter()
+                .any(|(assigned, _)| normalize_ident(assigned) == normalize_ident(col))
+        {
+            return Err(QailBuildError::RlsTenantColumnMutationDenied {
+                table,
+                tenant_column: col.to_string(),
+            });
+        }
+        // DO NOTHING keeps its predicates for a later DO UPDATE, so rescoping
+        // must replace the retained guard here too.
+        on_conflict.where_conditions.retain(|c| {
+            !matches!(&c.left, Expr::Named(existing)
+                if same_scoped_column(existing, &condition_col, &primary, &joined))
+        });
+        on_conflict.where_conditions.push(condition);
+        Ok(self)
+    }
+
+    /// Restore applied scope after a conflict builder replaces its configuration.
+    pub(super) fn restore_conflict_update_scope(&mut self) {
+        let Some(on_conflict) = self.on_conflict.as_mut() else {
+            return;
+        };
+        for condition in &self.conflict_update_scope {
+            // An additional predicate on this column may be more restrictive.
+            // Reconfiguration restores scope without discarding that predicate.
+            if !on_conflict.where_conditions.contains(condition) {
+                on_conflict.where_conditions.push(condition.clone());
+            }
+        }
+    }
+
+    /// Reject scope reassignment even when DO UPDATE was configured after scoping.
+    pub fn validate_conflict_update_scope(&self) -> QailBuildResult<()> {
+        let Some(on_conflict) = &self.on_conflict else {
+            return Ok(());
+        };
+        let ConflictAction::DoUpdate { assignments } = &on_conflict.action else {
+            return Ok(());
+        };
+        for condition in &self.conflict_update_scope {
+            if !on_conflict.where_conditions.contains(condition) {
+                return Err(
+                    self.invalid_insert_scope("conflict update lost a mandatory scope guard")
+                );
+            }
+            if let Expr::Named(column) = &condition.left
+                && assignments
+                    .iter()
+                    .any(|(assigned, _)| normalize_ident(assigned) == normalize_ident(column))
+            {
+                return Err(QailBuildError::RlsTenantColumnMutationDenied {
+                    table: self.table.clone(),
+                    tenant_column: column.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn invalid_insert_scope(&self, reason: &'static str) -> QailBuildError {
+        QailBuildError::RlsAppliedInsertScopeInvalid {
+            table: self.table.clone(),
+            reason,
+        }
+    }
+
+    /// Check applied INSERT scope at SQL execution boundaries. Retained guards
+    /// are security metadata; changing ordinary AST fields cannot redefine them.
+    pub fn validate_applied_insert_scope(&self) -> QailBuildResult<()> {
+        if self.conflict_update_scope.is_empty() {
+            return Ok(());
+        }
+        if self.action != Action::Add
+            || self.default_values
+            || self.overriding == Some(crate::ast::OverridingKind::UserValue)
+        {
+            return Err(self.invalid_insert_scope(
+                "command kind, defaults or override discard applied INSERT scope",
+            ));
+        }
+        self.validate_conflict_update_scope()?;
+        let (base, _) = split_table_reference(&self.table);
+        let tenant = tenant_column_for(base)?;
+        let owner = owner_column_for(base)?;
+        let dimensions = usize::from(tenant.is_some()) + usize::from(owner.is_some());
+        if dimensions == 0
+            || self.conflict_update_scope.len() != dimensions
+            || (tenant.is_some() && tenant == owner)
+        {
+            return Err(self
+                .invalid_insert_scope("retained scope does not identify every target dimension"));
+        }
+        let find = |column: &str| -> QailBuildResult<&Condition> {
+            let expected = Expr::Named(self.primary_tenant_condition_col(column));
+            self.conflict_update_scope
+                .iter()
+                .find(|c| c.left == expected && !c.is_array_unnest)
+                .ok_or_else(|| {
+                    self.invalid_insert_scope("retained scope does not match the target relation")
+                })
