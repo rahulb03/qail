@@ -183,3 +183,95 @@ impl From<AuditLogs> for String {
 impl DirectBuild for AuditLogs {}
 
 #[allow(non_upper_case_globals)]
+pub mod audit_logs {
+    use super::*;
+    pub const id: TypedColumn<uuid::Uuid> = TypedColumn::new("audit_logs", "id");
+    pub const action: TypedColumn<String> = TypedColumn::new("audit_logs", "action");
+    pub const ip_address: TypedColumn<String, Protected> =
+        TypedColumn::new("audit_logs", "ip_address");
+    pub const raw_payload: TypedColumn<String, Restricted> =
+        TypedColumn::new("audit_logs", "raw_payload");
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Relationship Graph (from ref: annotations in schema.qail)
+// ──────────────────────────────────────────────────────────────────────────────
+// orders.user_id → users.id
+impl RelatedTo<Orders> for Users {
+    fn join_columns() -> (&'static str, &'static str) {
+        ("id", "user_id")
+    }
+}
+impl RelatedTo<Users> for Orders {
+    fn join_columns() -> (&'static str, &'static str) {
+        ("user_id", "id")
+    }
+}
+// bookings.order_id → orders.id
+impl RelatedTo<Bookings> for Orders {
+    fn join_columns() -> (&'static str, &'static str) {
+        ("id", "order_id")
+    }
+}
+impl RelatedTo<Orders> for Bookings {
+    fn join_columns() -> (&'static str, &'static str) {
+        ("order_id", "id")
+    }
+}
+
+// ============================================================================
+// PROOF DEMONSTRATIONS
+// ============================================================================
+
+fn main() {
+    println!("╔════════════════════════════════════════════════════════════╗");
+    println!("║     SPARK-Level Compile-Time Safety Proofs in Qail       ║");
+    println!("║     If this compiles, ALL invariants are satisfied.       ║");
+    println!("╚════════════════════════════════════════════════════════════╝\n");
+
+    // ======================================================================
+    // PROOF 1: Type-Safe Column References
+    //
+    // SPARK equivalent: `type Age is range 0 .. 200;`
+    // Qail equivalent:  `TypedColumn<i64>` — compiler knows the column type
+    // ======================================================================
+    println!("━━━ Proof 1: Type-Safe Column References ━━━");
+
+    let q = Qail::typed(Users)
+        .typed_column(users::email) // String column ✓
+        .typed_eq(users::role, "admin") // String == &str ✓
+        .build();
+
+    println!("✅ Column types verified at compile time");
+    println!("   Qail:  {}", q);
+    println!("   SQL:   {}\n", q.to_sql());
+
+    // The following would NOT compile (type mismatch):
+    // .typed_eq(users::email, 42i64)    // ✗ String column vs i64 value
+    // .typed_eq(orders::total_fare, "hello")  // ✗ i64 column vs &str value
+
+    // ======================================================================
+    // PROOF 2: Relationship Graph (Join Validity)
+    //
+    // SPARK equivalent: `Pre => Is_Connected(Node_A, Node_B)`
+    // Qail equivalent:  `T: RelatedTo<U>` — invalid joins don't compile
+    // ======================================================================
+    println!("━━━ Proof 2: Join Validity Graph ━━━");
+
+    let q = Qail::typed(Users)
+        .join_related(Orders) // Users → Orders via (id, user_id) ✓
+        .column("users.email")
+        .column("orders.status")
+        .build();
+
+    println!("✅ Users → Orders join proven valid via RelatedTo<Orders>");
+    println!("   Qail:  {}", q);
+    println!("   SQL:   {}\n", q.to_sql());
+
+    // The following would NOT compile (no relationship defined):
+    // Qail::typed(Users).join_related(AuditLogs)
+    //   ✗ error: `Users: RelatedTo<AuditLogs>` is not satisfied
+
+    // ======================================================================
+    // PROOF 3: N-Way Join Chain
+    //
