@@ -233,3 +233,121 @@ impl PgDriver {
     }
 
     /// Execute a QAIL command and fetch a single row as a typed struct (text format).
+    /// Returns None if no rows are returned.
+    pub async fn fetch_one_typed<T: super::row::QailRow>(
+        &mut self,
+        cmd: &Qail,
+    ) -> PgResult<Option<T>> {
+        self.fetch_one_typed_with_format(cmd, ResultFormat::Text)
+            .await
+    }
+
+    /// Execute a QAIL command and fetch a single row as a typed struct with explicit result format.
+    pub async fn fetch_one_typed_with_format<T: super::row::QailRow>(
+        &mut self,
+        cmd: &Qail,
+        result_format: ResultFormat,
+    ) -> PgResult<Option<T>> {
+        let rows = self.fetch_all_with_format(cmd, result_format).await?;
+        Ok(rows.first().map(T::from_row))
+    }
+
+    /// Execute a QAIL command and fetch all rows (UNCACHED).
+    /// Sends Parse + Bind + Execute on every call.
+    /// Use for one-off queries or when caching is not desired.
+    ///
+    /// Optimized: encodes wire bytes into reusable write_buf (zero-alloc).
+    pub async fn fetch_all_uncached(&mut self, cmd: &Qail) -> PgResult<Vec<PgRow>> {
+        self.fetch_all_uncached_with_format(cmd, ResultFormat::Text)
+            .await
+    }
+
+    /// Execute a QAIL command and fetch all rows (UNCACHED) with explicit result format.
+    pub async fn fetch_all_uncached_with_format(
+        &mut self,
+        cmd: &Qail,
+        result_format: ResultFormat,
+    ) -> PgResult<Vec<PgRow>> {
+        use crate::protocol::AstEncoder;
+
+        AstEncoder::encode_cmd_reuse_into_with_result_format(
+            cmd,
+            &mut self.connection.sql_buf,
+            &mut self.connection.params_buf,
+            &mut self.connection.write_buf,
+            result_format.as_wire_code(),
+        )
+        .map_err(|e| PgError::Encode(e.to_string()))?;
+
+        self.connection.flush_write_buf().await?;
+
+        let mut rows: Vec<PgRow> = Vec::with_capacity(32);
+        let mut column_info: Option<Arc<ColumnInfo>> = None;
+
+        let mut error: Option<PgError> = None;
+        let mut flow = super::extended_flow::ExtendedFlowTracker::new(
+            super::extended_flow::ExtendedFlowConfig::parse_bind_describe_portal_execute(),
+        );
+
+        loop {
+            let msg = self.connection.recv().await?;
+            if let Err(err) = flow.validate(&msg, "driver fetch_all execute", error.is_some()) {
+                return return_with_desync(self, err);
+            }
+            match msg {
+                crate::protocol::BackendMessage::ParseComplete
+                | crate::protocol::BackendMessage::BindComplete => {}
+                crate::protocol::BackendMessage::RowDescription(fields) => {
+                    column_info = Some(Arc::new(ColumnInfo::from_fields(&fields)));
+                }
+                crate::protocol::BackendMessage::DataRow(data) => {
+                    if error.is_none() {
+                        rows.push(PgRow {
+                            columns: data,
+                            column_info: column_info.clone(),
+                        });
+                    }
+                }
+                crate::protocol::BackendMessage::NoData => {}
+                crate::protocol::BackendMessage::CommandComplete(_) => {}
+                crate::protocol::BackendMessage::ReadyForQuery(_) => {
+                    if let Some(err) = error {
+                        return Err(err);
+                    }
+                    return Ok(rows);
+                }
+                crate::protocol::BackendMessage::ErrorResponse(err) => {
+                    if error.is_none() {
+                        error = Some(PgError::QueryServer(err.into()));
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("driver fetch_all execute", &other),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Execute a QAIL command and fetch all rows (FAST VERSION).
+    /// Uses optimized recv_with_data_fast for faster response parsing.
+    /// Skips column metadata collection for maximum speed.
+    pub async fn fetch_all_fast(&mut self, cmd: &Qail) -> PgResult<Vec<PgRow>> {
+        self.fetch_all_fast_with_format(cmd, ResultFormat::Text)
+            .await
+    }
+
+    /// Execute a QAIL command and fetch all rows (FAST VERSION) with explicit result format.
+    pub async fn fetch_all_fast_with_format(
+        &mut self,
+        cmd: &Qail,
+        result_format: ResultFormat,
+    ) -> PgResult<Vec<PgRow>> {
+        use crate::protocol::AstEncoder;
+
+        AstEncoder::encode_cmd_reuse_into_with_result_format(
+            cmd,
+            &mut self.connection.sql_buf,
