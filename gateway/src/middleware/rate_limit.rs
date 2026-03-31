@@ -125,3 +125,130 @@ fn client_ip_key(request: &Request<axum::body::Body>) -> String {
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
     {
         return ci.0.ip().to_string();
+    }
+
+    if !trust_proxy_headers() {
+        return "unknown".to_string();
+    }
+
+    request
+        .headers()
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_proxy_ip_key)
+        .or_else(|| {
+            request
+                .headers()
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(first_forwarded_for_ip_key)
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Rate limiting middleware — dual-key: per-IP AND per-tenant.
+///
+/// Both checks must pass. This prevents:
+/// - A single IP from flooding the system (per-IP bucket)
+/// - A single tenant (operator) from starving others (per-tenant bucket)
+pub async fn rate_limit_middleware(
+    State(state): State<Arc<crate::GatewayState>>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let method = request.method().to_string();
+    let start = std::time::Instant::now();
+
+    let ip_key = client_ip_key(&request);
+
+    let ip_remaining = match state.rate_limiter.check(&ip_key).await {
+        Ok(remaining) => remaining,
+        Err(()) => {
+            tracing::warn!(ip = %ip_key, "IP rate limited");
+            crate::metrics::record_rate_limited();
+            let response = ApiError::rate_limited().into_response();
+            let duration = start.elapsed().as_secs_f64();
+            crate::metrics::record_http_request(&method, 429, duration);
+            return response;
+        }
+    };
+
+    let auth = crate::auth::extract_auth_for_state(request.headers(), state.as_ref()).await;
+    let tenant_remaining = if auth.is_authenticated() {
+        let tenant_key = format!(
+            "{}:{}",
+            auth.tenant_id.as_deref().unwrap_or("_"),
+            auth.user_id
+        );
+        match state.tenant_rate_limiter.check(&tenant_key).await {
+            Ok(remaining) => Some(remaining),
+            Err(()) => {
+                tracing::warn!(tenant_key = %tenant_key, "Tenant rate limited");
+                crate::metrics::record_rate_limited();
+                let response =
+                    ApiError::with_code("TENANT_RATE_LIMIT", "Tenant rate limit exceeded")
+                        .into_response();
+                let duration = start.elapsed().as_secs_f64();
+                crate::metrics::record_http_request(&method, 429, duration);
+                return response;
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        "x-ratelimit-remaining",
+        ip_remaining
+            .to_string()
+            .parse()
+            .unwrap_or_else(|_| axum::http::HeaderValue::from_static("0")),
+    );
+    if let Some(remaining) = tenant_remaining {
+        response.headers_mut().insert(
+            "x-tenant-ratelimit-remaining",
+            remaining
+                .to_string()
+                .parse()
+                .unwrap_or_else(|_| axum::http::HeaderValue::from_static("0")),
+        );
+    }
+    let status = response.status().as_u16();
+    let duration = start.elapsed().as_secs_f64();
+    crate::metrics::record_http_request(&method, status, duration);
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_proxy_ip_key_rejects_non_ip_values() {
+        assert_eq!(
+            parse_proxy_ip_key("203.0.113.10"),
+            Some("203.0.113.10".to_string())
+        );
+        assert_eq!(
+            parse_proxy_ip_key(" 2001:db8::1 "),
+            Some("2001:db8::1".to_string())
+        );
+        assert_eq!(parse_proxy_ip_key("203.0.113.10:443"), None);
+        assert_eq!(parse_proxy_ip_key("attacker-controlled-bucket"), None);
+        assert_eq!(parse_proxy_ip_key(""), None);
+    }
+
+    #[test]
+    fn forwarded_for_uses_first_valid_ip_literal_only() {
+        assert_eq!(
+            first_forwarded_for_ip_key(" 198.51.100.1, 10.0.0.2 "),
+            Some("198.51.100.1".to_string())
+        );
+        assert_eq!(
+            first_forwarded_for_ip_key("bad-bucket, 198.51.100.2"),
+            Some("198.51.100.2".to_string())
+        );
+        assert_eq!(first_forwarded_for_ip_key("bad-bucket, also-bad"), None);
+    }
+}
