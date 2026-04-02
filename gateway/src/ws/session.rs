@@ -126,3 +126,132 @@ pub(super) async fn handle_socket(
                         }
                         if text.len() > WS_MAX_MESSAGE_BYTES {
                             let _ = tx
+                                .send(WsServerMessage::Error {
+                                    message: format!(
+                                        "Message too large (max {} bytes)",
+                                        WS_MAX_MESSAGE_BYTES
+                                    ),
+                                })
+                                .await;
+                            continue;
+                        }
+                        match crate::json_input::decode_typed::<WsClientMessage>(
+                            text.as_bytes(),
+                            crate::json_input::JsonInputLimits::default(),
+                        ) {
+                            Ok(client_msg) => {
+                                handle_client_message(
+                                    client_msg,
+                                    &state,
+                                    &tx,
+                                    &listener_tx,
+                                    &auth,
+                                    &mut conn_state,
+                                )
+                                .await;
+                            }
+                            Err(e) => {
+                                let _ = tx
+                                    .send(WsServerMessage::Error {
+                                        message: format!("Invalid message: {}", e),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                    Message::Close(_) => {
+                        tracing::debug!("WebSocket closed by client: {}", user_id);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            maybe_notification = notify_rx.recv() => {
+                let Some(notification) = maybe_notification else {
+                    break;
+                };
+                if auth.is_token_expired_now() {
+                    send_token_expired(&tx).await;
+                    break;
+                }
+                // Forward the raw payload ONLY for channels this client
+                // explicitly subscribed to. Live-query channels are shared
+                // wake-ups whose payload (a trigger-authored row summary)
+                // must never reach a client — the client only ever sees the
+                // rows its own RLS-scoped re-fetch returns.
+                if conn_state.manual_subscriptions.contains(&notification.channel)
+                    && tx
+                        .send(WsServerMessage::Notification {
+                            channel: notification.channel.clone(),
+                            payload: notification.payload,
+                        })
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+
+                let mut stale_tables = Vec::new();
+                for (table, channel) in &conn_state.live_query_channels {
+                    if channel == &notification.channel
+                        && let Some(trigger_tx) = conn_state.live_query_triggers.get(table)
+                    {
+                        match trigger_tx.try_send(()) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                // Coalesce bursts: one pending trigger is enough.
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                stale_tables.push(table.clone());
+                            }
+                        }
+                    }
+                }
+                for table in stale_tables {
+                    conn_state.live_query_triggers.remove(&table);
+                    if let Some(channel) = conn_state.live_query_channels.remove(&table)
+                        && decrement_channel_refcount(&mut conn_state, &channel)
+                        && let Err(e) = listener_rpc(&listener_tx, |reply| ListenControl::Unlisten {
+                            channel: channel.clone(),
+                            reply,
+                        })
+                        .await
+                    {
+                        tracing::warn!(
+                            table = %table,
+                            channel = %channel,
+                            "WS stale-trigger UNLISTEN failed: {}",
+                            e
+                        );
+                    }
+                    if let Some(handle) = conn_state.live_query_tasks.remove(&table) {
+                        handle.abort();
+                    }
+                }
+            }
+        }
+    }
+
+    // SECURITY (P0-R3): Abort all spawned LiveQuery polling tasks on disconnect.
+    for (table, handle) in conn_state.live_query_tasks.drain() {
+        tracing::debug!(
+            "Aborting LiveQuery poller for table '{}' on disconnect",
+            table
+        );
+        handle.abort();
+    }
+    conn_state.live_query_triggers.clear();
+    conn_state.live_query_channels.clear();
+
+    let _ = listener_tx.send(ListenControl::Shutdown);
+    match tokio::time::timeout(std::time::Duration::from_secs(2), &mut listener_task).await {
+        Ok(_) => {}
+        Err(_) => {
+            tracing::warn!("WS listener task did not shutdown in time");
+            listener_task.abort();
+        }
+    }
+
+    send_task.abort();
+    tracing::info!("WebSocket disconnected: {}", user_id);
+}
