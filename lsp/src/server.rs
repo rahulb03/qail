@@ -348,3 +348,120 @@ fn collect_text_qail_diagnostics(text: &str) -> Vec<Diagnostic> {
             end_col.saturating_sub(1),
             e.to_string(),
         ));
+    }
+
+    diagnostics
+}
+
+fn collect_rust_qail_diagnostics(text: &str) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    let utf16 = Utf16Index::new(text);
+
+    for query in detect_query_calls(text) {
+        if !looks_like_qail_query(&query.sql) {
+            continue;
+        }
+
+        if let Err(e) = parse(&query.sql) {
+            let start_col = utf16
+                .byte_col_to_utf16(query.start_line.saturating_sub(1), query.start_column)
+                .unwrap_or(query.start_column);
+            let end_col = utf16
+                .byte_col_to_utf16(query.end_line.saturating_sub(1), query.end_column)
+                .unwrap_or(query.end_column);
+            diagnostics.push(diagnostic_from_parse_error(
+                query.start_line.saturating_sub(1),
+                start_col,
+                query.end_line.saturating_sub(1),
+                end_col,
+                e.to_string(),
+            ));
+        }
+    }
+
+    diagnostics
+}
+
+fn collect_semantic_qail_diagnostics(
+    text: &str,
+    uri: &str,
+    schema: &BuildSchema,
+) -> Vec<Diagnostic> {
+    let (usages, usage_ranges) = collect_document_usages(text, uri);
+    if usages.is_empty() {
+        return Vec::new();
+    }
+
+    let semantic = validate_against_schema_diagnostics(schema, &usages);
+    let line_to_range: HashMap<usize, Range> = usage_ranges.into_iter().collect();
+
+    semantic
+        .into_iter()
+        .map(|diag| {
+            let line = extract_line_from_validation_message(&diag.message).unwrap_or(1);
+            let range = line_to_range.get(&line).cloned().unwrap_or_else(|| Range {
+                start: Position {
+                    line: line.saturating_sub(1) as u32,
+                    character: 0,
+                },
+                end: Position {
+                    line: line.saturating_sub(1) as u32,
+                    character: 1,
+                },
+            });
+
+            let (severity, source, code) = match diag.kind {
+                ValidationDiagnosticKind::SchemaError => {
+                    (DiagnosticSeverity::ERROR, "qail-schema", "QAIL-SCHEMA")
+                }
+                ValidationDiagnosticKind::RlsWarning => {
+                    (DiagnosticSeverity::WARNING, "qail-rls", "QAIL-RLS")
+                }
+            };
+
+            Diagnostic {
+                range,
+                severity: Some(severity),
+                code: Some(NumberOrString::String(code.to_string())),
+                source: Some(source.to_string()),
+                message: strip_file_line_prefix(&diag.message),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+fn collect_document_usages(text: &str, uri: &str) -> (Vec<QailUsage>, Vec<(usize, Range)>) {
+    let file = uri.strip_prefix("file://").unwrap_or(uri).to_string();
+    let file_uses_super_admin = source_uses_super_admin_without_allow(text);
+
+    if uri.ends_with(".rs") {
+        return collect_rust_document_usages(&file, text, file_uses_super_admin);
+    }
+
+    collect_text_document_usages(&file, text, file_uses_super_admin)
+}
+
+fn collect_rust_document_usages(
+    file: &str,
+    text: &str,
+    file_uses_super_admin: bool,
+) -> (Vec<QailUsage>, Vec<(usize, Range)>) {
+    let mut usages = Vec::new();
+    let mut ranges = Vec::new();
+    let mut seen = HashSet::new();
+    let utf16 = Utf16Index::new(text);
+
+    for usage in scan_source_text(file, text) {
+        let key = usage_dedupe_key(&usage);
+        if !seen.insert(key) {
+            continue;
+        }
+
+        let range = rust_usage_line_range_with_index(&utf16, usage.line, usage.column);
+        ranges.push((usage.line, range));
+        usages.push(usage);
+    }
+
+    for query in detect_query_calls(text) {
+        if !looks_like_qail_query(&query.sql) {
