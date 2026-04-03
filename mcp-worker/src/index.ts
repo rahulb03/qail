@@ -213,3 +213,111 @@ function dispatch(body: string): string | undefined {
     } catch {
         // Let the WASM side produce the canonical -32700 envelope rather than
         // duplicating its error shape here.
+        return handle_rpc(body);
+    }
+
+    const { id, method, params } = message;
+    // Notifications carry no id and get no response, whichever half would own them.
+    if (id === undefined || id === null) {
+        return handle_rpc(body);
+    }
+
+    const ok = (result: unknown) => JSON.stringify({ jsonrpc: "2.0", id, result });
+
+    switch (method) {
+        case "initialize": {
+            // The stdio server's instructions name only its own WASM tools; an
+            // HTTP client has both halves, so return the SAME initialize result
+            // (protocolVersion, capabilities, serverInfo) with just the
+            // instructions rewritten for the real learning path. If WASM
+            // produced no result — it will for a well-formed initialize — fall
+            // through unchanged rather than inventing one.
+            const base = wasmResult(body);
+            if (base === undefined) return handle_rpc(body);
+            return ok({ ...base, instructions: HTTP_INSTRUCTIONS });
+        }
+
+        case "tools/list": {
+            const base = wasmResult(body);
+            const tools = [...(base?.tools ?? []), ...KNOWLEDGE_TOOLS];
+            return ok({ tools });
+        }
+
+        case "resources/list": {
+            const base = wasmResult(body);
+            const resources = [...(base?.resources ?? []), ...KNOWLEDGE_RESOURCES];
+            return ok({ resources });
+        }
+
+        case "tools/call": {
+            const name = params?.name;
+            if (typeof name === "string" && isKnowledgeTool(name)) {
+                try {
+                    return ok(callKnowledgeTool(name, params?.arguments ?? {}));
+                } catch (err) {
+                    // Tool-level failures are results with isError, not JSON-RPC
+                    // errors — matching how the WASM tools report problems.
+                    return ok({
+                        content: [{ type: "text", text: `${err}` }],
+                        isError: true,
+                    });
+                }
+            }
+
+            // Everything else is a WASM tool. The query tools return a bare
+            // parser error on bad input, which a stuck agent cannot act on;
+            // augment just those with a corpus-derived teaching block. Every
+            // other WASM response — successes included — is passed through
+            // byte-for-byte.
+            const raw = handle_rpc(body);
+            if (raw !== undefined && typeof name === "string" && QUERY_TOOLS.has(name)) {
+                return augmentQueryError(raw, params);
+            }
+            return raw;
+        }
+
+        case "resources/read": {
+            const uri = params?.uri;
+            if (typeof uri === "string") {
+                const text = readKnowledgeResource(uri);
+                if (text !== null) {
+                    return ok({
+                        contents: [{ uri, mimeType: "text/markdown", text }],
+                    });
+                }
+            }
+            return handle_rpc(body);
+        }
+
+        default:
+            return handle_rpc(body);
+    }
+}
+
+/** Run a message through WASM and return just its `result`, if it produced one. */
+function wasmResult(body: string): any {
+    const raw = handle_rpc(body);
+    if (raw === undefined) return undefined;
+    try {
+        return JSON.parse(raw)?.result;
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * Append a teaching block to a failed query-tool response, or return it as-is.
+ *
+ * Only a genuine tool error (result.isError === true) is augmented, and only
+ * when teachingForError finds something relevant in the corpus. A success, a
+ * non-error, a missing query argument, or an empty teaching all return the
+ * original serialized `raw` unchanged, so the happy path stays byte-identical to
+ * what WASM produced.
+ */
+function augmentQueryError(raw: string, params: any): string {
+    let parsed: any;
+    try {
+        parsed = JSON.parse(raw);
+    } catch {
+        return raw;
+    }

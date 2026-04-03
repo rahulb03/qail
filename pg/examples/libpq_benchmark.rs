@@ -116,3 +116,121 @@ fn profile_qail_ast_cached_client_hot(
     cmds: &[Qail],
     iterations: usize,
 ) -> Result<ClientHotProfile, String> {
+    if cmds.is_empty() || iterations == 0 {
+        return Err("profile requires non-empty cmds and iterations > 0".to_string());
+    }
+
+    let mut prepared_names: HashMap<String, String> = HashMap::new();
+    for cmd in cmds {
+        let (sql, _params) =
+            AstEncoder::encode_cmd_sql(cmd).map_err(|e| format!("encode_cmd_sql warmup: {e}"))?;
+        let stmt_name = stmt_name_from_sql(&sql);
+        prepared_names.entry(stmt_name).or_insert(sql);
+    }
+
+    let mut encode_total = Duration::ZERO;
+    let mut lookup_total = Duration::ZERO;
+    let mut bind_exec_total = Duration::ZERO;
+
+    for _ in 0..iterations {
+        let mut encoded: Vec<(String, Vec<Option<Vec<u8>>>)> = Vec::with_capacity(cmds.len());
+
+        let t = Instant::now();
+        for cmd in cmds {
+            let v = AstEncoder::encode_cmd_sql(cmd)
+                .map_err(|e| format!("encode_cmd_sql trace loop: {e}"))?;
+            encoded.push(v);
+        }
+        encode_total += t.elapsed();
+
+        let mut stmt_params: Vec<(String, Vec<Option<Vec<u8>>>)> = Vec::with_capacity(cmds.len());
+        let t = Instant::now();
+        for (sql, params) in encoded {
+            let stmt_name = stmt_name_from_sql(&sql);
+            if !prepared_names.contains_key(&stmt_name) {
+                prepared_names.insert(stmt_name.clone(), sql);
+            }
+            stmt_params.push((stmt_name, params));
+        }
+        lookup_total += t.elapsed();
+
+        let t = Instant::now();
+        let mut buf = Vec::<u8>::with_capacity(cmds.len() * 64);
+        for (stmt_name, params) in &stmt_params {
+            let bind = PgEncoder::encode_bind("", stmt_name, params).map_err(|e| e.to_string())?;
+            let exec = PgEncoder::try_encode_execute("", 0).map_err(|e| e.to_string())?;
+            buf.extend_from_slice(&bind);
+            buf.extend(exec);
+        }
+        buf.extend(PgEncoder::encode_sync());
+        std::hint::black_box(buf.len());
+        bind_exec_total += t.elapsed();
+    }
+
+    let q_count = (cmds.len() * iterations) as f64;
+    let encode_ns = encode_total.as_nanos() as f64 / q_count;
+    let lookup_ns = lookup_total.as_nanos() as f64 / q_count;
+    let bind_ns = bind_exec_total.as_nanos() as f64 / q_count;
+
+    Ok(ClientHotProfile {
+        encode_sql_ns_per_q: encode_ns,
+        lookup_ns_per_q: lookup_ns,
+        bind_exec_ns_per_q: bind_ns,
+        total_ns_per_q: encode_ns + lookup_ns + bind_ns,
+    })
+}
+
+fn run_libpq_pipeline_benchmark() -> Result<f64, String> {
+    unsafe {
+        let conninfo =
+            CString::new("host=localhost port=5432 user=orion dbname=example_staging").unwrap();
+        let conn = PQconnectdb(conninfo.as_ptr());
+
+        if PQstatus(conn) != CONNECTION_OK {
+            let err = CStr::from_ptr(PQerrorMessage(conn)).to_str().unwrap();
+            return Err(format!("libpq connection failed: {}", err));
+        }
+
+        if PQsetnonblocking(conn, 1) != 0 {
+            return Err("Failed to set non-blocking mode".to_string());
+        }
+
+        // SAME query as fifty_million.rs: SELECT id, name FROM harbors LIMIT $1
+        let stmt_name = CString::new("bench_stmt").unwrap();
+        let query = CString::new("SELECT id, name FROM harbors LIMIT $1").unwrap();
+        let res = PQprepare(conn, stmt_name.as_ptr(), query.as_ptr(), 1, ptr::null());
+        PQclear(res);
+
+        // SAME params as fifty_million.rs: limit values 1-10 cycling
+        let param_strings: Vec<CString> = (1..=BATCH_SIZE)
+            .map(|i| CString::new(((i % 10) + 1).to_string()).unwrap())
+            .collect();
+
+        let mut total_time = std::time::Duration::ZERO;
+
+        for _ in 0..ITERATIONS {
+            if PQenterPipelineMode(conn) != 1 {
+                return Err("Failed to enter pipeline mode".to_string());
+            }
+
+            let start = Instant::now();
+
+            // Send all queries
+            for param_cstr in &param_strings {
+                let param_values = [param_cstr.as_ptr()];
+                let param_lengths = [0i32];
+                let param_formats = [0i32];
+
+                PQsendQueryPrepared(
+                    conn,
+                    stmt_name.as_ptr(),
+                    1,
+                    param_values.as_ptr(),
+                    param_lengths.as_ptr(),
+                    param_formats.as_ptr(),
+                    0,
+                );
+            }
+
+            PQpipelineSync(conn);
+            while PQflush(conn) > 0 {}

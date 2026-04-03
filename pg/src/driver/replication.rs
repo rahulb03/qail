@@ -231,3 +231,120 @@ fn build_start_logical_replication_sql(
     start_lsn: &str,
     options: &[ReplicationOption],
 ) -> PgResult<String> {
+    validate_ident("slot_name", slot_name)?;
+    let _ = parse_lsn_text(start_lsn)?;
+    if options.len() > MAX_REPLICATION_OPTIONS {
+        return Err(PgError::Query(format!(
+            "too many replication options: {} (max {})",
+            options.len(),
+            MAX_REPLICATION_OPTIONS
+        )));
+    }
+
+    let mut sql = format!("START_REPLICATION SLOT {} LOGICAL {}", slot_name, start_lsn);
+    if !options.is_empty() {
+        sql.push_str(" (");
+        for (idx, opt) in options.iter().enumerate() {
+            validate_ident("replication option key", &opt.key)?;
+            if opt.value.len() > MAX_REPLICATION_OPTION_VALUE_BYTES {
+                return Err(PgError::Query(format!(
+                    "replication option '{}' value too large: {} bytes (max {})",
+                    opt.key,
+                    opt.value.len(),
+                    MAX_REPLICATION_OPTION_VALUE_BYTES
+                )));
+            }
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&opt.key);
+            sql.push_str(" '");
+            sql.push_str(&sql_single_quote_literal(&opt.value)?);
+            sql.push('\'');
+        }
+        sql.push(')');
+    }
+    Ok(sql)
+}
+
+fn parse_copy_data_message(payload: &[u8]) -> PgResult<ReplicationStreamMessage> {
+    if payload.is_empty() {
+        return Err(PgError::Protocol(
+            "Replication CopyData payload is empty".to_string(),
+        ));
+    }
+    match payload[0] {
+        b'w' => {
+            if payload.len() < 25 {
+                return Err(PgError::Protocol(format!(
+                    "XLogData payload too short: {} bytes",
+                    payload.len()
+                )));
+            }
+            let wal_start = u64::from_be_bytes(
+                payload[1..9]
+                    .try_into()
+                    .map_err(|_| PgError::Protocol("Invalid wal_start bytes".to_string()))?,
+            );
+            let wal_end = u64::from_be_bytes(
+                payload[9..17]
+                    .try_into()
+                    .map_err(|_| PgError::Protocol("Invalid wal_end bytes".to_string()))?,
+            );
+            let server_time_micros = i64::from_be_bytes(
+                payload[17..25]
+                    .try_into()
+                    .map_err(|_| PgError::Protocol("Invalid server time bytes".to_string()))?,
+            );
+            if wal_end < wal_start {
+                return Err(PgError::Protocol(format!(
+                    "XLogData wal_end {} is behind wal_start {}",
+                    wal_end, wal_start
+                )));
+            }
+            let data_len = payload.len() - 25;
+            if data_len > MAX_REPLICATION_XLOGDATA_BYTES {
+                return Err(PgError::Protocol(format!(
+                    "XLogData payload too large: {} bytes (max {})",
+                    data_len, MAX_REPLICATION_XLOGDATA_BYTES
+                )));
+            }
+            Ok(ReplicationStreamMessage::XLogData(ReplicationXLogData {
+                wal_start,
+                wal_end,
+                server_time_micros,
+                data: payload[25..].to_vec(),
+            }))
+        }
+        b'k' => {
+            if payload.len() != 18 {
+                return Err(PgError::Protocol(format!(
+                    "Keepalive payload must be 18 bytes, got {}",
+                    payload.len()
+                )));
+            }
+            let wal_end =
+                u64::from_be_bytes(payload[1..9].try_into().map_err(|_| {
+                    PgError::Protocol("Invalid keepalive wal_end bytes".to_string())
+                })?);
+            let server_time_micros = i64::from_be_bytes(
+                payload[9..17]
+                    .try_into()
+                    .map_err(|_| PgError::Protocol("Invalid keepalive time bytes".to_string()))?,
+            );
+            let reply_requested = match payload[17] {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(PgError::Protocol(format!(
+                        "Keepalive reply_requested must be 0 or 1, got {}",
+                        other
+                    )));
+                }
+            };
+            Ok(ReplicationStreamMessage::Keepalive(ReplicationKeepalive {
+                wal_end,
+                server_time_micros,
+                reply_requested,
+            }))
+        }
