@@ -264,3 +264,137 @@ class QailClientTest {
     }
 
     // MARK: Error Handling
+
+    @Test
+    fun testErrorParsing() = runTest {
+        val qail = mockClient { _ ->
+            jsonResponse(
+                """{"code":"NOT_FOUND","message":"Resource not found","hint":"Check the ID","table":"users","column":"id"}""",
+                HttpStatusCode.NotFound,
+            )
+        }
+        try {
+            qail.from<User>("nonexistent").all<User>()
+            fail("Should have thrown")
+        } catch (e: QailError) {
+            assertEquals(404, e.status)
+            assertEquals("NOT_FOUND", e.code)
+            assertEquals("Check the ID", e.hint)
+            assertEquals("users", e.table)
+            assertEquals("id", e.column)
+        }
+    }
+
+    @Test
+    fun testErrorFallback() = runTest {
+        val qail = mockClient { _ ->
+            respond(
+                content = "Internal Server Error",
+                status = HttpStatusCode.InternalServerError,
+                headers = headersOf(HttpHeaders.ContentType, ContentType.Text.Plain.toString()),
+            )
+        }
+        try {
+            qail.health()
+            fail("Should have thrown")
+        } catch (e: QailError) {
+            assertEquals(500, e.status)
+            assertEquals("HTTP_500", e.code)
+            assertTrue(e.message!!.contains("Internal Server Error"))
+        }
+    }
+
+    @Test
+    fun testBuildWebSocketUrlQueryMode() {
+        val qail = QailClient(QailConfig(
+            url = "https://localhost:8080",
+            token = "ws token",
+            wsAuthMode = WebSocketAuthMode.QUERY,
+        ))
+
+        val url = qail.buildWebSocketUrl("ws token")
+        assertTrue(url.startsWith("wss://localhost:8080/ws?"))
+        assertTrue(url.contains("access_token=ws%20token"))
+    }
+
+    @Test
+    fun testBuildWebSocketUrlHeaderMode() {
+        val qail = QailClient(QailConfig(
+            url = "http://localhost:8080",
+            token = "ws-token",
+            wsAuthMode = WebSocketAuthMode.HEADER,
+        ))
+
+        val url = qail.buildWebSocketUrl("ws-token")
+        assertEquals("ws://localhost:8080/ws", url)
+    }
+
+
+    // MARK: Batch & Fast
+
+    @Test
+    fun testBatchResponse() = runTest {
+        val qail = mockClient { _ ->
+            jsonResponse("""{
+                "results": [{"index":0,"success":true,"rows":[{"id":1,"name":"Alice"}],"count":1}],
+                "total": 1,
+                "success": 1,
+                "metadata": {"request_id": "batch-1"}
+            }""")
+        }
+        val res = qail.batch<User>(listOf("get users"))
+        assertEquals(1, res.total)
+        assertEquals(1, res.results.size)
+        assertEquals("batch-1", res.metadata?.requestId)
+    }
+
+    @Test
+    fun testFastQuery() = runTest {
+        val qail = mockClient { _ ->
+            jsonResponse("""{
+                "rows": [[1, "Alice"]],
+                "count": 1,
+                "metadata": {"request_id": "fast-1"}
+            }""")
+        }
+        val res = qail.queryFast("get users")
+        assertEquals(1, res.rows.size)
+        assertEquals(1, res.rows[0][0].toString().toInt())
+        assertEquals("fast-1", res.metadata?.requestId)
+    }
+
+    // MARK: Transactions
+
+    @Test
+    fun testTransactions() = runTest {
+        var step = 0
+        val qail = mockClient { request ->
+            when (step++) {
+                0 -> {
+                    assertEquals("/txn/begin", request.url.encodedPath)
+                    jsonResponse("""{"txn_id":"txn-123"}""")
+                }
+                1 -> {
+                    assertEquals("/txn/query", request.url.encodedPath)
+                    assertEquals("txn-123", request.headers["X-Transaction-Id"])
+                    jsonResponse("""{"rows":[{"id":1,"name":"Alice"}],"count":1}""")
+                }
+                2 -> {
+                    assertEquals("/txn/commit", request.url.encodedPath)
+                    assertEquals("txn-123", request.headers["X-Transaction-Id"])
+                    jsonResponse("""{"status":"committed"}""")
+                }
+                else -> fail("Unexpected step")
+            }
+        }
+
+        val txn = qail.beginTxn()
+        assertEquals("txn-123", txn.txnId)
+
+        val res = txn.query<User>("get users")
+        assertEquals(1, res.rows.size)
+
+        val end = txn.commit()
+        assertEquals("committed", end.status)
+    }
+}

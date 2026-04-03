@@ -533,3 +533,110 @@ fn parameterized_select_has_positional_params() {
         action: Action::Get,
         table: "users".to_string(),
         cages: vec![filter_cage(vec![cond(
+            "id",
+            Operator::Eq,
+            Value::NamedParam("id".to_string()),
+        )])],
+        ..Default::default()
+    };
+    let result = cmd.to_sql_parameterized();
+    assert!(
+        result.sql.contains("$1"),
+        "Parameterized query must contain $1: {}",
+        result.sql
+    );
+    assert_eq!(
+        result.named_params.len(),
+        1,
+        "Must have 1 named param, got: {:?}",
+        result.named_params
+    );
+}
+
+#[test]
+fn parameterized_reuses_same_param() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "orders".to_string(),
+        cages: vec![filter_cage(vec![
+            cond(
+                "user_id",
+                Operator::Eq,
+                Value::NamedParam("uid".to_string()),
+            ),
+            cond(
+                "created_by",
+                Operator::Eq,
+                Value::NamedParam("uid".to_string()),
+            ),
+        ])],
+        ..Default::default()
+    };
+    let result = cmd.to_sql_parameterized();
+    // Same param name should reuse the same positional index
+    let dollar_count = result.sql.matches('$').count();
+    assert_eq!(
+        dollar_count, 2,
+        "Must have 2 param references: {}",
+        result.sql
+    );
+    // Both should reference $1 since it's the same named param
+    assert_eq!(
+        result.sql.matches("$1").count(),
+        2,
+        "Same param name must reuse same index: {}",
+        result.sql
+    );
+}
+
+// ============================================================================
+// Edge Cases — Value Types
+// ============================================================================
+
+#[test]
+fn boolean_values_produce_correct_sql() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "features".to_string(),
+        cages: vec![filter_cage(vec![cond(
+            "enabled",
+            Operator::Eq,
+            Value::Bool(true),
+        )])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("true") || sql.contains("TRUE") || sql.contains("'t'"),
+        "Boolean true must produce valid SQL boolean: {}",
+        sql
+    );
+}
+
+#[test]
+fn null_value_in_condition() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "tasks".to_string(),
+        cages: vec![filter_cage(vec![cond(
+            "completed_at",
+            Operator::Eq,
+            Value::Null,
+        )])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("NULL"),
+        "NULL value must produce NULL in SQL: {}",
+        sql
+    );
+}
+
+#[test]
+fn float_values_not_truncated() {
+    let cmd = Qail {
+        action: Action::Add,
+        table: "measurements".to_string(),
+        cages: vec![payload_cage(vec![cond(
+            "value",
