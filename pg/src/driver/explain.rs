@@ -203,3 +203,106 @@ fn extract_json_number(json: &str, key: &str) -> Option<f64> {
     let num_str = &trimmed[..end];
     num_str.parse::<f64>().ok()
 }
+
+/// Decision from the EXPLAIN pre-check.
+#[derive(Debug)]
+pub enum ExplainDecision {
+    /// Query is allowed to proceed.
+    Allow,
+    /// Query is rejected with an explanation.
+    Reject {
+        /// PostgreSQL's estimated total cost for the query.
+        total_cost: f64,
+        /// PostgreSQL's estimated row count.
+        plan_rows: u64,
+        /// Configured maximum cost threshold.
+        max_cost: f64,
+        /// Configured maximum row threshold.
+        max_rows: u64,
+    },
+    /// EXPLAIN was skipped (mode=Off or below depth threshold).
+    Skipped,
+}
+
+impl ExplainDecision {
+    /// Returns true if the query should be rejected.
+    pub fn is_rejected(&self) -> bool {
+        matches!(self, ExplainDecision::Reject { .. })
+    }
+
+    /// Human-readable rejection message for API responses.
+    pub fn rejection_message(&self) -> Option<String> {
+        match self {
+            ExplainDecision::Reject {
+                total_cost,
+                plan_rows,
+                max_cost,
+                max_rows,
+            } => Some(format!(
+                "Query rejected: estimated cost {:.0} exceeds limit {:.0}, \
+                     or estimated rows {} exceeds limit {}. \
+                     Try narrowing your filters, reducing ?expand depth, or using pagination.",
+                total_cost, max_cost, plan_rows, max_rows
+            )),
+            _ => None,
+        }
+    }
+
+    /// Machine-readable rejection detail for structured API error responses.
+    ///
+    /// Returns `None` for `Allow` and `Skipped` decisions.
+    /// Client SDKs can use this to programmatically react to cost rejections.
+    pub fn rejection_detail(&self) -> Option<ExplainRejectionDetail> {
+        match self {
+            ExplainDecision::Reject {
+                total_cost,
+                plan_rows,
+                max_cost,
+                max_rows,
+            } => Some(ExplainRejectionDetail {
+                estimated_cost: *total_cost,
+                cost_limit: *max_cost,
+                estimated_rows: *plan_rows,
+                row_limit: *max_rows,
+                suggestions: vec![
+                    "Add WHERE clauses to narrow the result set".to_string(),
+                    "Reduce ?expand depth (deep JOINs multiply cost)".to_string(),
+                    "Use ?limit and ?offset for pagination".to_string(),
+                    "Add indexes on frequently filtered columns".to_string(),
+                ],
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Structured rejection detail for EXPLAIN cost guard violations.
+#[derive(Debug, Clone)]
+pub struct ExplainRejectionDetail {
+    /// PostgreSQL's estimated total cost for the query.
+    pub estimated_cost: f64,
+    /// Configured maximum cost threshold.
+    pub cost_limit: f64,
+    /// PostgreSQL's estimated row count.
+    pub estimated_rows: u64,
+    /// Configured maximum row threshold.
+    pub row_limit: u64,
+    /// Actionable suggestions to bring the query under limits.
+    pub suggestions: Vec<String>,
+}
+
+/// Check an EXPLAIN estimate against configured thresholds.
+pub fn check_estimate(estimate: &ExplainEstimate, config: &ExplainConfig) -> ExplainDecision {
+    if !estimate.total_cost.is_finite()
+        || !config.max_total_cost.is_finite()
+        || estimate.total_cost > config.max_total_cost
+        || estimate.plan_rows > config.max_plan_rows
+    {
+        ExplainDecision::Reject {
+            total_cost: estimate.total_cost,
+            plan_rows: estimate.plan_rows,
+            max_cost: config.max_total_cost,
+            max_rows: config.max_plan_rows,
+        }
+    } else {
+        ExplainDecision::Allow
