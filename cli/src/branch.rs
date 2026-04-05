@@ -219,3 +219,113 @@ fn overlay_row_from_pg(row: &qail_pg::driver::PgRow) -> Result<OverlayRow> {
 fn require_branch_returning_row(row_count: usize, missing_message: String) -> Result<()> {
     if row_count == 0 {
         bail!(missing_message);
+    }
+    Ok(())
+}
+
+async fn primary_key_for_table(
+    conn: &mut qail_pg::driver::PgConnection,
+    cache: &mut HashMap<String, String>,
+    table: &str,
+) -> Result<String> {
+    if let Some(pk) = cache.get(table) {
+        return Ok(pk.clone());
+    }
+
+    let pk = load_single_primary_key(conn, table).await?;
+    cache.insert(table.to_string(), pk.clone());
+    Ok(pk)
+}
+
+async fn load_single_primary_key(
+    conn: &mut qail_pg::driver::PgConnection,
+    table: &str,
+) -> Result<String> {
+    let sql = format!(
+        "SELECT a.attname \
+         FROM pg_index i \
+         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) \
+         WHERE i.indrelid = to_regclass({}) AND i.indisprimary \
+         ORDER BY a.attnum;",
+        branch_sql::escape_literal(&quote_ident(table))
+    );
+    let rows = conn
+        .simple_query(&sql)
+        .await
+        .with_context(|| format!("Failed to inspect primary key for table '{}'", table))?;
+
+    match rows.len() {
+        1 => rows[0]
+            .get_string(0)
+            .ok_or_else(|| anyhow::anyhow!("Primary key metadata for '{}' was empty", table)),
+        0 => bail!(
+            "Cannot merge branch overlay for table '{}': table has no primary key",
+            table
+        ),
+        _ => bail!(
+            "Cannot merge branch overlay for table '{}': composite primary keys are not supported by CLI merge",
+            table
+        ),
+    }
+}
+
+fn overlay_apply_sql(row: &OverlayRow, pk_col: &str) -> Result<Option<String>> {
+    match row.operation.as_str() {
+        "insert" => overlay_insert_sql(row, pk_col).map(Some),
+        "update" => overlay_update_sql(row, pk_col),
+        "delete" => Ok(Some(overlay_delete_sql(row, pk_col))),
+        other => bail!("Unsupported branch overlay operation '{}'", other),
+    }
+}
+
+fn overlay_insert_sql(row: &OverlayRow, pk_col: &str) -> Result<String> {
+    ensure_insert_overlay_pk_matches(row, pk_col)?;
+
+    let columns = overlay_columns(row)?;
+    let table = quote_ident(&row.table);
+    let quoted_columns = columns
+        .iter()
+        .map(|c| quote_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let select_columns = columns
+        .iter()
+        .map(|c| format!("src.{}", quote_ident(c)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let data = branch_sql::escape_literal(row.row_data.as_deref().unwrap_or("{}"));
+    let pk = quote_ident(pk_col);
+    let update_columns = columns
+        .iter()
+        .filter(|c| c.as_str() != pk_col)
+        .map(|c| {
+            let col = quote_ident(c);
+            format!("{} = EXCLUDED.{}", col, col)
+        })
+        .collect::<Vec<_>>();
+    let conflict = if update_columns.is_empty() {
+        format!("ON CONFLICT ({}) DO NOTHING", pk)
+    } else {
+        format!(
+            "ON CONFLICT ({}) DO UPDATE SET {}",
+            pk,
+            update_columns.join(", ")
+        )
+    };
+
+    Ok(format!(
+        "INSERT INTO {} ({}) \
+         SELECT {} FROM jsonb_populate_record(NULL::{}, {}::jsonb) AS src \
+         {};",
+        table, quoted_columns, select_columns, table, data, conflict
+    ))
+}
+
+fn ensure_insert_overlay_pk_matches(row: &OverlayRow, pk_col: &str) -> Result<()> {
+    let data = row
+        .row_data
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("Branch overlay insert row is missing row_data"))?;
+    let value: Value = serde_json::from_str(data).with_context(|| {
+        format!(
+            "Branch overlay row {}.{} contains invalid JSON",

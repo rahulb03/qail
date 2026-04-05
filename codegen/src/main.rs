@@ -120,3 +120,125 @@ fn to_snake_case(name: &str) -> String {
         } else {
             result.push(ch);
         }
+    }
+    result
+}
+
+/// Get the default value for a Zig type.
+fn zig_default(zig_type: &str, field_name: &str) -> Option<String> {
+    if zig_type.starts_with("?") {
+        Some("null".to_string())
+    } else if zig_type == "[]const u8" {
+        // String fields: default to empty string
+        // Exception: "table" and "name" are required identifiers, no default
+        if field_name == "table" || field_name == "name" {
+            None
+        } else {
+            Some("\"\"".to_string())
+        }
+    } else if zig_type.starts_with("[]const ") {
+        Some("&.{}".to_string())
+    } else if zig_type == "bool" {
+        Some("false".to_string())
+    } else {
+        None
+    }
+}
+
+// ============================================================================
+// Parsing (custom, syn-free)
+// ============================================================================
+
+/// A parsed Rust enum.
+struct RustEnum {
+    name: String,
+    doc: String,
+    variants: Vec<EnumVariant>,
+}
+
+struct EnumVariant {
+    name: String,
+    doc: String,
+    fields: Vec<StructField>,
+}
+
+/// A parsed Rust struct.
+struct RustStruct {
+    name: String,
+    doc: String,
+    fields: Vec<StructField>,
+}
+
+struct StructField {
+    name: String,
+    doc: String,
+    ty: String,
+}
+
+/// Parse a single Rust source file and extract enums & structs.
+fn parse_file(path: &Path) -> (Vec<RustEnum>, Vec<RustStruct>) {
+    let source = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("Cannot read {}: {}", path.display(), e));
+    let mut enums = Vec::new();
+    let mut structs = Vec::new();
+
+    let mut pos = 0usize;
+    let mut brace_depth = 0i32;
+    let mut pending_doc: Vec<String> = Vec::new();
+
+    while pos < source.len() {
+        let line_end = source[pos..]
+            .find('\n')
+            .map(|off| pos + off)
+            .unwrap_or(source.len());
+        let line = &source[pos..line_end];
+        let trimmed = line.trim_start();
+
+        if brace_depth == 0 {
+            if let Some(doc_line) = trimmed.strip_prefix("///") {
+                pending_doc.push(doc_line.trim().to_string());
+                pos = next_line_start(&source, line_end);
+                continue;
+            }
+
+            if trimmed.starts_with("#[") {
+                pos = next_line_start(&source, line_end);
+                continue;
+            }
+
+            if trimmed.is_empty() {
+                pending_doc.clear();
+                pos = next_line_start(&source, line_end);
+                continue;
+            }
+
+            let kind = if trimmed.starts_with("pub enum ") {
+                Some(ItemKind::Enum)
+            } else if trimmed.starts_with("pub struct ") {
+                Some(ItemKind::Struct)
+            } else {
+                None
+            };
+
+            if let Some(kind) = kind {
+                let item_start = pos + (line.len() - trimmed.len());
+                let doc = join_doc_lines(&pending_doc);
+                pending_doc.clear();
+                let parsed = parse_pub_item(&source, item_start, kind, doc).unwrap_or_else(|| {
+                    panic!("Cannot parse item at {}:{}", path.display(), item_start)
+                });
+                let parsed_end = parsed.end_idx;
+
+                match parsed.kind {
+                    ItemKind::Enum => enums.push(parse_enum_item(parsed)),
+                    ItemKind::Struct => structs.push(parse_struct_item(parsed)),
+                }
+
+                pos = next_line_start(&source, parsed_end);
+                brace_depth = 0;
+                continue;
+            }
+
+            pending_doc.clear();
+        }
+
