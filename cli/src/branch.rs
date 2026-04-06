@@ -329,3 +329,114 @@ fn ensure_insert_overlay_pk_matches(row: &OverlayRow, pk_col: &str) -> Result<()
     let value: Value = serde_json::from_str(data).with_context(|| {
         format!(
             "Branch overlay row {}.{} contains invalid JSON",
+            row.table, row.row_pk
+        )
+    })?;
+    let obj = value.as_object().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Branch overlay row {}.{} row_data must be a JSON object",
+            row.table,
+            row.row_pk
+        )
+    })?;
+    let pk_value = obj.get(pk_col).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Branch overlay insert row {}.{} is missing primary key '{}'",
+            row.table,
+            row.row_pk,
+            pk_col
+        )
+    })?;
+    let pk_text = json_pk_value_to_text(pk_value).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Branch overlay insert row {}.{} primary key '{}' must be a scalar",
+            row.table,
+            row.row_pk,
+            pk_col
+        )
+    })?;
+    if pk_text != row.row_pk {
+        bail!(
+            "Branch overlay insert row {}.{} primary key '{}' does not match row_data value '{}'",
+            row.table,
+            row.row_pk,
+            pk_col,
+            pk_text
+        );
+    }
+    Ok(())
+}
+
+fn json_pk_value_to_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(value) => Some(value.clone()),
+        Value::Number(value) => Some(value.to_string()),
+        Value::Bool(value) => Some(value.to_string()),
+        Value::Null | Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
+fn overlay_update_sql(row: &OverlayRow, pk_col: &str) -> Result<Option<String>> {
+    let columns = overlay_columns(row)?;
+    let assignments = columns
+        .iter()
+        .filter(|c| c.as_str() != pk_col)
+        .map(|c| {
+            let col = quote_ident(c);
+            format!("{} = src.{}", col, col)
+        })
+        .collect::<Vec<_>>();
+    if assignments.is_empty() {
+        return Ok(None);
+    }
+
+    let table = quote_ident(&row.table);
+    let pk = quote_ident(pk_col);
+    let data = branch_sql::escape_literal(row.row_data.as_deref().unwrap_or("{}"));
+    let row_pk = branch_sql::escape_literal(&row.row_pk);
+    Ok(Some(format!(
+        "UPDATE {} AS target \
+         SET {} \
+         FROM jsonb_populate_record(NULL::{}, {}::jsonb) AS src \
+         WHERE target.{}::text = {};",
+        table,
+        assignments.join(", "),
+        table,
+        data,
+        pk,
+        row_pk
+    )))
+}
+
+fn overlay_delete_sql(row: &OverlayRow, pk_col: &str) -> String {
+    format!(
+        "DELETE FROM {} WHERE {}::text = {};",
+        quote_ident(&row.table),
+        quote_ident(pk_col),
+        branch_sql::escape_literal(&row.row_pk)
+    )
+}
+
+fn overlay_columns(row: &OverlayRow) -> Result<Vec<String>> {
+    let data = row.row_data.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("Branch overlay {} row is missing row_data", row.operation)
+    })?;
+    let value: Value = serde_json::from_str(data).with_context(|| {
+        format!(
+            "Branch overlay row {}.{} contains invalid JSON",
+            row.table, row.row_pk
+        )
+    })?;
+    let obj = value.as_object().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Branch overlay row {}.{} row_data must be a JSON object",
+            row.table,
+            row.row_pk
+        )
+    })?;
+    let columns = obj.keys().cloned().collect::<Vec<_>>();
+    if columns.is_empty() {
+        bail!("Branch overlay row_data must contain at least one column");
+    }
+    Ok(columns)
+}

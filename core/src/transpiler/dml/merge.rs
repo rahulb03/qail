@@ -436,3 +436,112 @@ fn expr_sql(expr: &Expr, generator: &dyn SqlGenerator, context: &Qail) -> String
             sql.push_str(" END");
             sql
         }
+        Expr::Binary {
+            left, op, right, ..
+        } => match op {
+            op if op.is_postfix() => format!("({} {})", expr_sql(left, generator, context), op),
+            _ => op.infix_sql(
+                &expr_sql(left, generator, context),
+                &expr_sql(right, generator, context),
+            ),
+        },
+        Expr::FunctionCall { name, args, .. } => {
+            let Some(function) = render_function_name(name) else {
+                return "/* ERROR: Invalid function name */".to_string();
+            };
+            match crate::transpiler::render_function_args(args, generator, |arg| {
+                expr_sql(arg, generator, context)
+            }) {
+                Ok(args) => format!("{function}({args})"),
+                Err(error) => error,
+            }
+        }
+        Expr::FunctionArg { .. } => crate::transpiler::MISPLACED_FUNCTION_ARG_SQL.to_string(),
+        Expr::SpecialFunction { name, args, .. } => {
+            let Some(function) = render_function_name(name) else {
+                return "/* ERROR: Invalid function name */".to_string();
+            };
+            let mut parts = Vec::new();
+            for (keyword, expr) in args {
+                let expr = expr_sql(expr, generator, context);
+                if let Some(keyword) = keyword {
+                    let Some(keyword) = render_sql_keyword(keyword) else {
+                        return "/* ERROR: Invalid function keyword */".to_string();
+                    };
+                    parts.push(format!("{keyword} {expr}"));
+                } else {
+                    parts.push(expr);
+                }
+            }
+            format!("{function}({})", parts.join(" "))
+        }
+        Expr::Cast {
+            expr, target_type, ..
+        } => {
+            let Some(target_type) = checked_sql_type_fragment(target_type) else {
+                return "/* ERROR: Invalid cast target type */".to_string();
+            };
+            let inner = expr_sql(expr, generator, context);
+            if matches!(expr.as_ref(), Expr::JsonAccess { .. } | Expr::Case { .. }) {
+                format!("({inner})::{target_type}")
+            } else {
+                format!("{inner}::{target_type}")
+            }
+        }
+        Expr::JsonAccess {
+            column,
+            path_segments,
+            ..
+        } => {
+            let mut sql = render_named_expr(column, generator, context);
+            for (segment, as_text) in path_segments {
+                let op = if *as_text { "->>" } else { "->" };
+                sql.push_str(&format!("{}{}", op, segment));
+            }
+            sql
+        }
+        Expr::Collate {
+            expr, collation, ..
+        } => format!(
+            "{} COLLATE {}",
+            expr_sql(expr, generator, context),
+            render_identifier_or_error(collation, generator)
+        ),
+        Expr::FieldAccess { expr, field, .. } => format!(
+            "({}).{}",
+            expr_sql(expr, generator, context),
+            render_identifier_or_error(field, generator)
+        ),
+        Expr::ArrayConstructor { elements, .. } => {
+            let elements = elements
+                .iter()
+                .map(|element| expr_sql(element, generator, context))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("ARRAY[{elements}]")
+        }
+        Expr::RowConstructor { elements, .. } => {
+            let elements = elements
+                .iter()
+                .map(|element| expr_sql(element, generator, context))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("ROW({elements})")
+        }
+        Expr::Subscript { expr, index, .. } => subscript_sql(
+            expr,
+            expr_sql(expr, generator, context),
+            &expr_sql(index, generator, context),
+        ),
+        Expr::ArraySlice {
+            expr, lower, upper, ..
+        } => subscript_sql(
+            expr,
+            expr_sql(expr, generator, context),
+            &slice_bounds_sql(lower, upper, |bound| expr_sql(bound, generator, context)),
+        ),
+        Expr::Subquery { query, .. } => format!("({})", read_only_subquery_sql(query)),
+        Expr::Exists { query, negated, .. } => {
+            if *negated {
+                format!("NOT EXISTS ({})", read_only_subquery_sql(query))
+            } else {
