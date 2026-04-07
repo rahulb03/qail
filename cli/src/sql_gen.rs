@@ -337,3 +337,116 @@ pub fn generate_rollback_sql(cmd: &Qail) -> String {
             {
                 return format!("ALTER TABLE {} DROP COLUMN {}", cmd.table, name);
             }
+            format!("-- Cannot determine rollback for ALTER on {}", cmd.table)
+        }
+        Action::AlterDrop => {
+            // DROP COLUMN -> cannot easily reverse
+            format!(
+                "-- Cannot auto-rollback DROP COLUMN on {} (data lost)",
+                cmd.table
+            )
+        }
+        Action::Index => {
+            if let Some(ref idx) = cmd.index_def {
+                return format!("DROP INDEX IF EXISTS {}", idx.name);
+            }
+            "-- Cannot determine index name for rollback".to_string()
+        }
+        Action::DropIndex => {
+            "-- Cannot auto-rollback DROP INDEX (need original definition)".to_string()
+        }
+        Action::Mod => "-- RENAME operation: reverse manually".to_string(),
+        Action::AlterType => {
+            // ALTER COLUMN TYPE -> cannot easily reverse (may lose data)
+            format!(
+                "-- Cannot auto-rollback TYPE change on {} (may need USING clause)",
+                cmd.table
+            )
+        }
+        _ => format!("-- No rollback for {:?}", cmd.action),
+    }
+}
+
+/// Generate DOWN SQL for a migration command.
+pub fn generate_down_sql(cmd: &Qail) -> String {
+    generate_rollback_sql(cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qail_core::ast::IndexDef;
+
+    #[test]
+    fn plan_preview_keeps_collation_and_generation() {
+        let cmd = Qail {
+            action: Action::Make,
+            table: "t".to_string(),
+            columns: vec![
+                Expr::Def {
+                    name: "name".to_string(),
+                    data_type: "TEXT".to_string(),
+                    constraints: vec![Constraint::Collate("C".to_string())],
+                },
+                Expr::Def {
+                    name: "v".to_string(),
+                    data_type: "INT".to_string(),
+                    constraints: vec![
+                        Constraint::Nullable,
+                        Constraint::Generated(ColumnGeneration::Virtual("id * 2".to_string())),
+                    ],
+                },
+            ],
+            ..Default::default()
+        };
+        let sql = cmd_to_sql(&cmd);
+        assert!(sql.contains("name TEXT COLLATE \"C\" NOT NULL"), "{sql}");
+        assert!(sql.contains("v INT GENERATED ALWAYS AS (id * 2)"), "{sql}");
+        assert!(!sql.contains("STORED"), "{sql}");
+    }
+
+    #[test]
+    fn create_table_sql_renders_check_constraint() {
+        let cmd = Qail {
+            action: Action::Make,
+            table: "players".to_string(),
+            columns: vec![Expr::Def {
+                name: "score".to_string(),
+                data_type: "INT".to_string(),
+                constraints: vec![Constraint::Check(vec!["score >= 0".to_string()])],
+            }],
+            ..Default::default()
+        };
+
+        let sql = cmd_to_sql(&cmd);
+
+        assert!(
+            sql.contains("CHECK (score >= 0)"),
+            "create-table SQL should render CHECK constraint, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn alter_add_column_sql_renders_not_null_by_default() {
+        let cmd = Qail {
+            action: Action::Alter,
+            table: "users".to_string(),
+            columns: vec![Expr::Def {
+                name: "email".to_string(),
+                data_type: "TEXT".to_string(),
+                constraints: vec![],
+            }],
+            ..Default::default()
+        };
+
+        let sql = cmd_to_sql(&cmd);
+
+        assert!(
+            sql.contains("email TEXT NOT NULL"),
+            "add-column SQL should render NOT NULL by default, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn alter_add_column_sql_renders_check_constraint() {
+        let cmd = Qail {
