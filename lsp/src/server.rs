@@ -465,3 +465,120 @@ fn collect_rust_document_usages(
 
     for query in detect_query_calls(text) {
         if !looks_like_qail_query(&query.sql) {
+            continue;
+        }
+
+        let Ok(cmd) = parse(&query.sql) else {
+            continue;
+        };
+
+        let line = query.start_line;
+        let start_char = utf16
+            .byte_col_to_utf16(query.start_line.saturating_sub(1), query.start_column)
+            .unwrap_or(query.start_column);
+        let end_char = utf16
+            .byte_col_to_utf16(query.end_line.saturating_sub(1), query.end_column)
+            .unwrap_or(query.end_column);
+        let range = Range {
+            start: Position {
+                line: query.start_line.saturating_sub(1) as u32,
+                character: start_char as u32,
+            },
+            end: Position {
+                line: query.end_line.saturating_sub(1) as u32,
+                character: end_char as u32,
+            },
+        };
+
+        let usage = QailUsage {
+            file: file.to_string(),
+            line,
+            column: query.start_column + 1,
+            table: cmd.table.clone(),
+            is_dynamic_table: false,
+            columns: collect_usage_columns(&cmd),
+            action: action_to_usage_tag(&cmd).to_string(),
+            related_tables: collect_usage_related_tables(&cmd),
+            is_cte_ref: false,
+            has_rls: rust_query_chain_has_rls(text, &query),
+            rls_policy_delegated: rust_query_chain_delegates_rls_policy(text, &query),
+            has_explicit_tenant_scope: cmd_has_explicit_tenant_scope(&cmd),
+            file_uses_super_admin,
+            scope_errors: Vec::new(),
+        };
+
+        let key = usage_dedupe_key(&usage);
+        if !seen.insert(key) {
+            continue;
+        }
+
+        usages.push(usage);
+        ranges.push((line, range));
+    }
+
+    (usages, ranges)
+}
+
+fn usage_dedupe_key(usage: &QailUsage) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        usage.line, usage.column, usage.action, usage.table
+    )
+}
+
+fn rust_usage_line_range_with_index(utf16: &Utf16Index<'_>, line_1: usize, col_1: usize) -> Range {
+    let line_idx = line_1.saturating_sub(1);
+    let start_col = utf16
+        .one_based_byte_col_to_utf16(line_1, col_1)
+        .unwrap_or(col_1.saturating_sub(1));
+    let line_len = utf16
+        .line_len_utf16(line_idx)
+        .unwrap_or(start_col.saturating_add(1));
+    let end_col = line_len.max(start_col.saturating_add(1));
+
+    Range {
+        start: Position {
+            line: line_idx as u32,
+            character: start_col as u32,
+        },
+        end: Position {
+            line: line_idx as u32,
+            character: end_col as u32,
+        },
+    }
+}
+
+fn collect_text_document_usages(
+    file: &str,
+    text: &str,
+    file_uses_super_admin: bool,
+) -> (Vec<QailUsage>, Vec<(usize, Range)>) {
+    let mut usages = Vec::new();
+    let mut ranges = Vec::new();
+
+    for literal in extract_text_literals(text) {
+        let Some((kind, query_text, start_line, start_col, end_line, end_col)) =
+            literal_query_span(text, &literal)
+        else {
+            continue;
+        };
+        if kind != EmbeddedQueryKind::Qail {
+            continue;
+        }
+
+        let Ok(cmd) = parse(query_text) else {
+            continue;
+        };
+
+        let range = Range {
+            start: Position {
+                line: start_line.saturating_sub(1) as u32,
+                character: start_col.saturating_sub(1) as u32,
+            },
+            end: Position {
+                line: end_line.saturating_sub(1) as u32,
+                character: end_col.saturating_sub(1) as u32,
+            },
+        };
+
+        usages.push(QailUsage {
