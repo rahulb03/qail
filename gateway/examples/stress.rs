@@ -201,3 +201,104 @@ async fn run_phase<F, Fut>(
         wall_time.as_secs_f64(),
         qps
     );
+}
+
+// ============================================================================
+// Request helpers
+// ============================================================================
+
+async fn do_request(metrics: &Arc<PhaseMetrics>, request: reqwest::RequestBuilder) {
+    let start = Instant::now();
+    match request.send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let _ = resp.bytes().await; // consume body
+            metrics.record(start.elapsed(), Some(status)).await;
+        }
+        Err(_) => {
+            metrics.record(start.elapsed(), None).await;
+        }
+    }
+}
+
+// ============================================================================
+// Main
+// ============================================================================
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::from_env();
+    let client = Client::builder()
+        .pool_max_idle_per_host(config.concurrency * 2)
+        .timeout(Duration::from_secs(30))
+        .build()?;
+
+    println!("═══════════════════════════════════════════════════");
+    println!("  QAIL Gateway Stress Test");
+    println!("═══════════════════════════════════════════════════");
+    println!("  Target:      {}", config.base_url);
+    println!("  Concurrency: {}", config.concurrency);
+    println!("  Duration:    {}s per phase", config.duration.as_secs());
+    println!("═══════════════════════════════════════════════════");
+
+    // ── Health check ───────────────────────────────────────────
+    print!("\n⏳ Health check... ");
+    match client
+        .get(format!("{}/health", config.base_url))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => println!("✅ OK"),
+        Ok(resp) => {
+            println!("❌ Status {}", resp.status());
+            return Err("Gateway health check failed".into());
+        }
+        Err(e) => {
+            println!("❌ {}", e);
+            return Err("Cannot reach gateway".into());
+        }
+    }
+
+    // ── Phase 1: Warmup ────────────────────────────────────────
+    {
+        println!("\n🔥 Phase 1: Warmup (10 concurrent, 5s)");
+        let m = Arc::new(PhaseMetrics::new());
+        run_phase(
+            "Warmup",
+            10,
+            Duration::from_secs(5),
+            &client,
+            &config.base_url,
+            &m,
+            |client, base, metrics, _| async move {
+                let req = client.get(format!("{}/api/harbors?limit=5", base));
+                do_request(&metrics, req).await;
+            },
+        )
+        .await;
+    }
+
+    // ── Phase 2: Read Flood ────────────────────────────────────
+    for concurrency in [
+        config.concurrency,
+        config.concurrency * 2,
+        config.concurrency * 4,
+    ] {
+        println!(
+            "\n📖 Phase 2: Read Flood ({} concurrent, {}s)",
+            concurrency,
+            config.duration.as_secs()
+        );
+        let m = Arc::new(PhaseMetrics::new());
+        run_phase(
+            &format!("Read Flood ({}c)", concurrency),
+            concurrency,
+            config.duration,
+            &client,
+            &config.base_url,
+            &m,
+            |client, base, metrics, i| async move {
+                // Round-robin across tables to test cache + pool behavior
+                let tables = [
+                    "harbors",
+                    "vessels",

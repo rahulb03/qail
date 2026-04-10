@@ -114,3 +114,119 @@ fn data_row_zero_cols() -> Vec<u8> {
 fn malformed_data_row_missing_column_length() -> Vec<u8> {
     backend_frame(b'D', &1i16.to_be_bytes())
 }
+
+fn row_description_zero_cols() -> Vec<u8> {
+    backend_frame(b'T', &0i16.to_be_bytes())
+}
+
+fn empty_query_response() -> Vec<u8> {
+    backend_frame(b'I', &[])
+}
+
+#[tokio::test]
+async fn query_cached_unexpected_backend_invalidates_cache() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        // First query_cached call (new statement) must include Parse.
+        let first = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(first.first().copied(), Some(b'P'));
+
+        // Trigger unexpected message path on the client.
+        sock.write_all(&backend_key_data()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        // Second query_cached call should re-send Parse if cache was invalidated.
+        let second = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(
+            second.first().copied(),
+            Some(b'P'),
+            "cached query must re-parse after unexpected backend message"
+        );
+
+        sock.write_all(&parse_complete()).await.unwrap();
+        sock.write_all(&bind_complete()).await.unwrap();
+        sock.write_all(&command_complete("SELECT 1")).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn =
+        PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+            .await
+            .unwrap();
+
+    let sql = "SELECT 1";
+    let err = conn.query_cached(sql, &[]).await.unwrap_err();
+    let err_msg = err.to_string();
+    assert!(err_msg.contains("extended-query cached execute"));
+
+    let rows = conn.query_cached(sql, &[]).await.unwrap();
+    assert!(rows.is_empty());
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn query_cached_encode_failure_does_not_poison_cache() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        // First query_cached call fails client-side during Bind encoding, so
+        // this is the first frontend sequence the server sees.
+        let second = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(
+            second.first().copied(),
+            Some(b'P'),
+            "query_cached must still Parse after local encode failure"
+        );
+
+        sock.write_all(&parse_complete()).await.unwrap();
+        sock.write_all(&bind_complete()).await.unwrap();
+        sock.write_all(&command_complete("SELECT 0")).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn =
+        PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+            .await
+            .unwrap();
+
+    let too_many_params: Vec<Option<Vec<u8>>> = (0..32768).map(|_| Some(vec![b'x'])).collect();
+    let err = conn
+        .query_cached("SELECT 1", &too_many_params)
+        .await
+        .unwrap_err();
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.to_ascii_lowercase().contains("too many"),
+        "unexpected encode error: {err_msg}"
+    );
+
+    let rows = conn.query_cached("SELECT 1", &[]).await.unwrap();
+    assert!(rows.is_empty());
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn pipeline_ast_cached_unexpected_backend_invalidates_cache() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
