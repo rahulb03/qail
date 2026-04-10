@@ -110,3 +110,116 @@ fn decode_auth_kerberos_v5() {
     assert!(matches!(msg, BackendMessage::AuthenticationKerberosV5));
 }
 
+#[test]
+fn decode_auth_gss() {
+    let payload = 7i32.to_be_bytes();
+    let buf = wire_msg(b'R', &payload);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    assert!(matches!(msg, BackendMessage::AuthenticationGSS));
+}
+
+#[test]
+fn decode_auth_scm_credential() {
+    let payload = 6i32.to_be_bytes();
+    let buf = wire_msg(b'R', &payload);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    assert!(matches!(msg, BackendMessage::AuthenticationSCMCredential));
+}
+
+#[test]
+fn decode_auth_sspi() {
+    let payload = 9i32.to_be_bytes();
+    let buf = wire_msg(b'R', &payload);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    assert!(matches!(msg, BackendMessage::AuthenticationSSPI));
+}
+
+#[test]
+fn decode_auth_gss_continue() {
+    let mut payload = 8i32.to_be_bytes().to_vec();
+    payload.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    let buf = wire_msg(b'R', &payload);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    match msg {
+        BackendMessage::AuthenticationGSSContinue(token) => {
+            assert_eq!(token, vec![0xde, 0xad, 0xbe, 0xef]);
+        }
+        _ => panic!("Expected AuthenticationGSSContinue"),
+    }
+}
+
+#[test]
+fn decode_auth_md5_missing_salt() {
+    // Auth type 5 (MD5) needs 8 bytes total (4 type + 4 salt)
+    let mut payload = 5i32.to_be_bytes().to_vec();
+    payload.extend_from_slice(&[0, 0, 0]); // only 3 salt bytes, need 4
+    let buf = wire_msg(b'R', &payload);
+    assert!(BackendMessage::decode(&buf).unwrap_err().contains("MD5"));
+}
+
+#[test]
+fn decode_auth_md5_valid_salt() {
+    let mut payload = 5i32.to_be_bytes().to_vec();
+    payload.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    let buf = wire_msg(b'R', &payload);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    match msg {
+        BackendMessage::AuthenticationMD5Password(salt) => {
+            assert_eq!(salt, [0xDE, 0xAD, 0xBE, 0xEF]);
+        }
+        _ => panic!("Expected MD5 auth"),
+    }
+}
+
+#[test]
+fn decode_auth_unknown_type_returns_error() {
+    let payload = 99i32.to_be_bytes();
+    let buf = wire_msg(b'R', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("Unknown auth type")
+    );
+}
+
+#[test]
+fn decode_auth_sasl_mechanisms() {
+    let mut payload = 10i32.to_be_bytes().to_vec();
+    payload.extend_from_slice(b"SCRAM-SHA-256\0\0"); // one mechanism + double null
+    let buf = wire_msg(b'R', &payload);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    match msg {
+        BackendMessage::AuthenticationSASL(mechs) => {
+            assert_eq!(mechs, vec!["SCRAM-SHA-256"]);
+        }
+        _ => panic!("Expected SASL auth"),
+    }
+}
+
+#[test]
+fn decode_auth_sasl_truncated_mechanism_list_returns_error() {
+    let mut payload = 10i32.to_be_bytes().to_vec();
+    payload.extend_from_slice(b"SCRAM-SHA-256"); // missing null terminator(s)
+    let buf = wire_msg(b'R', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("terminator")
+    );
+}
+
+#[test]
+fn decode_auth_sasl_trailing_bytes_after_terminator_returns_error() {
+    let mut payload = 10i32.to_be_bytes().to_vec();
+    payload.extend_from_slice(b"SCRAM-SHA-256\0\0X");
+    let buf = wire_msg(b'R', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("trailing bytes")
+    );
+}
+
+// ========== ReadyForQuery tests ==========
+
+#[test]

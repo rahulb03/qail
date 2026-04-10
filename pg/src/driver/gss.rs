@@ -367,3 +367,126 @@ unsafe extern "C" {
         time_req: OmUint32,
         input_chan_bindings: GssChannelBindings,
         input_token: *const GssBufferDesc,
+        actual_mech_type: *mut GssOid,
+        output_token: *mut GssBufferDesc,
+        ret_flags: *mut OmUint32,
+        time_rec: *mut OmUint32,
+    ) -> OmUint32;
+
+    fn gss_delete_sec_context(
+        minor_status: *mut OmUint32,
+        context_handle: *mut GssContext,
+        output_token: *mut GssBufferDesc,
+    ) -> OmUint32;
+
+    fn gss_release_buffer(minor_status: *mut OmUint32, buffer: *mut GssBufferDesc) -> OmUint32;
+
+    fn gss_display_status(
+        minor_status: *mut OmUint32,
+        status_value: OmUint32,
+        status_type: i32,
+        mech_type: GssOid,
+        message_context: *mut OmUint32,
+        status_string: *mut GssBufferDesc,
+    ) -> OmUint32;
+
+    fn gss_wrap(
+        minor_status: *mut OmUint32,
+        context_handle: GssContext,
+        conf_req_flag: i32,
+        qop_req: OmUint32,
+        input_message_buffer: *const GssBufferDesc,
+        conf_state: *mut i32,
+        output_message_buffer: *mut GssBufferDesc,
+    ) -> OmUint32;
+
+    fn gss_unwrap(
+        minor_status: *mut OmUint32,
+        context_handle: GssContext,
+        input_message_buffer: *const GssBufferDesc,
+        output_message_buffer: *mut GssBufferDesc,
+        conf_state: *mut i32,
+        qop_state: *mut OmUint32,
+    ) -> OmUint32;
+}
+
+struct LinuxKrb5Session {
+    context: GssContext,
+    target_name: GssName,
+    mechanism: EnterpriseAuthMechanism,
+}
+
+impl LinuxKrb5Session {
+    fn new(target: &str, mechanism: EnterpriseAuthMechanism) -> Result<Self, String> {
+        let mut minor: OmUint32 = 0;
+        let mut output_name: GssName = std::ptr::null_mut();
+        let input = GssBufferDesc {
+            length: target.len(),
+            value: target.as_ptr() as *mut c_void,
+        };
+
+        // SAFETY: This reads the platform-provided immutable GSS OID symbol.
+        let name_type = unsafe { GSS_C_NT_HOSTBASED_SERVICE };
+        if name_type.is_null() {
+            return Err("GSS_C_NT_HOSTBASED_SERVICE resolved to null pointer".to_string());
+        }
+
+        // SAFETY: `input` points to `target` bytes alive for the call, `name_type`
+        // was checked for null, and `output_name` is an out-parameter we own.
+        let major = unsafe {
+            gss_import_name(
+                &mut minor,
+                &input as *const GssBufferDesc,
+                name_type,
+                &mut output_name,
+            )
+        };
+
+        if is_gss_error(major) {
+            return Err(format!(
+                "gss_import_name failed for target '{}': {}",
+                target,
+                format_gss_error(major, minor)
+            ));
+        }
+
+        Ok(Self {
+            context: std::ptr::null_mut(),
+            target_name: output_name,
+            mechanism,
+        })
+    }
+
+    fn step(&mut self, input_token: Option<&[u8]>) -> Result<(Vec<u8>, bool), String> {
+        let mut minor: OmUint32 = 0;
+        let mut output = GssBufferDesc {
+            length: 0,
+            value: std::ptr::null_mut(),
+        };
+        let mut input = GssBufferDesc {
+            length: 0,
+            value: std::ptr::null_mut(),
+        };
+
+        let input_ptr = if let Some(bytes) = input_token {
+            input.length = bytes.len();
+            input.value = bytes.as_ptr() as *mut c_void;
+            &input as *const GssBufferDesc
+        } else {
+            std::ptr::null()
+        };
+
+        let mut context = self.context;
+        // SAFETY: Input/output buffers and context pointers remain valid for the
+        // duration of the GSS call; output is released through `take_gss_buffer`.
+        let major = unsafe {
+            gss_init_sec_context(
+                &mut minor,
+                std::ptr::null_mut(),
+                &mut context,
+                self.target_name,
+                std::ptr::null_mut(),
+                GSS_C_MUTUAL_FLAG | GSS_C_SEQUENCE_FLAG,
+                0,
+                std::ptr::null_mut(),
+                input_ptr,
