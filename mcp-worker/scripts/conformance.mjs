@@ -430,3 +430,111 @@ async function originAndCors() {
     );
 
     const allowed = await post(
+        { jsonrpc: "2.0", id: 1, method: "ping" },
+        { Origin: ALLOWED_ORIGIN },
+    );
+    assert(
+        "allowed Origin is served",
+        isOkPing(allowed),
+        "HTTP 200 with a JSON-RPC result",
+        describeResponse(allowed),
+        `origin under test: ${ALLOWED_ORIGIN}`,
+    );
+
+    const acao = allowed.res.headers.get("access-control-allow-origin");
+    assert(
+        "CORS is not a wildcard",
+        acao !== "*",
+        'anything but "*"',
+        acao,
+        'a wildcard ACAO on a stateful endpoint lets any page call it; the worker must echo the origin',
+    );
+    assertEqual("CORS echoes the request Origin", acao, ALLOWED_ORIGIN);
+
+    // The preflight must carry the same non-wildcard echo, or browsers block.
+    const preflight = await fetch(MCP_URL, {
+        method: "OPTIONS",
+        headers: {
+            Origin: ALLOWED_ORIGIN,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    });
+    await preflight.text();
+    const preflightAcao = preflight.headers.get("access-control-allow-origin");
+    assert("preflight CORS is not a wildcard", preflightAcao !== "*", 'anything but "*"', preflightAcao);
+    assertEqual("preflight echoes the request Origin", preflightAcao, ALLOWED_ORIGIN);
+}
+
+async function protocolVersionNegotiation() {
+    group("protocol version negotiation");
+
+    const stale = await post(
+        { jsonrpc: "2.0", id: 1, method: "ping" },
+        { "MCP-Protocol-Version": "2025-03-26" },
+    );
+    assertEqual("unsupported MCP-Protocol-Version is 400", stale.status, 400);
+
+    const absent = await post({ jsonrpc: "2.0", id: 1, method: "ping" });
+    assert(
+        "absent MCP-Protocol-Version is served",
+        isOkPing(absent),
+        "HTTP 200 with a JSON-RPC result",
+        describeResponse(absent),
+        "the header is optional; absence must not be treated as a mismatch",
+    );
+
+    const current = await post(
+        { jsonrpc: "2.0", id: 1, method: "ping" },
+        { "MCP-Protocol-Version": EXPECTED_PROTOCOL_VERSION },
+    );
+    assert(
+        "current MCP-Protocol-Version is served",
+        isOkPing(current),
+        "HTTP 200 with a JSON-RPC result",
+        describeResponse(current),
+    );
+}
+
+async function toolInputSchemaEnforcement() {
+    group("tool input schema enforcement");
+
+    const unknownArg = await callTool("qail_parse_query", { query: "get users", bogus: true });
+    assertEqual(
+        "unknown argument rejected",
+        errCode(unknownArg),
+        -32602,
+        "additionalProperties must be false, or typo'd args silently no-op",
+    );
+
+    const wrongType = await callTool("qail_parse_query", {
+        query: "get users",
+        parameterized: "false",
+    });
+    assertEqual(
+        "wrong argument type rejected",
+        errCode(wrongType),
+        -32602,
+        'the string "false" is truthy in JS — coercing it would invert the caller\'s intent',
+    );
+
+    const badEnum = await callTool("qail_parse_query", { query: "get users", dialect: "oracle" });
+    assertEqual("out-of-enum value rejected", errCode(badEnum), -32602);
+
+    const valid = await callTool("qail_parse_query", { query: "get users", dialect: "postgres" });
+    assertEqual(
+        "valid arguments succeed",
+        valid.json?.result?.isError,
+        false,
+        valid.json?.error ? `server returned error: ${render(valid.json.error)}` : undefined,
+    );
+}
+
+async function contentCorrectness() {
+    group("content correctness");
+
+    const cookbook = await callTool("qail_builder_cookbook", { topic: "schema" });
+    const text = toolText(cookbook);
+    assert(
+        "cookbook returns text content",
+        text.length > 0,
