@@ -245,3 +245,126 @@ impl SingleProfile {
         self.calls += 1;
     }
 }
+
+#[derive(Clone, Debug)]
+struct BenchDbConfig {
+    host: String,
+    port: u16,
+    user: String,
+    database: String,
+    password: Option<String>,
+    tls_mode: TlsMode,
+}
+
+impl BenchDbConfig {
+    fn from_env() -> Result<Self, String> {
+        if let Some(url) = std::env::var("QAIL_BENCH_DATABASE_URL")
+            .ok()
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        {
+            return Self::from_database_url(&url);
+        }
+
+        let host = env_override("QAIL_BENCH_HOST", "PGHOST").unwrap_or_else(|| "127.0.0.1".into());
+        let port = env_override("QAIL_BENCH_PORT", "PGPORT")
+            .unwrap_or_else(|| "5432".into())
+            .parse::<u16>()
+            .map_err(|e| format!("invalid benchmark port: {}", e))?;
+        let user = env_override("QAIL_BENCH_USER", "PGUSER").unwrap_or_else(|| "orion".into());
+        let database =
+            env_override("QAIL_BENCH_DB", "PGDATABASE").unwrap_or_else(|| "example_staging".into());
+        let password = env_override("QAIL_BENCH_PASSWORD", "PGPASSWORD");
+        let sslmode =
+            env_override("QAIL_BENCH_SSLMODE", "PGSSLMODE").unwrap_or_else(|| "disable".into());
+        let tls_mode = TlsMode::parse_sslmode(&sslmode)
+            .ok_or_else(|| format!("invalid sslmode '{}'", sslmode))?;
+
+        Ok(Self {
+            host,
+            port,
+            user,
+            database,
+            password,
+            tls_mode,
+        })
+    }
+
+    fn from_database_url(url: &str) -> Result<Self, String> {
+        let after_scheme = url
+            .split("://")
+            .nth(1)
+            .ok_or_else(|| "invalid DATABASE_URL: missing scheme".to_string())?;
+
+        let (auth_part, host_db_part) = if let Some(at_pos) = after_scheme.rfind('@') {
+            (Some(&after_scheme[..at_pos]), &after_scheme[at_pos + 1..])
+        } else {
+            (None, after_scheme)
+        };
+
+        let (user, password) = if let Some(auth) = auth_part {
+            let parts: Vec<&str> = auth.splitn(2, ':').collect();
+            if parts.len() == 2 {
+                (percent_decode(parts[0]), Some(percent_decode(parts[1])))
+            } else {
+                (percent_decode(parts[0]), None)
+            }
+        } else {
+            return Err("invalid DATABASE_URL: missing user".to_string());
+        };
+
+        let (host_port, database) = if let Some(slash_pos) = host_db_part.find('/') {
+            let raw_db = &host_db_part[slash_pos + 1..];
+            let db = raw_db.split('?').next().unwrap_or(raw_db).to_string();
+            (&host_db_part[..slash_pos], db)
+        } else {
+            return Err("invalid DATABASE_URL: missing database name".to_string());
+        };
+
+        let (host, port) = if let Some(colon_pos) = host_port.rfind(':') {
+            let port_str = &host_port[colon_pos + 1..];
+            let port = port_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid DATABASE_URL port '{}'", port_str))?;
+            (host_port[..colon_pos].to_string(), port)
+        } else {
+            (host_port.to_string(), 5432)
+        };
+
+        let tls_mode = url
+            .split('?')
+            .nth(1)
+            .and_then(|query| {
+                query.split('&').find_map(|pair| {
+                    let mut kv = pair.splitn(2, '=');
+                    let key = kv.next()?.trim();
+                    let value = kv.next().unwrap_or_default().trim();
+                    key.eq_ignore_ascii_case("sslmode")
+                        .then(|| TlsMode::parse_sslmode(value))
+                        .flatten()
+                })
+            })
+            .unwrap_or(TlsMode::Disable);
+
+        Ok(Self {
+            host,
+            port,
+            user,
+            database,
+            password,
+            tls_mode,
+        })
+    }
+}
+
+fn env_override(primary: &str, fallback: &str) -> Option<String> {
+    std::env::var(primary)
+        .ok()
+        .or_else(|| std::env::var(fallback).ok())
+}
+
+fn want_single_profile() -> bool {
+    std::env::var("QAIL_PROFILE_SINGLE")
+        .ok()
+        .map(|v| {
+            let normalized = v.trim().to_ascii_lowercase();
+            !(normalized.is_empty()
