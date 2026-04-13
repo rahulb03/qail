@@ -100,3 +100,106 @@ pub(super) async fn insert_outbox_event(
         Some(event.trigger_name.as_bytes().to_vec()),
         Some(event.table.as_bytes().to_vec()),
         Some(event.operation.as_bytes().to_vec()),
+        Some(event.webhook_url.as_bytes().to_vec()),
+        Some(headers_json.into_bytes()),
+        Some(payload_json.into_bytes()),
+        Some(retry_count.into_bytes()),
+    ];
+
+    conn.query_rows_with_params(
+        r#"
+INSERT INTO qail_webhook_outbox
+    (id, trigger_name, table_name, operation, webhook_url, headers, payload, retry_count)
+VALUES
+    ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::int4)
+RETURNING id
+"#,
+        &params,
+    )
+    .await?;
+
+    Ok(())
+}
+
+pub(super) fn spawn_outbox_worker(
+    pool: PgPool,
+    client: Arc<reqwest::Client>,
+    sem: Arc<tokio::sync::Semaphore>,
+) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(OUTBOX_POLL_SECS));
+        loop {
+            interval.tick().await;
+            let items = match claim_due_items(&pool).await {
+                Ok(items) => items,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "Webhook outbox claim failed"
+                    );
+                    continue;
+                }
+            };
+
+            for item in items {
+                let pool = pool.clone();
+                let client = Arc::clone(&client);
+                let sem = Arc::clone(&sem);
+                tokio::spawn(async move {
+                    deliver_claimed_item(pool, client, sem, item).await;
+                });
+            }
+        }
+    });
+}
+
+async fn claim_due_items(pool: &PgPool) -> Result<Vec<OutboxItem>, PgError> {
+    let mut conn = pool.acquire_system().await?;
+    let result = conn
+        .query_rows_with_params(
+            &format!(
+                r#"
+WITH claim AS (
+    SELECT id
+    FROM {OUTBOX_TABLE}
+    WHERE status IN ('pending', 'retrying', 'delivering')
+      AND next_attempt_at <= now()
+      AND (locked_at IS NULL OR locked_at < now() - ($1::int4 * interval '1 second'))
+    ORDER BY created_at
+    LIMIT {OUTBOX_BATCH_SIZE}
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE {OUTBOX_TABLE} o
+SET status = 'delivering',
+    locked_at = now()
+FROM claim
+WHERE o.id = claim.id
+RETURNING
+    o.id,
+    o.trigger_name,
+    o.webhook_url,
+    o.headers::text,
+    o.payload::text,
+    o.retry_count,
+    o.attempts,
+    o.locked_at::text
+"#
+            ),
+            &[Some(OUTBOX_LOCK_STALE_SECS.to_string().into_bytes())],
+        )
+        .await;
+
+    let rows = match result {
+        Ok(rows) => {
+            conn.release_checked().await?;
+            rows
+        }
+        Err(e) => {
+            let _ = conn.rollback_and_release().await;
+            return Err(e);
+        }
+    };
+
+    let mut items = Vec::with_capacity(rows.len());
+    let mut malformed = Vec::new();
+    for row in rows {

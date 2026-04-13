@@ -108,3 +108,113 @@ pub(super) fn parse_database_url(
                 })?;
                 config = config.min_connections(n);
             }
+            "sslmode" => {
+                let mode = TlsMode::parse_sslmode(value.as_ref()).ok_or_else(|| {
+                    GatewayError::Config(format!("Invalid sslmode value: {}", value))
+                })?;
+                if gateway_config.production_strict && mode != TlsMode::Require {
+                    return Err(GatewayError::Config(format!(
+                        "SECURITY: production_strict=true — URL sslmode='{}' rejected (must be 'require')",
+                        value
+                    )));
+                }
+                config = config.tls_mode(mode);
+            }
+            "sslrootcert" => {
+                let ca_pem = std::fs::read(value.as_ref()).map_err(|e| {
+                    GatewayError::Config(format!("Failed to read sslrootcert '{}': {}", value, e))
+                })?;
+                config = config.tls_ca_cert_pem(ca_pem);
+            }
+            "sslcert" => sslcert_path = Some(value.to_string()),
+            "sslkey" => sslkey_path = Some(value.to_string()),
+            "channel_binding" => {
+                let mode = ScramChannelBindingMode::parse(value.as_ref()).ok_or_else(|| {
+                    GatewayError::Config(format!("Invalid channel_binding value: {}", value))
+                })?;
+                if gateway_config.production_strict && mode != ScramChannelBindingMode::Require {
+                    return Err(GatewayError::Config(format!(
+                        "SECURITY: production_strict=true — URL channel_binding='{}' rejected (must be 'require')",
+                        value
+                    )));
+                }
+                auth_settings.channel_binding = mode;
+            }
+            "io_uring" => {
+                let enabled = parse_bool_query(value.as_ref()).ok_or_else(|| {
+                    GatewayError::Config(format!("Invalid io_uring value: {}", value))
+                })?;
+                config = config.io_uring(enabled);
+            }
+            "auth_scram" => {
+                let enabled = parse_bool_query(value.as_ref()).ok_or_else(|| {
+                    GatewayError::Config(format!("Invalid auth_scram value: {}", value))
+                })?;
+                auth_settings.allow_scram_sha_256 = enabled;
+            }
+            "auth_md5" => {
+                if gateway_config.production_strict {
+                    return Err(GatewayError::Config(
+                        "SECURITY: production_strict=true — auth_md5 URL param rejected (use SCRAM only)".to_string(),
+                    ));
+                }
+                let enabled = parse_bool_query(value.as_ref()).ok_or_else(|| {
+                    GatewayError::Config(format!("Invalid auth_md5 value: {}", value))
+                })?;
+                auth_settings.allow_md5_password = enabled;
+            }
+            "auth_cleartext" => {
+                if gateway_config.production_strict {
+                    return Err(GatewayError::Config(
+                        "SECURITY: production_strict=true — auth_cleartext URL param rejected"
+                            .to_string(),
+                    ));
+                }
+                let enabled = parse_bool_query(value.as_ref()).ok_or_else(|| {
+                    GatewayError::Config(format!("Invalid auth_cleartext value: {}", value))
+                })?;
+                auth_settings.allow_cleartext_password = enabled;
+            }
+            "auth_kerberos" => {
+                let enabled = parse_bool_query(value.as_ref()).ok_or_else(|| {
+                    GatewayError::Config(format!("Invalid auth_kerberos value: {}", value))
+                })?;
+                auth_settings.allow_kerberos_v5 = enabled;
+            }
+            "auth_gssapi" => {
+                let enabled = parse_bool_query(value.as_ref()).ok_or_else(|| {
+                    GatewayError::Config(format!("Invalid auth_gssapi value: {}", value))
+                })?;
+                auth_settings.allow_gssapi = enabled;
+            }
+            "auth_sspi" => {
+                let enabled = parse_bool_query(value.as_ref()).ok_or_else(|| {
+                    GatewayError::Config(format!("Invalid auth_sspi value: {}", value))
+                })?;
+                auth_settings.allow_sspi = enabled;
+            }
+            "auth_mode" => {
+                if gateway_config.production_strict
+                    && !value.eq_ignore_ascii_case("scram_only")
+                    && !value.eq_ignore_ascii_case("gssapi_only")
+                {
+                    return Err(GatewayError::Config(format!(
+                        "SECURITY: production_strict=true — auth_mode='{}' rejected (only scram_only or gssapi_only allowed)",
+                        value
+                    )));
+                }
+                if value.eq_ignore_ascii_case("scram_only") {
+                    auth_settings = AuthSettings::scram_only();
+                } else if value.eq_ignore_ascii_case("gssapi_only") {
+                    auth_settings = AuthSettings::gssapi_only();
+                } else if value.eq_ignore_ascii_case("default") {
+                    // The 1.x "compat" alias was removed in 2.0.
+                    auth_settings = AuthSettings::default();
+                } else {
+                    return Err(GatewayError::Config(format!(
+                        "Invalid auth_mode value: {}",
+                        value
+                    )));
+                }
+            }
+            "gss_provider" => gss_provider = Some(value.to_string()),
