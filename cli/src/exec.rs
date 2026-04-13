@@ -108,3 +108,114 @@ impl Drop for SshTunnel {
     fn drop(&mut self) {
         // Kill the SSH tunnel process
         let _ = self.child.kill();
+    }
+}
+
+fn validate_ssh_arg(label: &str, value: &str, allow_at: bool) -> Result<()> {
+    if value.is_empty() {
+        anyhow::bail!("{label} cannot be empty");
+    }
+    if value.trim() != value {
+        anyhow::bail!("{label} cannot contain leading or trailing whitespace");
+    }
+    if value.starts_with('-') {
+        anyhow::bail!("{label} cannot start with '-'");
+    }
+    if value
+        .chars()
+        .any(|c| c.is_ascii_control() || c.is_whitespace())
+    {
+        anyhow::bail!("{label} cannot contain whitespace or control characters");
+    }
+    if !allow_at && value.contains('@') {
+        anyhow::bail!("{label} cannot contain userinfo");
+    }
+    Ok(())
+}
+
+fn tunnel_remote_host(remote_host: &str) -> Result<String> {
+    validate_ssh_arg("SSH tunnel remote host", remote_host, false)?;
+    if remote_host.contains(':') && !remote_host.starts_with('[') {
+        Ok(format!("[{}]", remote_host))
+    } else {
+        Ok(remote_host.to_string())
+    }
+}
+
+fn build_ssh_tunnel_args(
+    local_port: u16,
+    remote_host: &str,
+    remote_port: u16,
+    ssh_host: &str,
+) -> Result<Vec<String>> {
+    validate_ssh_arg("SSH destination", ssh_host, true)?;
+    let remote_host = tunnel_remote_host(remote_host)?;
+    Ok(vec![
+        "-N".to_string(),
+        "-L".to_string(),
+        format!("{}:{}:{}", local_port, remote_host, remote_port),
+        ssh_host.to_string(),
+    ])
+}
+
+fn split_qail_statements(content: &str) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut in_triple_single = false;
+    let mut in_triple_double = false;
+    let mut chars = content.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        // Check for triple quotes
+        if c == '\'' && !in_triple_double {
+            if chars.peek() == Some(&'\'') {
+                chars.next();
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    current.push_str("'''");
+                    in_triple_single = !in_triple_single;
+                    continue;
+                } else {
+                    current.push_str("''");
+                    continue;
+                }
+            }
+        } else if c == '"' && !in_triple_single && chars.peek() == Some(&'"') {
+            chars.next();
+            if chars.peek() == Some(&'"') {
+                chars.next();
+                current.push_str("\"\"\"");
+                in_triple_double = !in_triple_double;
+                continue;
+            } else {
+                current.push_str("\"\"");
+                continue;
+            }
+        }
+
+        // Handle newlines - statement boundary if not in multi-line string
+        if c == '\n' && !in_triple_single && !in_triple_double {
+            let trimmed = current.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with("--") {
+                statements.push(current.trim().to_string());
+            }
+            current.clear();
+            continue;
+        }
+
+        current.push(c);
+    }
+
+    // Don't forget the last statement
+    let trimmed = current.trim();
+    if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with("--") {
+        statements.push(current.trim().to_string());
+    }
+
+    statements
+}
+
+/// Run the exec command (type-safe QAIL AST only)
+pub async fn run_exec(config: ExecConfig) -> Result<()> {
+    // Get content from file or inline
+    let content = if let Some(file) = &config.file {

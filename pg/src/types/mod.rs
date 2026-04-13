@@ -438,3 +438,113 @@ impl FromPg for Inet {
 impl ToPg for Inet {
     fn to_pg(&self) -> (Vec<u8>, u32, i16) {
         (self.0.as_bytes().to_vec(), oid::INET, 0)
+    }
+}
+
+/// IPv4/IPv6 network block (`cidr`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cidr(pub String);
+
+impl Cidr {
+    /// Create a new `Cidr` value from text representation.
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+
+    /// Borrow the underlying textual representation.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromPg for Cidr {
+    fn from_pg(bytes: &[u8], oid_val: u32, format: i16) -> Result<Self, TypeError> {
+        if oid_val != oid::CIDR {
+            return Err(TypeError::UnexpectedOid {
+                expected: "cidr",
+                got: oid_val,
+            });
+        }
+
+        let s = if format == 1 {
+            decode_inet_like_binary(bytes, true)?
+        } else {
+            from_utf8_string(bytes)?
+        };
+        Ok(Cidr(s))
+    }
+}
+
+impl ToPg for Cidr {
+    fn to_pg(&self) -> (Vec<u8>, u32, i16) {
+        (self.0.as_bytes().to_vec(), oid::CIDR, 0)
+    }
+}
+
+/// MAC address (`macaddr`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacAddr(pub String);
+
+impl MacAddr {
+    /// Create a new `MacAddr` value from text representation.
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+
+    /// Borrow the underlying textual representation.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromPg for MacAddr {
+    fn from_pg(bytes: &[u8], oid_val: u32, format: i16) -> Result<Self, TypeError> {
+        if oid_val != oid::MACADDR {
+            return Err(TypeError::UnexpectedOid {
+                expected: "macaddr",
+                got: oid_val,
+            });
+        }
+
+        let s = if format == 1 {
+            if bytes.len() != 6 {
+                return Err(TypeError::InvalidData(
+                    "Expected 6 bytes for macaddr".to_string(),
+                ));
+            }
+            format!(
+                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+            )
+        } else {
+            from_utf8_string(bytes)?
+        };
+
+        Ok(MacAddr(s))
+    }
+}
+
+impl ToPg for MacAddr {
+    fn to_pg(&self) -> (Vec<u8>, u32, i16) {
+        (self.0.as_bytes().to_vec(), oid::MACADDR, 0)
+    }
+}
+
+// ==================== JSON/JSONB ====================
+
+/// JSON value (wraps the raw JSON string)
+#[derive(Debug, Clone, PartialEq)]
+pub struct Json(pub String);
+
+impl FromPg for Json {
+    fn from_pg(bytes: &[u8], oid_val: u32, format: i16) -> Result<Self, TypeError> {
+        let json_str = match (oid_val, format) {
+            (oid::JSON, _) | (oid::JSONB, 0) => {
+                decode_json(bytes).map_err(TypeError::InvalidData)?
+            }
+            (oid::JSONB, 1) => decode_jsonb(bytes).map_err(TypeError::InvalidData)?,
+            (oid::JSONB, other) => {
+                return Err(TypeError::InvalidData(format!(
+                    "Unsupported JSONB format code: {}",
+                    other
+                )));
