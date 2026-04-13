@@ -564,3 +564,117 @@ mod tests {
         assert_eq!(mode.policy_only_reason(), Some("db policies only"));
 
         // Same declaration again is idempotent; the first reason stands.
+        mode.declare_policy_only("second reason").unwrap();
+        assert_eq!(mode.policy_only_reason(), Some("db policies only"));
+
+        // The conflicting transition is refused and the mode is unchanged.
+        let err = mode.declare_initialized().unwrap_err();
+        assert_eq!(err.current, ScopeRegistryState::PolicyOnly);
+        assert_eq!(err.requested, ScopeRegistryState::Initialized);
+        assert_eq!(mode.state(), ScopeRegistryState::PolicyOnly);
+    }
+
+    #[test]
+    fn scope_mode_seals_one_way_initialized_first() {
+        let mode = ScopeModeCoordinator::new();
+        mode.declare_initialized().unwrap();
+        mode.declare_initialized().unwrap();
+        assert_eq!(mode.state(), ScopeRegistryState::Initialized);
+
+        let err = mode.declare_policy_only("too late").unwrap_err();
+        assert_eq!(err.current, ScopeRegistryState::Initialized);
+        assert_eq!(mode.state(), ScopeRegistryState::Initialized);
+        assert_eq!(
+            mode.policy_only_reason(),
+            None,
+            "a refused declaration must not record a reason"
+        );
+    }
+
+    #[test]
+    fn low_level_registration_is_mode_neutral_and_empty_init_refuses_to_seal() {
+        // These run against the process globals, but every assertion here is
+        // order-independent: a sibling test may already have sealed
+        // `Initialized` via a real registration, which is exactly the only
+        // sealed state this test must ever observe.
+        let before = scope_registry_state();
+        tenant::try_register_tenant_tables(&[]).unwrap();
+        owner::try_register_owner_tables(&[]).unwrap();
+        assert_eq!(
+            scope_registry_state(),
+            before,
+            "empty low-level registration must not change the mode"
+        );
+        tenant::try_register_tenant_tables(&[("_mode_neutral_probe", "tenant_id")]).unwrap();
+        assert_eq!(
+            scope_registry_state(),
+            before,
+            "non-empty low-level registration must not change the mode either"
+        );
+        assert!(
+            tenant::try_tenant_table_count().unwrap() > 0,
+            "…but the table IS recorded"
+        );
+    }
+
+    #[test]
+    fn init_from_tables_refuses_empty_then_seals_on_real_registration() {
+        // Cannot assert `NoScopedTables` against the live process once any
+        // sibling registered a table, so exercise the refusal on the pure
+        // helper and the success path on the real boundary.
+        assert_eq!(
+            seal_initialized_if_populated_with(
+                0,
+                ScopeRegistryCounts {
+                    tenant: 0,
+                    owner: 0
+                }
+            ),
+            Err(ScopeInitError::NoScopedTables)
+        );
+        let counts =
+            init_scope_registries_from_tables(&[("_init_from_tables_t", "tenant_id")], &[])
+                .expect("one real table seals Initialized");
+        assert_eq!(
+            counts,
+            ScopeRegistryCounts {
+                tenant: 1,
+                owner: 0
+            }
+        );
+        assert_eq!(scope_registry_state(), ScopeRegistryState::Initialized);
+    }
+
+    #[test]
+    fn init_from_migrate_schema_reports_registry_failure_instead_of_zero() {
+        let schema = crate::migrate::parse_qail(
+            "table _init_schema_orders {\n  id UUID primary_key\n  tenant_id UUID\n}\n",
+        )
+        .unwrap();
+        assert_eq!(tenant::register_from_migrate_schema(&schema), Ok(1));
+        assert_eq!(owner::register_from_migrate_schema(&schema), Ok(0));
+    }
+
+    /// Poison a lock the way production would: a writer panics while
+    /// holding the guard.
+    fn poison<T: Send + Sync + 'static>(lock: &'static std::sync::RwLock<T>) {
+        let result = std::thread::spawn(move || {
+            let _guard = lock.write().unwrap();
+            panic!("poison the registry lock");
+        })
+        .join();
+        assert!(result.is_err(), "writer thread must have panicked");
+        assert!(lock.is_poisoned());
+    }
+
+    #[test]
+    fn poisoned_tenant_registry_is_an_error_for_count_and_registration() {
+        // A leaked local lock: poisoning the process registry would take every
+        // sibling test down with it.
+        let lock: &'static std::sync::RwLock<tenant::TenantRegistry> = Box::leak(Box::new(
+            std::sync::RwLock::new(tenant::TenantRegistry::new()),
+        ));
+        // Pre-populate so a fail-open implementation would see a nonzero count.
+        tenant::register_into(lock, &[("_poison_orders", "tenant_id")]).unwrap();
+        poison(lock);
+

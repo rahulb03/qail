@@ -336,3 +336,115 @@ impl PoolConfig {
 /// Shared between `PoolConfig::from_qail_config` and `PgDriver::connect_url`
 /// so that both paths support the same set of URL knobs.
 #[allow(unused_variables)]
+pub(crate) fn apply_url_query_params(
+    config: &mut PoolConfig,
+    query: &str,
+    host: &str,
+) -> PgResult<()> {
+    let mut sslcert: Option<String> = None;
+    let mut sslkey: Option<String> = None;
+    let mut gss_provider: Option<String> = None;
+    let mut gss_service = "postgres".to_string();
+    let mut gss_target: Option<String> = None;
+
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let mut kv = pair.splitn(2, '=');
+        let key = percent_decode(kv.next().unwrap_or_default().trim())?;
+        let value = percent_decode(kv.next().unwrap_or_default().trim())?;
+
+        match key.as_str() {
+            "sslmode" => {
+                let mode = TlsMode::parse_sslmode(&value).ok_or_else(|| {
+                    PgError::Connection(format!("Invalid sslmode value: {}", value))
+                })?;
+                config.tls_mode = mode;
+            }
+            "gssencmode" => {
+                let mode = GssEncMode::parse_gssencmode(&value).ok_or_else(|| {
+                    PgError::Connection(format!("Invalid gssencmode value: {}", value))
+                })?;
+                config.gss_enc_mode = mode;
+            }
+            "io_uring" => {
+                let enabled = parse_bool_param(&value).ok_or_else(|| {
+                    PgError::Connection(format!("Invalid io_uring value: {}", value))
+                })?;
+                config.io_uring = enabled;
+            }
+            "sslrootcert" => {
+                let ca_pem = std::fs::read(&value).map_err(|e| {
+                    PgError::Connection(format!("Failed to read sslrootcert '{}': {}", value, e))
+                })?;
+                config.tls_ca_cert_pem = Some(ca_pem);
+            }
+            "sslcert" => sslcert = Some(value),
+            "sslkey" => sslkey = Some(value),
+            "channel_binding" => {
+                let mode = ScramChannelBindingMode::parse(&value).ok_or_else(|| {
+                    PgError::Connection(format!("Invalid channel_binding value: {}", value))
+                })?;
+                config.auth_settings.channel_binding = mode;
+            }
+            "auth_scram" => {
+                let enabled = parse_bool_param(&value).ok_or_else(|| {
+                    PgError::Connection(format!("Invalid auth_scram value: {}", value))
+                })?;
+                config.auth_settings.allow_scram_sha_256 = enabled;
+            }
+            "auth_md5" => {
+                let enabled = parse_bool_param(&value).ok_or_else(|| {
+                    PgError::Connection(format!("Invalid auth_md5 value: {}", value))
+                })?;
+                config.auth_settings.allow_md5_password = enabled;
+            }
+            "auth_cleartext" => {
+                let enabled = parse_bool_param(&value).ok_or_else(|| {
+                    PgError::Connection(format!("Invalid auth_cleartext value: {}", value))
+                })?;
+                config.auth_settings.allow_cleartext_password = enabled;
+            }
+            "auth_kerberos" => {
+                let enabled = parse_bool_param(&value).ok_or_else(|| {
+                    PgError::Connection(format!("Invalid auth_kerberos value: {}", value))
+                })?;
+                config.auth_settings.allow_kerberos_v5 = enabled;
+            }
+            "auth_gssapi" => {
+                let enabled = parse_bool_param(&value).ok_or_else(|| {
+                    PgError::Connection(format!("Invalid auth_gssapi value: {}", value))
+                })?;
+                config.auth_settings.allow_gssapi = enabled;
+            }
+            "auth_sspi" => {
+                let enabled = parse_bool_param(&value).ok_or_else(|| {
+                    PgError::Connection(format!("Invalid auth_sspi value: {}", value))
+                })?;
+                config.auth_settings.allow_sspi = enabled;
+            }
+            "auth_mode" => {
+                if value.eq_ignore_ascii_case("scram_only") {
+                    config.auth_settings = AuthSettings::scram_only();
+                } else if value.eq_ignore_ascii_case("gssapi_only") {
+                    config.auth_settings = AuthSettings::gssapi_only();
+                } else if value.eq_ignore_ascii_case("compat")
+                    || value.eq_ignore_ascii_case("default")
+                {
+                    config.auth_settings = AuthSettings::default();
+                } else {
+                    return Err(PgError::Connection(format!(
+                        "Invalid auth_mode value: {}",
+                        value
+                    )));
+                }
+            }
+            "gss_provider" => gss_provider = Some(value),
+            "gss_service" => {
+                if value.is_empty() {
+                    return Err(PgError::Connection(
+                        "gss_service must not be empty".to_string(),
+                    ));
+                }
+                gss_service = value;
+            }
+            // libpq alias for kerberos service principal name component.
+            "krbsrvname" => {
