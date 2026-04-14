@@ -2471,3 +2471,415 @@ fn collect_sql_merge_insert_target_columns(
             collect_sql_column_list(segment, cols, seen);
             cursor = end;
             continue;
+        }
+        cursor = insert_idx + "INSERT".len();
+    }
+}
+
+fn next_sql_join_condition_end(sql: &str, start: usize, end: usize) -> usize {
+    find_keyword_top_level_from(sql, "JOIN", start)
+        .filter(|idx| *idx < end)
+        .unwrap_or(end)
+}
+
+fn collect_sql_column_refs(
+    segment: &str,
+    qualified: &mut Vec<(String, String)>,
+    unqualified: &mut Vec<String>,
+) {
+    let bytes = segment.as_bytes();
+    let mut i = 0usize;
+    let mut seen_qualified = HashSet::new();
+    let mut seen_unqualified = HashSet::new();
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i = skip_sql_single_quote(bytes, i + 1);
+                continue;
+            }
+            b'(' => {
+                if let Some((nested, end)) = balanced_paren_segment(segment, i)
+                    && classify_sql_kind(&normalize_whitespace(nested.trim())).is_some()
+                {
+                    i = end;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            b'"' | b'`' | b'a'..=b'z' | b'A'..=b'Z' | b'_' => {}
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+
+        if is_sql_cast_type_start(segment, i) || is_sql_cast_as_type_start(segment, i) {
+            i = parse_sql_identifier_path_parts(segment, i)
+                .map(|(_, next)| next)
+                .unwrap_or(i + 1);
+            continue;
+        }
+
+        let Some((parts, next)) = parse_sql_identifier_path_parts(segment, i) else {
+            i += 1;
+            continue;
+        };
+        let after = skip_sql_ws(bytes, next);
+        if after < bytes.len() && bytes[after] == b'(' {
+            i = next;
+            continue;
+        }
+        if parts.len() == 1 && previous_sql_keyword_is(segment, i, "OVER") {
+            i = next;
+            continue;
+        }
+        if parts.len() == 1 && previous_sql_keyword_is(segment, i, "COLLATE") {
+            i = next;
+            continue;
+        }
+        if parts.len() == 1 && should_skip_sql_syntax_identifier(segment, i, next, &parts[0]) {
+            i = next;
+            continue;
+        }
+
+        if let Some(column) = parts.last()
+            && !is_sql_reference_keyword(column)
+        {
+            if parts.len() >= 2 {
+                let qualifier = parts[parts.len() - 2].clone();
+                if seen_qualified.insert((qualifier.clone(), column.clone())) {
+                    qualified.push((qualifier, column.clone()));
+                }
+            } else if seen_unqualified.insert(column.clone()) {
+                unqualified.push(column.clone());
+            }
+        }
+
+        i = next;
+    }
+}
+
+fn collect_sql_projection_columns(
+    columns_raw: &str,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    for projection in split_sql_top_level(columns_raw, ',') {
+        let mut base = strip_sql_distinct_prefix(projection.trim());
+        if let Some((distinct_on_segment, remainder)) = split_sql_distinct_on_projection(base) {
+            collect_sql_identifier_columns(distinct_on_segment, cols, seen);
+            base = strip_sql_projection_alias(remainder);
+        } else {
+            base = strip_sql_projection_alias(base);
+        }
+        if base == "*" {
+            push_column_ref("*", cols, seen);
+            continue;
+        }
+
+        if let Some(column) = normalize_projection_column(base)
+            && is_plain_sql_column_ref(&column)
+            && !is_sql_numeric_literal(&column)
+            && !is_sql_reference_keyword(&column)
+        {
+            push_column_ref(&column, cols, seen);
+            continue;
+        }
+
+        collect_sql_identifier_columns(base, cols, seen);
+    }
+}
+
+fn strip_sql_distinct_prefix(input: &str) -> &str {
+    let trimmed = input.trim();
+    for keyword in ["DISTINCT", "ALL"] {
+        if trimmed.len() >= keyword.len()
+            && trimmed[..keyword.len()].eq_ignore_ascii_case(keyword)
+            && trimmed
+                .as_bytes()
+                .get(keyword.len())
+                .is_some_and(|b| b.is_ascii_whitespace())
+        {
+            return trimmed[keyword.len()..].trim_start();
+        }
+    }
+    trimmed
+}
+
+fn split_sql_distinct_on_projection(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim_start();
+    if !starts_with_keyword_at(trimmed, 0, "ON") {
+        return None;
+    }
+    let after_on = skip_sql_ws(trimmed.as_bytes(), "ON".len());
+    if trimmed.as_bytes().get(after_on).copied() != Some(b'(') {
+        return None;
+    }
+
+    let (segment, end) = balanced_paren_segment(trimmed, after_on)?;
+    Some((segment, trimmed.get(end..).unwrap_or_default().trim_start()))
+}
+
+fn is_plain_sql_column_ref(value: &str) -> bool {
+    value
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.'))
+}
+
+fn is_sql_numeric_literal(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit())
+}
+
+fn top_level_sql_clause_segment<'a>(sql: &'a str, clause: &str, min_idx: usize) -> Option<&'a str> {
+    let clause_idx = find_keyword_top_level_from(sql, clause, min_idx)?;
+    let start = clause_idx + clause.len();
+    let end = top_level_sql_clause_start(
+        sql,
+        start,
+        &[
+            "WHERE",
+            "FROM",
+            "GROUP BY",
+            "HAVING",
+            "ORDER BY",
+            "SET",
+            "VALUES",
+            "ON CONFLICT",
+            "USING",
+            "RETURNING",
+            "LIMIT",
+            "OFFSET",
+            "FETCH",
+            "FOR",
+            "UNION",
+            "INTERSECT",
+            "EXCEPT",
+            "WINDOW",
+        ],
+    )
+    .unwrap_or(sql.len());
+
+    sql.get(start..end)
+}
+
+fn top_level_sql_clause_start(sql: &str, min_idx: usize, clauses: &[&str]) -> Option<usize> {
+    clauses
+        .iter()
+        .filter_map(|keyword| find_keyword_top_level_from(sql, keyword, min_idx))
+        .min()
+}
+
+fn sql_table_source_clause_end(sql: &str, start: usize) -> usize {
+    top_level_sql_clause_start(
+        sql,
+        start,
+        &[
+            "WHERE",
+            "GROUP BY",
+            "HAVING",
+            "ORDER BY",
+            "LIMIT",
+            "OFFSET",
+            "FETCH",
+            "FOR",
+            "UNION",
+            "INTERSECT",
+            "EXCEPT",
+            "WINDOW",
+            "RETURNING",
+        ],
+    )
+    .unwrap_or(sql.len())
+}
+
+fn collect_sql_insert_columns(
+    sql: &str,
+    target_table: &str,
+    target_alias: &str,
+    table_end: usize,
+) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+    let cursor = skip_sql_ws(sql.as_bytes(), table_end);
+    if sql.as_bytes().get(cursor).copied() == Some(b'(')
+        && let Some((segment, _)) = balanced_paren_segment(sql, cursor)
+    {
+        collect_sql_column_list(segment, &mut cols, &mut seen);
+    }
+    collect_sql_insert_conflict_columns(
+        sql,
+        target_table,
+        target_alias,
+        table_end,
+        &mut cols,
+        &mut seen,
+    );
+    if let Some(returning) = top_level_sql_clause_segment(sql, "RETURNING", table_end) {
+        collect_sql_target_projection_columns_from_segment(
+            returning,
+            target_table,
+            target_alias,
+            &mut cols,
+            &mut seen,
+        );
+    }
+    cols
+}
+
+fn parse_sql_optional_insert_alias(sql: &str, table_end: usize) -> (Option<String>, usize) {
+    let bytes = sql.as_bytes();
+    let mut cursor = skip_sql_ws(bytes, table_end);
+    if starts_with_keyword_at(sql, cursor, "AS") {
+        cursor = skip_sql_ws(bytes, cursor + "AS".len());
+        return parse_sql_identifier_segment(sql, cursor)
+            .map(|(alias, end)| (Some(alias), end))
+            .unwrap_or((None, cursor));
+    }
+    if let Some((alias, end)) = parse_sql_identifier_segment(sql, cursor)
+        && !is_sql_table_source_boundary(&alias)
+    {
+        return (Some(alias), end);
+    }
+    (None, table_end)
+}
+
+fn collect_sql_update_columns(
+    sql: &str,
+    target_table: &str,
+    target_alias: &str,
+    table_end: usize,
+) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(set_segment) = top_level_sql_clause_segment(sql, "SET", table_end) {
+        collect_sql_assignment_target_columns(set_segment, &mut cols, &mut seen);
+        for assignment in split_sql_top_level(set_segment, ',') {
+            let Some((_, right)) = assignment.split_once('=') else {
+                continue;
+            };
+            collect_sql_target_columns_from_segment(
+                right,
+                target_table,
+                target_alias,
+                true,
+                &mut cols,
+                &mut seen,
+            );
+        }
+    }
+    if let Some(segment) = top_level_sql_clause_segment(sql, "WHERE", table_end) {
+        collect_sql_target_columns_from_segment(
+            segment,
+            target_table,
+            target_alias,
+            true,
+            &mut cols,
+            &mut seen,
+        );
+    }
+    if let Some(segment) = top_level_sql_clause_segment(sql, "RETURNING", table_end) {
+        collect_sql_target_projection_columns_from_segment(
+            segment,
+            target_table,
+            target_alias,
+            &mut cols,
+            &mut seen,
+        );
+    }
+    cols
+}
+
+fn collect_sql_delete_columns(
+    sql: &str,
+    target_table: &str,
+    target_alias: &str,
+    table_end: usize,
+) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(segment) = top_level_sql_clause_segment(sql, "WHERE", table_end) {
+        collect_sql_target_columns_from_segment(
+            segment,
+            target_table,
+            target_alias,
+            true,
+            &mut cols,
+            &mut seen,
+        );
+    }
+    if let Some(segment) = top_level_sql_clause_segment(sql, "RETURNING", table_end) {
+        collect_sql_target_projection_columns_from_segment(
+            segment,
+            target_table,
+            target_alias,
+            &mut cols,
+            &mut seen,
+        );
+    }
+    cols
+}
+
+fn collect_sql_insert_conflict_columns(
+    sql: &str,
+    target_table: &str,
+    target_alias: &str,
+    min_idx: usize,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let Some(conflict_idx) = find_keyword_top_level_from(sql, "ON CONFLICT", min_idx) else {
+        return;
+    };
+    let after_conflict = skip_sql_ws(sql.as_bytes(), conflict_idx + "ON CONFLICT".len());
+    if sql.as_bytes().get(after_conflict).copied() == Some(b'(')
+        && let Some((segment, _)) = balanced_paren_segment(sql, after_conflict)
+    {
+        collect_sql_column_list(segment, cols, seen);
+    }
+
+    let do_update_idx = find_keyword_top_level_from(sql, "DO UPDATE SET", after_conflict);
+    let conflict_end = do_update_idx.unwrap_or_else(|| {
+        top_level_sql_clause_start(sql, after_conflict, &["RETURNING"]).unwrap_or(sql.len())
+    });
+    collect_sql_conflict_where_columns(
+        sql,
+        target_table,
+        target_alias,
+        after_conflict,
+        conflict_end,
+        cols,
+        seen,
+    );
+
+    if let Some(do_update_idx) = do_update_idx {
+        let set_start = do_update_idx + "DO UPDATE SET".len();
+        let set_end = top_level_sql_clause_start(sql, set_start, &["WHERE", "RETURNING"])
+            .unwrap_or(sql.len());
+        if let Some(segment) = sql.get(set_start..set_end) {
+            collect_sql_assignment_target_columns(segment, cols, seen);
+            for assignment in split_sql_top_level(segment, ',') {
+                let Some((_, right)) = assignment.split_once('=') else {
+                    continue;
+                };
+                collect_sql_target_columns_from_segment(
+                    right,
+                    target_table,
+                    target_alias,
+                    true,
+                    cols,
+                    seen,
+                );
+            }
+        }
+
+        let update_end =
+            top_level_sql_clause_start(sql, set_end, &["RETURNING"]).unwrap_or(sql.len());
+        collect_sql_conflict_where_columns(
+            sql,
+            target_table,
+            target_alias,
+            set_end,
+            update_end,

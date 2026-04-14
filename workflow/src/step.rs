@@ -139,3 +139,144 @@ pub enum WorkflowStep {
 
 impl WorkflowStep {
     /// Create a Query step from a Qail command.
+    pub fn query(cmd: &qail_core::Qail, store_as: Option<&str>) -> Self {
+        // Serialize the Qail AST into QAIL wire text for persistence.
+        let cmd_json = qail_core::wire::encode_cmd_text(cmd);
+        WorkflowStep::Query {
+            cmd_json,
+            store_as: store_as.map(String::from),
+        }
+    }
+
+    /// Create a Notify step.
+    pub fn notify(channel: ChannelKind, template: &str, recipient_key: &str) -> Self {
+        WorkflowStep::Notify {
+            channel,
+            template: template.into(),
+            recipient_key: recipient_key.into(),
+            payload_key: None,
+        }
+    }
+
+    /// Create a Notify step with payload.
+    pub fn notify_with_payload(
+        channel: ChannelKind,
+        template: &str,
+        recipient_key: &str,
+        payload_key: &str,
+    ) -> Self {
+        WorkflowStep::Notify {
+            channel,
+            template: template.into(),
+            recipient_key: recipient_key.into(),
+            payload_key: Some(payload_key.into()),
+        }
+    }
+
+    /// Create a Wait step.
+    pub fn wait(event: &str, timeout: Duration) -> Self {
+        WorkflowStep::Wait {
+            event: event.into(),
+            timeout,
+            on_timeout: vec![],
+        }
+    }
+
+    /// Create a Wait step with timeout fallback.
+    pub fn wait_or(event: &str, timeout: Duration, on_timeout: Vec<WorkflowStep>) -> Self {
+        WorkflowStep::Wait {
+            event: event.into(),
+            timeout,
+            on_timeout,
+        }
+    }
+
+    /// Create a ForEach step.
+    pub fn for_each(list_key: &str, steps: Vec<WorkflowStep>) -> Self {
+        WorkflowStep::ForEach {
+            list_key: list_key.into(),
+            steps,
+        }
+    }
+
+    /// Create a Transition step.
+    pub fn transition(to: &str) -> Self {
+        WorkflowStep::Transition { to: to.into() }
+    }
+
+    /// Create a Log step.
+    pub fn log(message: &str) -> Self {
+        WorkflowStep::Log {
+            message: message.into(),
+        }
+    }
+
+    /// Create a Charge step.
+    pub fn charge(
+        provider: PaymentKind,
+        amount_key: &str,
+        reference_key: &str,
+        store_as: Option<&str>,
+    ) -> Self {
+        WorkflowStep::Charge {
+            provider,
+            amount_key: amount_key.into(),
+            reference_key: reference_key.into(),
+            description_key: None,
+            payment_method_key: None,
+            order_origin_key: None,
+            store_as: store_as.map(String::from),
+        }
+    }
+
+    /// Create a Charge step with full options.
+    pub fn charge_with(
+        provider: PaymentKind,
+        amount_key: &str,
+        reference_key: &str,
+        description_key: Option<&str>,
+        payment_method_key: Option<&str>,
+        store_as: Option<&str>,
+    ) -> Self {
+        WorkflowStep::Charge {
+            provider,
+            amount_key: amount_key.into(),
+            reference_key: reference_key.into(),
+            description_key: description_key.map(String::from),
+            payment_method_key: payment_method_key.map(String::from),
+            order_origin_key: None,
+            store_as: store_as.map(String::from),
+        }
+    }
+
+    /// Create a Charge step with explicit source-channel tracking.
+    pub fn charge_with_origin(
+        provider: PaymentKind,
+        amount_key: &str,
+        reference_key: &str,
+        description_key: Option<&str>,
+        payment_method_key: Option<&str>,
+        order_origin_key: Option<&str>,
+        store_as: Option<&str>,
+    ) -> Self {
+        WorkflowStep::Charge {
+            provider,
+            amount_key: amount_key.into(),
+            reference_key: reference_key.into(),
+            description_key: description_key.map(String::from),
+            payment_method_key: payment_method_key.map(String::from),
+            order_origin_key: order_origin_key.map(String::from),
+            store_as: store_as.map(String::from),
+        }
+    }
+
+    /// Create a Branch step.
+    pub fn branch(
+        condition_key: &str,
+        branches: Vec<(&str, Vec<WorkflowStep>)>,
+        default: Vec<WorkflowStep>,
+    ) -> Self {
+        WorkflowStep::Branch {
+            condition_key: condition_key.into(),
+            branches: branches
+                .into_iter()

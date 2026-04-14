@@ -154,3 +154,159 @@ impl GatewayConfig {
             cache_enabled,
             cache_max_entries,
             cache_ttl_seconds,
+            events_path: None,
+            rate_limit_rate: 100.0,
+            rate_limit_burst: 200,
+            max_expand_depth: qail
+                .gateway
+                .as_ref()
+                .map(|gw| gw.max_expand_depth)
+                .unwrap_or(4),
+            statement_timeout_ms: 30_000,
+            lock_timeout_ms: 5_000,
+            max_result_rows: 10_000,
+            explain_mode: "precheck".to_string(),
+            explain_max_cost: 100_000.0,
+            explain_max_rows: 1_000_000,
+            explain_depth_threshold: 3,
+            explain_cache_ttl_secs: 300,
+            max_concurrent_queries: 10,
+            max_tenants: 10_000,
+            db_max_waiters_global: 2048,
+            db_max_waiters_per_tenant: 64,
+            tenant_idle_timeout_secs: 300,
+            max_batch_queries: 100,
+            max_query_depth: 5,
+            max_query_filters: 20,
+            max_query_joins: 10,
+            qdrant: qail.qdrant.clone().map(Into::into),
+            tenant_column: "tenant_id".to_string(),
+            tenant_guard_exempt_tables: Vec::new(),
+            allow_list_path: None,
+            binary_requires_allow_list: true,
+            rpc_require_schema_qualified: true,
+            rpc_allowlist_path: None,
+            rpc_signature_check: true,
+            max_request_body_bytes: 1_048_576,
+            role_overrides: HashMap::new(),
+            production_strict: false,
+            jwt_allowed_algorithms: Vec::new(),
+            tenant_rate_limit_rate: 50.0,
+            tenant_rate_limit_burst: 100,
+            pg_sslmode: "prefer".to_string(),
+            pg_channel_binding: "prefer".to_string(),
+            pg_io_uring: qail.postgres.io_uring,
+            blocked_tables: qail
+                .gateway
+                .as_ref()
+                .and_then(|gw| gw.blocked_tables.clone())
+                .unwrap_or_default(),
+            allowed_tables: qail
+                .gateway
+                .as_ref()
+                .and_then(|gw| gw.allowed_tables.clone())
+                .unwrap_or_default(),
+            txn_session_timeout_secs: 30,
+            txn_max_sessions: 0,
+            txn_max_lifetime_secs: 900,
+            txn_max_statements_per_session: 1000,
+        };
+        config.apply_security_profile_from_env();
+        config
+    }
+}
+
+impl GatewayConfig {
+    /// Create a new configuration builder
+    pub fn builder() -> GatewayConfigBuilder {
+        GatewayConfigBuilder::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GatewayConfig;
+
+    #[test]
+    fn secure_defaults_enable_strict_security_controls() {
+        let cfg = GatewayConfig::secure_defaults();
+        assert_eq!(cfg.bind_address, "127.0.0.1:8080");
+        assert!(cfg.cors_strict);
+        assert!(cfg.production_strict);
+        assert_eq!(cfg.jwt_allowed_algorithms, vec!["RS256".to_string()]);
+        assert_eq!(cfg.pg_sslmode, "require");
+        assert_eq!(cfg.pg_channel_binding, "require");
+    }
+
+    #[test]
+    fn apply_secure_profile_hardens_existing_config() {
+        let mut cfg = GatewayConfig::default();
+        cfg.apply_secure_profile();
+        assert_eq!(cfg.bind_address, "127.0.0.1:8080");
+        assert!(cfg.cors_strict);
+        assert!(cfg.production_strict);
+        assert_eq!(cfg.jwt_allowed_algorithms, vec!["RS256".to_string()]);
+        assert_eq!(cfg.pg_sslmode, "require");
+        assert_eq!(cfg.pg_channel_binding, "require");
+    }
+
+    #[test]
+    fn toml_defaults_keep_rpc_hardening_enabled() {
+        let cfg: GatewayConfig = toml::from_str(
+            r#"
+database_url = "postgres://localhost/qail"
+schema_path = "schema.yaml"
+policy_path = "policies.yaml"
+bind_address = "127.0.0.1:8080"
+rpc_allowlist_path = "rpc.allow"
+"#,
+        )
+        .unwrap();
+
+        assert!(cfg.rpc_require_schema_qualified);
+        assert!(cfg.rpc_signature_check);
+    }
+
+    #[test]
+    fn from_qail_config_maps_enabled_access_policy_path() {
+        let qail = qail_core::config::QailConfig {
+            access: Some(qail_core::config::AccessPolicyConfig {
+                enabled: true,
+                path: Some("access-policy.toml".to_string()),
+            }),
+            ..Default::default()
+        };
+
+        let cfg = GatewayConfig::from_qail_config(&qail);
+
+        assert_eq!(
+            cfg.access_policy_path.as_deref(),
+            Some("access-policy.toml")
+        );
+    }
+
+    #[test]
+    fn from_qail_config_ignores_disabled_access_policy_path() {
+        let qail = qail_core::config::QailConfig {
+            access: Some(qail_core::config::AccessPolicyConfig {
+                enabled: false,
+                path: Some("access-policy.toml".to_string()),
+            }),
+            ..Default::default()
+        };
+
+        let cfg = GatewayConfig::from_qail_config(&qail);
+
+        assert!(cfg.access_policy_path.is_none());
+    }
+
+    #[test]
+    fn from_qail_config_maps_postgres_io_uring() {
+        let mut qail = qail_core::config::QailConfig::default();
+        qail.postgres.io_uring = true;
+
+        let cfg = GatewayConfig::from_qail_config(&qail);
+
+        assert!(cfg.pg_io_uring);
+    }
+}
