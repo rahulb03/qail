@@ -545,3 +545,113 @@ fn expr_sql(expr: &Expr, generator: &dyn SqlGenerator, context: &Qail) -> String
             if *negated {
                 format!("NOT EXISTS ({})", read_only_subquery_sql(query))
             } else {
+                format!("EXISTS ({})", read_only_subquery_sql(query))
+            }
+        }
+        Expr::Def { .. } | Expr::Mod { .. } | Expr::Window { .. } => {
+            "/* ERROR: Invalid MERGE expression */".to_string()
+        }
+        Expr::Default => {
+            "/* ERROR: DEFAULT is only valid as a whole MERGE assignment or INSERT value */"
+                .to_string()
+        }
+    }
+}
+
+fn render_function_name(name: &str) -> Option<String> {
+    if name.is_empty()
+        || name.contains('\0')
+        || name.split('.').any(str::is_empty)
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+    {
+        None
+    } else {
+        Some(name.to_uppercase())
+    }
+}
+
+fn render_sql_keyword(keyword: &str) -> Option<String> {
+    if keyword.is_empty()
+        || keyword.contains('\0')
+        || !keyword
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'_')
+    {
+        None
+    } else {
+        Some(keyword.to_uppercase())
+    }
+}
+
+fn render_named_param(name: &str) -> String {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return "/* ERROR: Invalid parameter name */".to_string();
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return "/* ERROR: Invalid parameter name */".to_string();
+    }
+    format!(":{}", name)
+}
+
+fn render_raw_function_value(value: &str) -> String {
+    if value.len() > 1024
+        || value.contains('\0')
+        || value.contains(';')
+        || value.contains("--")
+        || value.contains("/*")
+        || value.contains("*/")
+    {
+        "/* ERROR: Invalid function expression */".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+fn render_identifier_or_error(value: &str, generator: &dyn SqlGenerator) -> String {
+    if value.is_empty() || value.as_bytes().contains(&0) || value.split('.').any(str::is_empty) {
+        "/* ERROR: Invalid identifier */".to_string()
+    } else {
+        generator.quote_identifier(value)
+    }
+}
+
+fn render_named_expr(name: &str, generator: &dyn SqlGenerator, context: &Qail) -> String {
+    if contains_unquoted_statement_delimiter(name) {
+        return generator.quote_identifier(name);
+    }
+
+    if name == "*"
+        || name.contains('(')
+        || name.starts_with('\'')
+        || name.starts_with('"')
+        || name.starts_with(':')
+        || name.starts_with('$')
+        || name.parse::<f64>().is_ok()
+        || name.eq_ignore_ascii_case("NULL")
+        || name.eq_ignore_ascii_case("TRUE")
+        || name.eq_ignore_ascii_case("FALSE")
+    {
+        name.to_string()
+    } else {
+        resolve_known_col_syntax(name, context, generator)
+            .unwrap_or_else(|| generator.quote_identifier(name))
+    }
+}
+
+fn checked_sql_type_fragment(fragment: &str) -> Option<String> {
+    let fragment = fragment.trim();
+    if fragment.is_empty()
+        || fragment.contains('\0')
+        || fragment.contains(';')
+        || fragment.contains('\'')
+        || fragment.contains('"')
+        || fragment.contains("--")
+        || fragment.contains("/*")
+        || fragment.contains("*/")
+        || !fragment.bytes().all(|b| {
+            b.is_ascii_alphanumeric()

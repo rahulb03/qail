@@ -226,3 +226,118 @@ fn normalizer_keeps_text_search_and_jsonpath_match_apart() {
     // Typed FROM sources and RETURNING aliases skip the normalizers instead of being dropped.
     let from = Qail::get("o").from_source(FromSource::subquery(Qail::get("orders"), "o"));
     assert!(qail_core::optimizer::normalize_select(&from).is_err());
+    let aliased = Qail::set("orders")
+        .set_value("status", "paid")
+        .returning(["o.status"])
+        .returning_aliases(Some("o"), None);
+    assert!(qail_core::optimizer::normalize_mutation(&aliased).is_err());
+}
+
+#[test]
+fn access_policy_checks_the_from_subquery_tables() {
+    use qail_core::access::{AccessContext, AccessDecision, AccessPolicy};
+    let policy = AccessPolicy {
+        default_decision: AccessDecision::Deny,
+        tables: Default::default(),
+    };
+    let cmd = Qail::get("o").from_source(FromSource::subquery(
+        Qail::get("orders").columns(["id"]),
+        "o",
+    ));
+    let err = policy
+        .check_command(&AccessContext::default(), &cmd)
+        .expect_err("the inner table has no policy");
+    assert!(err.to_string().contains("orders"), "{err}");
+}
+
+// ── Temporal keys: schema model, DDL and diff ───────────────────────────
+
+const TEMPORAL: &str = "table room_bookings {\n  room_id INT not_null\n  during TSTZRANGE not_null\n  primary_key (room_id, during without_overlaps) constraint room_bookings_pkey\n}\n\n\
+table room_cleanings {\n  room_id INT not_null\n  during TSTZRANGE not_null\n  foreign_key (room_id, period during) references room_bookings(room_id, period during) constraint room_cleanings_fk\n}\n";
+
+#[test]
+fn c_schema_commands_emit_temporal_ddl() {
+    let schema = parse_qail(TEMPORAL).unwrap();
+    schema.validate().unwrap();
+    let sql: Vec<String> = qail_core::migrate::schema_to_commands(&schema)
+        .iter()
+        .map(|cmd| cmd.to_sql())
+        .collect();
+    let all = sql.join(";\n");
+    println!("{all}");
+    assert!(
+        all.contains(
+            "CONSTRAINT room_bookings_pkey PRIMARY KEY (room_id, during WITHOUT OVERLAPS)"
+        ),
+        "{all}"
+    );
+    assert!(
+        all.contains(
+            "FOREIGN KEY (room_id, PERIOD during) REFERENCES room_bookings(room_id, PERIOD during)"
+        ),
+        "{all}"
+    );
+    assert!(
+        !all.contains("during TSTZRANGE NOT NULL PRIMARY KEY")
+            && !all.contains("PRIMARY KEY (room_id, during)"),
+        "temporal key must not degrade to an equality key: {all}"
+    );
+}
+
+#[test]
+fn c_schema_rejects_malformed_temporal_keys() {
+    for (text, needle) in [
+        (
+            "table t {\n  a INT\n  r TSTZRANGE\n  primary_key (a, r)\n}\n",
+            "without_overlaps",
+        ),
+        (
+            "table t {\n  r TSTZRANGE\n  primary_key (r without_overlaps)\n}\n",
+            "at least one column",
+        ),
+        (
+            "table p {\n  a INT\n  r TSTZRANGE\n  primary_key (a, r without_overlaps)\n}\n\ntable t {\n  a INT\n  r TSTZRANGE\n  foreign_key (period r, a) references p(period r, a)\n}\n",
+            "last key column",
+        ),
+        (
+            "table p {\n  a INT\n  r TSTZRANGE\n  primary_key (a, r without_overlaps)\n}\n\ntable t {\n  a INT\n  r TSTZRANGE\n  foreign_key (a, period r) references p(a, r)\n}\n",
+            "both sides",
+        ),
+    ] {
+        let err = parse_qail(text).expect_err(text);
+        assert!(err.contains(needle), "{text}: {err}");
+    }
+
+    let two_primary = parse_qail(
+        "table t {\n  a INT primary_key\n  r TSTZRANGE\n  primary_key (a, r without_overlaps)\n}\n",
+    )
+    .unwrap();
+    let errors = two_primary.validate().expect_err("two primary keys");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("more than one PRIMARY KEY")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn c_checked_diff_refuses_temporal_key_changes_on_existing_tables() {
+    let old = parse_qail("table t {\n  a INT not_null\n  r TSTZRANGE not_null\n}\n").unwrap();
+    let new = parse_qail(
+        "table t {\n  a INT not_null\n  r TSTZRANGE not_null\n  unique (a, r without_overlaps)\n}\n",
+    )
+    .unwrap();
+    let err = qail_core::migrate::diff_schemas_checked(&old, &new).expect_err("must refuse");
+    assert!(err.contains("temporal (WITHOUT OVERLAPS) keys"), "{err}");
+
+    // A brand-new table carries its temporal key in CREATE TABLE.
+    let empty = parse_qail("").unwrap();
+    let cmds = qail_core::migrate::diff_schemas_checked(&empty, &new).unwrap();
+    let sql = cmds
+        .iter()
+        .map(|c| c.to_sql())
+        .collect::<Vec<_>>()
+        .join(";\n");
+    assert!(sql.contains("UNIQUE (a, r WITHOUT OVERLAPS)"), "{sql}");
+}
