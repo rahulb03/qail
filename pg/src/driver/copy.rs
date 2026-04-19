@@ -343,3 +343,118 @@ impl PgConnection {
         self.send_copy_done().await?;
 
         // Wait for CommandComplete
+        let mut affected = 0u64;
+        let mut final_error: Option<PgError> = None;
+        let mut saw_command_complete = false;
+        loop {
+            let msg = self.recv().await?;
+            match msg {
+                BackendMessage::CommandComplete(tag) => {
+                    if saw_command_complete {
+                        return return_with_desync(
+                            self,
+                            PgError::Protocol(
+                                "COPY IN received duplicate CommandComplete".to_string(),
+                            ),
+                        );
+                    }
+                    saw_command_complete = true;
+                    if final_error.is_none() {
+                        match parse_affected_rows(&tag) {
+                            Ok(parsed) => affected = parsed,
+                            Err(err) => return return_with_desync(self, err),
+                        }
+                    }
+                }
+                BackendMessage::ReadyForQuery(_) => {
+                    if let Some(err) = final_error {
+                        return Err(err);
+                    }
+                    if !saw_command_complete {
+                        return return_with_desync(
+                            self,
+                            PgError::Protocol(
+                                "COPY IN completion missing CommandComplete before ReadyForQuery"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                    return Ok(affected);
+                }
+                BackendMessage::ErrorResponse(err) => {
+                    if final_error.is_none() {
+                        final_error = Some(PgError::QueryServer(err.into()));
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("copy-in completion", &other),
+                    );
+                }
+            }
+        }
+    }
+
+    /// **Fastest** bulk insert using COPY protocol with pre-encoded data.
+    /// Accepts raw COPY text format bytes, no encoding needed.
+    /// Use when caller has already encoded rows to COPY format.
+    /// # Format
+    /// Data should be tab-separated rows with newlines:
+    /// `1\thello\t3.14\n2\tworld\t2.71\n`
+    pub async fn copy_in_raw(
+        &mut self,
+        table: &str,
+        columns: &[String],
+        data: &[u8],
+    ) -> PgResult<u64> {
+        let cols: Vec<String> = columns
+            .iter()
+            .map(|c| quote_copy_column_ident(c))
+            .collect::<PgResult<_>>()?;
+        let sql = format!(
+            "COPY {} ({}) FROM STDIN",
+            quote_copy_table_ref(table)?,
+            cols.join(", ")
+        );
+
+        // Send COPY command
+        let bytes = PgEncoder::try_encode_query_string(&sql)?;
+        self.send_bytes(&bytes).await?;
+
+        // Wait for CopyInResponse
+        let mut startup_error: Option<PgError> = None;
+        loop {
+            let msg = self.recv().await?;
+            match msg {
+                BackendMessage::CopyInResponse { .. } => {
+                    if let Some(err) = startup_error {
+                        return return_with_desync(self, err);
+                    }
+                    break;
+                }
+                BackendMessage::ReadyForQuery(_) => {
+                    return return_with_desync(
+                        self,
+                        startup_error.unwrap_or_else(|| {
+                            PgError::Protocol(
+                                "COPY IN failed before CopyInResponse (unexpected ReadyForQuery)"
+                                    .to_string(),
+                            )
+                        }),
+                    );
+                }
+                BackendMessage::ErrorResponse(err) => {
+                    if startup_error.is_none() {
+                        startup_error = Some(PgError::QueryServer(err.into()));
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("copy-in raw startup", &other),
+                    );
+                }
+            }
