@@ -130,3 +130,136 @@ fn handle_message(message: Value) -> Option<Value> {
         "resources/list" => Ok(json!({ "resources": resources() })),
         "resources/read" => handle_resource_read(&params),
         "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
+        "prompts/list" => Ok(json!({ "prompts": prompts() })),
+        "prompts/get" => handle_prompt_get(&params),
+        "shutdown" => Ok(json!({})),
+        other => Err(McpError::method_not_found(other)),
+    };
+
+    Some(match result {
+        Ok(result) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        }),
+        Err(err) => error_response(id, err.code, err.message, err.data),
+    })
+}
+
+/// The lifecycle spec requires `initialize` to carry `protocolVersion`,
+/// `capabilities` and `clientInfo`. Answering a bare `initialize` would let a
+/// client skip negotiation entirely and still believe a session was
+/// established.
+fn validate_initialize(params: &Value) -> Result<(), McpError> {
+    if !params.is_object() || params.as_object().is_some_and(|o| o.is_empty()) {
+        return Err(McpError::invalid_params(
+            "initialize requires params with protocolVersion, capabilities and clientInfo",
+        ));
+    }
+
+    required_str(params, "protocolVersion")?;
+
+    if !params.get("capabilities").is_some_and(Value::is_object) {
+        return Err(McpError::invalid_params(
+            "initialize requires \"capabilities\" to be an object",
+        ));
+    }
+
+    let client_info = params
+        .get("clientInfo")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| {
+            McpError::invalid_params("initialize requires \"clientInfo\" to be an object")
+        })?;
+    required_str(client_info, "name")?;
+
+    Ok(())
+}
+
+fn initialize_result(params: &Value) -> Value {
+    let requested = params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or(PROTOCOL_VERSION);
+    let protocol_version = if requested == PROTOCOL_VERSION {
+        requested
+    } else {
+        PROTOCOL_VERSION
+    };
+
+    json!({
+        "protocolVersion": protocol_version,
+        "capabilities": {
+            "tools": {},
+            "resources": {},
+            "prompts": {}
+        },
+        "serverInfo": {
+            "name": SERVER_NAME,
+            "title": SERVER_TITLE,
+            "version": env!("CARGO_PKG_VERSION")
+        },
+        "instructions": "Use this server to learn and inspect QAIL. Start with qail://guide/ast-kernel, then call qail_parse_query or qail_explain_query on concrete QAIL snippets. Tools are read-only and do not connect to a database."
+    })
+}
+
+fn tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "qail_parse_query",
+            "title": "Parse QAIL Query",
+            "description": "Parse QAIL v2 query syntax into the typed AST and return formatted QAIL plus SQL for LLM inspection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "QAIL v2 query, for example: get users fields id, email where active = true limit 10"
+                    },
+                    "dialect": {
+                        "type": "string",
+                        "enum": ["postgres"],
+                        "default": "postgres",
+                        "description": "SQL dialect used for generated SQL."
+                    },
+                    "parameterized": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Include parameterized SQL and extracted parameters."
+                    }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true
+            }
+        }),
+        json!({
+            "name": "qail_format_query",
+            "title": "Format QAIL Query",
+            "description": "Parse and pretty-print a QAIL query using qail-core's formatter.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "QAIL v2 query to format."
+                    }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true
+            }
+        }),
+        json!({
+            "name": "qail_transpile_query",
+            "title": "Transpile QAIL Query",
+            "description": "Transpile QAIL v2 query syntax to SQL without executing it.",
+            "inputSchema": {
