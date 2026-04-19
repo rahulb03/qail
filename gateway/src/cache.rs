@@ -132,3 +132,137 @@ impl QueryCache {
 
         let key = query.to_string();
         self.entries.insert(key.clone(), result);
+
+        // Track which keys belong to each table for invalidation.
+        if let Ok(mut map) = self.table_keys.write() {
+            remove_key_from_table_index(&mut map, &key);
+            for table in tables {
+                if table.is_empty() {
+                    continue;
+                }
+                map.entry((*table).to_string())
+                    .or_default()
+                    .insert(key.clone());
+            }
+        }
+    }
+
+    /// Invalidate all cache entries for a table
+    pub fn invalidate_table(&self, table: &str) {
+        let keys = self
+            .table_keys
+            .write()
+            .ok()
+            .and_then(|mut map| map.remove(table));
+
+        if let Some(keys) = keys {
+            let count = keys.len();
+            for key in &keys {
+                self.entries.invalidate(key);
+            }
+            tracing::debug!("Invalidated {} cache entries for table '{}'", count, table);
+        }
+    }
+
+    /// Invalidate every cached query result.
+    ///
+    /// Used by mutation surfaces that do not currently declare precise table
+    /// dependencies, such as RPC functions.
+    pub fn invalidate_all(&self) {
+        if !self.enabled {
+            return;
+        }
+
+        self.entries.invalidate_all();
+        if let Ok(mut map) = self.table_keys.write() {
+            map.clear();
+        }
+        tracing::debug!("Invalidated all cache entries");
+    }
+
+    /// Return a snapshot of cache statistics.
+    pub fn stats(&self) -> CacheStats {
+        CacheStats {
+            entries: self.entries.entry_count() as usize,
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            weighted_size: self.entries.weighted_size(),
+        }
+    }
+}
+
+/// SHA-256 over length-framed fields, for cache keys that decide which stored
+/// result a request is served. A collision replays one query's rows for another.
+pub(crate) struct CacheKeyDigest(sha2::Sha256);
+
+impl CacheKeyDigest {
+    pub(crate) fn new(domain: &str) -> Self {
+        use sha2::Digest;
+        let mut digest = Self(sha2::Sha256::new());
+        digest.field(domain.as_bytes());
+        digest
+    }
+
+    pub(crate) fn field(&mut self, bytes: &[u8]) {
+        use sha2::Digest;
+        self.0.update((bytes.len() as u64).to_le_bytes());
+        self.0.update(bytes);
+    }
+
+    /// The text form (`Display`, wire text v1) and `to_sql()` drop clauses
+    /// (INSERT values, ON CONFLICT, DISTINCT, set ops, row locks), and
+    /// serde_json writes NaN and ±inf all as `null`. The derived `Debug`
+    /// prints every field, floats exactly and strings escaped.
+    pub(crate) fn qail(&mut self, cmd: &qail_core::ast::Qail) {
+        self.field(format!("{cmd:?}").as_bytes());
+    }
+
+    pub(crate) fn finish_hex(self) -> String {
+        use sha2::Digest;
+        format!("{:x}", self.0.finalize())
+    }
+
+    /// First 64 bits, for caches whose key type is `u64`.
+    pub(crate) fn finish_u64(self) -> u64 {
+        use sha2::Digest;
+        let digest = self.0.finalize();
+        let mut prefix = [0_u8; 8];
+        prefix.copy_from_slice(&digest[..8]);
+        u64::from_le_bytes(prefix)
+    }
+}
+
+fn remove_key_from_table_index(map: &mut HashMap<String, HashSet<String>>, key: &str) {
+    map.retain(|_, keys| {
+        keys.remove(key);
+        !keys.is_empty()
+    });
+}
+
+/// Snapshot of cache statistics.
+#[derive(Debug, Clone)]
+pub struct CacheStats {
+    /// Number of live entries.
+    pub entries: usize,
+    /// Total cache hits.
+    pub hits: u64,
+    /// Total cache misses.
+    pub misses: u64,
+    /// Total weighted size of all entries (bytes of key + value)
+    pub weighted_size: u64,
+}
+
+impl CacheStats {
+    /// Hit rate as a percentage
+    pub fn hit_rate(&self) -> f64 {
+        let total = self.hits + self.misses;
+        if total == 0 {
+            0.0
+        } else {
+            (self.hits as f64 / total as f64) * 100.0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
