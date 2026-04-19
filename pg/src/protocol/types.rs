@@ -113,3 +113,119 @@ pub mod oid {
     pub const TIME_ARRAY: u32 = 1183;
     /// `timestamp[]` array — OID 1115.
     pub const TIMESTAMP_ARRAY: u32 = 1115;
+    /// `timestamptz[]` array — OID 1185.
+    pub const TIMESTAMPTZ_ARRAY: u32 = 1185;
+    /// `interval[]` array — OID 1187.
+    pub const INTERVAL_ARRAY: u32 = 1187;
+}
+
+/// Element type OID of a built-in array type OID, or `None` when unknown
+/// (user-defined element types, or a non-array OID).
+pub fn array_element_oid(array_oid: u32) -> Option<u32> {
+    Some(match array_oid {
+        oid::BOOL_ARRAY => oid::BOOL,
+        oid::BYTEA_ARRAY => oid::BYTEA,
+        oid::NAME_ARRAY => oid::NAME,
+        oid::INT2_ARRAY => oid::INT2,
+        oid::INT4_ARRAY => oid::INT4,
+        oid::INT8_ARRAY => oid::INT8,
+        oid::TEXT_ARRAY => oid::TEXT,
+        oid::BPCHAR_ARRAY => oid::BPCHAR,
+        oid::VARCHAR_ARRAY => oid::VARCHAR,
+        oid::OID_ARRAY => oid::OID,
+        oid::JSON_ARRAY => oid::JSON,
+        oid::JSONB_ARRAY => oid::JSONB,
+        oid::FLOAT4_ARRAY => oid::FLOAT4,
+        oid::FLOAT8_ARRAY => oid::FLOAT8,
+        oid::NUMERIC_ARRAY => oid::NUMERIC,
+        oid::DATE_ARRAY => oid::DATE,
+        oid::TIME_ARRAY => oid::TIME,
+        oid::TIMESTAMP_ARRAY => oid::TIMESTAMP,
+        oid::TIMESTAMPTZ_ARRAY => oid::TIMESTAMPTZ,
+        oid::INTERVAL_ARRAY => oid::INTERVAL,
+        oid::UUID_ARRAY => oid::UUID,
+        oid::INET_ARRAY => oid::INET,
+        oid::CIDR_ARRAY => oid::CIDR,
+        oid::MACADDR_ARRAY => oid::MACADDR,
+        _ => return None,
+    })
+}
+
+/// Map OID to a human-readable type name
+pub fn oid_to_name(oid: u32) -> &'static str {
+    match oid {
+        oid::BOOL => "bool",
+        oid::BYTEA => "bytea",
+        oid::CHAR => "char",
+        oid::NAME => "name",
+        oid::INT8 => "int8",
+        oid::INT2 => "int2",
+        oid::INT4 => "int4",
+        oid::TEXT => "text",
+        oid::VARCHAR => "varchar",
+        oid::BPCHAR => "bpchar",
+        oid::OID => "oid",
+        oid::JSON => "json",
+        oid::JSONB => "jsonb",
+        oid::FLOAT4 => "float4",
+        oid::FLOAT8 => "float8",
+        oid::NUMERIC => "numeric",
+        oid::DATE => "date",
+        oid::TIME => "time",
+        oid::TIMESTAMP => "timestamp",
+        oid::TIMESTAMPTZ => "timestamptz",
+        oid::INTERVAL => "interval",
+        oid::UUID => "uuid",
+        oid::INET => "inet",
+        oid::CIDR => "cidr",
+        oid::MACADDR => "macaddr",
+        oid::BOOL_ARRAY => "bool[]",
+        oid::INT2_ARRAY => "int2[]",
+        oid::INT4_ARRAY => "int4[]",
+        oid::INT8_ARRAY => "int8[]",
+        oid::TEXT_ARRAY => "text[]",
+        oid::VARCHAR_ARRAY => "varchar[]",
+        oid::FLOAT4_ARRAY => "float4[]",
+        oid::FLOAT8_ARRAY => "float8[]",
+        oid::UUID_ARRAY => "uuid[]",
+        oid::INET_ARRAY => "inet[]",
+        oid::CIDR_ARRAY => "cidr[]",
+        oid::MACADDR_ARRAY => "macaddr[]",
+        oid::JSONB_ARRAY => "jsonb[]",
+        _ => "unknown",
+    }
+}
+
+/// Check if an OID represents an array type
+pub fn is_array_oid(oid: u32) -> bool {
+    matches!(
+        oid,
+        oid::BOOL_ARRAY
+            | oid::INT2_ARRAY
+            | oid::INT4_ARRAY
+            | oid::INT8_ARRAY
+            | oid::TEXT_ARRAY
+            | oid::VARCHAR_ARRAY
+            | oid::FLOAT4_ARRAY
+            | oid::FLOAT8_ARRAY
+            | oid::UUID_ARRAY
+            | oid::INET_ARRAY
+            | oid::CIDR_ARRAY
+            | oid::MACADDR_ARRAY
+            | oid::JSONB_ARRAY
+    )
+}
+
+// ==================== UUID Encoding/Decoding ====================
+
+/// Encode a UUID string to 16-byte binary format for PostgreSQL wire protocol.
+/// # Example
+/// ```
+/// use qail_pg::protocol::types::encode_uuid;
+/// let bytes = encode_uuid("550e8400-e29b-41d4-a716-446655440000").unwrap();
+/// assert_eq!(bytes.len(), 16);
+/// ```
+pub fn encode_uuid(uuid_str: &str) -> Result<[u8; 16], String> {
+    // Remove hyphens and parse as hex
+    let hex: String = uuid_str.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 {

@@ -299,3 +299,154 @@ fn reference_tail_to_sql(tail: &str, generator: &dyn SqlGenerator) -> Option<Str
                 "DELETE"
             } else if event.eq_ignore_ascii_case("UPDATE") {
                 "UPDATE"
+            } else {
+                return None;
+            };
+            let (action, next) = parse_fk_action(&tokens, i + 2)?;
+            i = next;
+            // PostgreSQL 15+: ON DELETE SET NULL/SET DEFAULT may name a column subset.
+            if event_sql == "DELETE"
+                && action.starts_with("SET ")
+                && let Some((columns, next)) = parse_fk_column_subset(&tokens, i)
+            {
+                rendered.push(format!(
+                    "ON {event_sql} {action} ({})",
+                    quoted_column_list(&columns, generator)
+                ));
+                i = next;
+            } else {
+                rendered.push(format!("ON {event_sql} {action}"));
+            }
+        } else if tokens[i].eq_ignore_ascii_case("ENFORCED") {
+            rendered.push("ENFORCED".to_string());
+            i += 1;
+        } else if tokens[i].eq_ignore_ascii_case("NOT")
+            && tokens.get(i + 1)?.eq_ignore_ascii_case("ENFORCED")
+        {
+            rendered.push("NOT ENFORCED".to_string());
+            i += 2;
+        } else if tokens[i].eq_ignore_ascii_case("DEFERRABLE") {
+            rendered.push("DEFERRABLE".to_string());
+            i += 1;
+        } else if tokens[i].eq_ignore_ascii_case("NOT")
+            && tokens.get(i + 1)?.eq_ignore_ascii_case("DEFERRABLE")
+        {
+            rendered.push("NOT DEFERRABLE".to_string());
+            i += 2;
+        } else if tokens[i].eq_ignore_ascii_case("INITIALLY") {
+            let mode = tokens.get(i + 1)?;
+            if mode.eq_ignore_ascii_case("DEFERRED") {
+                rendered.push("INITIALLY DEFERRED".to_string());
+            } else if mode.eq_ignore_ascii_case("IMMEDIATE") {
+                rendered.push("INITIALLY IMMEDIATE".to_string());
+            } else {
+                return None;
+            }
+            i += 2;
+        } else {
+            return None;
+        }
+    }
+
+    Some(format!(" {}", rendered.join(" ")))
+}
+
+fn references_target_to_sql(target: &str, generator: &dyn SqlGenerator) -> String {
+    let target = target.trim();
+    if target.is_empty() || contains_statement_delimiter(target) {
+        return generator.quote_identifier(target);
+    }
+
+    let Some((table, rest)) = target.split_once('(') else {
+        return generator.quote_identifier(target);
+    };
+    let Some(close_idx) = rest.find(')') else {
+        return generator.quote_identifier(target);
+    };
+
+    let table = table.trim();
+    let columns = rest[..close_idx]
+        .split(',')
+        .map(str::trim)
+        .collect::<Vec<_>>();
+    if table.is_empty() || columns.is_empty() || columns.iter().any(|col| col.is_empty()) {
+        return generator.quote_identifier(target);
+    }
+
+    let Some(tail) = reference_tail_to_sql(&rest[close_idx + 1..], generator) else {
+        return generator.quote_identifier(target);
+    };
+
+    format!(
+        "{}({}){}",
+        generator.quote_identifier(table),
+        columns
+            .iter()
+            .map(|col| generator.quote_identifier(col))
+            .collect::<Vec<_>>()
+            .join(", "),
+        tail
+    )
+}
+
+fn quoted_column_list(cols: &[String], generator: &dyn SqlGenerator) -> String {
+    cols.iter()
+        .map(|c| generator.quote_identifier(c))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn fk_action_option_to_sql(action: &str) -> Option<&'static str> {
+    match action
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', " ")
+        .as_str()
+    {
+        "cascade" => Some("CASCADE"),
+        "restrict" => Some("RESTRICT"),
+        "no action" => Some("NO ACTION"),
+        "set null" => Some("SET NULL"),
+        "set default" => Some("SET DEFAULT"),
+        _ => None,
+    }
+}
+
+fn fk_deferrable_option_to_sql(deferrable: &str) -> Option<&'static str> {
+    match deferrable
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', " ")
+        .as_str()
+    {
+        "deferrable" => Some("DEFERRABLE"),
+        "deferrable initially deferred" | "initially deferred" => {
+            Some("DEFERRABLE INITIALLY DEFERRED")
+        }
+        "deferrable initially immediate" | "initially immediate" => {
+            Some("DEFERRABLE INITIALLY IMMEDIATE")
+        }
+        _ => None,
+    }
+}
+
+/// FK column list; with `period` the last column is written `PERIOD col`.
+fn fk_column_list(
+    columns: &[String],
+    period: bool,
+    generator: &dyn SqlGenerator,
+) -> Result<String, String> {
+    if !period {
+        return Ok(quoted_column_list(columns, generator));
+    }
+    let Some((last, leading)) = columns.split_last() else {
+        return Err("/* ERROR: PERIOD foreign key needs a period column */".to_string());
+    };
+    let mut parts: Vec<String> = leading
+        .iter()
+        .map(|column| generator.quote_identifier(column))
+        .collect();
+    parts.push(format!("PERIOD {}", generator.quote_identifier(last)));
+    Ok(parts.join(", "))
+}
+
