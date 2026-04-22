@@ -435,3 +435,113 @@ mod tests {
 
     #[test]
     fn a_malformed_config_is_an_error_not_a_silent_default() {
+        let tree = TempTree::new();
+        tree.dir("deltas");
+        tree.write("qail.toml", "[project\nmigrations_dir = broken");
+
+        let err = resolve_deltas_dir_from(&tree.path(""), false)
+            .expect_err("a malformed config must not silently resolve to deltas/");
+
+        assert!(err.to_string().contains("qail.toml"), "{err}");
+    }
+
+    #[test]
+    fn missing_deltas_reports_where_it_looked() {
+        let tree = TempTree::new();
+        tree.write("qail.toml", "[project]\nname = \"t\"\n");
+
+        let err = resolve_deltas_dir_from(&tree.path(""), false).expect_err("nothing to resolve");
+
+        assert!(
+            err.to_string().contains("deltas"),
+            "the error must name the path it searched: {err}"
+        );
+    }
+
+    #[test]
+    fn stable_checksum_distinguishes_column_renames() {
+        let rename_a = Qail {
+            action: Action::Mod,
+            table: "users".to_string(),
+            columns: vec![Expr::Named("email -> email_address".to_string())],
+            ..Default::default()
+        };
+        let rename_b = Qail {
+            action: Action::Mod,
+            table: "users".to_string(),
+            columns: vec![Expr::Named("email -> primary_email".to_string())],
+            ..Default::default()
+        };
+
+        let a = stable_cmds_checksum(&[rename_a]);
+        let b = stable_cmds_checksum(&[rename_b]);
+        assert_ne!(a, b, "different renames must produce different checksums");
+    }
+
+    #[test]
+    fn stable_checksum_matches_checksums_stored_by_earlier_releases() {
+        use qail_core::ast::Constraint;
+        let make = Qail::make("users").columns_expr([
+            Expr::Def {
+                name: "id".to_string(),
+                data_type: "uuid".to_string(),
+                constraints: vec![Constraint::PrimaryKey],
+            },
+            Expr::Def {
+                name: "email".to_string(),
+                data_type: "text".to_string(),
+                constraints: vec![Constraint::Unique],
+            },
+        ]);
+        // md5 of the material 0366db8d hashed: SQL + QAIL-CMD/1 framed Display.
+        assert_eq!(
+            stable_cmds_checksum(&[make]),
+            "fb09a6e16b414a53c3b270c0af06f881"
+        );
+    }
+
+    #[test]
+    fn stable_checksum_uses_index_def_table() {
+        let idx_users = Qail {
+            action: Action::Index,
+            table: String::new(),
+            index_def: Some(Box::new(IndexDef {
+                name: "idx_lookup".to_string(),
+                table: "users".to_string(),
+                columns: vec!["email".to_string()],
+                unique: false,
+                index_type: None,
+                include: vec![],
+                concurrently: false,
+                where_clause: None,
+                nulls_not_distinct: false,
+                storage_params: vec![],
+            })),
+            ..Default::default()
+        };
+        let idx_orgs = Qail {
+            action: Action::Index,
+            table: String::new(),
+            index_def: Some(Box::new(IndexDef {
+                name: "idx_lookup".to_string(),
+                table: "organizations".to_string(),
+                columns: vec!["email".to_string()],
+                unique: false,
+                index_type: None,
+                include: vec![],
+                concurrently: false,
+                where_clause: None,
+                nulls_not_distinct: false,
+                storage_params: vec![],
+            })),
+            ..Default::default()
+        };
+
+        let users = stable_cmds_checksum(&[idx_users]);
+        let orgs = stable_cmds_checksum(&[idx_orgs]);
+        assert_ne!(
+            users, orgs,
+            "index checksums must differ when target tables differ"
+        );
+    }
+}
