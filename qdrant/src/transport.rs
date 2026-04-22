@@ -459,3 +459,118 @@ fn parse_connect_url(url: &str) -> QdrantResult<ConnectEndpoint> {
                 "Unsupported Qdrant URL scheme: {}",
                 other
             )));
+        }
+    };
+    let host = uri
+        .host()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| QdrantError::Connection("URL host is required".to_string()))?
+        .to_string();
+    if uri.path() != "/" || uri.query().is_some() {
+        return Err(QdrantError::Connection(
+            "Qdrant URL must not include a path, query, or fragment".to_string(),
+        ));
+    }
+    let port = uri.port_u16().unwrap_or(6334);
+
+    Ok(ConnectEndpoint { host, port, tls })
+}
+
+fn socket_addr(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{}]:{}", host, port)
+    } else {
+        format!("{}:{}", host, port)
+    }
+}
+
+/// Frame a protobuf message for gRPC transport.
+///
+/// gRPC uses a 5-byte header:
+/// - 1 byte: compression flag (0 = uncompressed)
+/// - 4 bytes: message length (big-endian)
+fn grpc_frame(message: Bytes) -> QdrantResult<Bytes> {
+    let len = grpc_frame_len(message.len())?;
+    let capacity = message
+        .len()
+        .checked_add(5)
+        .ok_or_else(|| QdrantError::Encode("gRPC request frame size overflow".to_string()))?;
+    let mut frame = BytesMut::with_capacity(capacity);
+
+    frame.put_u8(0);
+    frame.put_u32(len);
+    frame.extend_from_slice(&message);
+
+    Ok(frame.freeze())
+}
+
+fn grpc_frame_len(len: usize) -> QdrantResult<u32> {
+    u32::try_from(len).map_err(|_| {
+        QdrantError::Encode(format!(
+            "gRPC request frame too large: {} bytes (max {})",
+            len,
+            u32::MAX
+        ))
+    })
+}
+
+fn reject_nonzero_grpc_status(headers: &http::HeaderMap) -> QdrantResult<()> {
+    let Some(status) = headers.get("grpc-status") else {
+        return Ok(());
+    };
+    if status == "0" {
+        return Ok(());
+    }
+
+    let message = headers
+        .get("grpc-message")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("Unknown error");
+    Err(QdrantError::Grpc(format!(
+        "gRPC status {}: {}",
+        status.to_str().unwrap_or("?"),
+        message
+    )))
+}
+
+/// Remove gRPC framing from response.
+/// Returns empty Bytes if response has no body (common for write operations).
+fn grpc_unframe(mut data: Bytes) -> QdrantResult<Bytes> {
+    if data.is_empty() {
+        return Ok(Bytes::new());
+    }
+
+    if data.len() < 5 {
+        return Err(QdrantError::Decode(
+            "Response too short for gRPC frame".to_string(),
+        ));
+    }
+
+    let compress = data.get_u8();
+    if compress != 0 {
+        return Err(QdrantError::Decode(format!(
+            "Unsupported compressed gRPC response frame: {}",
+            compress
+        )));
+    }
+    let len = data.get_u32() as usize;
+
+    if len > MAX_GRPC_RESPONSE_BYTES.saturating_sub(5) {
+        return Err(QdrantError::Decode(format!(
+            "gRPC response frame too large: {} bytes (max {})",
+            len,
+            MAX_GRPC_RESPONSE_BYTES.saturating_sub(5)
+        )));
+    }
+
+    if data.len() < len {
+        return Err(QdrantError::Decode(format!(
+            "Response truncated: expected {} bytes, got {}",
+            len,
+            data.len()
+        )));
+    }
+    if data.len() != len {
+        return Err(QdrantError::Decode(format!(
+            "Trailing bytes after gRPC response frame: expected {} bytes, got {}",
+            len,
