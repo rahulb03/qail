@@ -265,3 +265,137 @@ impl PgError {
             return true;
         }
 
+        let Some(code) = self.sqlstate() else {
+            return false;
+        };
+
+        matches!(
+            code,
+            // serialization_failure — MVCC conflict, safe to retry
+            "40001"
+            // deadlock_detected — PG auto-aborts one participant
+            | "40P01"
+            // cannot_connect_now — hot-standby recovery in progress
+            | "57P03"
+            // admin_shutdown / crash_shutdown — server restarting
+            | "57P01"
+            | "57P02"
+        ) || code.starts_with("08") // connection_exception class
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ColumnInfo, PgError, TLS_UNSUPPORTED_BY_SERVER};
+    use crate::protocol::FieldDescription;
+
+    #[test]
+    fn tls_sentinel_matches_only_the_exact_message() {
+        assert!(PgError::tls_unsupported_by_server().is_tls_unsupported_by_server());
+        // Substring-containing messages must NOT match — a widening back to
+        // .contains() would silently downgrade cert failures to plaintext.
+        let prefixed = PgError::Connection(format!("connect failed: {TLS_UNSUPPORTED_BY_SERVER}"));
+        let suffixed = PgError::Connection(format!("{TLS_UNSUPPORTED_BY_SERVER}: retrying"));
+        let handshake = PgError::Connection("TLS handshake failed: bad cert".to_string());
+        assert!(!prefixed.is_tls_unsupported_by_server());
+        assert!(!suffixed.is_tls_unsupported_by_server());
+        assert!(!handshake.is_tls_unsupported_by_server());
+        assert!(
+            !PgError::Protocol(TLS_UNSUPPORTED_BY_SERVER.to_string())
+                .is_tls_unsupported_by_server()
+        );
+    }
+
+    fn field(name: &str, type_oid: u32) -> FieldDescription {
+        FieldDescription {
+            name: name.to_string(),
+            table_oid: 0,
+            column_attr: 0,
+            type_oid,
+            type_size: -1,
+            type_modifier: -1,
+            format: 0,
+        }
+    }
+
+    #[test]
+    fn column_info_preserves_first_duplicate_column_name() {
+        let info = ColumnInfo::from_fields(&[field("id", 23), field("id", 25)]);
+
+        assert_eq!(info.name_to_index.get("id").copied(), Some(0));
+        assert_eq!(info.oids, vec![23, 25]);
+    }
+}
+
+/// Result type for PostgreSQL operations.
+pub type PgResult<T> = Result<T, PgError>;
+
+#[inline]
+pub(crate) fn is_ignorable_session_message(msg: &crate::protocol::BackendMessage) -> bool {
+    matches!(
+        msg,
+        crate::protocol::BackendMessage::NoticeResponse(_)
+            | crate::protocol::BackendMessage::ParameterStatus { .. }
+    )
+}
+
+#[inline]
+pub(crate) fn unexpected_backend_message(
+    phase: &str,
+    msg: &crate::protocol::BackendMessage,
+) -> PgError {
+    PgError::Protocol(format!(
+        "Unexpected backend message during {} phase: {:?}",
+        phase, msg
+    ))
+}
+
+#[inline]
+pub(crate) fn is_ignorable_session_msg_type(msg_type: u8) -> bool {
+    matches!(msg_type, b'N' | b'S')
+}
+
+#[inline]
+pub(crate) fn unexpected_backend_msg_type(phase: &str, msg_type: u8) -> PgError {
+    let printable = if msg_type.is_ascii_graphic() {
+        msg_type as char
+    } else {
+        '?'
+    };
+    PgError::Protocol(format!(
+        "Unexpected backend message type during {} phase: byte={} char={}",
+        phase, msg_type, printable
+    ))
+}
+
+/// Result of a query that returns rows (SELECT/GET).
+#[derive(Debug, Clone)]
+pub struct QueryResult {
+    /// Column names from RowDescription.
+    pub columns: Vec<String>,
+    /// Rows of text-decoded values (None = NULL).
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
+/// PostgreSQL result-column wire format.
+///
+/// - `Text` (0): server sends textual column values.
+/// - `Binary` (1): server sends binary column values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResultFormat {
+    /// Text format (`0`)
+    #[default]
+    Text,
+    /// Binary format (`1`)
+    Binary,
+}
+
+impl ResultFormat {
+    #[inline]
+    pub(crate) fn as_wire_code(self) -> i16 {
+        match self {
+            ResultFormat::Text => crate::protocol::PgEncoder::FORMAT_TEXT,
+            ResultFormat::Binary => crate::protocol::PgEncoder::FORMAT_BINARY,
+        }
+    }
+}
