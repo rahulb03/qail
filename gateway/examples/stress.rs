@@ -302,3 +302,105 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let tables = [
                     "harbors",
                     "vessels",
+                    "odysseys",
+                    "operators",
+                    "destinations",
+                ];
+                let table = tables[(i as usize) % tables.len()];
+                let limit = (i % 10) + 1;
+                let req = client.get(format!("{}/api/{}?limit={}", base, table, limit));
+                do_request(&metrics, req).await;
+            },
+        )
+        .await;
+    }
+
+    // ── Phase 3: Write Storm ───────────────────────────────────
+    {
+        println!(
+            "\n✏️  Phase 3: Write Storm ({} concurrent, {}s)",
+            config.concurrency,
+            config.duration.as_secs()
+        );
+        let m = Arc::new(PhaseMetrics::new());
+        run_phase(
+            "Write Storm (POST)",
+            config.concurrency,
+            config.duration,
+            &client,
+            &config.base_url,
+            &m,
+            |client, base, metrics, i| async move {
+                let body = serde_json::json!({
+                    "name": format!("StressHarbor-{}", i),
+                    "slug": format!("stress-harbor-{}", i),
+                    "is_active": false,
+                });
+                let req = client.post(format!("{}/api/harbors", base)).json(&body);
+                do_request(&metrics, req).await;
+            },
+        )
+        .await;
+    }
+
+    // ── Phase 4: Mixed CRUD ────────────────────────────────────
+    {
+        let c = config.concurrency * 2;
+        println!(
+            "\n🔀 Phase 4: Mixed CRUD ({} concurrent, {}s)",
+            c,
+            (config.duration.as_secs() as f64 * 1.5) as u64
+        );
+        let m = Arc::new(PhaseMetrics::new());
+        let mixed_duration = Duration::from_secs((config.duration.as_secs() as f64 * 1.5) as u64);
+        run_phase(
+            "Mixed CRUD",
+            c,
+            mixed_duration,
+            &client,
+            &config.base_url,
+            &m,
+            |client, base, metrics, i| async move {
+                let op = i % 10;
+                match op {
+                    // 60% reads across tables
+                    0..=2 => {
+                        let req = client.get(format!("{}/api/harbors?limit=10", base));
+                        do_request(&metrics, req).await;
+                    }
+                    3..=4 => {
+                        let req = client.get(format!("{}/api/vessels?limit=10", base));
+                        do_request(&metrics, req).await;
+                    }
+                    5 => {
+                        let req = client.get(format!("{}/api/odysseys?limit=10", base));
+                        do_request(&metrics, req).await;
+                    }
+                    // 20% creates
+                    6..=7 => {
+                        let body = serde_json::json!({
+                            "name": format!("Mixed-Harbor-{}", i),
+                            "slug": format!("mixed-harbor-{}", i),
+                            "is_active": false,
+                        });
+                        let req = client.post(format!("{}/api/harbors", base)).json(&body);
+                        do_request(&metrics, req).await;
+                    }
+                    // 10% operators
+                    8 => {
+                        let req = client.get(format!("{}/api/operators?limit=5", base));
+                        do_request(&metrics, req).await;
+                    }
+                    // 10% destinations
+                    _ => {
+                        let req = client.get(format!("{}/api/destinations?limit=5", base));
+                        do_request(&metrics, req).await;
+                    }
+                }
+            },
+        )
+        .await;
+    }
+
+    // ── Phase 5: Burst (rate limiter test) ─────────────────────
+    {
