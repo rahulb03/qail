@@ -105,3 +105,111 @@ curl -X POST http://localhost:8080/qail \
   -H "X-User-Role: admin" \
   -H "X-Tenant-ID: operator-456" \
   -d 'get orders fields id, total limit 10'
+```
+
+> **⚠️ Security:** Dev mode is blocked from starting if bind address is not `localhost` or if `JWT_SECRET` is unset. This prevents accidental production exposure.
+
+---
+
+## 3. RLS Context Mapping
+
+The gateway maps `AuthContext` → `RlsContext` for Postgres-native RLS:
+
+| AuthContext field | RLS session variable | PostgreSQL usage |
+|---|---|---|
+| `tenant_id` | `app.current_tenant_id` | `current_setting('app.current_tenant_id')` |
+| `role == "administrator" \| "Administrator"` | Super admin bypass | Skips RLS entirely |
+
+### How It's Applied
+
+```sql
+-- Pipelined in a single roundtrip (no extra latency)
+BEGIN;
+SET LOCAL statement_timeout = 5000;
+SET LOCAL app.is_global = 'false';
+SELECT set_config('app.current_tenant_id', 'op-123', true),
+       set_config('app.is_super_admin', 'false', true);
+
+-- Your query runs here (same roundtrip)
+SELECT id, name FROM users WHERE active = true;
+```
+
+All `SET LOCAL` variables reset automatically when `COMMIT` runs on connection release.
+
+---
+
+## 4. Tenant Resolution (Missing tenant_id)
+
+Some JWTs only contain `user_id` without `tenant_id`. The gateway resolves this at startup:
+
+```
+Startup: SELECT id, tenant_id FROM users → user_tenant_map cache
+Runtime: auth.enrich_with_operator_map(&cache) fills in tenant_id
+```
+
+**Rules:**
+- Does NOT overwrite existing `tenant_id` from JWT
+- Skips anonymous users
+- Cache is `Arc<RwLock<HashMap<String, String>>>` — thread-safe reads
+
+---
+
+## 5. RLS Policy Examples
+
+### Basic tenant isolation
+
+```sql
+CREATE POLICY tenant_isolation ON orders
+  FOR ALL
+  TO app_user
+  USING (tenant_id = current_setting('app.current_tenant_id')::uuid);
+```
+
+If an existing schema still names its tenant column `operator_id`, compare that column to `app.current_tenant_id`; do not use the removed `app.current_operator_id` session key.
+
+### Agent-scoped access (removed in 2.0)
+
+The `app.current_agent_id` session variable is no longer set. Policies that
+still reference it read `NULL` via `current_setting('app.current_agent_id',
+true)` (their agent branch never matches) — and THROW if they omit
+`missing_ok=true`. Migrate such policies to `app.current_user_id` or drop the
+branch before deploying v2.
+
+### In QAIL schema syntax
+
+```
+policy tenant_isolation on orders
+  for all
+  to app_user
+  using $$ tenant_id = current_setting('app.current_tenant_id')::uuid $$
+```
+
+---
+
+## 6. Environment Variables Reference
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `DATABASE_URL` | Yes | — | PostgreSQL connection string |
+| `BIND_ADDRESS` | No | `0.0.0.0:8080` | Server bind address |
+| `JWT_SECRET` | Prod: Yes | — | HMAC secret for JWT validation |
+| `JWT_PUBLIC_KEY` | Alt | — | RSA public key (PEM) for RS256 |
+| `QAIL_DEV_MODE` | No | `false` | Enable header-based auth (dev only) |
+| `ADMIN_TOKEN` | No | — | Bearer token for `/health/internal` and `/metrics` |
+| `RATE_LIMIT_RATE` | No | `100` | Requests per second |
+| `POOL_MIN_CONNECTIONS` | No | `5` | Minimum PG pool connections |
+| `STATEMENT_TIMEOUT_MS` | No | `5000` | Query timeout in milliseconds |
+
+---
+
+## 7. Security Guarantees
+
+- **No RLS bypass via JWT claims** — `is_super_admin` in JWT extra claims is ignored; only `role == "administrator" | "Administrator"` grants bypass
+- **Integer tenant_id rejected** — `tenant_id: 42` causes full JWT parse failure, not silent coercion
+- **Legacy operator_id not promoted** — `operator_id` remains an extra claim and cannot silently become tenant scope
+- **Empty sub detected** — `sub: ""` correctly fails `is_authenticated()`
+- **FinanceAdmin scoped** — Finance roles do NOT bypass RLS; use database-level policies
+- **Connection safety** — `PooledConnection::Drop` destroys unreleased connections to prevent cross-tenant leaks
+- **SET LOCAL scoping** — All RLS variables are transaction-scoped; `COMMIT` resets everything
+
+All guarantees are verified by 11 red-team tests in `gateway/src/auth.rs`.
