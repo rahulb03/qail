@@ -396,3 +396,103 @@ fn write_cte_body_on_a_registered_table_is_scoped() {
         .with_rls(&ctx)
         .expect("scope nested write body");
     let (sql, params) = native(&cmd);
+    assert_eq!(
+        sql,
+        "WITH gone AS (DELETE FROM _gap_scoped_orders \
+         WHERE status = $1 AND _gap_scoped_orders.tenant_id = $2 RETURNING id) \
+         SELECT * FROM gone"
+    );
+    assert_eq!(text_params(&params), ["void", "t-1"]);
+    let preview = cmd.to_sql();
+    assert!(preview.contains("tenant_id = 't-1'"), "{preview}");
+
+    let made = || {
+        Qail::add("_gap_scoped_orders")
+            .set_value("status", "new_row")
+            .returning(["id"])
+    };
+
+    // Copying the scoped body's rows into an unregistered table would drop
+    // the scope: INSERT ... SELECT into an unregistered target is refused.
+    let mut copy = Qail::add("_gap_unscoped_log")
+        .columns(["id"])
+        .with("made", made());
+    copy.source_query = Some(Box::new(Qail::get("made").columns(["id"])));
+    let err = copy
+        .with_rls(&ctx)
+        .expect_err("unregistered INSERT ... SELECT target");
+    assert!(
+        matches!(
+            err,
+            qail_core::error::QailBuildError::RlsInsertSelectUnsupported { .. }
+        ),
+        "{err:?}"
+    );
+
+    // A write CTE on a write statement that copies nothing: the INSERT body
+    // is stamped too.
+    let outer = Qail::del("_gap_unscoped_log")
+        .eq("id", 0)
+        .with("made", made())
+        .with_rls(&ctx)
+        .expect("scope write CTE on delete");
+    let (sql, params) = native(&outer);
+    assert_eq!(
+        sql,
+        "WITH made AS (INSERT INTO _gap_scoped_orders (status, tenant_id) VALUES ($1, $2) \
+         RETURNING id) DELETE FROM _gap_unscoped_log WHERE id = $3"
+    );
+    assert_eq!(text_params(&params), ["new_row", "t-1", "0"]);
+
+    // Missing scope still fails closed inside the CTE body.
+    let err = Qail::get("gone")
+        .with("gone", Qail::del("_gap_scoped_orders").returning(["id"]))
+        .with_rls(&qail_core::rls::RlsContext::user("u-1"))
+        .expect_err("tenant body under user-only context");
+    assert!(
+        matches!(
+            err,
+            qail_core::error::QailBuildError::RlsScopeMissing { .. }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn write_cte_columns_follow_returning_not_target_columns() {
+    let cmd = Qail::get("made").with(
+        "made",
+        Qail::add("orders")
+            .columns(["status", "note"])
+            .values(["a", "b"])
+            .returning(["id"]),
+    );
+    assert!(cmd.ctes[0].columns.is_empty());
+    let (sql, _) = native(&cmd);
+    assert!(sql.starts_with("WITH made AS (INSERT"), "{sql}");
+}
+
+// ── B6: ON CONFLICT ON CONSTRAINT ───────────────────────────────────
+
+#[test]
+fn on_conflict_on_constraint_targets() {
+    let nothing = Qail::add("orders")
+        .set_value("id", 1)
+        .on_conflict_constraint_nothing("orders_pkey");
+    assert_eq!(
+        native(&nothing).0,
+        "INSERT INTO orders (id) VALUES ($1) ON CONFLICT ON CONSTRAINT orders_pkey DO NOTHING"
+    );
+    assert!(
+        nothing
+            .to_sql()
+            .contains(" ON CONFLICT ON CONSTRAINT orders_pkey DO NOTHING"),
+        "{}",
+        nothing.to_sql()
+    );
+
+    let update = Qail::add("orders")
+        .set_value("id", 1)
+        .set_value("status", "paid")
+        .on_conflict_constraint_update(
+            "orders_pkey",

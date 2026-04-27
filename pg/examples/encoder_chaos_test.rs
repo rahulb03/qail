@@ -216,3 +216,112 @@ fn main() {
         (
             "GET with FULL JOIN",
             Qail::get("users").join(JoinKind::Full, "orders", "users.id", "orders.user_id"),
+        ),
+        (
+            "GET with CROSS JOIN",
+            Qail::get("users").join(JoinKind::Cross, "orders", "users.id", "orders.user_id"),
+        ),
+        // Edge: aggregates
+        ("GET with COUNT(*)", {
+            let mut q = Qail::get("users");
+            q.columns = vec![Expr::Aggregate {
+                col: "*".to_string(),
+                func: AggregateFunc::Count,
+                distinct: false,
+                filter: None,
+                alias: None,
+                args: vec![],
+                order_by: vec![],
+                within_group: vec![],
+            }];
+            q
+        }),
+        ("GET with SUM", {
+            let mut q = Qail::get("users");
+            q.columns = vec![Expr::Aggregate {
+                col: "amount".to_string(),
+                func: AggregateFunc::Sum,
+                distinct: false,
+                filter: None,
+                alias: None,
+                args: vec![],
+                order_by: vec![],
+                within_group: vec![],
+            }];
+            q
+        }),
+        ("GET with COUNT DISTINCT", {
+            let mut q = Qail::get("users");
+            q.columns = vec![Expr::Aggregate {
+                col: "email".to_string(),
+                func: AggregateFunc::Count,
+                distinct: true,
+                filter: None,
+                alias: None,
+                args: vec![],
+                order_by: vec![],
+                within_group: vec![],
+            }];
+            q
+        }),
+    ];
+
+    for (label, cmd) in &dml_tests {
+        // Test encode_cmd (wire protocol)
+        match AstEncoder::encode_cmd(cmd) {
+            Ok(_) => pass += 1,
+            Err(e) => {
+                println!("  ❌ encode_cmd Err on '{}': {}", label, e);
+                fail += 1;
+            }
+        }
+
+        // Test encode_cmd_sql (SQL string)
+        match AstEncoder::encode_cmd_sql(cmd) {
+            Ok(_) => pass += 1,
+            Err(e) => {
+                println!("  ❌ encode_cmd_sql Err on '{}': {}", label, e);
+                fail += 1;
+            }
+        }
+    }
+    println!(
+        "  ✅ {}/{} DML encode tests passed (x2 for wire+sql)",
+        pass,
+        dml_tests.len() * 2
+    );
+
+    // ═══════════════════════════════════════════════════
+    // 2. DDL Actions — must not panic
+    // ═══════════════════════════════════════════════════
+    println!("\n── 2. DDL Action Encoding ──");
+    let ddl_start = pass;
+
+    let ddl_tests: Vec<(&str, Qail)> = vec![
+        ("MAKE table", {
+            let mut q = Qail::get("users");
+            q.action = Action::Make;
+            q.columns = vec![Expr::Named("id".into()), Expr::Named("name".into())];
+            q
+        }),
+        ("DROP table", {
+            let mut q = Qail::get("users");
+            q.action = Action::Drop;
+            q
+        }),
+        ("INDEX", {
+            let mut q = Qail::get("users");
+            q.action = Action::Index;
+            q.columns = vec![Expr::Named("email".into())];
+            q
+        }),
+        ("DROP INDEX", {
+            let mut q = Qail::get("users_email_idx");
+            q.action = Action::DropIndex;
+            q
+        }),
+        ("ALTER add column", {
+            let mut q = Qail::get("users");
+            q.action = Action::Alter;
+            q.columns = vec![Expr::Named("phone".into())];
+            q
