@@ -96,3 +96,101 @@ impl PgDriverBuilder {
 
     /// Enable mTLS using client certificate/key config.
     pub fn mtls(mut self, config: TlsConfig) -> Self {
+        self.connect_options.mtls = Some(config);
+        self.connect_options.tls_mode = TlsMode::Require;
+        self
+    }
+
+    /// Override password-auth policy.
+    pub fn auth_settings(mut self, settings: AuthSettings) -> Self {
+        self.connect_options.auth = settings;
+        self
+    }
+
+    /// Set SCRAM channel-binding mode.
+    pub fn channel_binding_mode(mut self, mode: ScramChannelBindingMode) -> Self {
+        self.connect_options.auth.channel_binding = mode;
+        self
+    }
+
+    /// Opt into Linux io_uring for plain TCP transport.
+    pub fn io_uring(mut self, enabled: bool) -> Self {
+        self.connect_options.io_uring = enabled;
+        self
+    }
+
+    /// Set a stateful Kerberos/GSS/SSPI token provider.
+    pub fn gss_token_provider(mut self, provider: GssTokenProvider) -> Self {
+        self.connect_options.gss_token_provider = Some(provider);
+        self
+    }
+
+    /// Add a custom StartupMessage parameter.
+    ///
+    /// Example: `.startup_param("application_name", "qail-replica")`
+    pub fn startup_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        let key = key.into();
+        let value = value.into();
+        self.connect_options
+            .startup_params
+            .retain(|(existing, _)| !existing.eq_ignore_ascii_case(&key));
+        self.connect_options.startup_params.push((key, value));
+        self
+    }
+
+    /// Enable logical replication startup mode (`replication=database`).
+    ///
+    /// This is required before issuing commands like `IDENTIFY_SYSTEM` or
+    /// `CREATE_REPLICATION_SLOT` on a replication connection.
+    pub fn logical_replication(mut self) -> Self {
+        self.connect_options
+            .startup_params
+            .retain(|(k, _)| !k.eq_ignore_ascii_case("replication"));
+        self.connect_options
+            .startup_params
+            .push(("replication".to_string(), "database".to_string()));
+        self
+    }
+
+    /// Connect to PostgreSQL using the configured parameters.
+    pub async fn connect(self) -> PgResult<PgDriver> {
+        let host = self.host.unwrap_or_else(|| "127.0.0.1".to_string());
+        let port = self.port.unwrap_or(5432);
+        let user = self
+            .user
+            .ok_or_else(|| PgError::Connection("User is required".to_string()))?;
+        let database = self
+            .database
+            .ok_or_else(|| PgError::Connection("Database is required".to_string()))?;
+
+        let password = self.password;
+        let options = self.connect_options;
+
+        if let Some(timeout) = self.timeout {
+            let options = options.clone();
+            tokio::time::timeout(
+                timeout,
+                PgDriver::connect_with_options(
+                    &host,
+                    port,
+                    &user,
+                    &database,
+                    password.as_deref(),
+                    options,
+                ),
+            )
+            .await
+            .map_err(|_| PgError::Timeout(format!("connection after {:?}", timeout)))?
+        } else {
+            PgDriver::connect_with_options(
+                &host,
+                port,
+                &user,
+                &database,
+                password.as_deref(),
+                options,
+            )
+            .await
+        }
+    }
+}
