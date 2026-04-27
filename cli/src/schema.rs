@@ -114,3 +114,119 @@ fn rls_coverage_stats(
 }
 
 /// Validate a QAIL schema file with detailed error reporting.
+/// When `src_dir` is provided, also scans source for query validation + RLS audit.
+pub fn check_schema(
+    schema_path: &str,
+    src_dir: Option<&str>,
+    migrations_dir: &str,
+    nplus1_deny: bool,
+) -> Result<()> {
+    if schema_path.contains(':') && !schema_path.starts_with("postgres") {
+        let parts: Vec<&str> = schema_path.splitn(2, ':').collect();
+        if parts.len() == 2 {
+            println!(
+                "{} {} → {}",
+                "Checking migration:".cyan().bold(),
+                parts[0].yellow(),
+                parts[1].yellow()
+            );
+            return check_migration(parts[0], parts[1]);
+        }
+    }
+
+    // Single schema file validation
+    println!(
+        "{} {}",
+        "Checking schema:".cyan().bold(),
+        schema_path.yellow()
+    );
+
+    let content = qail_core::schema_source::read_qail_schema_source(schema_path)
+        .map_err(|e| anyhow::anyhow!("Failed to read schema source '{}': {}", schema_path, e))?;
+
+    match parse_qail(&content) {
+        Ok(schema) => {
+            if let Err(validation_errors) = schema.validate() {
+                return Err(anyhow::anyhow!(
+                    "Schema validation failed:\n{}",
+                    validation_errors.join("\n")
+                ));
+            }
+
+            println!("{}", "✓ Schema is valid".green().bold());
+            println!("  Tables: {}", schema.tables.len());
+
+            // Detailed breakdown
+            let mut total_columns = 0;
+            let mut primary_keys = 0;
+            let mut unique_constraints = 0;
+
+            for table in schema.tables.values() {
+                total_columns += table.columns.len();
+                for col in &table.columns {
+                    if col.primary_key {
+                        primary_keys += 1;
+                    }
+                    if col.unique {
+                        unique_constraints += 1;
+                    }
+                }
+            }
+
+            println!("  Columns: {}", total_columns);
+            println!("  Indexes: {}", schema.indexes.len());
+            println!("  Migration Hints: {}", schema.migrations.len());
+
+            if primary_keys > 0 {
+                println!("  {} {} primary key(s)", "✓".green(), primary_keys);
+            }
+            if unique_constraints > 0 {
+                println!(
+                    "  {} {} unique constraint(s)",
+                    "✓".green(),
+                    unique_constraints
+                );
+            }
+
+            // Source scan + RLS audit (when --src is provided)
+            if let Some(src) = src_dir {
+                println!();
+                println!("{}", "── Source Validation & RLS Audit ──".cyan().bold());
+                validate_source_audit_dir(src)?;
+                let mut source_schema_error_count = 0usize;
+
+                // Use build module's Schema (has rls_enabled detection)
+                let mut build_schema = qail_core::build::Schema::parse(&content)
+                    .map_err(|e| anyhow::anyhow!("Failed to parse schema for audit: {}", e))?;
+
+                // Merge migrations if directory exists
+                let merged = merge_migrations_for_source_audit(&mut build_schema, migrations_dir)?;
+                if merged > 0 {
+                    println!(
+                        "  {} Merged {} schema changes from {}",
+                        "✓".green(),
+                        merged,
+                        migrations_dir
+                    );
+                }
+
+                // Show RLS-enabled tables
+                let rls_tables = build_schema.rls_tables();
+                if rls_tables.is_empty() {
+                    println!("  {} No RLS-enabled tables detected", "ℹ".dimmed());
+                } else {
+                    println!(
+                        "  {} {} RLS-enabled table(s): {}",
+                        "🔐".to_string().green(),
+                        rls_tables.len(),
+                        rls_tables.join(", ").yellow()
+                    );
+                }
+
+                // Scan source files
+                let usages = qail_core::build::scan_source_files(src);
+
+                if usages.is_empty() {
+                    println!("  {} No Qail queries found in {}", "ℹ".dimmed(), src);
+                } else {
+                    // Run validation + RLS audit

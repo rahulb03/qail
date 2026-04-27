@@ -345,3 +345,177 @@ fn parse_first_column_payload_zerocopy(payload: Bytes) -> PgResult<Option<Bytes>
     Ok(first_column)
 }
 
+#[inline]
+fn parse_first_four_columns_payload_zerocopy(
+    payload: Bytes,
+    columns: &mut [Option<Bytes>; 4],
+) -> PgResult<()> {
+    if payload.len() < 2 {
+        return Err(PgError::Protocol("DataRow payload too short".into()));
+    }
+
+    let raw_count = i16::from_be_bytes([payload[0], payload[1]]);
+    if raw_count < 0 {
+        return Err(PgError::Protocol(format!(
+            "DataRow invalid column count: {}",
+            raw_count
+        )));
+    }
+    let column_count = raw_count as usize;
+    if column_count > (payload.len() - 2) / 4 + 1 {
+        return Err(PgError::Protocol(format!(
+            "DataRow claims {} columns but payload is only {} bytes",
+            column_count,
+            payload.len()
+        )));
+    }
+    if column_count != 4 {
+        return Err(PgError::Protocol(format!(
+            "DataRow fast-path expects exactly 4 columns, got {}",
+            column_count
+        )));
+    }
+
+    let mut pos = 2usize;
+    for slot in columns.iter_mut() {
+        if pos + 4 > payload.len() {
+            return Err(PgError::Protocol(
+                "DataRow truncated: missing column length".into(),
+            ));
+        }
+
+        let len = i32::from_be_bytes([
+            payload[pos],
+            payload[pos + 1],
+            payload[pos + 2],
+            payload[pos + 3],
+        ]);
+        pos += 4;
+
+        if len == -1 {
+            *slot = None;
+            continue;
+        }
+        if len < -1 {
+            return Err(PgError::Protocol(format!(
+                "DataRow invalid column length: {}",
+                len
+            )));
+        }
+
+        let len = len as usize;
+        if len > payload.len().saturating_sub(pos) {
+            return Err(PgError::Protocol(
+                "DataRow truncated: column data exceeds payload".into(),
+            ));
+        }
+        *slot = Some(payload.slice(pos..pos + len));
+        pos += len;
+    }
+
+    if pos != payload.len() {
+        return Err(PgError::Protocol("DataRow has trailing bytes".into()));
+    }
+
+    Ok(())
+}
+
+impl PgConnection {
+    #[inline]
+    fn stream_requires_flush(&self) -> bool {
+        use super::stream::PgStream;
+
+        match &self.stream {
+            PgStream::Tcp(_) => false,
+            PgStream::Tls(_) => true,
+            #[cfg(all(target_os = "linux", feature = "native-io-uring"))]
+            PgStream::Uring(_) => false,
+            #[cfg(unix)]
+            PgStream::Unix(_) => false,
+            #[cfg(all(feature = "enterprise-gssapi", target_os = "linux"))]
+            PgStream::GssEnc(_) => true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_io_desynced(&mut self) {
+        self.io_desynced = true;
+    }
+
+    #[inline]
+    pub(crate) fn is_io_desynced(&self) -> bool {
+        self.io_desynced
+    }
+
+    #[inline]
+    fn protocol_desync<T>(&mut self, msg: String) -> PgResult<T> {
+        self.mark_io_desynced();
+        Err(PgError::Protocol(msg))
+    }
+
+    #[inline]
+    fn protocol_desync_error<T>(&mut self, err: PgError) -> PgResult<T> {
+        match err {
+            PgError::Protocol(msg) => self.protocol_desync(msg),
+            err => {
+                self.mark_io_desynced();
+                Err(err)
+            }
+        }
+    }
+
+    #[inline]
+    fn connection_desync<T>(&mut self, msg: String) -> PgResult<T> {
+        self.mark_io_desynced();
+        Err(PgError::Connection(msg))
+    }
+
+    /// Send queued statement `Close` messages and drain until `ReadyForQuery`.
+    ///
+    /// We ignore `26000 prepared statement ... does not exist` because this
+    /// can happen after failover or server-side invalidation, and in that case
+    /// local state is already being reconciled by retry paths.
+    async fn flush_pending_statement_closes(&mut self) -> PgResult<()> {
+        if self.draining_statement_closes || self.pending_statement_closes.is_empty() {
+            return Ok(());
+        }
+
+        self.draining_statement_closes = true;
+        let close_names = std::mem::take(&mut self.pending_statement_closes);
+
+        let estimated_payload_len: usize = close_names
+            .iter()
+            .map(|name| 16usize.saturating_add(name.len()))
+            .sum();
+        let mut buf = BytesMut::with_capacity(estimated_payload_len.saturating_add(5));
+        for stmt_name in &close_names {
+            let close_msg = PgEncoder::try_encode_close(false, stmt_name)
+                .map_err(|e| PgError::Encode(e.to_string()))?;
+            buf.extend_from_slice(&close_msg);
+        }
+        PgEncoder::encode_sync_to(&mut buf);
+
+        if let Err(err) = self
+            .write_all_with_timeout_inner(&buf, "pending statement close write")
+            .await
+        {
+            self.draining_statement_closes = false;
+            return Err(err);
+        }
+        if let Err(err) = self
+            .flush_with_timeout("pending statement close flush")
+            .await
+        {
+            self.draining_statement_closes = false;
+            return Err(err);
+        }
+
+        let mut error: Option<PgError> = None;
+        loop {
+            let msg = match self.recv().await {
+                Ok(msg) => msg,
+                Err(err) => {
+                    self.draining_statement_closes = false;
+                    return Err(err);
+                }
+            };
