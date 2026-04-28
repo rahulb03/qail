@@ -107,3 +107,112 @@ fn binary_special_values_match_text_spelling() {
         serde_json::json!("infinity")
     );
     assert_eq!(
+        bytes_to_json_typed(&i64::MIN.to_be_bytes(), oid::TIMESTAMP, 1),
+        serde_json::json!("-infinity")
+    );
+    assert_eq!(
+        bytes_to_json_typed(&i32::MAX.to_be_bytes(), oid::DATE, 1),
+        serde_json::json!("infinity")
+    );
+    // Finite values keep their numeric form.
+    assert_eq!(
+        bytes_to_json_typed(&0i64.to_be_bytes(), oid::TIMESTAMP, 1),
+        serde_json::json!(946_684_800)
+    );
+    assert_eq!(
+        bytes_to_json_typed(&86_400_000_000i64.to_be_bytes(), oid::TIME, 1),
+        serde_json::json!(86_400_000_000i64)
+    );
+}
+
+#[test]
+fn row_to_array_hex_encodes_invalid_utf8() {
+    let row = qail_pg::PgRow {
+        columns: vec![Some(vec![0xff, 0x00, 0x41])],
+        column_info: None,
+    };
+
+    assert_eq!(row_to_array(&row), vec![serde_json::json!("\\xff0041")]);
+}
+
+#[test]
+fn typed_json_oid_114() {
+    assert_eq!(
+        text_to_json_typed(r#"{"key":"val"}"#, 114),
+        serde_json::json!({"key": "val"})
+    );
+    assert_eq!(
+        text_to_json_typed("not json", 114),
+        serde_json::json!("not json")
+    );
+}
+
+#[test]
+fn typed_jsonb_oid_3802() {
+    assert_eq!(
+        text_to_json_typed("[1,2,3]", 3802),
+        serde_json::json!([1, 2, 3])
+    );
+}
+
+#[test]
+fn typed_text_oids_return_string() {
+    for oid in [25_u32, 1042, 1043, 2950, 1082, 1114, 1184] {
+        assert_eq!(
+            text_to_json_typed("hello", oid),
+            serde_json::json!("hello"),
+            "OID {} should return string",
+            oid
+        );
+    }
+}
+
+#[test]
+fn typed_array_oid_1007() {
+    assert_eq!(
+        text_to_json_typed("{1,2,3}", 1007),
+        serde_json::json!([1, 2, 3])
+    );
+}
+
+#[test]
+fn typed_bool_array_oid_1000() {
+    assert_eq!(
+        text_to_json_typed("{t,f,TRUE,FALSE}", 1000),
+        serde_json::json!([true, false, true, false])
+    );
+    assert_eq!(
+        text_to_json_typed(r#"{"t","false"}"#, 1000),
+        serde_json::json!(["t", "false"])
+    );
+}
+
+#[test]
+fn typed_unknown_oid_falls_back_to_guess() {
+    assert_eq!(text_to_json_typed("42", 0), serde_json::json!(42));
+    assert_eq!(text_to_json_typed("hello", 0), serde_json::json!("hello"));
+}
+
+#[test]
+fn row_to_json_uses_physical_index_for_duplicate_column_names() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let mut name_to_index = HashMap::new();
+    name_to_index.insert("tenant_id".to_string(), 1);
+    let row = qail_pg::PgRow {
+        columns: vec![
+            Some(b"joined-tenant".to_vec()),
+            Some(b"base-tenant".to_vec()),
+        ],
+        column_info: Some(Arc::new(qail_pg::driver::ColumnInfo {
+            name_to_index,
+            oids: vec![25, 25],
+            formats: vec![0, 0],
+        })),
+    };
+
+    assert_eq!(
+        row_to_json(&row),
+        serde_json::json!({"tenant_id": "base-tenant"})
+    );

@@ -230,3 +230,119 @@ async fn pipeline_ast_cached_unexpected_backend_invalidates_cache() {
         let (mut sock, _) = listener.accept().await.unwrap();
         read_startup_message(&mut sock).await;
         sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        // First pipeline call (cache miss) must include Parse.
+        let first = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(first.first().copied(), Some(b'P'));
+
+        // Trigger unexpected fast-path message type.
+        sock.write_all(&backend_key_data()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        // Second pipeline call must parse again if cache cleanup worked.
+        let second = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(
+            second.first().copied(),
+            Some(b'P'),
+            "pipeline_execute_count_ast_cached must re-parse after unexpected backend message"
+        );
+
+        sock.write_all(&parse_complete()).await.unwrap();
+        sock.write_all(&bind_complete()).await.unwrap();
+        sock.write_all(&command_complete("SELECT 1")).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn =
+        PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+            .await
+            .unwrap();
+
+    let first_cmd = Qail::get("qail_test_subq");
+    let err = conn
+        .pipeline_execute_count_ast_cached(&[first_cmd])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("pipeline_execute_count_ast_cached")
+    );
+
+    let second_cmd = Qail::get("qail_test_subq");
+    let completed = conn
+        .pipeline_execute_count_ast_cached(&[second_cmd])
+        .await
+        .unwrap();
+    assert_eq!(completed, 1);
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn pipeline_ast_cached_parsecomplete_mismatch_invalidates_cache() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        // First call must include Parse.
+        let first = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(first.first().copied(), Some(b'P'));
+
+        // Malformed response: no ParseComplete for a cache-miss parse.
+        sock.write_all(&bind_complete()).await.unwrap();
+        sock.write_all(&command_complete("SELECT 1")).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        // Second call should parse again if mismatch invalidated cache.
+        let second = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(
+            second.first().copied(),
+            Some(b'P'),
+            "pipeline_execute_count_ast_cached must re-parse after ParseComplete mismatch"
+        );
+
+        sock.write_all(&parse_complete()).await.unwrap();
+        sock.write_all(&bind_complete()).await.unwrap();
+        sock.write_all(&command_complete("SELECT 1")).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn =
+        PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+            .await
+            .unwrap();
+
+    let first_cmd = Qail::get("qail_test_subq");
+    let err = conn
+        .pipeline_execute_count_ast_cached(&[first_cmd])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("ParseComplete mismatch"));
+
+    let second_cmd = Qail::get("qail_test_subq");
+    let completed = conn
+        .pipeline_execute_count_ast_cached(&[second_cmd])
+        .await
+        .unwrap();
+    assert_eq!(completed, 1);
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn query_cached_rejects_bind_before_parse() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
