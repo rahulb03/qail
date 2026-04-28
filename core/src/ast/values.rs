@@ -126,3 +126,131 @@ impl std::fmt::Display for Value {
                 for byte in bytes {
                     write!(f, "{:02x}", byte)?;
                 }
+                write!(f, "'")
+            }
+            Value::Expr(expr) => write!(f, "{}", expr),
+            Value::Vector(v) => {
+                write!(f, "[")?;
+                for (i, val) in v.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", val)?;
+                }
+                write!(f, "]")
+            }
+            Value::Json(json) => write!(f, "'{}'::jsonb", escape_sql_literal_body(json)),
+        }
+    }
+}
+
+impl From<bool> for Value {
+    fn from(b: bool) -> Self {
+        Value::Bool(b)
+    }
+}
+
+impl From<i32> for Value {
+    fn from(n: i32) -> Self {
+        Value::Int(n as i64)
+    }
+}
+
+impl From<i64> for Value {
+    fn from(n: i64) -> Self {
+        Value::Int(n)
+    }
+}
+
+impl From<f64> for Value {
+    fn from(n: f64) -> Self {
+        Value::Float(n)
+    }
+}
+
+impl From<&str> for Value {
+    fn from(s: &str) -> Self {
+        Value::String(s.to_string())
+    }
+}
+
+impl From<String> for Value {
+    fn from(s: String) -> Self {
+        Value::String(s)
+    }
+}
+
+impl From<Uuid> for Value {
+    fn from(u: Uuid) -> Self {
+        Value::Uuid(u)
+    }
+}
+
+impl From<Option<Uuid>> for Value {
+    fn from(opt: Option<Uuid>) -> Self {
+        match opt {
+            Some(u) => Value::Uuid(u),
+            None => Value::NullUuid,
+        }
+    }
+}
+
+impl From<Option<String>> for Value {
+    fn from(opt: Option<String>) -> Self {
+        match opt {
+            Some(s) => Value::String(s),
+            None => Value::Null,
+        }
+    }
+}
+
+impl<'a> From<Option<&'a str>> for Value {
+    fn from(opt: Option<&'a str>) -> Self {
+        match opt {
+            Some(s) => Value::String(s.to_string()),
+            None => Value::Null,
+        }
+    }
+}
+
+impl From<Option<i64>> for Value {
+    fn from(opt: Option<i64>) -> Self {
+        match opt {
+            Some(n) => Value::Int(n),
+            None => Value::Null,
+        }
+    }
+}
+
+impl From<Option<i32>> for Value {
+    fn from(opt: Option<i32>) -> Self {
+        match opt {
+            Some(n) => Value::Int(n as i64),
+            None => Value::Null,
+        }
+    }
+}
+
+impl From<Option<bool>> for Value {
+    fn from(opt: Option<bool>) -> Self {
+        match opt {
+            Some(b) => Value::Bool(b),
+            None => Value::Null,
+        }
+    }
+}
+
+/// Convert an Expr into a Value for use in correlated subquery filters.
+///
+/// # Example
+/// ```ignore
+/// use qail_core::ast::builders::col;
+///
+/// // WHERE session_id = parent_table.id
+/// .eq("session_id", col("parent_table.id"))
+/// ```
+impl From<crate::ast::Expr> for Value {
+    fn from(expr: crate::ast::Expr) -> Self {
+        Value::Expr(Box::new(expr))
+    }
+}
