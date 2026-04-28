@@ -255,3 +255,132 @@ fn extended_query_pipeline_ordering() {
 
     // Find all message type bytes and verify ordering: P, B, E, S
     let mut types = Vec::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let msg_type = bytes[pos];
+        types.push(msg_type);
+        let len = i32::from_be_bytes([
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+            bytes[pos + 4],
+        ]);
+        pos += 1 + len as usize;
+    }
+    assert_eq!(
+        types,
+        vec![b'P', b'B', b'E', b'S'],
+        "Pipeline must be Parse→Bind→Execute→Sync, got: {:?}",
+        types
+    );
+}
+
+#[test]
+fn extended_query_too_many_params() {
+    let params: Vec<Option<Vec<u8>>> = (0..32768).map(|_| Some(vec![0])).collect();
+    let result = PgEncoder::encode_extended_query("SELECT $1", &params);
+    assert!(result.is_err(), "Must reject > i16::MAX params");
+}
+
+#[test]
+fn extended_query_no_params() {
+    let bytes = PgEncoder::encode_extended_query("SELECT 1", &[]).unwrap();
+    // Should still have all 4 message types
+    assert_eq!(bytes[0], b'P', "First message must be Parse");
+}
+
+// ============================================================================
+// ULTRA-OPTIMIZED ENCODERS
+// ============================================================================
+
+#[test]
+fn ultra_bind_produces_same_as_standard() {
+    let params_standard = vec![Some(b"hello".to_vec()), None, Some(b"42".to_vec())];
+    let standard = PgEncoder::encode_bind("", "my_stmt", &params_standard).unwrap();
+
+    let mut ultra_buf = BytesMut::new();
+    let params_ultra = vec![Param::Bytes(b"hello"), Param::Null, Param::Bytes(b"42")];
+    PgEncoder::encode_bind_ultra(&mut ultra_buf, "my_stmt", &params_ultra).unwrap();
+
+    // Both buffers should have the same message type and payload structure
+    assert_eq!(standard[0], ultra_buf[0], "Both must be 'B'");
+    let std_len = i32::from_be_bytes([standard[1], standard[2], standard[3], standard[4]]);
+    let ult_len = i32::from_be_bytes([ultra_buf[1], ultra_buf[2], ultra_buf[3], ultra_buf[4]]);
+    assert_eq!(std_len, ult_len, "Lengths must match");
+    assert_eq!(
+        standard, ultra_buf,
+        "Standard and ultra bind must produce identical bytes"
+    );
+}
+
+#[test]
+fn ultra_execute_exact_bytes() {
+    let mut buf = BytesMut::new();
+    PgEncoder::encode_execute_ultra(&mut buf);
+    assert_eq!(
+        buf.as_ref(),
+        &[b'E', 0, 0, 0, 9, 0, 0, 0, 0, 0],
+        "Ultra execute must match hardcoded bytes"
+    );
+}
+
+#[test]
+fn ultra_sync_exact_bytes() {
+    let mut buf = BytesMut::new();
+    PgEncoder::encode_sync_ultra(&mut buf);
+    assert_eq!(buf.as_ref(), &[b'S', 0, 0, 0, 4]);
+}
+
+#[test]
+fn ultra_bind_too_many_params() {
+    let mut buf = BytesMut::new();
+    let params: Vec<Param> = (0..32768).map(|_| Param::Null).collect();
+    let result = PgEncoder::encode_bind_ultra(&mut buf, "", &params);
+    assert!(result.is_err());
+}
+
+// ============================================================================
+// SQL WITH EMBEDDED NULL BYTES
+// ============================================================================
+
+#[test]
+fn query_string_with_null_bytes() {
+    // SQL containing a null byte must be rejected fail-closed to prevent
+    // query truncation at the wire protocol null terminator.
+    let sql = "SELECT * FROM users\0; DROP TABLE orders";
+    let bytes = PgEncoder::try_encode_query_string(sql).unwrap_err();
+    assert_eq!(bytes, EncodeError::NullByte);
+}
+
+// ============================================================================
+// LENGTH/SIZE EDGE CASES
+// ============================================================================
+
+#[test]
+fn bind_to_produces_correct_length() {
+    let mut buf = BytesMut::new();
+    let params = vec![Some(b"test_value".to_vec()), None];
+    PgEncoder::encode_bind_to(&mut buf, "stmt1", &params).unwrap();
+
+    assert_eq!(buf[0], b'B');
+    let declared_len = i32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    assert_eq!(
+        buf.len(),
+        1 + declared_len as usize,
+        "bind_to length must be accurate"
+    );
+}
+
+#[test]
+fn execute_to_produces_correct_bytes() {
+    let mut buf = BytesMut::new();
+    PgEncoder::encode_execute_to(&mut buf);
+    assert_eq!(buf.as_ref(), &[b'E', 0, 0, 0, 9, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn sync_to_produces_correct_bytes() {
+    let mut buf = BytesMut::new();
+    PgEncoder::encode_sync_to(&mut buf);
+    assert_eq!(buf.as_ref(), &[b'S', 0, 0, 0, 4]);
+}

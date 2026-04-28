@@ -337,3 +337,116 @@ fn parse_date_components(s: &str, bc: bool) -> Result<(i32, i32, i32), TypeError
 
 /// Parse PostgreSQL text date output (ISO or German DateStyle).
 fn parse_date_text(s: &str) -> Result<Date, TypeError> {
+    match s {
+        "infinity" => return Ok(Date::INFINITY),
+        "-infinity" => return Ok(Date::NEG_INFINITY),
+        _ => {}
+    }
+    let (s, bc) = strip_bc_suffix(s);
+    let (year, month, day) = parse_date_components(s, bc)?;
+    let date = Date {
+        days: days_from_ymd_checked(year, month, day)?,
+    };
+    if !date.is_finite() {
+        return Err(TypeError::InvalidData(format!("Date out of range: {}", s)));
+    }
+    Ok(date)
+}
+
+/// Time text and its UTC offset; `None` when the text has no zone.
+fn split_timezone_suffix(s: &str) -> Result<(&str, Option<i64>), TypeError> {
+    let s = s.trim_end();
+    if let Some(stripped) = s.strip_suffix('Z') {
+        return Ok((stripped, Some(0)));
+    }
+    if let Some(idx) = s
+        .char_indices()
+        .skip(1)
+        .find_map(|(idx, c)| (c == '+' || c == '-').then_some(idx))
+    {
+        let offset = parse_timezone_offset_usec(&s[idx..]).ok_or_else(|| {
+            TypeError::InvalidData(format!("Invalid timezone offset: {}", &s[idx..]))
+        })?;
+        // German DateStyle separates a numeric zone with a space.
+        Ok((s[..idx].trim_end(), Some(offset)))
+    } else {
+        Ok((s, None))
+    }
+}
+
+fn parse_timezone_offset_usec(s: &str) -> Option<i64> {
+    let sign = match s.as_bytes().first()? {
+        b'+' => 1_i64,
+        b'-' => -1_i64,
+        _ => return None,
+    };
+    let raw = &s[1..];
+    if raw.is_empty() {
+        return None;
+    }
+
+    // Historical local mean time offsets print seconds: "+05:53:28".
+    let (hours, minutes, seconds) = if let Some((hours, rest)) = raw.split_once(':') {
+        match rest.split_once(':') {
+            Some((minutes, seconds)) => (hours, minutes, seconds),
+            None => (hours, rest, "0"),
+        }
+    } else if raw.len() == 4 {
+        (&raw[..2], &raw[2..], "0")
+    } else {
+        (raw, "0", "0")
+    };
+
+    if hours.is_empty() || minutes.is_empty() || seconds.is_empty() {
+        return None;
+    }
+    let hours = hours.parse::<i64>().ok()?;
+    let minutes = minutes.parse::<i64>().ok()?;
+    let seconds = seconds.parse::<i64>().ok()?;
+    if !(0..=23).contains(&hours) || !(0..=59).contains(&minutes) || !(0..=59).contains(&seconds) {
+        return None;
+    }
+
+    Some(sign * ((hours * 3_600 + minutes * 60 + seconds) * 1_000_000))
+}
+
+fn parse_time_components(s: &str) -> Result<(i32, i32, i32, i64), TypeError> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return Err(TypeError::InvalidData(format!("Invalid time: {}", s)));
+    }
+
+    let hour = parse_i32_part(parts[0], "hour")?;
+    let minute = parse_i32_part(parts[1], "minute")?;
+    let (second, usec) = if let Some(second_part) = parts.get(2) {
+        parse_second_usec(second_part)?
+    } else {
+        (0, 0)
+    };
+
+    validate_time_components(hour, minute, second, usec)?;
+    Ok((hour, minute, second, usec))
+}
+
+fn parse_second_usec(s: &str) -> Result<(i32, i64), TypeError> {
+    let (second, fraction) = match s.split_once('.') {
+        Some((second, fraction)) => (second, Some(fraction)),
+        None => (s, None),
+    };
+    let second = parse_i32_part(second, "second")?;
+    let usec = match fraction {
+        Some(fraction) => parse_usec_fraction(fraction)?,
+        None => 0,
+    };
+    Ok((second, usec))
+}
+
+fn parse_usec_fraction(s: &str) -> Result<i64, TypeError> {
+    if s.is_empty() || s.len() > 6 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(TypeError::InvalidData(
+            "Invalid microsecond fraction".to_string(),
+        ));
+    }
+    let padded = format!("{:0<6}", s);
+    padded
+        .parse::<i64>()
