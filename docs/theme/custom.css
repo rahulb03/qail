@@ -212,3 +212,110 @@ body {
     font-family: var(--font-sans) !important;
     font-size: 1rem !important;
     line-height: 1.6;
+    color: var(--qail-text);
+}
+
+.sidebar {
+    top: var(--nav-height) !important;
+    height: calc(100vh - var(--nav-height)) !important;
+    background: transparent !important;
+    border-right: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+/* Hide the mdBook toolbar — it creates a double-header with our nav */
+.menu-bar,
+.menu-bar-sticky-container,
+#mdbook-menu-bar-hover-placeholder {
+    display: none !important;
+}
+
+/* Compensate for hidden menu-bar */
+.page {
+    margin-block-start: 0 !important;
+    padding-top: 1.5rem !important;
+}
+
+/* Fix page wrapper background */
+.page-wrapper {
+    background-color: var(--qail-bg) !important;
+}
+
+/* Fix prev/next chapter arrows to be below our fixed nav */
+.nav-chapters {
+    top: var(--nav-height) !important;
+}
+
+/* Fix anchor scroll targets to account for our nav */
+:target {
+    scroll-margin-top: calc(var(--nav-height) + 0.5em) !important;
+}
+
+.icon-button,
+.icon-button .fa-svg {
+    color: var(--qail-muted);
+}
+
+.icon-button:hover,
+.icon-button:hover .fa-svg {
+    color: var(--qail-accent-2);
+}
+
+/* Sidebar */
+.sidebar .sidebar-scrollbox {
+    background: transparent;
+    padding-top: 0 !important;
+}
+
+.sidebar a {
+    color: #94a3b8 !important;
+    padding: 0.4rem 1.5rem;
+    display: block;
+    font-size: 0.875rem;
+    transition: all 0.2s ease;
+}
+
+.sidebar a:hover {
+    color: #cbd5e1 !important;
+}
+
+.sidebar a.active {
+    color: #ffffff !important;
+    font-weight: 600;
+}
+
+/* Sidebar Hierarchy Tree Lines (for nested sections) */
+.sidebar .section {
+    padding-inline-start: 0 !important;
+    margin-left: 1.25rem !important;
+    border-left: none; /* Trunk is drawn on li elements */
+}
+
+.sidebar .section li {
+    position: relative;
+    margin: 0;
+}
+
+/* Horizontal branch */
+.sidebar .section li::before {
+    content: "";
+    position: absolute;
+    top: 15px;
+    left: 0;
+    width: 10px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    z-index: 1;
+}
+
+/* Vertical trunk */
+.sidebar .section li::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+/* Perfectly terminate vertical line on last item (└─) */
+.sidebar .section li:last-child::after {
+    bottom: auto;
