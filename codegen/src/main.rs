@@ -242,3 +242,125 @@ fn parse_file(path: &Path) -> (Vec<RustEnum>, Vec<RustStruct>) {
             pending_doc.clear();
         }
 
+        brace_depth += brace_delta(line);
+        pos = next_line_start(&source, line_end);
+    }
+
+    (enums, structs)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemKind {
+    Enum,
+    Struct,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedItem {
+    kind: ItemKind,
+    name: String,
+    doc: String,
+    body: String,
+    end_idx: usize,
+}
+
+fn parse_pub_item(
+    source: &str,
+    item_start: usize,
+    kind: ItemKind,
+    doc: String,
+) -> Option<ParsedItem> {
+    let prefix = match kind {
+        ItemKind::Enum => "pub enum",
+        ItemKind::Struct => "pub struct",
+    };
+    let after_prefix = source.get(item_start..)?.strip_prefix(prefix)?;
+    let mut cursor = item_start + (source.get(item_start..)?.len() - after_prefix.len());
+    cursor = skip_ascii_ws(source, cursor);
+    let name = parse_ident_from(source, &mut cursor)?;
+    let open_brace = find_char_outside_comments(source, cursor, b'{')?;
+    let close_brace = find_matching_brace(source, open_brace)?;
+    let body = source.get(open_brace + 1..close_brace)?.to_string();
+
+    let mut end_idx = close_brace + 1;
+    while end_idx < source.len() {
+        let b = source.as_bytes()[end_idx];
+        if b.is_ascii_whitespace() {
+            end_idx += 1;
+            continue;
+        }
+        if b == b';' {
+            end_idx += 1;
+        }
+        break;
+    }
+
+    Some(ParsedItem {
+        kind,
+        name,
+        doc,
+        body,
+        end_idx,
+    })
+}
+
+fn parse_enum_item(parsed: ParsedItem) -> RustEnum {
+    let variants = split_top_level_entries(&parsed.body, ',')
+        .into_iter()
+        .filter_map(parse_enum_variant)
+        .collect();
+
+    RustEnum {
+        name: parsed.name,
+        doc: parsed.doc,
+        variants,
+    }
+}
+
+fn parse_struct_item(parsed: ParsedItem) -> RustStruct {
+    RustStruct {
+        name: parsed.name,
+        doc: parsed.doc,
+        fields: parse_named_fields(&parsed.body),
+    }
+}
+
+fn parse_enum_variant(entry: &str) -> Option<EnumVariant> {
+    let (doc, core) = split_doc_prefix(entry);
+    if core.is_empty() {
+        return None;
+    }
+
+    let mut cursor = 0usize;
+    let name = parse_ident_from(&core, &mut cursor)?;
+    let rest = core[cursor..].trim_start();
+
+    let fields = if rest.starts_with('{') {
+        let (inside, _) = extract_enclosed_content(rest, '{', '}')?;
+        parse_named_fields(inside)
+    } else if rest.starts_with('(') {
+        let (inside, _) = extract_enclosed_content(rest, '(', ')')?;
+        split_top_level_entries(inside, ',')
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .enumerate()
+            .map(|(idx, ty)| StructField {
+                name: format!("f{}", idx),
+                doc: String::new(),
+                ty: normalize_type(ty),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Some(EnumVariant { name, doc, fields })
+}
+
+fn parse_named_fields(body: &str) -> Vec<StructField> {
+    split_top_level_entries(body, ',')
+        .into_iter()
+        .filter_map(|entry| {
+            let (doc, core) = split_doc_prefix(entry);
+            if core.is_empty() {
