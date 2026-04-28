@@ -407,3 +407,106 @@ mod tests {
         }
     }
 
+    #[test]
+    fn receipt_hmac_is_deterministic_for_same_payload() {
+        let receipt = sample_receipt();
+        let a = compute_receipt_hmac(&receipt, "top-secret").expect("hmac");
+        let b = compute_receipt_hmac(&receipt, "top-secret").expect("hmac");
+        assert_eq!(a, b, "same receipt+key must produce same signature");
+    }
+
+    #[test]
+    fn receipt_hmac_changes_when_payload_changes() {
+        let mut receipt = sample_receipt();
+        let before = compute_receipt_hmac(&receipt, "top-secret").expect("hmac");
+        receipt
+            .sql_up
+            .push_str("\nALTER TABLE users ADD COLUMN email text;");
+        let after = compute_receipt_hmac(&receipt, "top-secret").expect("hmac");
+        assert_ne!(
+            before, after,
+            "signature must change when receipt payload changes"
+        );
+    }
+
+    #[test]
+    fn receipt_hmac_distinguishes_null_and_empty_optional_fields() {
+        let mut null_field = sample_receipt();
+        null_field.shadow_checksum = None;
+        let mut empty_field = sample_receipt();
+        empty_field.shadow_checksum = Some(String::new());
+
+        let null_sig = compute_receipt_hmac(&null_field, "top-secret").expect("hmac");
+        let empty_sig = compute_receipt_hmac(&empty_field, "top-secret").expect("hmac");
+        assert_ne!(
+            null_sig, empty_sig,
+            "v2 receipt signatures must distinguish NULL from empty string"
+        );
+
+        let legacy_null =
+            compute_legacy_receipt_hmac(&null_field, "top-secret").expect("legacy hmac");
+        let legacy_empty =
+            compute_legacy_receipt_hmac(&empty_field, "top-secret").expect("legacy hmac");
+        assert_eq!(
+            legacy_null, legacy_empty,
+            "legacy material collapsed NULL and empty string"
+        );
+    }
+
+    #[test]
+    fn stored_receipt_verification_accepts_v2_and_legacy_signatures() {
+        let receipt = sample_receipt();
+        let v2_sig = compute_receipt_hmac(&receipt, "top-secret").expect("hmac");
+        let legacy_sig = compute_legacy_receipt_hmac(&receipt, "top-secret").expect("legacy hmac");
+
+        assert_eq!(
+            verify_stored_receipt_signature_with_key(
+                &sample_stored_receipt(Some(v2_sig)),
+                "top-secret",
+            ),
+            ReceiptSignatureStatus::Valid
+        );
+        assert_eq!(
+            verify_stored_receipt_signature_with_key(
+                &sample_stored_receipt(Some(legacy_sig)),
+                "top-secret",
+            ),
+            ReceiptSignatureStatus::Valid
+        );
+        assert_eq!(
+            verify_stored_receipt_signature_with_key(
+                &sample_stored_receipt(Some("not-a-valid-signature".to_string())),
+                "top-secret",
+            ),
+            ReceiptSignatureStatus::Invalid
+        );
+    }
+
+    #[test]
+    fn canonical_material_contains_core_fields() {
+        let material = canonical_receipt_material(&sample_receipt());
+        assert!(material.starts_with("qail-receipt-v2\n"));
+        assert!(material.contains("version:str:21\n001_add_users.up.qail"));
+        assert!(material.contains("checksum:str:6\nabc123"));
+        assert!(material.contains("sql_up:str:28\nCREATE TABLE users (id int);"));
+    }
+
+    #[test]
+    fn receipt_column_bootstrap_sql_is_idempotent_and_quoted() {
+        let sql = receipt_column_add_sql("receipt_sig", "text");
+        assert!(sql.contains("ADD COLUMN IF NOT EXISTS"));
+        assert!(sql.contains("\"receipt_sig\" text"));
+
+        let quoted = receipt_column_add_sql("receipt\"sig", "text");
+        assert!(quoted.contains("\"receipt\"\"sig\" text"));
+    }
+
+    #[test]
+    fn verify_signature_returns_disabled_without_key() {
+        let stored = sample_stored_receipt(None);
+        assert_eq!(
+            verify_stored_receipt_signature(&stored),
+            ReceiptSignatureStatus::DisabledNoKey
+        );
+    }
+}
