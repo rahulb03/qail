@@ -275,3 +275,96 @@ fn main() {
     // ======================================================================
     // PROOF 3: N-Way Join Chain
     //
+    // SPARK equivalent: proving transitive reachability in a graph
+    // Qail equivalent:  chaining .join_related() calls, each proven valid
+    //
+    // NOTE: Because TypedQail carries only the SOURCE table type,
+    // we chain via Qail's string API after the first typed join.
+    // Full N-way typed joins would require GATs (future enhancement).
+    // ======================================================================
+    println!("━━━ Proof 3: Multi-Table Query ━━━");
+
+    let q = Qail::typed(Users)
+        .join_related(Orders) // Proven: Users → Orders
+        .column("users.email")
+        .column("orders.status")
+        .column("orders.total_fare")
+        .filter("orders.status", Operator::Eq, "confirmed")
+        .order_by("orders.total_fare", SortOrder::Desc)
+        .limit(5)
+        .build();
+
+    println!("✅ Users → Orders with typed columns, filters, ordering");
+    println!("   Qail:  {}", q);
+    println!("   SQL:   {}\n", q.to_sql());
+
+    // ======================================================================
+    // PROOF 4: Data Governance (Capability Witnesses)
+    //
+    // SPARK equivalent: `Pre => Has_Clearance(User, Secret_Level)`
+    // Qail equivalent:  `PolicyAllowedBy<C>` — accessing Protected/Restricted
+    //                    data requires a capability witness
+    // ======================================================================
+    println!("━━━ Proof 4: Data Governance (Capability Witnesses) ━━━");
+
+    // 4a. Public columns — no capability needed
+    let q = CapQuery::new(Qail::get("users"))
+        .column(users::email) // Public ✓
+        .build();
+
+    println!("✅ Public column accessed without capability");
+    println!("   Qail:  {}", q);
+    println!("   SQL:   {}\n", q.to_sql());
+
+    // 4b. Protected column — requires AdminCap
+    let admin_cap = CapabilityProvider::mint_admin();
+
+    let q = CapQuery::new(Qail::get("users"))
+        .with_cap(&admin_cap) // Upgrade to AdminCap
+        .column(users::email) // Public — always OK
+        .column_protected(users::password_hash) // Protected — requires AdminCap ✓
+        .build();
+
+    println!("✅ Protected column (password_hash) unlocked with AdminCap");
+    println!("   Qail:  {}", q);
+    println!("   SQL:   {}\n", q.to_sql());
+
+    // The following would NOT compile (insufficient capability):
+    // CapQuery::new(Qail::get("users"))
+    //     .column_protected(users::password_hash)
+    //   ✗ error: `Protected: PolicyAllowedBy<NoCap>` is not satisfied
+
+    // 4c. Restricted column — requires SystemCap (highest privilege)
+    let system_cap = CapabilityProvider::mint_system();
+
+    let q = CapQuery::new(Qail::get("audit_logs"))
+        .with_cap(&system_cap)
+        .column(audit_logs::action) // Public ✓
+        .column_protected(audit_logs::ip_address) // Protected — SystemCap covers it ✓
+        .column_protected(audit_logs::raw_payload) // Restricted — requires SystemCap ✓
+        .build();
+
+    println!("✅ Restricted column (raw_payload) unlocked with SystemCap");
+    println!("   Qail:  {}", q);
+    println!("   SQL:   {}\n", q.to_sql());
+
+    // The following would NOT compile:
+    // CapQuery::new(...).with_cap(&admin_cap).column_protected(audit_logs::raw_payload)
+    //   ✗ error: `Restricted: PolicyAllowedBy<AdminCap>` is not satisfied
+    //   AdminCap cannot access Restricted data — only SystemCap can
+
+    // ======================================================================
+    // PROOF 5: RLS Tenant Isolation (Proof Witness)
+    //
+    // SPARK equivalent: `Pre => Has_Isolation_Context(Query, Tenant)`
+    // Qail equivalent:  `RequiresRls` tables have NO .build() without
+    //                    .with_rls() — data leakage is a TYPE ERROR
+    // ======================================================================
+    println!("━━━ Proof 5: RLS Tenant Isolation (Proof Witness) ━━━");
+
+    let tenant_ctx = RlsContext::tenant("550e8400-e29b-41d4-a716-446655440000");
+
+    // 5a. Basic RLS-protected query
+    let q = Qail::typed(Orders)
+        .typed_column(orders::id)
+        .typed_column(orders::status)

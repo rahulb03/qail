@@ -311,3 +311,107 @@ void main() {
     final qail = mockClient((request) async {
       expect(request.url.toString(),
           'http://localhost:8080/api/users/tenant%2Fa%3Fb%23c');
+      expect(request.method, 'PATCH');
+      return jsonResponse('{"data":{"id":1,"name":"Updated"},"count":1}');
+    });
+    await qail
+        .update('users', User.fromJson)
+        .set({'name': 'Updated'}).exec('tenant/a?b#c');
+  });
+
+  // ── Delete Builder ──────────────────────────────────────────────
+
+  test('delete', () async {
+    final qail = mockClient((request) async {
+      expect(request.url.path, '/api/users/42');
+      expect(request.method, 'DELETE');
+      return jsonResponse('{"deleted":true}');
+    });
+    final res = await qail.delete('users').exec(42);
+    expect(res.deleted, isTrue);
+  });
+
+  test('delete encodes path separators', () async {
+    final qail = mockClient((request) async {
+      expect(request.url.toString(),
+          'http://localhost:8080/api/users/tenant%2Fa%3Fb%23c');
+      expect(request.method, 'DELETE');
+      return jsonResponse('{"deleted":true}');
+    });
+    await qail.delete('users').exec('tenant/a?b#c');
+  });
+
+  // ── Error Handling ──────────────────────────────────────────────
+
+  test('error parsing', () async {
+    final qail = mockClient((request) async {
+      return jsonResponse(
+          '{"code":"NOT_FOUND","message":"Resource not found",'
+          '"hint":"Check the ID","table":"users","column":"id"}',
+          status: 404);
+    });
+    await expectLater(
+      qail.from('nonexistent', User.fromJson).all(),
+      throwsA(isA<QailError>()
+          .having((e) => e.status, 'status', 404)
+          .having((e) => e.code, 'code', 'NOT_FOUND')
+          .having((e) => e.hint, 'hint', 'Check the ID')
+          .having((e) => e.table, 'table', 'users')
+          .having((e) => e.column, 'column', 'id')),
+    );
+  });
+
+  test('error fallback', () async {
+    final qail = mockClient((request) async {
+      return http.Response('Internal Server Error', 500,
+          headers: {'content-type': 'text/plain'});
+    });
+    await expectLater(
+      qail.health(),
+      throwsA(isA<QailError>()
+          .having((e) => e.status, 'status', 500)
+          .having((e) => e.code, 'code', 'HTTP_500')
+          .having(
+              (e) => e.message, 'message', contains('Internal Server Error'))),
+    );
+  });
+
+  // ── WebSocket URL ───────────────────────────────────────────────
+
+  test('websocket url query mode', () {
+    final qail = QailClient(QailConfig(
+      url: 'https://localhost:8080',
+      token: 'ws token',
+      wsAuthMode: WebSocketAuthMode.query,
+    ));
+    final url = qail.buildWebSocketUri('ws token').toString();
+    expect(url, startsWith('wss://localhost:8080/ws?'));
+    expect(url, contains('access_token=ws%20token'));
+  });
+
+  test('websocket auth mode defaults to header on dart:io platforms', () {
+    final qail = QailClient(QailConfig(
+      url: 'http://localhost:8080',
+      token: 'ws-token',
+    ));
+    // This test runs on the VM, so the platform default resolves to header:
+    // no token in the URL (it goes in the handshake header instead).
+    expect(qail.wsAuthMode, WebSocketAuthMode.header);
+    expect(qail.buildWebSocketUri('ws-token').toString(),
+        'ws://localhost:8080/ws');
+  });
+
+  test('websocket url header mode', () {
+    final qail = QailClient(QailConfig(
+      url: 'http://localhost:8080',
+      token: 'ws-token',
+      wsAuthMode: WebSocketAuthMode.header,
+    ));
+    expect(qail.buildWebSocketUri('ws-token').toString(),
+        'ws://localhost:8080/ws');
+  });
+
+  // ── Batch & Fast ────────────────────────────────────────────────
+
+  test('batch response', () async {
+    final qail = mockClient((request) async {

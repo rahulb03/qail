@@ -219,3 +219,113 @@ fn split_qail_statements(content: &str) -> Vec<String> {
 pub async fn run_exec(config: ExecConfig) -> Result<()> {
     // Get content from file or inline
     let content = if let Some(file) = &config.file {
+        std::fs::read_to_string(file)
+            .map_err(|e| anyhow::anyhow!("Failed to read file '{}': {}", file, e))?
+    } else if let Some(query) = &config.query {
+        query.clone()
+    } else {
+        anyhow::bail!("Either QAIL query or --file must be provided");
+    };
+
+    // Split into statements, handling multi-line strings
+    let statements_str = split_qail_statements(&content);
+
+    if statements_str.is_empty() {
+        println!("{}", "No QAIL statements to execute.".yellow());
+        return Ok(());
+    }
+
+    // Parse all QAIL statements into ASTs
+    let mut statements: Vec<Qail> = Vec::new();
+    for (i, stmt) in statements_str.iter().enumerate() {
+        let ast = qail_core::parse(stmt)
+            .map_err(|e| anyhow::anyhow!("Parse error at statement {}: {}", i + 1, e))?;
+        statements.push(ast);
+    }
+
+    if !config.json {
+        println!(
+            "{} Parsed {} QAIL statement(s)",
+            "📋".cyan(),
+            statements.len().to_string().green()
+        );
+    }
+
+    // Dry-run mode: show generated SQL
+    if config.dry_run {
+        println!("\n{}", "🔍 DRY-RUN MODE - Generated SQL:".yellow().bold());
+        for (i, ast) in statements.iter().enumerate() {
+            let sql = ast.to_sql();
+            println!("\n{}{}:", "Statement ".dimmed(), (i + 1).to_string().cyan());
+            println!("  {}", sql.white());
+        }
+        println!("\n{}", "No changes made.".yellow());
+        return Ok(());
+    }
+
+    // Get database URL (priority: --url > DATABASE_URL > qail.toml)
+    let db_url = crate::resolve::resolve_db_url(config.url.as_deref())?;
+
+    // Set up SSH tunnel if requested
+    let _tunnel: Option<SshTunnel>;
+    let connect_url = if let Some(ssh_host) = &config.ssh {
+        println!(
+            "{} Opening SSH tunnel to {}...",
+            "🔐".cyan(),
+            ssh_host.green()
+        );
+
+        // Parse the URL to extract host and port
+        let (_scheme, remote_host, remote_port, _path) = crate::util::parse_url_parts(&db_url)?;
+
+        // Create tunnel
+        let tunnel = SshTunnel::new(ssh_host, &remote_host, remote_port).await?;
+        let local_port = tunnel.local_port();
+
+        // Rewrite URL to use tunnel
+        let tunneled_url = crate::util::rewrite_url_host(&db_url, "127.0.0.1", local_port)?;
+
+        println!(
+            "{} Tunnel established: localhost:{} -> {}:{}",
+            "✓".green(),
+            local_port,
+            remote_host,
+            remote_port
+        );
+
+        _tunnel = Some(tunnel);
+        tunneled_url
+    } else {
+        _tunnel = None;
+        db_url
+    };
+
+    // Connect to database
+    if !config.json {
+        println!("{} Connecting to database...", "🔌".cyan());
+    }
+    let mut driver = PgDriver::connect_url(&connect_url)
+        .await
+        .map_err(|e| anyhow::anyhow!("Connection failed: {}", e))?;
+
+    // Execute statements using type-safe AST
+    let mut success_count = 0;
+    let mut error_count = 0;
+
+    if config.tx {
+        println!("{} Starting transaction...", "🔒".cyan());
+        driver
+            .begin()
+            .await
+            .map_err(|e| anyhow::anyhow!("BEGIN failed: {}", e))?;
+    }
+
+    for (i, ast) in statements.iter().enumerate() {
+        let stmt_num = i + 1;
+        if !config.json {
+            print!("  {} Executing statement {}... ", "→".dimmed(), stmt_num);
+        }
+
+        if matches!(ast.action, Action::Get) {
+            // SELECT query — use query_ast to get rows back
+            match driver.query_ast(ast).await {
