@@ -683,3 +683,117 @@ impl PooledConnection {
                         );
                     }
                     return Err(err);
+                }
+            };
+            if let Err(err) = flow.validate(&msg, "pool fetch_all_cached execute", error.is_some())
+            {
+                if !flow.saw_parse_complete() {
+                    rollback_cache_miss_statement_registration(
+                        conn, registers, sql_hash, &stmt_name,
+                    );
+                }
+                return return_with_desync(conn, err);
+            }
+            match msg {
+                crate::protocol::BackendMessage::ParseComplete => {}
+                crate::protocol::BackendMessage::BindComplete => {}
+                crate::protocol::BackendMessage::ParameterDescription(_) => {}
+                crate::protocol::BackendMessage::RowDescription(fields) => {
+                    let info = Arc::new(ColumnInfo::from_fields(&fields));
+                    if registers {
+                        conn.column_info_cache.insert(sql_hash, Arc::clone(&info));
+                    }
+                    column_info = Some(info);
+                }
+                crate::protocol::BackendMessage::DataRow(data) => {
+                    if error.is_none() {
+                        rows.push(crate::driver::PgRow {
+                            columns: data,
+                            column_info: column_info.clone(),
+                        });
+                    }
+                }
+                crate::protocol::BackendMessage::CommandComplete(_) => {}
+                crate::protocol::BackendMessage::ReadyForQuery(_) => {
+                    if let Some(err) = error {
+                        if !flow.saw_parse_complete() {
+                            release_failed_cache_miss_registration(
+                                conn, registers, sql_hash, &stmt_name, &err,
+                            );
+                        }
+                        return Err(err);
+                    }
+                    if is_cache_miss && !flow.saw_parse_complete() {
+                        rollback_cache_miss_statement_registration(
+                            conn, registers, sql_hash, &stmt_name,
+                        );
+                        return return_with_desync(
+                            conn,
+                            PgError::Protocol(
+                                "Cache miss query reached ReadyForQuery without ParseComplete"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                    if registers && let Some(sql) = conn.prepared_statements.get(&stmt_name) {
+                        register_hot_statement_after_parse_success(
+                            &pool, sql_hash, &stmt_name, sql,
+                        );
+                    }
+                    return Ok(rows);
+                }
+                crate::protocol::BackendMessage::ErrorResponse(err) => {
+                    if error.is_none() {
+                        error = Some(PgError::QueryServer(err.into()));
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    if !flow.saw_parse_complete() {
+                        rollback_cache_miss_statement_registration(
+                            conn, registers, sql_hash, &stmt_name,
+                        );
+                    }
+                    return return_with_desync(
+                        conn,
+                        unexpected_backend_message("pool fetch_all_cached execute", &other),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Execute a QAIL command with RLS context in a SINGLE roundtrip.
+    ///
+    /// Pipelines the RLS setup (BEGIN + set_config) and the query
+    /// (Parse/Bind/Execute/Sync) into one `write_all` syscall.
+    /// PG processes messages in order, so the BEGIN + set_config
+    /// completes before the query executes — security is preserved.
+    ///
+    /// Wire layout:
+    /// ```text
+    /// [SimpleQuery: "BEGIN; SET LOCAL...; SELECT set_config(...)"]
+    /// [Parse (if cache miss)]
+    /// [Describe (if cache miss)]
+    /// [Bind]
+    /// [Execute]
+    /// [Sync]
+    /// ```
+    ///
+    /// Response processing: consume 2× ReadyForQuery (SimpleQuery + Sync).
+    pub async fn fetch_all_with_rls(
+        &mut self,
+        cmd: &qail_core::ast::Qail,
+        rls_sql: &str,
+    ) -> PgResult<Vec<crate::driver::PgRow>> {
+        self.fetch_all_with_rls_with_format(cmd, rls_sql, ResultFormat::Text)
+            .await
+    }
+
+    /// Execute a QAIL command with RLS context in a SINGLE roundtrip with explicit result format.
+    pub async fn fetch_all_with_rls_with_format(
+        &mut self,
+        cmd: &qail_core::ast::Qail,
+        rls_sql: &str,
+        result_format: ResultFormat,
+    ) -> PgResult<Vec<crate::driver::PgRow>> {
