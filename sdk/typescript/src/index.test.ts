@@ -92,3 +92,97 @@ describe('QailClient', () => {
                         'Content-Type': 'text/plain',
                     }),
                 }),
+            );
+        });
+    });
+
+    describe('SelectBuilder', () => {
+        it('builds GET /api/users with filters', async () => {
+            const fetch = mockFetch({ data: [], count: 0, limit: 10, offset: 0 });
+            const client = createClient(fetch);
+
+            await client.from('users')
+                .select(['id', 'name', 'email'])
+                .where('active', 'eq', true)
+                .where('age', 'gte', 18)
+                .desc('created_at')
+                .limit(10)
+                .exec();
+
+            const url = fetch.mock.calls[0][0] as string;
+            expect(url).toContain('/api/users?');
+            expect(url).toContain('select=id%2Cname%2Cemail');
+            expect(url).toContain('limit=10');
+            expect(url).toContain('sort=created_at%3Adesc');
+            expect(url).toContain('active.eq=true');
+            expect(url).toContain('age.gte=18');
+        });
+
+        it('.all() returns just data', async () => {
+            const fetch = mockFetch({ data: [{ id: 1 }, { id: 2 }], count: 2, limit: 50, offset: 0 });
+            const client = createClient(fetch);
+
+            const users = await client.from('users').all();
+            expect(users).toEqual([{ id: 1 }, { id: 2 }]);
+        });
+
+        it('.get(id) fetches single row', async () => {
+            const fetch = mockFetch({ data: { id: 42, name: 'Bob' } });
+            const client = createClient(fetch);
+
+            const user = await client.from('users').get(42);
+            expect(user).toEqual({ id: 42, name: 'Bob' });
+            expect(fetch.mock.calls[0][0]).toBe('http://localhost:8080/api/users/42');
+        });
+
+        it('.get(id) encodes path separators in primary keys', async () => {
+            const fetch = mockFetch({ data: { id: 'tenant/a?b#c', name: 'Bob' } });
+            const client = createClient(fetch);
+
+            await client.from('users').get('tenant/a?b#c');
+
+            expect(fetch.mock.calls[0][0]).toBe(
+                'http://localhost:8080/api/users/tenant%2Fa%3Fb%23c',
+            );
+        });
+
+        it('supports expand (FK join)', async () => {
+            const fetch = mockFetch({ data: [], count: 0, limit: 50, offset: 0 });
+            const client = createClient(fetch);
+
+            await client.from('orders')
+                .expand('users')
+                .expand('products')
+                .limit(5)
+                .exec();
+
+            const url = fetch.mock.calls[0][0] as string;
+            expect(url).toContain('expand=users%2Cproducts');
+        });
+
+        it('supports nested expansion', async () => {
+            const fetch = mockFetch({ data: [], count: 0, limit: 50, offset: 0 });
+            const client = createClient(fetch);
+
+            await client.from('users')
+                .nested('orders')
+                .limit(5)
+                .exec();
+
+            const url = fetch.mock.calls[0][0] as string;
+            expect(url).toContain('expand=nested%3Aorders');
+        });
+
+        it('encodes reserved characters in filter values', async () => {
+            const fetch = mockFetch({ data: [], count: 0, limit: 50, offset: 0 });
+            const client = createClient(fetch);
+
+            await client.from('users')
+                .where('name', 'eq', 'A&B=1 C')
+                .exec();
+
+            const url = fetch.mock.calls[0][0] as string;
+            expect(url).toContain('name.eq=A%26B%3D1%20C');
+            expect(url).not.toContain('name.eq=A&B=1 C');
+        });
+    });

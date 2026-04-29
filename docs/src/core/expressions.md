@@ -121,3 +121,126 @@ let expr = Expr::ArrayConstructor {
 // → ARRAY[col1, col2] AS arr
 ```
 
+### Row Constructor
+
+```rust
+let expr = Expr::RowConstructor {
+    elements: vec![
+        Expr::Named("id".into()),
+        Expr::Named("name".into()),
+    ],
+    alias: Some("person".into()),
+};
+// → ROW(id, name) AS person
+```
+
+### Subscript (Array Access)
+
+```rust
+let expr = Expr::Subscript {
+    expr: Box::new(Expr::Named("tags".into())),
+    index: Box::new(Expr::Literal(Value::Int(1))),
+    alias: Some("first_tag".into()),
+};
+// → tags[1] AS first_tag
+```
+
+### Collation
+
+```rust
+let expr = Expr::Collate {
+    expr: Box::new(Expr::Named("name".into())),
+    collation: "C".into(),
+    alias: None,
+};
+// → name COLLATE "C"
+```
+
+### Field Access (Composite Types)
+
+```rust
+let expr = Expr::FieldAccess {
+    expr: Box::new(Expr::Named("address".into())),
+    field: "city".into(),
+    alias: Some("city".into()),
+};
+// → (address).city AS city
+```
+
+## Type Casting
+
+```rust
+let expr = Expr::Cast {
+    expr: Box::new(Expr::Named("id".into())),
+    target_type: "TEXT".into(),
+    alias: None,
+};
+// → id::TEXT
+```
+
+## JSON Access
+
+```rust
+let expr = Expr::JsonAccess {
+    column: "data".into(),
+    path_segments: vec![
+        ("user".into(), false),  // ->
+        ("name".into(), true),   // ->>
+    ],
+    alias: Some("name".into()),
+};
+// → data->'user'->>'name' AS name
+```
+
+## GROUP BY Modes
+
+| Mode | SQL | Status |
+|------|-----|--------|
+| `GroupByMode::Simple` | `GROUP BY a, b` | ✓ |
+| `GroupByMode::Rollup` | `GROUP BY ROLLUP(a, b)` | ✓ |
+| `GroupByMode::Cube` | `GROUP BY CUBE(a, b)` | ✓ |
+| `GroupByMode::GroupingSets` | `GROUP BY GROUPING SETS ((a, b), (c))` | ✓ v0.14.2 |
+
+```rust
+use qail_core::ast::GroupByMode;
+
+// GROUPING SETS
+let mode = GroupByMode::GroupingSets(vec![
+    vec!["year".into(), "month".into()],
+    vec!["year".into()],
+    vec![],  // grand total
+]);
+// → GROUP BY GROUPING SETS ((year, month), (year), ())
+```
+
+## DDL Actions
+
+| Action | SQL | Status |
+|--------|-----|--------|
+| `Action::Make` | `CREATE TABLE` | ✓ |
+| `Action::Drop` | `DROP TABLE` | ✓ |
+| `Action::Index` | `CREATE INDEX` | ✓ |
+| `Action::CreateView` | `CREATE VIEW AS` | ✓ v0.14.2 |
+| `Action::DropView` | `DROP VIEW` | ✓ v0.14.2 |
+| `Action::CreateMaterializedView` | `CREATE MATERIALIZED VIEW` | ✓ |
+| `Action::RefreshMaterializedView` | `REFRESH MATERIALIZED VIEW` | ✓ |
+| `Action::DropMaterializedView` | `DROP MATERIALIZED VIEW` | ✓ |
+| `Action::Truncate` | `TRUNCATE` | ✓ |
+| `Action::Explain` | `EXPLAIN` | ✓ |
+| `Action::ExplainAnalyze` | `EXPLAIN ANALYZE` | ✓ |
+| `Action::Lock` | `LOCK TABLE` | ✓ |
+| `Action::Listen` | `LISTEN channel` | ✓ |
+| `Action::Notify` | `NOTIFY channel, 'payload'` | ✓ |
+| `Action::Unlisten` | `UNLISTEN channel` | ✓ |
+
+```rust
+use qail_core::ast::{Qail, Action};
+
+// Create view
+let mut cmd = Qail::get("orders")
+    .columns(["customer_id", "SUM(amount) AS total"])
+    .group_by(["customer_id"]);
+cmd.action = Action::CreateView;
+cmd.table = "customer_totals".into();
+// → CREATE VIEW customer_totals AS SELECT ...
+```
