@@ -101,3 +101,106 @@ export interface HealthResponse {
     status: string;
     version: string;
     pool_active?: number;
+    pool_idle?: number;
+}
+
+/** Transaction session start response */
+export interface TxnBeginResponse {
+    txn_id: string;
+}
+
+/** Transaction session end response */
+export interface TxnEndResponse {
+    status: string;
+}
+
+/** Savepoint response */
+export interface SavepointResponse {
+    action: string;
+    name: string;
+}
+
+export interface AggregateResponse {
+    data: Record<string, unknown>[];
+    count: number;
+}
+
+// ─── Errors ─────────────────────────────────────────────────────────
+
+export class QailError extends Error {
+    constructor(
+        message: string,
+        public status: number,
+        public code: string,
+        public details?: string,
+        public hint?: string,
+        public table?: string,
+        public column?: string,
+        public requestId?: string,
+    ) {
+        super(message);
+        this.name = 'QailError';
+    }
+}
+
+function encodePathSegment(value: string | number): string {
+    return encodeURIComponent(String(value));
+}
+
+// ─── Client ─────────────────────────────────────────────────────────
+
+export class QailClient {
+    private baseUrl: string;
+    private defaultHeaders: Record<string, string>;
+    private timeout: number;
+    private tokenSource?: string | (() => string | Promise<string>);
+    private _fetch: typeof fetch;
+    private wsAuthMode: WebSocketAuthMode;
+    private wsTokenQueryParam: string;
+    private webSocketFactory: WebSocketFactory;
+
+    constructor(config: QailConfig) {
+        this.baseUrl = config.url.replace(/\/+$/, '');
+        this.defaultHeaders = config.headers ?? {};
+        this.timeout = config.timeout ?? 30_000;
+        this.tokenSource = config.token;
+        this._fetch = config.fetch ?? globalThis.fetch;
+        this.wsAuthMode = config.wsAuthMode ?? 'query';
+        this.wsTokenQueryParam = config.wsTokenQueryParam ?? 'access_token';
+        this.webSocketFactory = config.webSocketFactory ?? ((url) => {
+            const WsCtor = globalThis.WebSocket;
+            if (!WsCtor) {
+                throw new Error('WebSocket is not available in this runtime. Provide webSocketFactory.');
+            }
+            return new WsCtor(url);
+        });
+    }
+
+    // ── Query builder entry points ──────────────────────────────────
+
+    /** Start a SELECT query on a table */
+    from<T = Record<string, unknown>>(table: string): SelectBuilder<T> {
+        return new SelectBuilder<T>(this, table);
+    }
+
+    /** Start an INSERT on a table */
+    into<T = Record<string, unknown>>(table: string): InsertBuilder<T> {
+        return new InsertBuilder<T>(this, table);
+    }
+
+    /** Start an UPDATE on a table */
+    update<T = Record<string, unknown>>(table: string): UpdateBuilder<T> {
+        return new UpdateBuilder<T>(this, table);
+    }
+
+    /** Start a DELETE on a table */
+    delete(table: string): DeleteBuilder {
+        return new DeleteBuilder(this, table);
+    }
+
+    // ── Raw QAIL text protocol ──────────────────────────────────────
+
+    /** Execute raw Qail DSL text (e.g. "get users fields id, name limit 10") */
+    async query<T = Record<string, unknown>>(dsl: string): Promise<QueryResponse<T>> {
+        return this.request('POST', '/qail', dsl, 'text/plain');
+    }

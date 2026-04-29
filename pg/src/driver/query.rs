@@ -528,3 +528,179 @@ impl PgConnection {
                         msg_type if is_ignorable_session_msg_type(msg_type) => {}
                         other => {
                             return return_with_desync(
+                                self,
+                                unexpected_backend_msg_type(
+                                    "extended-query visit bytes execute",
+                                    other,
+                                ),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Execute an uncached query with explicit PostgreSQL parameter types and
+    /// stream only the first column of each row.
+    pub async fn query_visit_first_column_bytes_with_param_types_and_result_format<F>(
+        &mut self,
+        sql: &str,
+        param_types: &[u32],
+        params: &[Option<Vec<u8>>],
+        result_format: i16,
+        mut on_value: F,
+    ) -> PgResult<usize>
+    where
+        F: FnMut(Option<&[u8]>) -> PgResult<()>,
+    {
+        Self::validate_param_type_arity(params, param_types)?;
+
+        self.write_buf.clear();
+        PgEncoder::try_encode_parse_to(&mut self.write_buf, "", sql, param_types)
+            .map_err(|e| PgError::Encode(e.to_string()))?;
+        PgEncoder::encode_bind_to_with_result_format(
+            &mut self.write_buf,
+            "",
+            params,
+            result_format,
+        )
+        .map_err(|e| PgError::Encode(e.to_string()))?;
+        PgEncoder::encode_execute_to(&mut self.write_buf);
+        PgEncoder::encode_sync_to(&mut self.write_buf);
+
+        self.flush_write_buf().await?;
+
+        let mut row_count = 0usize;
+        let mut first_column: Option<Bytes> = None;
+        let mut error: Option<PgError> = None;
+        let mut flow = ExtendedFlowTracker::new(ExtendedFlowConfig::parse_bind_execute(true));
+
+        loop {
+            match self
+                .recv_fill_first_column_zerocopy_fast(&mut first_column)
+                .await
+            {
+                Ok(msg_type) => {
+                    if let Err(err) = flow.validate_msg_type(
+                        msg_type,
+                        "extended-query visit first-column execute",
+                        error.is_some(),
+                    ) {
+                        return return_with_desync(self, err);
+                    }
+                    match msg_type {
+                        b'1' | b'2' | b'T' | b'n' => {}
+                        b'D' => {
+                            if error.is_none() {
+                                if let Err(err) = on_value(first_column.as_deref()) {
+                                    return return_callback_error_with_desync(self, err);
+                                }
+                                row_count += 1;
+                                first_column = None;
+                            }
+                        }
+                        b'C' => {}
+                        b'Z' => {
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok(row_count);
+                        }
+                        msg_type if is_ignorable_session_msg_type(msg_type) => {}
+                        other => {
+                            return return_with_desync(
+                                self,
+                                unexpected_backend_msg_type(
+                                    "extended-query visit first-column execute",
+                                    other,
+                                ),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Validate a query with explicit PostgreSQL parameter type OIDs without
+    /// executing it. Uses Parse + Bind + Describe(Portal) + Sync.
+    pub async fn probe_query_with_param_types(
+        &mut self,
+        sql: &str,
+        param_types: &[u32],
+        params: &[Option<Vec<u8>>],
+    ) -> PgResult<()> {
+        Self::validate_param_type_arity(params, param_types)?;
+
+        let parse = PgEncoder::try_encode_parse("", sql, param_types)
+            .map_err(|e| PgError::Encode(e.to_string()))?;
+        let bind =
+            PgEncoder::encode_bind("", "", params).map_err(|e| PgError::Encode(e.to_string()))?;
+        let describe =
+            PgEncoder::try_encode_describe(true, "").map_err(|e| PgError::Encode(e.to_string()))?;
+        let sync = PgEncoder::encode_sync();
+        let mut bytes =
+            BytesMut::with_capacity(parse.len() + bind.len() + describe.len() + sync.len());
+        bytes.extend_from_slice(&parse);
+        bytes.extend_from_slice(&bind);
+        bytes.extend_from_slice(&describe);
+        bytes.extend_from_slice(&sync);
+        self.send_bytes(&bytes).await?;
+
+        let mut saw_describe_response = false;
+        let mut error: Option<PgError> = None;
+        let mut flow = ExtendedFlowTracker::new(ExtendedFlowConfig::parse_bind_describe_portal());
+
+        loop {
+            let msg = self.recv().await?;
+            if let Err(err) = flow.validate(&msg, "extended-query probe", error.is_some()) {
+                return return_with_desync(self, err);
+            }
+            match msg {
+                BackendMessage::ParseComplete => {}
+                BackendMessage::BindComplete => {}
+                BackendMessage::RowDescription(_) | BackendMessage::NoData => {
+                    saw_describe_response = true;
+                }
+                BackendMessage::ReadyForQuery(_) => {
+                    if let Some(err) = error {
+                        return Err(err);
+                    }
+                    if !saw_describe_response {
+                        return return_with_desync(
+                            self,
+                            PgError::Protocol(
+                                "extended-query probe finished without RowDescription/NoData"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                    return Ok(());
+                }
+                BackendMessage::ErrorResponse(err) => {
+                    if error.is_none() {
+                        error = Some(PgError::QueryServer(err.into()));
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("extended-query probe", &other),
+                    );
+                }
