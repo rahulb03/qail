@@ -227,3 +227,118 @@ impl PgWorkflowStore {
 
         self.execute_command(&cmd).await?;
         Ok(())
+    }
+
+    pub(crate) async fn load_state(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<WorkflowContext>, WorkflowError> {
+        let cmd = Qail::get(&self.tables.states)
+            .columns(["context"])
+            .eq("workflow_id", workflow_id)
+            .limit(1);
+
+        let rows = self.fetch_all_command(&cmd).await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let context_json = required_string(row, 0, "context")?;
+        let ctx = serde_json::from_str(&context_json).map_err(json_error)?;
+        Ok(Some(ctx))
+    }
+
+    pub(crate) async fn acquire_workflow_lease(
+        &self,
+        lease: &WorkflowLease,
+    ) -> Result<bool, WorkflowError> {
+        match &self.backend {
+            PgWorkflowBackend::Driver(driver) => {
+                let mut driver = driver.lock().await;
+                driver.begin().await.map_err(pg_error)?;
+
+                let result = self.acquire_workflow_lease_tx(&mut *driver, lease).await;
+                finish_tx(&mut driver, result).await
+            }
+            PgWorkflowBackend::Pool(pool) => {
+                let mut conn = Self::begin_pool_transaction(pool).await?;
+                let result = self.acquire_workflow_lease_tx(&mut conn, lease).await;
+                finish_pool_tx(conn, result).await
+            }
+        }
+    }
+
+    async fn acquire_workflow_lease_tx<C>(
+        &self,
+        conn: &mut C,
+        lease: &WorkflowLease,
+    ) -> Result<bool, WorkflowError>
+    where
+        C: PgWorkflowConnection,
+    {
+        let now = timestamp(Utc::now());
+        let expires_at = timestamp(deadline_from_duration(lease.ttl)?);
+        let existing = Qail::get(&self.tables.leases)
+            .columns(["owner", "expires_at"])
+            .eq("workflow_id", lease.workflow_id.as_str())
+            .for_update()
+            .limit(1);
+
+        let rows = conn.fetch_all_ast(&existing).await.map_err(pg_error)?;
+        if let Some(row) = rows.first() {
+            let expires = required_string(row, 1, "expires_at")?;
+            if expires > now {
+                return Ok(false);
+            }
+
+            let update = Qail::set(&self.tables.leases)
+                .set_value("owner", lease.owner.clone())
+                .set_value("expires_at", expires_at)
+                .set_value("updated_at", now)
+                .eq("workflow_id", lease.workflow_id.as_str());
+            conn.execute_ast(&update).await.map_err(pg_error)?;
+            return Ok(true);
+        }
+
+        let insert = Qail::add(&self.tables.leases)
+            .columns(["workflow_id", "owner", "expires_at", "updated_at"])
+            .values([
+                QailValue::String(lease.workflow_id.clone()),
+                QailValue::String(lease.owner.clone()),
+                QailValue::String(expires_at),
+                QailValue::String(now),
+            ]);
+
+        match conn.execute_ast(&insert).await {
+            Ok(_) => Ok(true),
+            Err(err) if is_duplicate(&err) => Ok(false),
+            Err(err) => Err(pg_error(err)),
+        }
+    }
+
+    pub(crate) async fn release_workflow_lease(
+        &self,
+        lease: &WorkflowLease,
+    ) -> Result<(), WorkflowError> {
+        let cmd = Qail::del(&self.tables.leases)
+            .eq("workflow_id", lease.workflow_id.as_str())
+            .eq("owner", lease.owner.as_str());
+        self.execute_command(&cmd).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn begin_workflow_operation(
+        &self,
+        operation: &WorkflowOperation,
+    ) -> Result<WorkflowOperationStatus, WorkflowError> {
+        self.ensure_in_progress_ttl()?;
+        match &self.backend {
+            PgWorkflowBackend::Driver(driver) => {
+                let mut driver = driver.lock().await;
+                driver.begin().await.map_err(pg_error)?;
+
+                let result = self
+                    .begin_workflow_operation_tx(&mut *driver, operation)
+                    .await;
+                finish_tx(&mut driver, result).await
+            }
+            PgWorkflowBackend::Pool(pool) => {
