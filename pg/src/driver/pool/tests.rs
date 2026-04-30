@@ -310,3 +310,160 @@ async fn test_close_graceful_unblocks_waiting_acquire() {
     let res = tokio::time::timeout(Duration::from_millis(200), waiter)
         .await
         .expect("waiting acquire should unblock quickly after close")
+        .expect("join handle");
+    assert!(matches!(res, Err(PgError::PoolClosed)));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_release_drops_desynced_connection_without_commit() {
+    use crate::driver::connection::StatementCache;
+    use crate::driver::stream::PgStream;
+    use bytes::BytesMut;
+    use std::collections::{HashMap, VecDeque};
+    use std::num::NonZeroUsize;
+    use tokio::net::UnixStream;
+
+    let (unix_stream, _peer) = UnixStream::pair().expect("unix stream pair");
+    let conn = PgConnection {
+        stream: PgStream::Unix(unix_stream),
+        buffer: BytesMut::with_capacity(1024),
+        write_buf: BytesMut::with_capacity(1024),
+        sql_buf: BytesMut::with_capacity(256),
+        params_buf: Vec::new(),
+        prepared_statements: HashMap::new(),
+        stmt_cache: StatementCache::new(NonZeroUsize::new(16).expect("non-zero")),
+        column_info_cache: HashMap::new(),
+        process_id: 0,
+        cancel_key_bytes: Vec::new(),
+        requested_protocol_minor: PgConnection::default_protocol_minor(),
+        negotiated_protocol_minor: PgConnection::default_protocol_minor(),
+        notifications: VecDeque::new(),
+        replication_stream_active: false,
+        replication_mode_enabled: false,
+        last_replication_wal_end: None,
+        io_desynced: true,
+        pending_statement_closes: Vec::new(),
+        draining_statement_closes: false,
+    };
+
+    let pool = PgPool::connect(
+        PoolConfig::new_dev("localhost", 5432, "user", "db")
+            .min_connections(0)
+            .max_connections(1),
+    )
+    .await
+    .expect("pool init");
+
+    // Simulate an acquired slot: consume one permit and mark active.
+    let permit = pool
+        .inner
+        .semaphore
+        .acquire()
+        .await
+        .expect("semaphore permit");
+    let slot = PoolSlot::checkout(&pool.inner, permit, LevelClaim::new(&pool.inner));
+
+    let pooled = PooledConnection {
+        conn: Some(conn),
+        slot: Some(slot),
+        pool: std::sync::Arc::clone(&pool.inner),
+        rls_dirty: true,
+        created_at: Instant::now(),
+    };
+    pooled.release().await;
+
+    assert_eq!(pool.inner.active_count.load(Ordering::Relaxed), 0);
+    assert_eq!(pool.inner.semaphore.available_permits(), 1);
+    assert_eq!(pool.inner.connections.lock().await.len(), 0);
+}
+
+/// Mock server side of the pool reset's marker query: reads the second
+/// simple Query and answers it with the token row it asks for.
+#[cfg(unix)]
+async fn answer_reset_marker(peer: &mut tokio::net::UnixStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn frame(msg_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 5);
+        out.push(msg_type);
+        out.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    let mut head = [0u8; 5];
+    peer.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[0], b'Q');
+    let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    let mut payload = vec![0u8; len - 4];
+    peer.read_exact(&mut payload).await.unwrap();
+    let sql = std::str::from_utf8(&payload[..payload.len() - 1]).unwrap();
+    let token = sql
+        .strip_prefix("SELECT '")
+        .and_then(|rest| rest.strip_suffix('\''))
+        .expect("marker query");
+
+    let mut row = Vec::new();
+    row.extend_from_slice(&1i16.to_be_bytes());
+    row.extend_from_slice(&(token.len() as i32).to_be_bytes());
+    row.extend_from_slice(token.as_bytes());
+    let mut row_desc = Vec::new();
+    row_desc.extend_from_slice(&1i16.to_be_bytes());
+    row_desc.extend_from_slice(b"?column?\0");
+    row_desc.extend_from_slice(&0i32.to_be_bytes());
+    row_desc.extend_from_slice(&0i16.to_be_bytes());
+    row_desc.extend_from_slice(&25i32.to_be_bytes());
+    row_desc.extend_from_slice(&(-1i16).to_be_bytes());
+    row_desc.extend_from_slice(&(-1i32).to_be_bytes());
+    row_desc.extend_from_slice(&0i16.to_be_bytes());
+
+    peer.write_all(&frame(b'T', &row_desc)).await.unwrap();
+    peer.write_all(&frame(b'D', &row)).await.unwrap();
+    peer.write_all(&frame(b'C', b"SELECT 1\0")).await.unwrap();
+    peer.write_all(&frame(b'Z', b"I")).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_release_raw_rolls_back_before_returning_connection() {
+    use crate::driver::connection::StatementCache;
+    use crate::driver::stream::PgStream;
+    use bytes::BytesMut;
+    use std::collections::{HashMap, VecDeque};
+    use std::num::NonZeroUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    fn backend_frame(msg_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(msg_type);
+        out.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn command_complete(tag: &str) -> Vec<u8> {
+        let mut payload = Vec::from(tag.as_bytes());
+        payload.push(0);
+        backend_frame(b'C', &payload)
+    }
+
+    let (unix_stream, mut peer) = UnixStream::pair().expect("unix stream pair");
+    let conn = PgConnection {
+        stream: PgStream::Unix(unix_stream),
+        buffer: BytesMut::with_capacity(1024),
+        write_buf: BytesMut::with_capacity(1024),
+        sql_buf: BytesMut::with_capacity(256),
+        params_buf: Vec::new(),
+        prepared_statements: HashMap::new(),
+        stmt_cache: StatementCache::new(NonZeroUsize::new(16).expect("non-zero")),
+        column_info_cache: HashMap::new(),
+        process_id: 0,
+        cancel_key_bytes: Vec::new(),
+        requested_protocol_minor: PgConnection::default_protocol_minor(),
+        negotiated_protocol_minor: PgConnection::default_protocol_minor(),
+        notifications: VecDeque::new(),
+        replication_stream_active: false,
+        replication_mode_enabled: false,
+        last_replication_wal_end: None,

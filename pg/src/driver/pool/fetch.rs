@@ -797,3 +797,117 @@ impl PooledConnection {
         rls_sql: &str,
         result_format: ResultFormat,
     ) -> PgResult<Vec<crate::driver::PgRow>> {
+        let mut retried = false;
+        loop {
+            match self
+                .fetch_all_with_rls_with_format_once(cmd, rls_sql, result_format)
+                .await
+            {
+                Ok(rows) => return Ok(rows),
+                Err(err)
+                    if !retried
+                        && (err.is_prepared_statement_retryable()
+                            || err.is_prepared_statement_already_exists()) =>
+                {
+                    retried = true;
+                    if let Some(conn) = self.conn.as_mut() {
+                        if err.is_prepared_statement_retryable() {
+                            conn.clear_prepared_statement_state();
+                        }
+                        // Always rollback transaction state before a retried RLS pipeline
+                        // attempt, including 42P05 "prepared statement already exists".
+                        let _ = conn.execute_simple("ROLLBACK").await;
+                    }
+                    self.rls_dirty = false;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn fetch_all_with_rls_with_format_once(
+        &mut self,
+        cmd: &qail_core::ast::Qail,
+        rls_sql: &str,
+        result_format: ResultFormat,
+    ) -> PgResult<Vec<crate::driver::PgRow>> {
+        use crate::driver::ColumnInfo;
+
+        let pool = std::sync::Arc::clone(&self.pool);
+        let conn = self.conn.as_mut().ok_or_else(|| {
+            PgError::Connection("Connection already released back to pool".into())
+        })?;
+
+        if !crate::protocol::AstEncoder::encode_cacheable_cmd_sql_to(
+            cmd,
+            &mut conn.sql_buf,
+            &mut conn.params_buf,
+        )? {
+            // Fallback: RLS setup must happen synchronously for unsupported actions
+            conn.execute_simple(rls_sql).await?;
+            self.rls_dirty = true;
+            return self
+                .fetch_all_uncached_with_format(cmd, result_format)
+                .await;
+        }
+
+        let sql_hash = crate::driver::prepared::sql_bytes_hash(&conn.sql_buf);
+        let slot = conn.resolve_cached_statement_for_sql_buf(
+            sql_hash,
+            crate::driver::prepared::ast_stmt_name_from_hash,
+            RecordedName::Reparse,
+        );
+        // Parse + Describe go out unless the name is reused. Only a named
+        // Parse is registered, so only it is rolled back on failure.
+        let is_cache_miss = !matches!(slot, StatementSlot::Reuse(_));
+        let registers = matches!(slot, StatementSlot::Parse(_));
+
+        conn.write_buf.clear();
+
+        // ── Prepend RLS Simple Query message ─────────────────────────
+        // NOTE: this is PostgreSQL SimpleQuery text, so the backend still
+        // parses this segment on every request. The optimization here is
+        // batching RLS + query protocol messages into one network flush.
+        let rls_msg = crate::protocol::PgEncoder::try_encode_query_string(rls_sql)?;
+        conn.write_buf.extend_from_slice(&rls_msg);
+
+        // ── Then append the query messages (same as fetch_all_cached) ──
+        let stmt_name = write_cached_statement_parse(conn, slot, sql_hash)?;
+
+        use crate::protocol::PgEncoder;
+        if let Err(e) = PgEncoder::encode_bind_to_with_result_format(
+            &mut conn.write_buf,
+            &stmt_name,
+            &conn.params_buf,
+            result_format.as_wire_code(),
+        ) {
+            rollback_cache_miss_statement_registration(conn, registers, sql_hash, &stmt_name);
+            return Err(PgError::Encode(e.to_string()));
+        }
+        PgEncoder::encode_execute_to(&mut conn.write_buf);
+        PgEncoder::encode_sync_to(&mut conn.write_buf);
+
+        // ── Single write_all for RLS + Query ────────────────────────
+        if let Err(err) = conn.flush_write_buf().await {
+            rollback_cache_miss_statement_registration(conn, registers, sql_hash, &stmt_name);
+            return Err(err);
+        }
+
+        // Mark connection as RLS-dirty (needs COMMIT on release)
+        self.rls_dirty = true;
+
+        // ── Phase 1: Consume Simple Query responses (RLS setup) ─────
+        // Simple Query produces: CommandComplete × N, then ReadyForQuery.
+        // set_config results and BEGIN/SET LOCAL responses are all here.
+        let mut rls_error: Option<PgError> = None;
+        loop {
+            let msg = match conn.recv().await {
+                Ok(msg) => msg,
+                Err(err) => {
+                    rollback_cache_miss_statement_registration(
+                        conn, registers, sql_hash, &stmt_name,
+                    );
+                    return Err(err);
+                }
+            };
+            match msg {
