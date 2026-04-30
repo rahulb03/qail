@@ -331,3 +331,114 @@ impl Qail {
     ) -> Self {
         self.join(JoinKind::Left, table, left_col, right_col)
     }
+
+    /// INNER JOIN.
+    pub fn inner_join(
+        self,
+        table: impl AsRef<str>,
+        left_col: impl AsRef<str>,
+        right_col: impl AsRef<str>,
+    ) -> Self {
+        self.join(JoinKind::Inner, table, left_col, right_col)
+    }
+
+    /// Join a related table using schema-defined foreign key relationship.
+    ///
+    /// This is the "First-Class Relations" API - it automatically infers
+    /// the join condition from the schema's `ref:` definitions.
+    ///
+    /// # Example
+    /// ```ignore
+    /// // Schema: posts.user_id UUID ref:users.id
+    ///
+    /// // Instead of:
+    /// Qail::get("users").left_join("posts", "users.id", "posts.user_id")
+    ///
+    /// // Simply:
+    /// Qail::get("users").join_on("posts")?
+    /// ```
+    ///
+    /// Returns an error when no relation is found or relation metadata is
+    /// ambiguous. Use [`Qail::join_on_optional`] for a no-op fallback.
+    pub fn join_on(self, related_table: impl AsRef<str>) -> crate::error::QailBuildResult<Self> {
+        let related = related_table.as_ref();
+
+        // Try: current table -> related (forward relation)
+        if let Some((from_col, to_col)) =
+            crate::schema::lookup_relation_state(&self.table, related)?
+        {
+            return Ok(self.left_join(related, &from_col, &to_col));
+        }
+
+        // Try: related -> current table (reverse relation)
+        if let Some((from_col, to_col)) =
+            crate::schema::lookup_relation_state(related, &self.table)?
+        {
+            return Ok(self.left_join(related, &to_col, &from_col));
+        }
+
+        Err(crate::error::QailBuildError::RelationNotFound {
+            from_table: self.table,
+            to_table: related.to_string(),
+        })
+    }
+
+    /// Join a related table if relation exists, otherwise no-op.
+    ///
+    /// This is the panic-free variant of `join_on()`.
+    /// On ambiguous relation metadata it logs and returns `self` unchanged.
+    pub fn join_on_optional(self, related_table: impl AsRef<str>) -> Self {
+        let related = related_table.as_ref();
+
+        // Try forward relation
+        match crate::schema::lookup_relation_state(&self.table, related) {
+            Ok(Some((from_col, to_col))) => return self.left_join(related, &from_col, &to_col),
+            Ok(None) => {}
+            Err(msg) => {
+                eprintln!("QAIL: join_on_optional skipped — {}", msg);
+                return self;
+            }
+        }
+
+        // Try reverse relation
+        match crate::schema::lookup_relation_state(related, &self.table) {
+            Ok(Some((from_col, to_col))) => return self.left_join(related, &to_col, &from_col),
+            Ok(None) => {}
+            Err(msg) => {
+                eprintln!("QAIL: join_on_optional skipped — {}", msg);
+                return self;
+            }
+        }
+
+        // No relation found, return self unchanged
+        self
+    }
+
+    /// Add RETURNING clause with column names.
+    pub fn returning<I, S>(mut self, cols: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.returning = Some(
+            cols.into_iter()
+                .map(|c| Expr::Named(c.as_ref().to_string()))
+                .collect(),
+        );
+        self
+    }
+
+    /// RETURNING * (all columns).
+    pub fn returning_all(mut self) -> Self {
+        self.returning = Some(vec![Expr::Star]);
+        self
+    }
+
+    /// Read from a typed FROM item instead of a table; `table` becomes the
+    /// source alias, which scoping, policies and qualifiers key on.
+    pub fn from_source(mut self, source: crate::ast::FromSource) -> Self {
+        self.table = source.alias().to_string();
+        self.from_source = Some(source);
+        self
+    }
+
