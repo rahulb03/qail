@@ -342,3 +342,118 @@ set users values verified = true where id = $1
 ```
 ```sql
 UPDATE users SET verified = true WHERE id = $1
+```
+
+```qail
+set users values name = "John", active = true where id = $1
+```
+```sql
+UPDATE users SET name = 'John', active = true WHERE id = $1
+```
+
+### 4.7 `del` — DELETE
+
+```qail
+del sessions where expired_at < $1
+```
+```sql
+DELETE FROM sessions WHERE expired_at < $1
+```
+
+```qail
+del sessions where user_id = $1 and expired = true
+```
+```sql
+DELETE FROM sessions WHERE user_id = $1 AND expired = true
+```
+
+```qail
+del sessions where user_id = $1 or expired = true
+```
+```sql
+DELETE FROM sessions WHERE (user_id = $1 OR expired = true)
+```
+
+### 4.8 `add` — INSERT
+
+`add <table> [fields ...] values <val>, <val> [conflict (...) update ... | conflict (...) nothing]`,
+or `add <table> from (get ...)` for INSERT…SELECT.
+
+The `values` clause for `add` is a **positional list of values**, not `col = val` pairs — that
+form belongs to `set`. Name the target columns with an explicit `fields` list. Without it the
+statement has no column list, and PostgreSQL fills the table's columns in declaration order: a
+column added or reordered later shifts every value into a different column without an error.
+
+```qail
+add users values 1, "Ana" conflict (id) update name = "Ana"
+```
+```sql
+INSERT INTO users VALUES (1, 'Ana') ON CONFLICT (id) DO UPDATE SET name = 'Ana'
+```
+
+### 4.9 `merge` — MERGE INTO
+
+`merge [only] <target> [as alias] using [only] <source> [as alias] on <cond>` followed by one or more
+`when [not] matched [by source|target] [and <cond>] then <action>` arms. Actions are
+`update set ...`, `insert [(...)] [overriding system|user value] values (...)`,
+`insert default values`, `delete`, and `do nothing`. A bare `default` as a whole `update set`
+or `insert values` item is the column default, not a column named `default`.
+
+```qail
+merge users as u using staging_users as s on u.id = s.id when matched and u.name != s.name then update set name = s.name, email = s.email when not matched then insert (id, name, email) values (s.id, s.name, s.email)
+```
+```sql
+MERGE INTO users AS u USING staging_users AS s ON u.id = s.id WHEN MATCHED AND u.name != s.name THEN UPDATE SET name = s.name, email = s.email WHEN NOT MATCHED BY TARGET THEN INSERT (id, name, email) VALUES (s.id, s.name, s.email)
+```
+
+A bare `when not matched` defaults to `BY TARGET`. `by source` must be stated explicitly:
+
+```qail
+merge users using staging_users on users.id = staging_users.id when not matched by source then delete
+```
+```sql
+MERGE INTO users USING staging_users ON users.id = staging_users.id WHEN NOT MATCHED BY SOURCE THEN DELETE
+```
+
+Inheritance selection, column defaults, and INSERT overrides:
+
+```qail
+merge only users as u using staging_users as s on u.id = s.id when matched then update set name = default when not matched then insert (id, name) overriding system value values (s.id, s.name)
+```
+```sql
+MERGE INTO ONLY users AS u USING staging_users AS s ON u.id = s.id WHEN MATCHED THEN UPDATE SET name = DEFAULT WHEN NOT MATCHED BY TARGET THEN INSERT (id, name) OVERRIDING SYSTEM VALUE VALUES (s.id, s.name)
+```
+
+On a tenant-registered target, `with_rls` rewrites `insert default values` to
+`insert (tenant_col) values (<tenant>)` and rejects `overriding user value`, which PostgreSQL
+would let discard the tenant value on an identity column.
+
+### 4.10 `export`
+
+Parses like `get` and accepts the same clauses; it drives the export pipeline rather than a
+plain read.
+
+```qail
+export users
+```
+```sql
+SELECT * FROM users
+```
+
+```qail
+export users fields id, email where active = true limit 100
+```
+```sql
+SELECT id, email FROM users WHERE active = true LIMIT 100
+```
+
+### 4.11 Transactions
+
+Three standalone keywords, no table.
+
+```qail
+begin
+```
+```sql
+BEGIN TRANSACTION;
+```
