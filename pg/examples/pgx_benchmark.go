@@ -342,3 +342,117 @@ func modeWorkloadFromName(name string) (modeWorkload, error) {
 			requiresBenchPayload:    true,
 			requiresBenchManyParams: false,
 		}, nil
+	default:
+		return modeWorkload{}, fmt.Errorf("unknown workload %q (expected point, wide_rows, large_rows, many_params, or aggregate)", name)
+	}
+}
+
+func buildModeParamBatch(spec modeWorkload) [][][]byte {
+	switch spec.name {
+	case "point":
+		params := make([][][]byte, 0, spec.batchSize)
+		for i := 1; i <= spec.batchSize; i++ {
+			id := (i % 10_000) + 1
+			params = append(params, [][]byte{[]byte(strconv.Itoa(id))})
+		}
+		return params
+	case "wide_rows":
+		rowCounts := []string{"128", "256", "384", "512"}
+		params := make([][][]byte, 0, spec.batchSize)
+		for i := 0; i < spec.batchSize; i++ {
+			params = append(params, [][]byte{[]byte(rowCounts[i%len(rowCounts)])})
+		}
+		return params
+	case "many_params":
+		params := make([][][]byte, 0, spec.batchSize)
+		for queryIdx := 0; queryIdx < spec.batchSize; queryIdx++ {
+			rowSlot := (queryIdx % benchManyParamsTargetRows) + 1
+			row := make([][]byte, manyParamsParamCount)
+			for paramIdx := 0; paramIdx < manyParamsParamCount; paramIdx++ {
+				row[paramIdx] = []byte(strconv.Itoa(rowSlot * (paramIdx + 1)))
+			}
+			params = append(params, row)
+		}
+		return params
+	case "large_rows":
+		rowCounts := []string{"10000", "12000", "14000", "16000"}
+		params := make([][][]byte, 0, spec.batchSize)
+		for i := 0; i < spec.batchSize; i++ {
+			params = append(params, [][]byte{[]byte(rowCounts[i%len(rowCounts)])})
+		}
+		return params
+	case "aggregate":
+		rowCounts := []string{"8000", "12000", "16000", "20000"}
+		params := make([][][]byte, 0, spec.batchSize)
+		for i := 0; i < spec.batchSize; i++ {
+			params = append(params, [][]byte{[]byte(rowCounts[i%len(rowCounts)])})
+		}
+		return params
+	default:
+		return nil
+	}
+}
+
+func ensureBenchPayload(ctx context.Context, conn *pgx.Conn) error {
+	if _, err := conn.Exec(ctx, benchSetupLockSQL); err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = conn.Exec(ctx, benchSetupUnlockSQL)
+	}()
+
+	if _, err := conn.Exec(ctx, createBenchPayloadSQL); err != nil {
+		return err
+	}
+
+	var currentRows int
+	if err := conn.QueryRow(ctx, "SELECT COALESCE(MAX(id), 0) FROM qail_bench_payload").Scan(&currentRows); err != nil {
+		return err
+	}
+	if currentRows < benchPayloadTargetRows {
+		insertSQL := fmt.Sprintf(
+			"INSERT INTO qail_bench_payload "+
+				"(id, name, bio, region, visits, active, ratio, optional_note) "+
+				"SELECT gs, "+
+				"       ('harbor-' || gs)::text, "+
+				"       repeat(md5(gs::text), 4), "+
+				"       repeat(md5((gs * 17)::text), 3), "+
+				"       (gs * 11), "+
+				"       (gs %% 2 = 0), "+
+				"       round((gs::numeric / 7.0), 3), "+
+				"       CASE WHEN gs %% 5 = 0 THEN NULL ELSE repeat(md5((gs * 3)::text), 2) END "+
+				"FROM generate_series(%d, %d) AS gs "+
+				"ON CONFLICT (id) DO NOTHING",
+			currentRows+1,
+			benchPayloadTargetRows,
+		)
+		if _, err := conn.Exec(ctx, insertSQL); err != nil {
+			return err
+		}
+		_, _ = conn.Exec(ctx, "ANALYZE qail_bench_payload")
+	}
+	return nil
+}
+
+func ensureBenchManyParams(ctx context.Context, conn *pgx.Conn) error {
+	if _, err := conn.Exec(ctx, benchSetupLockSQL); err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = conn.Exec(ctx, benchSetupUnlockSQL)
+	}()
+
+	if _, err := conn.Exec(ctx, buildManyParamsCreateSQL()); err != nil {
+		return err
+	}
+	if _, err := conn.Exec(ctx, buildManyParamsIndexSQL()); err != nil {
+		return err
+	}
+
+	var currentRows int
+	if err := conn.QueryRow(ctx, "SELECT COALESCE(MAX(slot), 0) FROM qail_bench_many_params").Scan(&currentRows); err != nil {
+		return err
+	}
+	if currentRows < benchManyParamsTargetRows {
+		if _, err := conn.Exec(ctx, buildManyParamsInsertSQL(currentRows+1, benchManyParamsTargetRows)); err != nil {
+			return err

@@ -196,3 +196,103 @@ mod tests {
         assert_eq!(crate::driver::TlsMode::parse_sslmode(""), None);
     }
 
+    #[test]
+    fn tls_mode_parse_trims_whitespace() {
+        assert_eq!(
+            crate::driver::TlsMode::parse_sslmode("  require  "),
+            Some(crate::driver::TlsMode::Require)
+        );
+    }
+
+    #[test]
+    fn tls_mode_default_is_disable() {
+        assert_eq!(
+            crate::driver::TlsMode::default(),
+            crate::driver::TlsMode::Disable
+        );
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // AuthSettings behavior matrix (Phase 1c)
+    // ══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn auth_default_allows_all_password_methods() {
+        let auth = crate::driver::AuthSettings::default();
+        assert!(auth.allow_cleartext_password);
+        assert!(auth.allow_md5_password);
+        assert!(auth.allow_scram_sha_256);
+        assert!(auth.has_any_password_method());
+    }
+
+    #[test]
+    fn auth_default_disables_enterprise_methods() {
+        let auth = crate::driver::AuthSettings::default();
+        assert!(
+            !auth.allow_kerberos_v5,
+            "Kerberos V5 should be disabled by default"
+        );
+        assert!(!auth.allow_gssapi, "GSSAPI should be disabled by default");
+        assert!(!auth.allow_sspi, "SSPI should be disabled by default");
+    }
+
+    #[test]
+    fn auth_scram_only_restricts_to_scram() {
+        let auth = crate::driver::AuthSettings::scram_only();
+        // Only SCRAM allowed
+        assert!(auth.allow_scram_sha_256);
+        assert!(!auth.allow_cleartext_password);
+        assert!(!auth.allow_md5_password);
+        // Enterprise auth still disabled
+        assert!(!auth.allow_kerberos_v5);
+        assert!(!auth.allow_gssapi);
+        assert!(!auth.allow_sspi);
+        // Still has a password method
+        assert!(auth.has_any_password_method());
+    }
+
+    #[test]
+    fn auth_gssapi_only_disables_all_passwords() {
+        let auth = crate::driver::AuthSettings::gssapi_only();
+        // No password methods
+        assert!(!auth.allow_cleartext_password);
+        assert!(!auth.allow_md5_password);
+        assert!(!auth.allow_scram_sha_256);
+        assert!(!auth.has_any_password_method());
+        // All enterprise methods enabled
+        assert!(auth.allow_kerberos_v5);
+        assert!(auth.allow_gssapi);
+        assert!(auth.allow_sspi);
+    }
+
+    #[test]
+    fn auth_has_any_password_when_only_cleartext() {
+        let auth = crate::driver::AuthSettings {
+            allow_cleartext_password: true,
+            allow_md5_password: false,
+            allow_scram_sha_256: false,
+            ..crate::driver::AuthSettings::default()
+        };
+        assert!(auth.has_any_password_method());
+    }
+
+    #[test]
+    fn auth_no_password_method_when_all_disabled() {
+        let auth = crate::driver::AuthSettings {
+            allow_cleartext_password: false,
+            allow_md5_password: false,
+            allow_scram_sha_256: false,
+            ..crate::driver::AuthSettings::default()
+        };
+        assert!(!auth.has_any_password_method());
+    }
+
+    #[test]
+    fn auth_enterprise_mechanisms_are_distinct() {
+        // Verify the three enterprise mechanisms are distinct values
+        assert_ne!(
+            crate::driver::EnterpriseAuthMechanism::KerberosV5,
+            crate::driver::EnterpriseAuthMechanism::GssApi
+        );
+        assert_ne!(
+            crate::driver::EnterpriseAuthMechanism::GssApi,
