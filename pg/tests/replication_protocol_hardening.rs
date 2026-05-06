@@ -336,3 +336,116 @@ async fn standby_status_update_rejects_invalid_lsn_order_without_sending_frame()
         let (msg_type, _payload) = read_frontend_frame(&mut sock).await;
         assert_eq!(msg_type, b'Q');
         sock.write_all(&copy_both_response_text_zero_cols())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        // Invalid local update must be blocked before write.
+        assert_no_frontend_frame(&mut sock).await;
+        let _ = checked_tx.send(());
+
+        // A subsequent valid update should still be sent.
+        let (copy_type, payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(copy_type, b'd', "standby update must be sent as CopyData");
+        assert_eq!(payload.first().copied(), Some(b'r'));
+    });
+
+    let mut conn = connect_replication_mode(port).await;
+
+    conn.start_logical_replication("slot_a", "0/16B6C50", &[])
+        .await
+        .unwrap();
+
+    let err = conn
+        .send_standby_status_update(10, 11, 10, false)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("flush_lsn"),
+        "unexpected error: {}",
+        err
+    );
+
+    checked_rx.await.unwrap();
+    conn.send_standby_status_update(11, 11, 10, false)
+        .await
+        .unwrap();
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn standby_status_update_rejects_write_ahead_of_server_wal_without_sending_frame() {
+    let (listener, port) = mock_listener().await;
+    let (checked_tx, checked_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, _payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+        sock.write_all(&copy_both_response_text_zero_cols())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        sock.write_all(&copy_data_xlog(100, 200, 1, b"a"))
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        // Invalid local update must be blocked before write.
+        assert_no_frontend_frame(&mut sock).await;
+        let _ = checked_tx.send(());
+
+        // A subsequent valid update should still be sent.
+        let (copy_type, payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(copy_type, b'd', "standby update must be sent as CopyData");
+        assert_eq!(payload.first().copied(), Some(b'r'));
+    });
+
+    let mut conn = connect_replication_mode(port).await;
+
+    conn.start_logical_replication("slot_a", "0/16B6C50", &[])
+        .await
+        .unwrap();
+
+    let first = conn.recv_replication_message().await.unwrap();
+    match first {
+        qail_pg::ReplicationStreamMessage::XLogData(x) => {
+            assert_eq!(x.wal_end, 200);
+        }
+        _ => panic!("expected first XLogData"),
+    }
+
+    let err = conn
+        .send_standby_status_update(201, 200, 200, false)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds last seen server wal_end"),
+        "unexpected error: {}",
+        err
+    );
+
+    checked_rx.await.unwrap();
+    conn.send_standby_status_update(200, 200, 200, false)
+        .await
+        .unwrap();
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn unknown_copydata_tag_is_rejected_and_clears_active_state() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();

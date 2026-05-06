@@ -210,3 +210,215 @@ impl PolicyEngine {
             && !name.contains('.')
         {
             condition.left = Expr::Named(format!("{}.{}", qualifier, name));
+        }
+    }
+
+    fn projection_restricted_action(action: Action) -> bool {
+        matches!(
+            action,
+            Action::Get | Action::Export | Action::With | Action::Search | Action::Scroll
+        )
+    }
+
+    fn applicable_policies<'a>(
+        &'a self,
+        auth: &AuthContext,
+        table: &str,
+        op: OperationType,
+    ) -> Result<Vec<&'a PolicyDef>, GatewayError> {
+        let mut matched_policy_names: Vec<String> = Vec::new();
+        let mut applicable_policies: Vec<&PolicyDef> = Vec::new();
+
+        for policy in &self.policies {
+            if policy.table != "*" && policy.table != table {
+                continue;
+            }
+
+            if let Some(ref required_role) = policy.role
+                && !auth.role.eq_ignore_ascii_case(required_role)
+            {
+                continue;
+            }
+
+            matched_policy_names.push(policy.name.clone());
+
+            let op_allowed = policy.operations.is_empty() || policy.operations.contains(&op);
+
+            if op_allowed {
+                applicable_policies.push(policy);
+            }
+        }
+
+        if !matched_policy_names.is_empty() && applicable_policies.is_empty() {
+            return Err(GatewayError::AccessDenied(format!(
+                "Operation {:?} not allowed on table '{}' by matching policies {:?}",
+                op, table, matched_policy_names
+            )));
+        }
+
+        if applicable_policies.is_empty() {
+            return Err(GatewayError::AccessDenied(format!(
+                "No policy allows {:?} on table '{}'",
+                op, table
+            )));
+        }
+
+        Ok(applicable_policies)
+    }
+
+    fn inject_join_filter(
+        cmd: &mut Qail,
+        join: &mut Join,
+        filter: Condition,
+    ) -> Result<(), GatewayError> {
+        match join.kind {
+            JoinKind::Inner | JoinKind::Left | JoinKind::Lateral => {
+                join.on_true = false;
+                join.on.get_or_insert_with(Vec::new).push(filter);
+                Ok(())
+            }
+            JoinKind::Cross => {
+                cmd.cages.push(Cage {
+                    kind: CageKind::Filter,
+                    conditions: vec![filter],
+                    logical_op: LogicalOp::And,
+                });
+                Ok(())
+            }
+            JoinKind::Right | JoinKind::Full => Err(GatewayError::AccessDenied(format!(
+                "Policy filters cannot be safely enforced on joined table '{}' through {:?} joins",
+                join.table, join.kind
+            ))),
+        }
+    }
+
+    fn apply_join_policies(
+        &self,
+        auth: &AuthContext,
+        cmd: &mut Qail,
+        cte_names: &[String],
+    ) -> Result<(), GatewayError> {
+        if self.policies.is_empty() || cmd.joins.is_empty() {
+            return Ok(());
+        }
+
+        let Some(op) = OperationType::from_action(cmd.action) else {
+            return Ok(());
+        };
+        let projection_restricted_action = Self::projection_restricted_action(cmd.action);
+
+        let mut rewritten_joins = Vec::with_capacity(cmd.joins.len());
+        for mut join in std::mem::take(&mut cmd.joins) {
+            let (join_table, qualifier) = Self::table_ref_name_and_qualifier(&join.table);
+            if join_table.is_empty() || cte_names.iter().any(|name| name == &join_table) {
+                rewritten_joins.push(join);
+                continue;
+            }
+
+            let applicable_policies = self.applicable_policies(auth, &join_table, op)?;
+
+            for policy in &applicable_policies {
+                if projection_restricted_action
+                    && (!policy.allowed_columns.is_empty() || !policy.denied_columns.is_empty())
+                {
+                    return Err(GatewayError::AccessDenied(format!(
+                        "Joined table '{}' has column policies that cannot be enforced in a flat join",
+                        join_table
+                    )));
+                }
+            }
+
+            let mut filters_to_inject = Vec::new();
+            let mut has_unrestricted_policy = false;
+            for policy in &applicable_policies {
+                if let Some(ref filter_template) = policy.filter {
+                    let filter_str = self.expand_filter(filter_template, auth);
+                    let mut condition = self.parse_filter_to_condition(&filter_str)?;
+                    Self::qualify_condition_left(&mut condition, &qualifier);
+                    filters_to_inject.push(condition);
+                } else {
+                    has_unrestricted_policy = true;
+                    break;
+                }
+            }
+
+            if !has_unrestricted_policy {
+                match filters_to_inject.len() {
+                    0 => {}
+                    1 => {
+                        let Some(filter) = filters_to_inject.pop() else {
+                            return Err(GatewayError::Internal(anyhow::anyhow!(
+                                "missing join policy filter after length check"
+                            )));
+                        };
+                        Self::inject_join_filter(cmd, &mut join, filter)?;
+                    }
+                    _ => {
+                        return Err(GatewayError::AccessDenied(format!(
+                            "Joined table '{}' has multiple filtered policies that cannot be represented safely in a flat join",
+                            join_table
+                        )));
+                    }
+                }
+            }
+
+            rewritten_joins.push(join);
+        }
+        cmd.joins = rewritten_joins;
+        Ok(())
+    }
+
+    fn payload_is_positional(cage: &Cage) -> bool {
+        cage.conditions.iter().all(|cond| {
+            matches!(
+                &cond.left,
+                Expr::Named(name)
+                    if name.starts_with('$') && name[1..].chars().all(|c| c.is_ascii_digit())
+            )
+        })
+    }
+
+    fn expr_named_eq(expr: &Expr, name: &str) -> bool {
+        matches!(expr, Expr::Named(existing) if existing.trim_matches('"').eq_ignore_ascii_case(name.trim_matches('"')))
+    }
+
+    fn payload_condition(column: String, value: Value) -> Condition {
+        Condition {
+            left: Expr::Named(column),
+            op: Operator::Eq,
+            value,
+            is_array_unnest: false,
+        }
+    }
+
+    fn normalized_policy_column(name: &str) -> String {
+        name.rsplit('.')
+            .next()
+            .unwrap_or(name)
+            .trim_matches('"')
+            .to_ascii_lowercase()
+    }
+
+    fn normalized_policy_ref_part(name: &str) -> String {
+        name.trim().trim_matches('"').to_ascii_lowercase()
+    }
+
+    fn target_column_refs(base_table: &str, base_qualifier: &str) -> BTreeSet<String> {
+        let mut refs = BTreeSet::new();
+        for value in [base_table, base_qualifier] {
+            let normalized = Self::normalized_policy_ref_part(value);
+            if !normalized.is_empty() {
+                if let Some(short_name) = normalized.rsplit('.').next()
+                    && short_name != normalized
+                {
+                    refs.insert(short_name.to_string());
+                }
+                refs.insert(normalized);
+            }
+        }
+        refs
+    }
+
+    fn target_column_refs_for_cmd(
+        cmd: &Qail,
+        base_table: &str,

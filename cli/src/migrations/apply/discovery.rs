@@ -186,3 +186,97 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
     let mut in_single = false;
     let mut in_double = false;
     let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut dollar_quote: Option<String> = None;
+    let mut i = 0usize;
+
+    while i < sql.len() {
+        if in_line_comment {
+            let Some(ch) = sql[i..].chars().next() else {
+                break;
+            };
+            if ch == '\n' {
+                in_line_comment = false;
+                current.push(' ');
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if in_block_comment {
+            if sql[i..].starts_with("*/") {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += sql[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            }
+            continue;
+        }
+
+        if let Some(delim) = dollar_quote.as_deref() {
+            if sql[i..].starts_with(delim) {
+                current.push_str(delim);
+                i += delim.len();
+                dollar_quote = None;
+            } else if let Some(ch) = sql[i..].chars().next() {
+                current.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+
+        let Some(ch) = sql[i..].chars().next() else {
+            break;
+        };
+
+        if in_single {
+            current.push(ch);
+            if ch == '\'' {
+                if sql[i + ch.len_utf8()..].starts_with('\'') {
+                    current.push('\'');
+                    i += ch.len_utf8() + 1;
+                } else {
+                    i += ch.len_utf8();
+                    in_single = false;
+                }
+            } else {
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+
+        if in_double {
+            current.push(ch);
+            if ch == '"' {
+                if sql[i + ch.len_utf8()..].starts_with('"') {
+                    current.push('"');
+                    i += ch.len_utf8() + 1;
+                } else {
+                    i += ch.len_utf8();
+                    in_double = false;
+                }
+            } else {
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' => {
+                in_single = true;
+                current.push(ch);
+                i += ch.len_utf8();
+            }
+            '"' => {
+                in_double = true;
+                current.push(ch);
+                i += ch.len_utf8();
+            }
+            '$' => {
+                let Some(delim) = sql_dollar_quote_delimiter_at(sql, i) else {
+                    current.push(ch);
+                    i += ch.len_utf8();
+                    continue;
+                };
+                current.push_str(delim);
+                i += delim.len();
