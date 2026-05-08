@@ -111,3 +111,116 @@ impl PgConnection {
                     }
 
                     if gss_token_provider.is_none() {
+                        return Err(PgError::Auth(
+                            "GSSAPI authentication requested but no GSS token provider is configured. Set ConnectOptions.gss_token_provider.".to_string(),
+                        ));
+                    }
+
+                    let token = generate_gss_token(
+                        gss_session_id,
+                        EnterpriseAuthMechanism::GssApi,
+                        None,
+                        gss_token_provider.as_ref(),
+                    )
+                    .map_err(|e| {
+                        PgError::Auth(format!("GSSAPI initial token generation failed: {}", e))
+                    })?;
+
+                    self.send(FrontendMessage::GSSResponse(token)).await?;
+                }
+                BackendMessage::AuthenticationSCMCredential => {
+                    if let Some(flow) = startup_auth_flow {
+                        return Err(PgError::Protocol(format!(
+                            "Received AuthenticationSCMCredential while {} authentication is in progress",
+                            flow.label()
+                        )));
+                    }
+                    return Err(PgError::Auth(
+                        "Server requested SCM credential authentication (auth code 6). This driver currently does not support Unix-socket credential passing; use SCRAM, GSS/SSPI, or password auth for this connection."
+                            .to_string(),
+                    ));
+                }
+                BackendMessage::AuthenticationSSPI => {
+                    if let Some(flow) = startup_auth_flow {
+                        return Err(PgError::Protocol(format!(
+                            "Received AuthenticationSSPI while {} authentication is in progress",
+                            flow.label()
+                        )));
+                    }
+                    startup_auth_flow = Some(StartupAuthFlow::EnterpriseGss {
+                        mechanism: EnterpriseAuthMechanism::Sspi,
+                    });
+
+                    if !auth_settings.allow_sspi {
+                        return Err(PgError::Auth(
+                            "Server requested SSPI authentication, but SSPI is disabled by AuthSettings".to_string(),
+                        ));
+                    }
+
+                    if gss_token_provider.is_none() {
+                        return Err(PgError::Auth(
+                            "SSPI authentication requested but no GSS token provider is configured. Set ConnectOptions.gss_token_provider.".to_string(),
+                        ));
+                    }
+
+                    let token = generate_gss_token(
+                        gss_session_id,
+                        EnterpriseAuthMechanism::Sspi,
+                        None,
+                        gss_token_provider.as_ref(),
+                    )
+                    .map_err(|e| {
+                        PgError::Auth(format!("SSPI initial token generation failed: {}", e))
+                    })?;
+
+                    self.send(FrontendMessage::GSSResponse(token)).await?;
+                }
+                BackendMessage::AuthenticationGSSContinue(server_token) => {
+                    gss_roundtrips += 1;
+                    if gss_roundtrips > MAX_GSS_ROUNDTRIPS {
+                        return Err(PgError::Auth(format!(
+                            "GSS handshake exceeded {} roundtrips — aborting",
+                            MAX_GSS_ROUNDTRIPS
+                        )));
+                    }
+
+                    let mechanism = match startup_auth_flow {
+                        Some(StartupAuthFlow::EnterpriseGss { mechanism }) => mechanism,
+                        Some(flow) => {
+                            return Err(PgError::Protocol(format!(
+                                "Received AuthenticationGSSContinue while {} authentication is in progress",
+                                flow.label()
+                            )));
+                        }
+                        None => {
+                            return Err(PgError::Auth(
+                                "Received GSSContinue without AuthenticationGSS/SSPI/KerberosV5 init"
+                                    .to_string(),
+                            ));
+                        }
+                    };
+
+                    if gss_token_provider.is_none() {
+                        return Err(PgError::Auth(
+                            "Received GSSContinue but no GSS token provider is configured. Set ConnectOptions.gss_token_provider.".to_string(),
+                        ));
+                    }
+
+                    let token = generate_gss_token(
+                        gss_session_id,
+                        mechanism,
+                        Some(&server_token),
+                        gss_token_provider.as_ref(),
+                    )
+                    .map_err(|e| {
+                        PgError::Auth(format!("GSS continue token generation failed: {}", e))
+                    })?;
+
+                    // Only send the response if there is actually a token to
+                    // send.  When gss_init_sec_context returns GSS_S_COMPLETE
+                    // on the final round, the token may be empty.  Sending an
+                    // empty GSSResponse ('p') after the server already
+                    // considers auth complete trips the "invalid frontend
+                    // message type 112" FATAL in PostgreSQL.
+                    if !token.is_empty() {
+                        self.send(FrontendMessage::GSSResponse(token)).await?;
