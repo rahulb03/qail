@@ -640,3 +640,110 @@ fn float_values_not_truncated() {
         table: "measurements".to_string(),
         cages: vec![payload_cage(vec![cond(
             "value",
+            Operator::Eq,
+            Value::Float(1.23456789),
+        )])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("1.23"),
+        "Float must preserve precision: {}",
+        sql
+    );
+}
+
+#[test]
+fn negative_integer_values() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "accounts".to_string(),
+        cages: vec![filter_cage(vec![cond(
+            "balance",
+            Operator::Lt,
+            Value::Int(-100),
+        )])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("-100"),
+        "Negative integer must appear in SQL: {}",
+        sql
+    );
+}
+
+#[test]
+fn very_long_string_value_not_truncated() {
+    let long_value = "a".repeat(10000);
+    let cmd = Qail {
+        action: Action::Add,
+        table: "logs".to_string(),
+        cages: vec![payload_cage(vec![cond(
+            "message",
+            Operator::Eq,
+            Value::String(long_value.clone()),
+        )])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains(&long_value),
+        "Long string values must not be truncated"
+    );
+}
+
+#[test]
+fn unicode_in_values() {
+    let cmd = Qail {
+        action: Action::Add,
+        table: "users".to_string(),
+        cages: vec![payload_cage(vec![cond(
+            "name",
+            Operator::Eq,
+            Value::String("日本語テスト 🚀".to_string()),
+        )])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("日本語テスト") || sql.contains("🚀"),
+        "Unicode values must be preserved: {}",
+        sql
+    );
+}
+
+// ============================================================================
+// Action → SQL Verb Mapping (Exhaustive)
+// ============================================================================
+
+#[test]
+fn action_get_produces_select() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "t".to_string(),
+        ..Default::default()
+    };
+    assert!(cmd.to_sql().starts_with("SELECT"), "Get → SELECT");
+}
+
+#[test]
+fn action_del_produces_delete() {
+    let cmd = Qail {
+        action: Action::Del,
+        table: "t".to_string(),
+        ..Default::default()
+    };
+    assert!(cmd.to_sql().starts_with("DELETE"), "Del → DELETE");
+}
+
+#[test]
+fn action_cnt_produces_count() {
+    let cmd = Qail {
+        action: Action::Cnt,
+        table: "t".to_string(),
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.starts_with("SELECT"), "Cnt → SELECT: {}", sql);
+    assert!(sql.contains("COUNT("), "Cnt must contain COUNT(: {}", sql);

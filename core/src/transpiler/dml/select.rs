@@ -232,3 +232,121 @@ fn build_select_inner(
                             render_expr_for_orderby(expr, generator.as_ref(), cmd),
                             target_type
                         );
+                        if let Some(a) = alias {
+                            format!("{} AS {}", cast_expr, generator.quote_identifier(a))
+                        } else {
+                            cast_expr
+                        }
+                    }
+                    Expr::Collate {
+                        expr,
+                        collation,
+                        alias,
+                    } => {
+                        let expr = render_expr_for_orderby(expr, generator.as_ref(), cmd);
+                        let collation = render_qualified_identifier(collation, generator.as_ref());
+                        let collate_expr = format!("{expr} COLLATE {collation}");
+                        if let Some(a) = alias {
+                            format!("{} AS {}", collate_expr, generator.quote_identifier(a))
+                        } else {
+                            collate_expr
+                        }
+                    }
+                    Expr::FieldAccess { expr, field, alias } => {
+                        let field_expr = format!(
+                            "({}).{}",
+                            render_expr_for_orderby(expr, generator.as_ref(), cmd),
+                            render_qualified_identifier(field, generator.as_ref())
+                        );
+                        if let Some(a) = alias {
+                            format!("{} AS {}", field_expr, generator.quote_identifier(a))
+                        } else {
+                            field_expr
+                        }
+                    }
+                    Expr::Binary { alias, .. }
+                    | Expr::SpecialFunction { alias, .. }
+                    | Expr::ArrayConstructor { alias, .. }
+                    | Expr::RowConstructor { alias, .. }
+                    | Expr::Subscript { alias, .. }
+                    | Expr::ArraySlice { alias, .. } => append_alias(
+                        render_expr_for_orderby(c, generator.as_ref(), cmd),
+                        alias,
+                        generator.as_ref(),
+                    ),
+                    Expr::Literal(value) => {
+                        render_value_for_expression(value, generator.as_ref(), cmd)
+                    }
+                    Expr::FunctionArg { .. } => {
+                        crate::transpiler::MISPLACED_FUNCTION_ARG_SQL.to_string()
+                    }
+                    Expr::Subquery { query, alias } => append_alias(
+                        format!("({})", read_only_subquery_sql(query)),
+                        alias,
+                        generator.as_ref(),
+                    ),
+                    Expr::Exists {
+                        query,
+                        negated,
+                        alias,
+                    } => {
+                        let exists_sql = if *negated {
+                            format!("NOT EXISTS ({})", read_only_subquery_sql(query))
+                        } else {
+                            format!("EXISTS ({})", read_only_subquery_sql(query))
+                        };
+                        append_alias(exists_sql, alias, generator.as_ref())
+                    }
+                    Expr::Window {
+                        name,
+                        func,
+                        params,
+                        filter,
+                        partition,
+                        order,
+                        frame,
+                    } => {
+                        // Window function: FUNC(args) OVER (PARTITION BY x ORDER BY y) AS alias
+                        let params_str = if params.is_empty() {
+                            String::new()
+                        } else {
+                            params
+                                .iter()
+                                .map(|v| render_expr_for_orderby(v, generator.as_ref(), cmd))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        let Some(function) = render_function_name(func) else {
+                            return "/* ERROR: Invalid window function name */".to_string();
+                        };
+
+                        let mut over_clause = String::from("OVER (");
+                        if !partition.is_empty() {
+                            over_clause.push_str("PARTITION BY ");
+                            let quoted_partition: Vec<String> = partition
+                                .iter()
+                                .map(|p| render_named_reference(p, generator.as_ref(), cmd))
+                                .collect();
+                            over_clause.push_str(&quoted_partition.join(", "));
+                            if !order.is_empty() {
+                                over_clause.push(' ');
+                            }
+                        }
+                        if !order.is_empty() {
+                            over_clause.push_str("ORDER BY ");
+                            let order_parts: Vec<String> = order
+                                .iter()
+                                .map(|cage| {
+                                    let col_str = if let Some(cond) = cage.conditions.first() {
+                                        match &cond.left {
+                                            Expr::Named(n) => {
+                                                render_named_reference(n, generator.as_ref(), cmd)
+                                            }
+                                            expr => render_expr_for_orderby(
+                                                expr,
+                                                generator.as_ref(),
+                                                cmd,
+                                            ),
+                                        }
+                                    } else {
+                                        return String::new();
