@@ -415,3 +415,108 @@ void main() {
 
   test('batch response', () async {
     final qail = mockClient((request) async {
+      expect(request.url.path, '/qail/batch');
+      expect(jsonDecode(request.body), {
+        'queries': ['get users']
+      });
+      return jsonResponse('''{
+        "results": [{"index":0,"success":true,"rows":[{"id":1,"name":"Alice"}],"count":1}],
+        "total": 1,
+        "success": 1,
+        "metadata": {"request_id": "batch-1"}
+      }''');
+    });
+    final res = await qail.batch(['get users'], User.fromJson);
+    expect(res.total, 1);
+    expect(res.results, hasLength(1));
+    expect(res.results[0].rows?[0].name, 'Alice');
+    expect(res.metadata?.requestId, 'batch-1');
+  });
+
+  test('fast query', () async {
+    final qail = mockClient((request) async {
+      expect(request.url.path, '/qail/fast');
+      return jsonResponse('''{
+        "rows": [[1, "Alice"]],
+        "count": 1,
+        "metadata": {"request_id": "fast-1"}
+      }''');
+    });
+    final res = await qail.queryFast('get users');
+    expect(res.rows, hasLength(1));
+    expect(res.rows[0], [1, 'Alice']);
+    expect(res.metadata?.requestId, 'fast-1');
+  });
+
+  // ── Transactions ────────────────────────────────────────────────
+
+  test('transactions', () async {
+    var step = 0;
+    final qail = mockClient((request) async {
+      switch (step++) {
+        case 0:
+          expect(request.url.path, '/txn/begin');
+          return jsonResponse('{"txn_id":"txn-123"}');
+        case 1:
+          expect(request.url.path, '/txn/query');
+          expect(request.headers['X-Transaction-Id'], 'txn-123');
+          return jsonResponse('{"rows":[{"id":1,"name":"Alice"}],"count":1}');
+        case 2:
+          expect(request.url.path, '/txn/commit');
+          expect(request.headers['X-Transaction-Id'], 'txn-123');
+          return jsonResponse('{"status":"committed"}');
+        default:
+          fail('Unexpected step');
+      }
+    });
+
+    final txn = await qail.beginTxn();
+    expect(txn.txnId, 'txn-123');
+
+    final res = await txn.query('get users', User.fromJson);
+    expect(res.rows, hasLength(1));
+
+    final end = await txn.commit();
+    expect(end.status, 'committed');
+  });
+
+  // ── Raw HTTP verbs ──────────────────────────────────────────────
+
+  test('raw post with body and decoder', () async {
+    final qail = mockClient((request) async {
+      expect(request.url.path, '/booking/orders/draft');
+      expect(request.method, 'POST');
+      expect(request.headers['Content-Type'], 'application/json');
+      expect(jsonDecode(request.body), {'sailing_id': 'abc'});
+      return jsonResponse('{"data":{"id":7,"name":"Order"}}');
+    });
+    final user = await qail.post(
+      '/booking/orders/draft',
+      body: {'sailing_id': 'abc'},
+      decoder: (json) => User.fromJson(
+          (json as Map<String, dynamic>)['data'] as Map<String, dynamic>),
+    );
+    expect(user.id, 7);
+  });
+
+  test('raw get without decoder returns dynamic json', () async {
+    final qail = mockClient((request) async {
+      expect(request.url.path, '/search');
+      return jsonResponse('{"results":[1,2,3]}');
+    });
+    final Map<String, dynamic> res = await qail.get('/search');
+    expect(res['results'], [1, 2, 3]);
+  });
+
+  // ── Integer decode tolerance ────────────────────────────────────
+
+  test('numeric fields tolerate float-encoded ints', () async {
+    final qail = mockClient((request) async {
+      return jsonResponse('{"data":[{"id":1.0,"name":"Alice"}],"count":1.0,'
+          '"limit":50.0,"offset":0.0}');
+    });
+    final res = await qail.from('users', User.fromJson).exec();
+    expect(res.count, 1);
+    expect(res.data[0].id, 1);
+  });
+}
