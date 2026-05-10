@@ -97,3 +97,102 @@ let config = TlsConfig {
 };
 
 let conn = PgConnection::connect_mtls("localhost", 5432, "user", "db", config).await?;
+```
+
+### Enterprise Auth/TLS Policy
+
+```rust
+use qail_pg::{AuthSettings, ConnectOptions, PgDriver, ScramChannelBindingMode, TlsMode};
+
+let options = ConnectOptions {
+    tls_mode: TlsMode::Require,
+    auth: AuthSettings {
+        allow_cleartext_password: false,
+        allow_md5_password: false,
+        allow_scram_sha_256: true,
+        channel_binding: ScramChannelBindingMode::Require,
+        ..AuthSettings::default()
+    },
+    ..Default::default()
+};
+
+let driver = PgDriver::connect_with_options(
+    "db.internal",
+    5432,
+    "app_user",
+    "app_db",
+    Some("secret"),
+    options,
+)
+.await?;
+```
+
+### Kerberos / GSSAPI Token Hook
+
+QAIL treats Kerberos/GSS/SSPI as an external identity concern. The driver
+consumes response tokens through Rust callbacks and enforces the configured
+authentication policy; it does not own SSO login, ticket acquisition, or a C
+ABI controller for enterprise auth. Use your OS ticket cache, keytab, sidecar,
+or enterprise identity stack to obtain credentials, then provide tokens through
+`ConnectOptions`.
+
+The provider is stateful (2.0 removed the 1.x function-pointer shape): an
+`Arc` closure receiving a `GssTokenRequest` with the mechanism, the server
+challenge, and a per-handshake `session_id`.
+
+```rust
+use std::sync::Arc;
+use qail_pg::{AuthSettings, ConnectOptions, GssTokenRequest, PgDriver};
+
+let provider = Arc::new(move |req: GssTokenRequest<'_>| -> Result<Vec<u8>, String> {
+    // req.session_id is stable for one auth handshake.
+    // Keep per-session context in your own map if your GSS stack requires it.
+    let _ = req;
+    Err("wire your stateful provider".to_string())
+});
+
+let options = ConnectOptions {
+    auth: AuthSettings::gssapi_only(),
+    gss_token_provider: Some(provider),
+    ..Default::default()
+};
+
+let _driver = PgDriver::connect_with_options(
+    "db.internal", 5432, "app_user", "app_db", None, options
+).await?;
+```
+
+### Built-in Linux Kerberos Provider (Feature-Gated)
+
+The built-in Linux provider is a thin adapter over the local Kerberos/GSS
+runtime. It validates common environment wiring and uses existing credentials;
+it is not an identity broker and does not replace enterprise SSO tooling.
+
+```rust
+#[cfg(all(feature = "enterprise-gssapi", target_os = "linux"))]
+{
+    use qail_pg::{
+        AuthSettings, ConnectOptions, LinuxKrb5ProviderConfig, PgDriver,
+        linux_krb5_preflight, linux_krb5_token_provider,
+    };
+
+    let gss_cfg = LinuxKrb5ProviderConfig {
+        service: "postgres".to_string(),
+        host: "db.internal".to_string(),
+        target_name: None, // optional override, e.g. Some("postgres@db.internal".into())
+    };
+
+    let report = linux_krb5_preflight(&gss_cfg)?;
+    for warning in &report.warnings {
+        eprintln!("Kerberos preflight warning: {}", warning);
+    }
+
+    let provider = linux_krb5_token_provider(gss_cfg)?;
+
+    let options = ConnectOptions {
+        auth: AuthSettings::gssapi_only(),
+        gss_token_provider: Some(provider),
+        ..Default::default()
+    };
+
+    let _driver = PgDriver::connect_with_options(
