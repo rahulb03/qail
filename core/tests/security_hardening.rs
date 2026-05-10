@@ -136,3 +136,142 @@ fn injection_comment_in_string_value() {
 
 #[test]
 fn injection_block_comment_in_string_value() {
+    let cmd = select_where(
+        "users",
+        "name",
+        Operator::Eq,
+        Value::String("admin'/**/OR 1=1".into()),
+    );
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("admin''/**/OR 1=1"),
+        "Block comment injection: {}",
+        sql
+    );
+}
+
+#[test]
+fn injection_union_select_in_string_value() {
+    let cmd = select_where(
+        "users",
+        "name",
+        Operator::Eq,
+        Value::String("' UNION SELECT password FROM users --".into()),
+    );
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("'' UNION SELECT"),
+        "Union injection not escaped: {}",
+        sql
+    );
+}
+
+#[test]
+fn injection_stacked_query_in_identifier() {
+    let cmd = select_from("users; DROP TABLE orders");
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("\"users; DROP TABLE orders\""),
+        "Semicolon in table not quoted: {}",
+        sql
+    );
+}
+
+#[test]
+fn injection_double_quote_in_identifier() {
+    let cmd = select_from("users\"inject");
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("\"users\"\"inject\""),
+        "Double quote in identifier not escaped: {}",
+        sql
+    );
+}
+
+#[test]
+fn injection_backslash_in_string_value() {
+    let cmd = select_where(
+        "users",
+        "path",
+        Operator::Eq,
+        Value::String("C:\\Users\\admin".into()),
+    );
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("C:\\Users\\admin"),
+        "Backslash modified: {}",
+        sql
+    );
+}
+
+#[test]
+fn injection_newline_in_string_value() {
+    let cmd = select_where(
+        "users",
+        "bio",
+        Operator::Eq,
+        Value::String("line1\nline2".into()),
+    );
+    let sql = cmd.to_sql();
+    assert!(sql.contains("line1\nline2"), "Newline modified: {}", sql);
+}
+
+#[test]
+fn injection_crlf_injection() {
+    let cmd = select_where(
+        "users",
+        "name",
+        Operator::Eq,
+        Value::String("alice\r\n' OR 1=1 --".into()),
+    );
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("'' OR 1=1"),
+        "CRLF injection not escaped: {}",
+        sql
+    );
+}
+
+#[test]
+fn injection_empty_string_value() {
+    let cmd = select_where("users", "name", Operator::Eq, Value::String("".into()));
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("''"),
+        "Empty string not properly represented: {}",
+        sql
+    );
+}
+
+#[test]
+fn injection_string_of_only_quotes() {
+    let cmd = select_where("users", "name", Operator::Eq, Value::String("'''".into()));
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("''''''"),
+        "Quote-only string not escaped: {}",
+        sql
+    );
+}
+
+#[test]
+fn injection_dollar_quoting_attempt() {
+    let cmd = select_where(
+        "users",
+        "name",
+        Operator::Eq,
+        Value::String("$$; DROP TABLE users; $$".into()),
+    );
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("'$$; DROP TABLE users; $$'"),
+        "Dollar quoting not contained: {}",
+        sql
+    );
+}
+
+#[test]
+fn injection_repeated_escaping_idempotent() {
+    let cmd = select_where("users", "name", Operator::Eq, Value::String("test".into()));
+    let sql = cmd.to_sql();
+    assert!(sql.contains("'test'"), "Simple string broken: {}", sql);
