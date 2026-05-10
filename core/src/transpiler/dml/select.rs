@@ -350,3 +350,120 @@ fn build_select_inner(
                                         }
                                     } else {
                                         return String::new();
+                                    };
+                                    match &cage.kind {
+                                        CageKind::Sort(SortOrder::Asc) => {
+                                            format!("{} ASC", col_str)
+                                        }
+                                        CageKind::Sort(SortOrder::Desc) => {
+                                            format!("{} DESC", col_str)
+                                        }
+                                        CageKind::Sort(SortOrder::AscNullsFirst) => {
+                                            format!("{} ASC NULLS FIRST", col_str)
+                                        }
+                                        CageKind::Sort(SortOrder::AscNullsLast) => {
+                                            format!("{} ASC NULLS LAST", col_str)
+                                        }
+                                        CageKind::Sort(SortOrder::DescNullsFirst) => {
+                                            format!("{} DESC NULLS FIRST", col_str)
+                                        }
+                                        CageKind::Sort(SortOrder::DescNullsLast) => {
+                                            format!("{} DESC NULLS LAST", col_str)
+                                        }
+                                        _ => String::new(),
+                                    }
+                                })
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            over_clause.push_str(&order_parts.join(", "));
+                        }
+
+                        if let Some(fr) = frame {
+                            over_clause.push(' ');
+                            match fr.to_sql() {
+                                Ok(frame_sql) => over_clause.push_str(&frame_sql),
+                                Err(reason) => return format!("/* ERROR: {reason} */"),
+                            }
+                        }
+
+                        over_clause.push(')');
+                        format!(
+                            "{}({}){} {} AS {}",
+                            function,
+                            params_str,
+                            aggregate_filter_sql(filter, generator.as_ref(), cmd),
+                            over_clause,
+                            generator.quote_identifier(name)
+                        )
+                    }
+                    Expr::Def { .. } | Expr::Mod { .. } | Expr::Default => {
+                        "/* ERROR: Invalid select expression */".to_string()
+                    }
+                }
+            })
+            .collect();
+        sql.push_str(&cols.join(", "));
+    }
+
+    // FROM (with optional ONLY for inheritance control)
+    if let Some(source) = &cmd.from_source {
+        sql.push_str(" FROM ");
+        sql.push_str(&render_from_source(cmd, source, generator.as_ref()));
+    } else if cmd.only_table {
+        sql.push_str(" FROM ONLY ");
+        sql.push_str(&render_table_reference(&cmd.table, generator.as_ref()));
+    } else {
+        sql.push_str(" FROM ");
+        sql.push_str(&render_table_reference(&cmd.table, generator.as_ref()));
+    }
+
+    // TABLESAMPLE
+    let sample = cmd.sample.or_else(|| {
+        cmd.cages.iter().find_map(|cage| match &cage.kind {
+            CageKind::Sample(percent) => Some((SampleMethod::Bernoulli, *percent as f64, None)),
+            _ => None,
+        })
+    });
+
+    if let Some((method, percent, seed)) = sample {
+        let method_str = match method {
+            SampleMethod::Bernoulli => "BERNOULLI",
+            SampleMethod::System => "SYSTEM",
+        };
+        sql.push_str(&format!(" TABLESAMPLE {}({})", method_str, percent));
+        if let Some(s) = seed {
+            sql.push_str(&format!(" REPEATABLE({})", s));
+        }
+    }
+
+    // JOINS
+    for join in &cmd.joins {
+        let (kind, needs_on) = match join.kind {
+            JoinKind::Inner => ("INNER", true),
+            JoinKind::Left => ("LEFT", true),
+            JoinKind::Right => ("RIGHT", true),
+            JoinKind::Lateral => ("LATERAL", true),
+            JoinKind::Full => ("FULL OUTER", true),
+            JoinKind::Cross => ("CROSS", false),
+        };
+        // Join: target.source_singular_id = source.id
+        let source_base = table_reference_base(&cmd.table);
+        let source_singular = source_base
+            .rsplit('.')
+            .next()
+            .unwrap_or(source_base)
+            .trim_end_matches('s');
+
+        let target_table = render_table_reference(&join.table, generator.as_ref());
+        let target_qualifier = table_reference_sql_qualifier(&join.table)
+            .map(|qualifier| generator.quote_identifier(qualifier))
+            .unwrap_or_else(|| generator.quote_identifier(&join.table));
+        let source_fk = format!("{}_id", source_singular);
+        let source_table = table_reference_sql_qualifier(&cmd.table)
+            .map(|qualifier| generator.quote_identifier(qualifier))
+            .unwrap_or_else(|| generator.quote_identifier(&cmd.table));
+
+        if let Some(on_conds) = &join.on {
+            let on_sql: Vec<String> = on_conds
+                .iter()
+                .map(|c| c.to_sql(generator.as_ref(), Some(cmd)))
