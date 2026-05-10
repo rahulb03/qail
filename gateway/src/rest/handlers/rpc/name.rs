@@ -198,3 +198,103 @@ pub(in super::super) fn build_rpc_call_target(
                     map.get(key)
                         .ok_or_else(|| ApiError::parse_error("Missing RPC argument value"))?,
                 )?;
+                parts.push(format!("{} => {}", quote_ident(&normalized_key), value_sql));
+            }
+            parts.join(", ")
+        }
+        Some(Value::Array(items)) => {
+            let mut parts: Vec<String> = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(json_literal_sql(item)?);
+            }
+            parts.join(", ")
+        }
+        Some(other) => json_literal_sql(other)?,
+    };
+
+    if args_sql.is_empty() {
+        Ok(format!("{}()", function_sql))
+    } else {
+        Ok(format!("{}({})", function_sql, args_sql))
+    }
+}
+
+fn build_rpc_bound_call_target(
+    function_name: &RpcFunctionName,
+    args: Option<&Value>,
+    signature: Option<&RpcCallableSignature>,
+) -> Result<(String, RpcBindParams, RpcParamTypeOids), ApiError> {
+    let function_sql = function_name.quoted();
+    let mut params: RpcBindParams = Vec::new();
+    let mut param_type_oids: RpcParamTypeOids = Vec::new();
+
+    let args_sql = match args {
+        None => empty_variadic_arg_sql(&mut params, &mut param_type_oids, signature)?
+            .unwrap_or_default(),
+        Some(Value::Object(map)) if map.is_empty() => {
+            empty_variadic_arg_sql(&mut params, &mut param_type_oids, signature)?
+                .unwrap_or_default()
+        }
+        Some(Value::Object(map)) => {
+            let keys = normalized_rpc_arg_keys(map)?;
+            let mut parts: Vec<String> = Vec::with_capacity(keys.len());
+            for (key, normalized_key) in keys {
+                let expected =
+                    signature.and_then(|sig| signature_named_arg_info(sig, &normalized_key));
+                let expr = build_rpc_param_expr(
+                    &mut params,
+                    &mut param_type_oids,
+                    map.get(key)
+                        .ok_or_else(|| ApiError::parse_error("Missing RPC argument value"))?,
+                    expected,
+                )?;
+                parts.push(format!("{} => {}", quote_ident(&normalized_key), expr));
+            }
+            parts.join(", ")
+        }
+        Some(Value::Array(items)) if items.is_empty() => {
+            empty_variadic_arg_sql(&mut params, &mut param_type_oids, signature)?
+                .unwrap_or_default()
+        }
+        Some(Value::Array(items)) => {
+            let mut parts: Vec<String> = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let expected = signature.and_then(|sig| signature_positional_arg_info(sig, idx));
+                parts.push(build_rpc_param_expr(
+                    &mut params,
+                    &mut param_type_oids,
+                    item,
+                    expected,
+                )?);
+            }
+            parts.join(", ")
+        }
+        Some(other) => {
+            let expected = signature.and_then(|sig| signature_positional_arg_info(sig, 0));
+            build_rpc_param_expr(&mut params, &mut param_type_oids, other, expected)?
+        }
+    };
+
+    let call_target = if args_sql.is_empty() {
+        format!("{}()", function_sql)
+    } else {
+        format!("{}({})", function_sql, args_sql)
+    };
+
+    Ok((call_target, params, param_type_oids))
+}
+
+fn empty_variadic_arg_sql(
+    params: &mut Vec<Option<Vec<u8>>>,
+    param_type_oids: &mut RpcParamTypeOids,
+    signature: Option<&RpcCallableSignature>,
+) -> Result<Option<String>, ApiError> {
+    let Some(signature) = signature else {
+        return Ok(None);
+    };
+    if !signature.variadic || signature.total_args != 1 {
+        return Ok(None);
+    }
+
+    let oid = signature
+        .arg_type_oids

@@ -239,3 +239,124 @@ pub fn encode_batch_with_result_format(
         match cmd.action {
             Action::Get => encode_select_statement(cmd, &mut sql_buf, &mut params),
             Action::Add => encode_insert(cmd, &mut sql_buf, &mut params),
+            Action::Set => encode_update(cmd, &mut sql_buf, &mut params),
+            Action::Del => encode_delete(cmd, &mut sql_buf, &mut params),
+            Action::Cnt => encode_count(cmd, &mut sql_buf, &mut params),
+            Action::Export => encode_export(cmd, &mut sql_buf, &mut params),
+            // DDL/utility actions — delegate to encode_cmd_sql_to which
+            // handles 24 DDL actions (Make, Drop, Index, Alter*, etc.)
+            _ => {
+                super::AstEncoder::encode_cmd_sql_to(cmd, &mut sql_buf, &mut params)?;
+                Ok(())
+            }
+        }?;
+
+        let sql_bytes = sql_buf.freeze();
+        validate_sql_bytes(&sql_bytes)?;
+        let params_size = params_wire_size(&params)?;
+        let param_count = checked_i16_count(params.len())?;
+
+        // PARSE
+        total_buf.extend_from_slice(b"P");
+        let parse_content_len = 1usize
+            .checked_add(sql_bytes.len())
+            .and_then(|v| v.checked_add(1))
+            .and_then(|v| v.checked_add(2))
+            .ok_or(EncodeError::MessageTooLarge(usize::MAX))?;
+        let parse_len = checked_wire_len(parse_content_len)?;
+        total_buf.extend_from_slice(&parse_len.to_be_bytes());
+        total_buf.extend_from_slice(&[0]);
+        total_buf.extend_from_slice(&sql_bytes);
+        total_buf.extend_from_slice(&[0]);
+        total_buf.extend_from_slice(&0i16.to_be_bytes());
+
+        // BIND
+        total_buf.extend_from_slice(b"B");
+        let bind_content_len = 1usize
+            .checked_add(1)
+            .and_then(|v| v.checked_add(2))
+            .and_then(|v| v.checked_add(2))
+            .and_then(|v| v.checked_add(params_size))
+            .and_then(|v| v.checked_add(result_formats_size))
+            .ok_or(EncodeError::MessageTooLarge(usize::MAX))?;
+        let bind_len = checked_wire_len(bind_content_len)?;
+        total_buf.extend_from_slice(&bind_len.to_be_bytes());
+        total_buf.extend_from_slice(&[0]);
+        total_buf.extend_from_slice(&[0]);
+        total_buf.extend_from_slice(&0i16.to_be_bytes());
+        total_buf.extend_from_slice(&param_count.to_be_bytes());
+        for param in &params {
+            match param {
+                None => total_buf.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(data) => {
+                    let data_len = checked_i32_len(data.len())?;
+                    total_buf.extend_from_slice(&data_len.to_be_bytes());
+                    total_buf.extend_from_slice(data);
+                }
+            }
+        }
+        write_result_formats(&mut total_buf, result_format);
+
+        // EXECUTE
+        total_buf.extend_from_slice(b"E");
+        total_buf.extend_from_slice(&9i32.to_be_bytes());
+        total_buf.extend_from_slice(&[0]);
+        total_buf.extend_from_slice(&0i32.to_be_bytes());
+    }
+
+    // Single SYNC at the end
+    total_buf.extend_from_slice(&[b'S', 0, 0, 0, 4]);
+
+    Ok(total_buf)
+}
+
+/// Encode multiple Qails using Simple Query Protocol.
+///
+/// DDL/utility actions fall through to `encode_cmd_sql_to`.
+pub fn encode_batch_simple(cmds: &[Qail]) -> Result<BytesMut, EncodeError> {
+    let estimated_sql_size = cmds.len() * 48;
+    let mut total_buf = BytesMut::with_capacity(5 + estimated_sql_size + 1);
+
+    total_buf.extend_from_slice(&[b'Q', 0, 0, 0, 0]);
+
+    let mut params: Vec<Option<Vec<u8>>> = Vec::new();
+
+    for (idx, cmd) in cmds.iter().enumerate() {
+        params.clear();
+
+        match cmd.action {
+            Action::Get => encode_select_statement(cmd, &mut total_buf, &mut params),
+            Action::Add => encode_insert(cmd, &mut total_buf, &mut params),
+            Action::Set => encode_update(cmd, &mut total_buf, &mut params),
+            Action::Del => encode_delete(cmd, &mut total_buf, &mut params),
+            Action::Cnt => encode_count(cmd, &mut total_buf, &mut params),
+            Action::Export => encode_export(cmd, &mut total_buf, &mut params),
+            // DDL/utility — delegate to encode_cmd_sql_to
+            _ => {
+                super::AstEncoder::encode_cmd_sql_to(cmd, &mut total_buf, &mut params)?;
+                Ok(())
+            }
+        }?;
+        if !params.is_empty() {
+            return Err(EncodeError::InvalidAst(format!(
+                "simple query batch cannot encode command {} ({:?}) because it requires {} bind parameter(s); use the extended-query pipeline",
+                idx + 1,
+                cmd.action,
+                params.len()
+            )));
+        }
+        total_buf.extend_from_slice(b";");
+    }
+
+    if total_buf[5..].contains(&0) {
+        return Err(EncodeError::NullByte);
+    }
+
+    total_buf.extend_from_slice(&[0]);
+
+    let msg_len = i32::try_from(total_buf.len() - 1)
+        .map_err(|_| EncodeError::MessageTooLarge(total_buf.len() - 1))?;
+    total_buf[1..5].copy_from_slice(&msg_len.to_be_bytes());
+
+    Ok(total_buf)
+}
