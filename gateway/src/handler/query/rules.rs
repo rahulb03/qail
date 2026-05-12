@@ -227,3 +227,117 @@ where
         }
         for condition in &merge.on {
             validate_condition_subqueries(condition, validate)?;
+        }
+        for clause in &merge.clauses {
+            for condition in &clause.condition {
+                validate_condition_subqueries(condition, validate)?;
+            }
+            match &clause.action {
+                MergeAction::Update { assignments } => {
+                    for (_, expr) in assignments {
+                        validate_expr_subqueries(expr, validate)?;
+                    }
+                }
+                MergeAction::Insert { values, .. } => {
+                    for expr in values {
+                        validate_expr_subqueries(expr, validate)?;
+                    }
+                }
+                MergeAction::Delete | MergeAction::DoNothing => {}
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn value_is_read_only(value: &Value) -> bool {
+    match value {
+        Value::Array(values) => values.iter().all(value_is_read_only),
+        Value::Subquery(query) => qail_command_is_read_only(query),
+        Value::Expr(expr) => expr_is_read_only(expr),
+        _ => true,
+    }
+}
+
+fn condition_is_read_only(condition: &Condition) -> bool {
+    expr_is_read_only(&condition.left) && value_is_read_only(&condition.value)
+}
+
+fn expr_is_read_only(expr: &Expr) -> bool {
+    match expr {
+        Expr::Aggregate {
+            filter,
+            args,
+            order_by,
+            within_group,
+            ..
+        } => {
+            args.iter().all(expr_is_read_only)
+                && filter.iter().flatten().all(condition_is_read_only)
+                && order_by
+                    .iter()
+                    .chain(within_group)
+                    .flat_map(|cage| &cage.conditions)
+                    .all(condition_is_read_only)
+        }
+        Expr::Cast { expr, .. } | Expr::Mod { col: expr, .. } | Expr::Collate { expr, .. } => {
+            expr_is_read_only(expr)
+        }
+        Expr::Window {
+            params,
+            filter,
+            order,
+            ..
+        } => {
+            params.iter().all(expr_is_read_only)
+                && filter.iter().flatten().all(condition_is_read_only)
+                && order
+                    .iter()
+                    .flat_map(|cage| &cage.conditions)
+                    .all(condition_is_read_only)
+        }
+        Expr::Case {
+            when_clauses,
+            else_value,
+            ..
+        } => {
+            when_clauses.iter().all(|(condition, then_expr)| {
+                condition_is_read_only(condition) && expr_is_read_only(then_expr)
+            }) && else_value.as_deref().is_none_or(expr_is_read_only)
+        }
+        Expr::FunctionCall { args, .. } => args.iter().all(expr_is_read_only),
+        Expr::SpecialFunction { args, .. } => args.iter().all(|(_, expr)| expr_is_read_only(expr)),
+        Expr::Binary { left, right, .. } => expr_is_read_only(left) && expr_is_read_only(right),
+        Expr::Literal(value) => value_is_read_only(value),
+        Expr::ArrayConstructor { elements, .. } | Expr::RowConstructor { elements, .. } => {
+            elements.iter().all(expr_is_read_only)
+        }
+        Expr::Subscript { expr, index, .. } => expr_is_read_only(expr) && expr_is_read_only(index),
+        Expr::ArraySlice {
+            expr, lower, upper, ..
+        } => {
+            expr_is_read_only(expr)
+                && [lower, upper]
+                    .into_iter()
+                    .flatten()
+                    .all(|bound| expr_is_read_only(bound))
+        }
+        Expr::FieldAccess { expr, .. } | Expr::FunctionArg { value: expr, .. } => {
+            expr_is_read_only(expr)
+        }
+        Expr::Subquery { query, .. } | Expr::Exists { query, .. } => {
+            qail_command_is_read_only(query)
+        }
+        Expr::Star
+        | Expr::Named(_)
+        | Expr::Aliased { .. }
+        | Expr::Def { .. }
+        | Expr::JsonAccess { .. }
+        | Expr::Default => true,
+    }
+}
+
+pub(crate) fn qail_command_is_read_only(cmd: &qail_core::ast::Qail) -> bool {
+    let action_is_read_only = matches!(
+        cmd.action,
