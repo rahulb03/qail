@@ -111,3 +111,116 @@ pub async fn execute_batch(
         };
 
         if let Err(e) = reject_dangerous_action(&cmd) {
+            results.push(BatchQueryResult {
+                index,
+                success: false,
+                rows: None,
+                count: None,
+                error: Some(e.message.clone()),
+            });
+            if request.transaction {
+                had_error = true;
+                break;
+            }
+            continue;
+        }
+
+        let tenant_guard_plan = match crate::tenant_guard::prepare_tenant_guarded_query(
+            state.as_ref(),
+            &auth,
+            &mut cmd,
+        ) {
+            Ok(column) => column,
+            Err(e) => {
+                results.push(BatchQueryResult {
+                    index,
+                    success: false,
+                    rows: None,
+                    count: None,
+                    error: Some(e.to_string()),
+                });
+                if request.transaction {
+                    had_error = true;
+                    break;
+                }
+                continue;
+            }
+        };
+
+        if !is_query_allowed(&state.allow_list, &cmd) {
+            results.push(BatchQueryResult {
+                index,
+                success: false,
+                rows: None,
+                count: None,
+                error: Some("Query not in allow-list".to_string()),
+            });
+            if request.transaction {
+                had_error = true;
+                break;
+            }
+            continue;
+        }
+
+        if let Err(e) = state.policy_engine.apply_policies(&auth, &mut cmd) {
+            results.push(BatchQueryResult {
+                index,
+                success: false,
+                rows: None,
+                count: None,
+                error: Some(format!("Policy error: {}", e)),
+            });
+            if request.transaction {
+                had_error = true;
+                break;
+            }
+            continue;
+        }
+        if let Some(ref plan) = tenant_guard_plan
+            && plan.verify_rows
+            && let Err(e) =
+                crate::tenant_guard::ensure_verifiable_tenant_projection(&cmd, &plan.column)
+        {
+            results.push(BatchQueryResult {
+                index,
+                success: false,
+                rows: None,
+                count: None,
+                error: Some(e.to_string()),
+            });
+            if request.transaction {
+                had_error = true;
+                break;
+            }
+            continue;
+        }
+
+        state.optimize_qail_for_execution(&mut cmd);
+        if let Err(e) = crate::access::check_access_policy(state.as_ref(), &auth, &cmd) {
+            results.push(BatchQueryResult {
+                index,
+                success: false,
+                rows: None,
+                count: None,
+                error: Some(e.message.clone()),
+            });
+            if request.transaction {
+                had_error = true;
+                break;
+            }
+            continue;
+        }
+
+        let (depth, filters, joins) = query_complexity(&cmd);
+        if let Err(api_err) = state.complexity_guard.check(depth, filters, joins) {
+            results.push(BatchQueryResult {
+                index,
+                success: false,
+                rows: None,
+                count: None,
+                error: Some(api_err.message.clone()),
+            });
+            if request.transaction {
+                had_error = true;
+                break;
+            }

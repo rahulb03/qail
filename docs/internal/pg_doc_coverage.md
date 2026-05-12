@@ -121,3 +121,127 @@ PostgreSQL has 150+ SQL commands. QAIL maps a subset via `Action` + transpiler.
 | ROLLBACK | TxnRollback | ✅ |
 | SAVEPOINT | Savepoint | ✅ |
 | RELEASE SAVEPOINT | ReleaseSavepoint | ✅ |
+| ROLLBACK TO SAVEPOINT | RollbackToSavepoint | ✅ |
+| DECLARE (cursor) | Scroll | Qdrant; PG cursor not mapped |
+| FETCH | — | ❌ |
+| MOVE | — | ❌ |
+| CLOSE | — | ❌ |
+| PREPARE (SQL) | — | Implicit via driver |
+| DEALLOCATE | — | Implicit |
+
+### Utility & Session
+
+| PG Command | QAIL Action | Status |
+|------------|-------------|--------|
+| COPY | Export | ✅ `COPY (SELECT ...) TO STDOUT` |
+| TRUNCATE | Truncate | ✅ |
+| EXPLAIN | Explain | ✅ |
+| EXPLAIN ANALYZE | ExplainAnalyze | ✅ |
+| LOCK TABLE | Lock | ✅ |
+| LISTEN | Listen | ✅ |
+| NOTIFY | Notify | ✅ |
+| UNLISTEN | Unlisten | ✅ |
+| ANALYZE | — | ❌ |
+| VACUUM | — | ❌ |
+| CHECKPOINT | — | ❌ |
+| REINDEX | — | ❌ |
+| DISCARD | — | ❌ (driver uses for RLS reset) |
+| SET / SHOW / RESET | — | ❌ |
+| DO | — | ❌ |
+| CALL | — | ❌ |
+
+### Not in QAIL (low priority)
+
+| PG Command | Note |
+|------------|------|
+| ABORT | Same as ROLLBACK |
+| CREATE/DROP DATABASE | Admin |
+| CREATE/DROP SCHEMA | Migrations |
+| CREATE/DROP TABLESPACE | Admin |
+| CREATE/DROP PUBLICATION/SUBSCRIPTION | Replication |
+| CREATE/DROP EVENT TRIGGER | Admin |
+| CREATE/DROP COLLATION, CONVERSION, etc. | Niche |
+| CREATE POLICY / ALTER POLICY | RLS — migrations |
+| IMPORT FOREIGN SCHEMA | FDW |
+| SECURITY LABEL | SELinux |
+| PREPARE TRANSACTION / COMMIT PREPARED | 2PC |
+
+---
+
+## 4. Copy Protocol
+
+| Doc | QAIL | Status |
+|-----|------|--------|
+| Copy text format | `copy_encoder.rs` | ✅ NULL=\N, \t\n\r\\\\ escape |
+| Copy binary format | — | ❌ Text only |
+| CopyIn (FROM) | ✅ | `COPY table FROM STDIN` flow |
+| CopyOut (TO) | ✅ | Export → `COPY (SELECT...) TO STDOUT` |
+| CopyBothResponse | — | Streaming replication only |
+| CopyFail | — | No send path |
+
+---
+
+## 5. Authentication
+
+| Method | QAIL | Status |
+|--------|------|--------|
+| Trust | ✅ | No password |
+| Cleartext | ✅ | PasswordMessage |
+| MD5 | ✅ | `auth.rs` |
+| SCRAM-SHA-256 | ✅ | SASL flow |
+| GSSAPI / Kerberos | ❌ | — |
+| SSPI | ❌ | — |
+| Client cert (TLS) | ✅ | `connect_tls` with certs |
+
+---
+
+## 6. Format Codes
+
+| Doc | QAIL | Notes |
+|-----|------|-------|
+| Text (0) | ✅ | Default for params and results |
+| Binary (1) | ⚠️ | Bind supports format codes; result format not requested as binary |
+| Parameter format codes per-param | ✅ | `encode_bind` |
+| Result column format codes | ⚠️ | Currently all text |
+
+---
+
+## 7. Summary
+
+| Area | Coverage | Gaps |
+|------|----------|------|
+| **Frontend messages** | ~85% | CopyFail, Close, Flush, FunctionCall, GSSAPI |
+| **Backend messages** | ~95% | PortalSuspended, CloseComplete, Kerberos/GSS |
+| **SQL commands** | ~35% of full list | ANALYZE, VACUUM, FETCH, MOVE, CLOSE, MERGE, DO, CALL, SET/SHOW/RESET, admin commands |
+| **Copy protocol** | Text format | Binary format, CopyFail |
+| **Auth** | Trust, Cleartext, MD5, SCRAM, TLS | GSSAPI, SSPI |
+| **DML coverage** | 100% for common path | SELECT INTO, MERGE, VALUES standalone |
+| **DDL coverage** | High for schema objects | Admin (DB, schema, tablespace) |
+
+QAIL targets the common CRUD + schema + COPY + transactions path. Gaps are mostly admin, replication, cursor operations, and legacy auth.
+
+---
+
+## 8. Implementation Plan — Worth Adding
+
+Prioritized gaps to implement:
+
+### SQL Commands
+| Item | PG Version | Notes |
+|------|------------|-------|
+| **CALL** | 11+ | Procedure calls — `CALL proc(args)` |
+| **DO** | 9.0+ | Anonymous PL/pgSQL blocks |
+| **SET / SHOW / RESET** | — | Session variables (e.g. `SET search_path`, `SHOW timezone`) |
+
+### Wire Protocol
+| Item | Notes |
+|------|-------|
+| **CopyFail** | Send path for aborting COPY on error |
+| **Close** | Explicit prepared statement/portal cleanup (C + name) |
+
+### Already Covered (no work needed)
+- GREATEST/LEAST — `Expr::FunctionCall`
+- ANALYZE, VACUUM, CHECKPOINT, REINDEX — admin, not worth adding
+- MERGE, FETCH, MOVE, CLOSE (cursor) — low demand
+- GSSAPI/SSPI auth — legacy
+- Binary COPY format — text format sufficient
