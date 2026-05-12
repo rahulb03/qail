@@ -241,3 +241,246 @@ fn ensure_search_request(request: &SearchRequest<'_>) -> QdrantResult<()> {
 fn ensure_point_id(id: &crate::PointId, label: &str) -> QdrantResult<()> {
     match id {
         crate::PointId::Num(_) => Ok(()),
+        crate::PointId::Uuid(value) => ensure_non_empty_name(value, label),
+    }
+}
+
+fn ensure_point_ids(ids: &[crate::PointId], label: &str) -> QdrantResult<()> {
+    if ids.is_empty() {
+        return Err(encode_error(format!(
+            "Qdrant {label} point id list must not be empty"
+        )));
+    }
+    for id in ids {
+        ensure_point_id(id, label)?;
+    }
+    Ok(())
+}
+
+fn ensure_payload_value(value: &crate::point::PayloadValue, label: &str) -> QdrantResult<()> {
+    use crate::point::PayloadValue;
+
+    match value {
+        PayloadValue::Float(value) if !value.is_finite() => Err(encode_error(format!(
+            "Qdrant {label} contains non-finite payload float: {value}"
+        ))),
+        PayloadValue::List(items) => {
+            for item in items {
+                ensure_payload_value(item, label)?;
+            }
+            Ok(())
+        }
+        PayloadValue::Object(map) => ensure_payload(map, label),
+        _ => Ok(()),
+    }
+}
+
+fn ensure_payload(payload: &crate::point::Payload, label: &str) -> QdrantResult<()> {
+    for (key, value) in payload {
+        ensure_payload_key(key)?;
+        ensure_payload_value(value, label)?;
+    }
+    Ok(())
+}
+
+fn ensure_points(points: &[crate::Point]) -> QdrantResult<()> {
+    if points.is_empty() {
+        return Err(encode_error("Qdrant upsert point list must not be empty"));
+    }
+    for (idx, point) in points.iter().enumerate() {
+        ensure_point_id(&point.id, "upsert")?;
+        ensure_vector(&format!("upsert point {idx} vector"), &point.vector)?;
+        ensure_payload(&point.payload, &format!("upsert point {idx} payload"))?;
+    }
+    Ok(())
+}
+
+fn ensure_f64_finite(value: f64, label: &str) -> QdrantResult<()> {
+    if !value.is_finite() {
+        return Err(encode_error(format!(
+            "Qdrant {label} must be finite, got {value}"
+        )));
+    }
+    Ok(())
+}
+
+// ============================================================================
+// SearchPoints Encoder
+// ============================================================================
+
+/// Common search request fields shared by all search encoders.
+#[derive(Clone, Copy)]
+pub struct SearchRequest<'a> {
+    pub collection: &'a str,
+    pub vector: &'a [f32],
+    pub limit: u64,
+    pub score_threshold: Option<f32>,
+    pub vector_name: Option<&'a str>,
+    pub with_vectors: bool,
+}
+
+/// Encode a SearchPoints request directly to protobuf wire format.
+///
+/// # Arguments
+/// * `buf` - Reusable buffer (cleared before writing)
+/// * `collection` - Collection name
+/// * `vector` - Query vector (directly memcpy'd)
+/// * `limit` - Max results
+/// * `score_threshold` - Optional minimum score
+/// * `vector_name` - Optional named vector field
+///
+/// # Zero-Copy Optimization
+/// The vector is written via direct memory copy, avoiding per-element encoding.
+pub fn encode_search_proto(
+    buf: &mut BytesMut,
+    collection: &str,
+    vector: &[f32],
+    limit: u64,
+    score_threshold: Option<f32>,
+    vector_name: Option<&str>,
+    with_vectors: bool,
+) -> QdrantResult<()> {
+    ensure_search_request(&SearchRequest {
+        collection,
+        vector,
+        limit,
+        score_threshold,
+        vector_name,
+        with_vectors,
+    })?;
+
+    buf.clear();
+
+    // Field 1: collection_name (string)
+    buf.put_u8(SEARCH_COLLECTION);
+    encode_varint(buf, collection.len());
+    buf.extend_from_slice(collection.as_bytes());
+
+    // Field 2: vector (packed repeated float)
+    // This is the key optimization - direct memcpy of float bytes!
+    buf.put_u8(SEARCH_VECTOR);
+    let vector_bytes_len = vector.len() * 4; // f32 = 4 bytes
+    encode_varint(buf, vector_bytes_len);
+
+    extend_f32_le_slice(buf, vector);
+
+    // Field 4: limit (varint)
+    buf.put_u8(SEARCH_LIMIT);
+    encode_varint_u64(buf, limit);
+
+    // Field 6: with_payload = true
+    encode_with_payload_true(buf);
+
+    // Field 8: score_threshold (float, optional)
+    if let Some(threshold) = score_threshold {
+        buf.put_u8(SEARCH_SCORE_THRESHOLD);
+        buf.put_f32_le(threshold);
+    }
+
+    // Field 10: vector_name (string, optional)
+    if let Some(name) = vector_name {
+        buf.put_u8(SEARCH_VECTOR_NAME);
+        encode_varint(buf, name.len());
+        buf.extend_from_slice(name.as_bytes());
+    }
+
+    // Field 11: with_vectors = true (optional)
+    if with_vectors {
+        encode_search_with_vectors_selector(buf, vector_name);
+    }
+
+    Ok(())
+}
+
+/// Encode a SearchPoints request with QAIL AST filter conditions.
+///
+/// This is the filtered search path — translates QAIL conditions into
+/// Qdrant's protobuf Filter message (must/should arrays of Condition).
+pub fn encode_search_with_filter_proto(
+    buf: &mut BytesMut,
+    request: SearchRequest<'_>,
+    conditions: &[qail_core::ast::Condition],
+    is_or: bool,
+) -> QdrantResult<()> {
+    let (must_conditions, should_conditions): (
+        &[qail_core::ast::Condition],
+        &[qail_core::ast::Condition],
+    ) = if is_or {
+        (&[], conditions)
+    } else {
+        (conditions, &[])
+    };
+
+    encode_search_with_filter_groups_proto(buf, request, must_conditions, should_conditions)
+}
+
+/// Encode a SearchPoints request with grouped filter conditions.
+///
+/// `must_conditions` are combined as AND, `should_conditions` as OR.
+pub fn encode_search_with_filter_groups_proto(
+    buf: &mut BytesMut,
+    request: SearchRequest<'_>,
+    must_conditions: &[qail_core::ast::Condition],
+    should_conditions: &[qail_core::ast::Condition],
+) -> QdrantResult<()> {
+    ensure_search_request(&request)?;
+    buf.clear();
+
+    // Field 1: collection_name
+    buf.put_u8(SEARCH_COLLECTION);
+    encode_varint(buf, request.collection.len());
+    buf.extend_from_slice(request.collection.as_bytes());
+
+    // Field 2: vector (packed floats, zero-copy)
+    buf.put_u8(SEARCH_VECTOR);
+    let vector_bytes_len = request.vector.len() * 4;
+    encode_varint(buf, vector_bytes_len);
+    extend_f32_le_slice(buf, request.vector);
+
+    // Field 3: filter (Filter message)
+    if !must_conditions.is_empty() || !should_conditions.is_empty() {
+        let filter_buf = encode_filter_message_grouped(must_conditions, should_conditions)?;
+        buf.put_u8(SEARCH_FILTER);
+        encode_varint(buf, filter_buf.len());
+        buf.extend_from_slice(&filter_buf);
+    }
+
+    // Field 4: limit
+    buf.put_u8(SEARCH_LIMIT);
+    encode_varint_u64(buf, request.limit);
+
+    // Field 6: with_payload = true
+    encode_with_payload_true(buf);
+
+    // Field 8: score_threshold
+    if let Some(threshold) = request.score_threshold {
+        buf.put_u8(SEARCH_SCORE_THRESHOLD);
+        buf.put_f32_le(threshold);
+    }
+
+    // Field 10: vector_name
+    if let Some(name) = request.vector_name {
+        buf.put_u8(SEARCH_VECTOR_NAME);
+        encode_varint(buf, name.len());
+        buf.extend_from_slice(name.as_bytes());
+    }
+
+    // Field 11: with_vectors = true (optional)
+    if request.with_vectors {
+        encode_search_with_vectors_selector(buf, request.vector_name);
+    }
+
+    Ok(())
+}
+
+/// Encode a SearchPoints request where OR conditions are preserved per-cage.
+///
+/// Every OR cage is encoded as a nested `Filter { should: [...] }` wrapped
+/// in the outer filter's `must`, preserving:
+/// `(A OR B) AND (C OR D)` instead of flattening to `A OR B OR C OR D`.
+pub fn encode_search_with_filter_grouped_cages_proto(
+    buf: &mut BytesMut,
+    request: SearchRequest<'_>,
+    must_conditions: &[qail_core::ast::Condition],
+    should_groups: &[Vec<qail_core::ast::Condition>],
+) -> QdrantResult<()> {
