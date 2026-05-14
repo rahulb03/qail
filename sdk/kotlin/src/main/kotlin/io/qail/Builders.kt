@@ -138,3 +138,144 @@ class SelectBuilder<T>(
         filters.forEach { filter ->
             params += "${filter.column}.${filter.op.value}" to filter.value
         }
+
+        return client.request(
+            HttpMethod.Get,
+            "/api/${encodePathSegment(table)}/aggregate${buildEncodedQuery(params)}",
+        )
+    }
+
+    // Internal
+
+    @PublishedApi
+    internal fun buildQueryString(): String {
+        val params = mutableListOf<Pair<String, String>>()
+        columns?.let { params += "select" to it }
+        if (sorts.isNotEmpty()) params += "sort" to sorts.joinToString(",")
+        _limit?.let { params += "limit" to it.toString() }
+        _offset?.let { params += "offset" to it.toString() }
+        if (expands.isNotEmpty()) params += "expand" to expands.joinToString(",")
+        _distinct?.let { params += "distinct" to it }
+        _search?.let { params += "search" to it }
+        _searchColumns?.let { params += "search_columns" to it }
+        if (_stream) params += "stream" to "true"
+
+        filters.forEach { filter ->
+            params += "${filter.column}.${filter.op.value}" to filter.value
+        }
+
+        return buildEncodedQuery(params)
+    }
+}
+
+// ─── Insert Builder ─────────────────────────────────────────────────
+
+/**
+ * Fluent builder for `POST /api/{table}`.
+ *
+ * ```kotlin
+ * val res = qail.into<User>("users")
+ *     .values(mapOf("name" to "Alice", "email" to "alice@test.com"))
+ *     .returning("*")
+ *     .exec()
+ * ```
+ */
+class InsertBuilder<T>(
+    @PublishedApi internal val client: QailClient,
+    @PublishedApi internal val table: String,
+    @PublishedApi internal val type: Class<T>,
+) {
+    @PublishedApi internal var data: Any = emptyMap<String, Any?>()
+    @PublishedApi internal var _returning: String? = null
+    @PublishedApi internal var _onConflict: String? = null
+    @PublishedApi internal var _onConflictAction: String? = null
+
+    /** Set the data to insert (single row). */
+    fun values(data: Map<String, Any?>) = apply { this.data = data }
+
+    /** Set batch data to insert. */
+    fun values(data: List<Map<String, Any?>>) = apply { this.data = data }
+
+    /** Return specific columns after insert. */
+    fun returning(columns: String) = apply { _returning = columns }
+
+    /** Upsert: on conflict column. */
+    fun onConflict(column: String, action: String = "update") = apply {
+        _onConflict = column
+        _onConflictAction = action
+    }
+
+    /** Execute the insert. */
+    suspend inline fun <reified R : T> exec(): MutationResponse<R> {
+        val params = mutableListOf<Pair<String, String>>()
+        _returning?.let { params += "returning" to it }
+        _onConflict?.let { params += "on_conflict" to it }
+        _onConflictAction?.let { params += "on_conflict_action" to it }
+        val qs = buildEncodedQuery(params)
+
+        return client.request(HttpMethod.Post, "/api/${encodePathSegment(table)}$qs") {
+            setBody(data)
+            contentType(ContentType.Application.Json)
+        }
+    }
+}
+
+// ─── Update Builder ─────────────────────────────────────────────────
+
+/**
+ * Fluent builder for `PATCH /api/{table}/{id}`.
+ *
+ * ```kotlin
+ * val res = qail.update<User>("users")
+ *     .set(mapOf("name" to "Updated"))
+ *     .returning("*")
+ *     .exec(id = 1)
+ * ```
+ */
+class UpdateBuilder<T>(
+    @PublishedApi internal val client: QailClient,
+    @PublishedApi internal val table: String,
+    @PublishedApi internal val type: Class<T>,
+) {
+    @PublishedApi internal var data: Map<String, Any?> = emptyMap()
+    @PublishedApi internal var _returning: String? = null
+
+    /** Set the fields to update. */
+    fun set(data: Map<String, Any?>) = apply { this.data = data }
+
+    /** Return columns after update. */
+    fun returning(columns: String) = apply { _returning = columns }
+
+    /** Execute the update on a specific row. */
+    suspend inline fun <reified R : T> exec(id: Any): MutationResponse<R> {
+        val params = mutableListOf<Pair<String, String>>()
+        _returning?.let { params += "returning" to it }
+        val qs = buildEncodedQuery(params)
+
+        return client.request(
+            HttpMethod.Patch,
+            "/api/${encodePathSegment(table)}/${encodePathSegment(id)}$qs",
+        ) {
+            setBody(data)
+            contentType(ContentType.Application.Json)
+        }
+    }
+}
+
+// ─── Delete Builder ─────────────────────────────────────────────────
+
+/**
+ * Fluent builder for `DELETE /api/{table}/{id}`.
+ *
+ * ```kotlin
+ * val res = qail.delete("users").exec(id = 42)
+ * ```
+ */
+class DeleteBuilder(
+    @PublishedApi internal val client: QailClient,
+    @PublishedApi internal val table: String,
+) {
+    /** Delete a row by primary key. */
+    suspend fun exec(id: Any): DeleteResponse =
+        client.request(HttpMethod.Delete, "/api/${encodePathSegment(table)}/${encodePathSegment(id)}")
+}

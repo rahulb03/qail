@@ -246,3 +246,127 @@ async fn branch_overlay_and_rpc_void_fallback_survive_real_postgres() {
             Request::builder()
                 .method("POST")
                 .uri("/api/_branch")
+                .header("content-type", "application/json"),
+        ),
+        Body::from(json!({"name": branch}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "branch create body: {body}");
+
+    let (status, body) = request_json(
+        app.clone(),
+        admin_request(Request::builder().method("GET").uri("/api/_branch")),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "branch list body: {body}");
+    assert!(
+        body["branches"]
+            .as_array()
+            .is_some_and(|branches| branches.iter().any(|row| row["name"] == branch)),
+        "branch list should include {branch}: {body}"
+    );
+
+    let (status, body) = request_json(
+        app.clone(),
+        admin_request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/{table}?returning=*"))
+                .header("content-type", "application/json")
+                .header("x-branch-id", &branch),
+        ),
+        Body::from(json!({"id": "two", "name": "branch-two"}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "branch insert body: {body}");
+
+    let (status, body) = request_json(
+        app.clone(),
+        admin_request(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/{table}/one?returning=*"))
+                .header("content-type", "application/json")
+                .header("x-branch-id", &branch),
+        ),
+        Body::from(json!({"name": "branch-one"}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "branch update body: {body}");
+    assert_eq!(
+        row_names(&mut driver, &table).await,
+        vec![("one".into(), "main-one".into())]
+    );
+
+    let (status, body) = request_json(
+        app.clone(),
+        admin_request(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/{table}?sort=id:asc&select=id,name"))
+                .header("x-branch-id", &branch),
+        ),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "branch read body: {body}");
+    assert_eq!(body["data"][0]["name"], "branch-one");
+    assert_eq!(body["data"][1]["name"], "branch-two");
+
+    let (status, body) = request_json(
+        app.clone(),
+        admin_request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/rpc/{full_function}"))
+                .header("content-type", "application/json"),
+        ),
+        Body::from(r#""from-void-fallback""#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "void RPC body: {body}");
+    let side_rows = driver
+        .fetch_all_uncached(&Qail::get(&side_table).columns(["note"]).filter(
+            "note",
+            Operator::Eq,
+            QailValue::String("from-void-fallback".into()),
+        ))
+        .await
+        .expect("read RPC side effect");
+    assert_eq!(side_rows.len(), 1, "void RPC should insert exactly once");
+
+    let (status, body) = request_json(
+        app.clone(),
+        admin_request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/_branch/{branch}/merge")),
+        ),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "branch merge body: {body}");
+    assert_eq!(
+        row_names(&mut driver, &table).await,
+        vec![
+            ("one".into(), "branch-one".into()),
+            ("two".into(), "branch-two".into())
+        ]
+    );
+
+    driver
+        .execute_simple(&format!("DROP FUNCTION IF EXISTS public.{function}(text)"))
+        .await
+        .expect("drop function");
+    driver
+        .execute_simple(&format!("DROP TABLE IF EXISTS {side_table}"))
+        .await
+        .expect("drop side table");
+    driver
+        .execute_simple(&format!("DROP TABLE IF EXISTS {table}"))
+        .await
+        .expect("drop table");
+    let _ = std::fs::remove_file(schema_path);
+    let _ = std::fs::remove_file(allowlist_path);
+}

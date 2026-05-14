@@ -120,3 +120,126 @@ pub(crate) async fn finish_tx<T>(
         }
     }
 }
+
+pub(crate) async fn finish_pool_connection<T>(
+    conn: PooledConnection,
+    result: Result<T, WorkflowError>,
+) -> Result<T, WorkflowError> {
+    match result {
+        Ok(value) => {
+            conn.release_checked().await.map_err(pg_error)?;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = conn.rollback_and_release().await;
+            Err(err)
+        }
+    }
+}
+
+pub(crate) async fn finish_pool_tx<T>(
+    mut conn: PooledConnection,
+    result: Result<T, WorkflowError>,
+) -> Result<T, WorkflowError> {
+    match result {
+        Ok(value) => {
+            if let Err(err) = conn.commit().await.map_err(pg_error) {
+                let _ = conn.rollback_and_release().await;
+                return Err(err);
+            }
+            conn.release_checked().await.map_err(pg_error)?;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = conn.rollback_and_release().await;
+            Err(err)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qail_workflow::{WorkflowOperationStatus, WorkflowSideEffectStatus};
+
+    #[test]
+    fn operation_kind_text_includes_resume_event() {
+        let kind = WorkflowOperationKind::Resume {
+            event: "payment.success".to_string(),
+        };
+
+        assert_eq!(
+            operation_kind_text(&kind),
+            r#"["qail-workflow-operation",1,"resume","payment.success"]"#
+        );
+    }
+
+    #[test]
+    fn default_timestamps_sort_lexically() {
+        let earlier = timestamp(
+            DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+                .unwrap()
+                .into(),
+        );
+        let later = timestamp(
+            DateTime::parse_from_rfc3339("2026-01-01T00:00:01Z")
+                .unwrap()
+                .into(),
+        );
+
+        assert!(earlier < later);
+    }
+
+    #[test]
+    fn stale_timestamp_uses_explicit_clock_and_ttl() {
+        let started = "2026-01-01T00:00:00.000000Z";
+        let before_ttl = DateTime::parse_from_rfc3339("2026-01-01T00:59:59Z")
+            .unwrap()
+            .into();
+        let after_ttl = DateTime::parse_from_rfc3339("2026-01-01T01:00:00Z")
+            .unwrap()
+            .into();
+
+        assert!(
+            !is_stale_timestamp(started, before_ttl, Duration::from_secs(3600), "updated_at")
+                .unwrap()
+        );
+        assert!(
+            is_stale_timestamp(started, after_ttl, Duration::from_secs(3600), "updated_at")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn completed_side_effect_without_result_round_trips_as_none() {
+        let row = PgRow {
+            columns: vec![Some(STATUS_COMPLETED.as_bytes().to_vec()), None],
+            column_info: None,
+        };
+
+        assert_eq!(optional_json(&row, 1).unwrap(), None);
+    }
+
+    #[test]
+    fn completed_side_effect_result_decodes_json() {
+        let row = PgRow {
+            columns: vec![
+                Some(STATUS_COMPLETED.as_bytes().to_vec()),
+                Some(br#"{"charge_id":"ch_1"}"#.to_vec()),
+            ],
+            column_info: None,
+        };
+
+        assert_eq!(
+            optional_json(&row, 1).unwrap(),
+            Some(serde_json::json!({"charge_id": "ch_1"}))
+        );
+    }
+
+    #[test]
+    fn generic_finish_tx_type_is_visible_to_lints() {
+        fn assert_send<T: Send>() {}
+        assert_send::<WorkflowOperationStatus>();
+        assert_send::<WorkflowSideEffectStatus>();
+    }
+}
