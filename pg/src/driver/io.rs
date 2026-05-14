@@ -519,3 +519,177 @@ impl PgConnection {
                     return Err(err);
                 }
             };
+            match msg {
+                BackendMessage::CloseComplete => {}
+                BackendMessage::ReadyForQuery(_) => {
+                    self.draining_statement_closes = false;
+                    if let Some(err) = error {
+                        return Err(err);
+                    }
+                    return Ok(());
+                }
+                BackendMessage::ErrorResponse(err_fields) => {
+                    if error.is_none() {
+                        let code_26000 = err_fields.code.eq_ignore_ascii_case("26000");
+                        let msg_lower = err_fields.message.to_ascii_lowercase();
+                        let missing_prepared = msg_lower.contains("prepared statement")
+                            && msg_lower.contains("does not exist");
+                        if !(code_26000 && missing_prepared) {
+                            error = Some(PgError::QueryServer(err_fields.into()));
+                        }
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    self.draining_statement_closes = false;
+                    return self.protocol_desync(format!(
+                        "Unexpected backend message during pending statement close drain: {:?}",
+                        other
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Write all bytes with a timeout guard.
+    ///
+    /// Prevents stuck kernel send buffers or dead sockets from hanging forever.
+    pub(crate) async fn write_all_with_timeout(
+        &mut self,
+        bytes: &[u8],
+        operation: &str,
+    ) -> PgResult<()> {
+        if !self.draining_statement_closes && !self.pending_statement_closes.is_empty() {
+            self.flush_pending_statement_closes().await?;
+        }
+        self.write_all_with_timeout_inner(bytes, operation).await
+    }
+
+    async fn write_all_with_timeout_inner(
+        &mut self,
+        bytes: &[u8],
+        operation: &str,
+    ) -> PgResult<()> {
+        if bytes.is_empty() {
+            return Err(PgError::Encode(
+                "refusing to send empty frontend payload".to_string(),
+            ));
+        }
+        use super::stream::PgStream;
+        // A future dropped inside write_all leaves a partial frontend message
+        // on the wire; the connection reads as desynced until the write ends.
+        let desynced_before_write = self.io_desynced;
+        self.io_desynced = true;
+        let mut mark_desync = false;
+        let result = match &mut self.stream {
+            PgStream::Tcp(stream) => {
+                match tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, stream.write_all(bytes)).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!("Write error: {}", e)))
+                    }
+                    Err(_) => {
+                        mark_desync = true;
+                        Err(PgError::Timeout(format!(
+                            "{} timeout after {:?}",
+                            operation, DEFAULT_WRITE_TIMEOUT
+                        )))
+                    }
+                }
+            }
+            PgStream::Tls(stream) => {
+                match tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, stream.write_all(bytes)).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!("Write error: {}", e)))
+                    }
+                    Err(_) => {
+                        mark_desync = true;
+                        Err(PgError::Timeout(format!(
+                            "{} timeout after {:?}",
+                            operation, DEFAULT_WRITE_TIMEOUT
+                        )))
+                    }
+                }
+            }
+            #[cfg(all(target_os = "linux", feature = "native-io-uring"))]
+            PgStream::Uring(stream) => {
+                match tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, stream.write_all(bytes)).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!("Write error: {}", e)))
+                    }
+                    Err(_) => {
+                        mark_desync = true;
+                        let _ = stream.abort_inflight();
+                        Err(PgError::Timeout(format!(
+                            "{} timeout after {:?}",
+                            operation, DEFAULT_WRITE_TIMEOUT
+                        )))
+                    }
+                }
+            }
+            #[cfg(unix)]
+            PgStream::Unix(stream) => {
+                match tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, stream.write_all(bytes)).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!("Write error: {}", e)))
+                    }
+                    Err(_) => {
+                        mark_desync = true;
+                        Err(PgError::Timeout(format!(
+                            "{} timeout after {:?}",
+                            operation, DEFAULT_WRITE_TIMEOUT
+                        )))
+                    }
+                }
+            }
+            #[cfg(all(feature = "enterprise-gssapi", target_os = "linux"))]
+            PgStream::GssEnc(stream) => {
+                match tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, stream.write_all(bytes)).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!("Write error: {}", e)))
+                    }
+                    Err(_) => {
+                        mark_desync = true;
+                        Err(PgError::Timeout(format!(
+                            "{} timeout after {:?}",
+                            operation, DEFAULT_WRITE_TIMEOUT
+                        )))
+                    }
+                }
+            }
+        };
+        if mark_desync {
+            self.mark_io_desynced();
+        } else {
+            self.io_desynced = desynced_before_write;
+        }
+        result
+    }
+
+    /// Flush with a timeout guard.
+    pub(crate) async fn flush_with_timeout(&mut self, operation: &str) -> PgResult<()> {
+        if !self.stream_requires_flush() {
+            return Ok(());
+        }
+
+        use super::stream::PgStream;
+        let mut mark_desync = false;
+        let result = match &mut self.stream {
+            PgStream::Tcp(stream) => {
+                match tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, stream.flush()).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!("Flush error: {}", e)))
+                    }
+                    Err(_) => {
+                        mark_desync = true;

@@ -351,3 +351,120 @@ impl PgDriver {
         AstEncoder::encode_cmd_reuse_into_with_result_format(
             cmd,
             &mut self.connection.sql_buf,
+            &mut self.connection.params_buf,
+            &mut self.connection.write_buf,
+            result_format.as_wire_code(),
+        )
+        .map_err(|e| PgError::Encode(e.to_string()))?;
+
+        self.connection.flush_write_buf().await?;
+
+        // Collect results using FAST receiver
+        let mut rows: Vec<PgRow> = Vec::with_capacity(32);
+        let mut error: Option<PgError> = None;
+        let mut flow = super::extended_flow::ExtendedFlowTracker::new(
+            super::extended_flow::ExtendedFlowConfig::parse_bind_execute(true),
+        );
+
+        loop {
+            let res = self.connection.recv_with_data_fast().await;
+            match res {
+                Ok((msg_type, data)) => {
+                    if let Err(err) = flow.validate_msg_type(
+                        msg_type,
+                        "driver fetch_all_fast execute",
+                        error.is_some(),
+                    ) {
+                        return return_with_desync(self, err);
+                    }
+                    match msg_type {
+                        b'D' => {
+                            if error.is_none()
+                                && let Some(columns) = data
+                            {
+                                rows.push(PgRow {
+                                    columns,
+                                    column_info: None,
+                                });
+                            }
+                        }
+                        b'Z' => {
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok(rows);
+                        }
+                        _ => {}
+                    }
+                }
+                Err(e) => {
+                    // QueryServer means backend sent ErrorResponse; keep draining to ReadyForQuery.
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        if error.is_none() {
+                            error = Some(e);
+                        }
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Execute a QAIL command and fetch one row.
+    pub async fn fetch_one(&mut self, cmd: &Qail) -> PgResult<PgRow> {
+        let rows = self.fetch_all(cmd).await?;
+        rows.into_iter().next().ok_or(PgError::NoRows)
+    }
+
+    /// Execute a QAIL command with PREPARED STATEMENT CACHING.
+    /// Like fetch_all(), but caches the prepared statement on the server.
+    /// On first call: sends Parse + Describe + Bind + Execute + Sync
+    /// On subsequent calls: sends only Bind + Execute + Sync (SKIPS Parse!)
+    /// Column metadata (RowDescription) is cached alongside the statement
+    /// so that by-name column access works on every call.
+    ///
+    /// Optimized: all wire messages are batched into a single write_all syscall.
+    pub async fn fetch_all_cached(&mut self, cmd: &Qail) -> PgResult<Vec<PgRow>> {
+        self.fetch_all_cached_with_format(cmd, ResultFormat::Text)
+            .await
+    }
+
+    /// Execute a QAIL command with prepared statement caching and explicit result format.
+    pub async fn fetch_all_cached_with_format(
+        &mut self,
+        cmd: &Qail,
+        result_format: ResultFormat,
+    ) -> PgResult<Vec<PgRow>> {
+        let mut retried = false;
+        loop {
+            match self
+                .fetch_all_cached_with_format_once(cmd, result_format)
+                .await
+            {
+                Ok(rows) => return Ok(rows),
+                Err(err)
+                    if !retried
+                        && (err.is_prepared_statement_retryable()
+                            || err.is_prepared_statement_already_exists()) =>
+                {
+                    retried = true;
+                    if err.is_prepared_statement_retryable() {
+                        self.connection.clear_prepared_statement_state();
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn fetch_all_cached_with_format_once(
+        &mut self,
+        cmd: &Qail,
+        result_format: ResultFormat,
+    ) -> PgResult<Vec<PgRow>> {
+        use super::connection::{RecordedName, StatementSlot};
+        use crate::protocol::AstEncoder;
+
+        if !AstEncoder::encode_cacheable_cmd_sql_to(
+            cmd,
