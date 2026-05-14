@@ -214,3 +214,111 @@ impl Mode {
         match s.to_lowercase().as_str() {
             "postgres" | "pg" | "1" => Some(Mode::Postgres),
             "qdrant" | "q" | "2" => Some(Mode::Qdrant),
+            "hybrid" | "h" | "3" => Some(Mode::Hybrid),
+            _ => None,
+        }
+    }
+}
+
+/// Deployment type.
+#[derive(Debug, Clone, Copy)]
+pub enum Deployment {
+    Host,
+    Docker,
+    Podman,
+}
+
+impl Deployment {
+    fn from_str(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "host" | "local" | "1" => Some(Deployment::Host),
+            "docker" | "d" | "2" => Some(Deployment::Docker),
+            "podman" | "p" | "3" => Some(Deployment::Podman),
+            _ => None,
+        }
+    }
+}
+
+/// Project configuration collected from prompts.
+pub struct InitConfig {
+    pub name: String,
+    pub mode: Mode,
+    pub deployment: Deployment,
+    pub postgres_url: Option<String>,
+    pub qdrant_url: Option<String>,
+}
+
+/// Run the interactive init process.
+/// When all args are provided, runs non-interactively (CI/scripting friendly).
+pub fn run_init(
+    name: Option<String>,
+    mode_arg: Option<String>,
+    url_arg: Option<String>,
+    deployment_arg: Option<String>,
+) -> Result<()> {
+    println!("{}", "🪝 QAIL Project Initialization".cyan().bold());
+    println!();
+
+    // 1. Project name
+    let name = match name {
+        Some(n) => n,
+        None => prompt("Project name", "my_app")?,
+    };
+
+    // 2. Mode selection
+    let mode = match mode_arg.and_then(|m| Mode::from_str(&m)) {
+        Some(m) => m,
+        None => {
+            println!("\n{}", "Select database mode:".white().bold());
+            println!("  {} PostgreSQL only", "1.".dimmed());
+            println!("  {} Qdrant only", "2.".dimmed());
+            println!("  {} Hybrid (PostgreSQL + Qdrant)", "3.".dimmed());
+            let choice = prompt("Mode [1/2/3]", "1")?;
+            Mode::from_str(&choice).unwrap_or(Mode::Postgres)
+        }
+    };
+
+    // 3. Deployment type
+    let deployment = match deployment_arg.and_then(|d| Deployment::from_str(&d)) {
+        Some(d) => d,
+        None => {
+            println!("\n{}", "Select deployment type:".white().bold());
+            println!("  {} Host (local install)", "1.".dimmed());
+            println!("  {} Docker", "2.".dimmed());
+            println!("  {} Podman", "3.".dimmed());
+            let deployment_choice = prompt("Deployment [1/2/3]", "1")?;
+            Deployment::from_str(&deployment_choice).unwrap_or(Deployment::Host)
+        }
+    };
+
+    // 4. Database URLs
+    let postgres_url = if mode == Mode::Postgres || mode == Mode::Hybrid {
+        Some(match &url_arg {
+            Some(u) => u.clone(),
+            None => prompt_db_url("PostgreSQL", "postgres://localhost/mydb")?,
+        })
+    } else {
+        None
+    };
+
+    let qdrant_url = if mode == Mode::Qdrant || mode == Mode::Hybrid {
+        Some(prompt("Qdrant URL", "http://localhost:6333")?)
+    } else {
+        None
+    };
+
+    let config = InitConfig {
+        name,
+        mode,
+        deployment,
+        postgres_url,
+        qdrant_url,
+    };
+
+    println!();
+
+    // Generate files
+    generate_qail_toml(&config)?;
+
+    if config.mode == Mode::Hybrid {
+        generate_queue_migration()?;
