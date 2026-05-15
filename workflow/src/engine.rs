@@ -3010,3 +3010,606 @@ mod tests {
         let options = WorkflowRunOptions::default()
             .with_lease("worker-a", std::time::Duration::from_secs(30))
             .with_idempotency_key("run-1");
+
+        let result = run_workflow_with_options(&executor, &wf, &mut ctx, options)
+            .await
+            .unwrap();
+
+        assert_eq!(result, "done");
+        let acquired_leases = executor.acquired_leases.lock().unwrap();
+        let released_leases = executor.released_leases.lock().unwrap();
+        assert_eq!(acquired_leases.len(), 1);
+        assert_eq!(released_leases.len(), 1);
+        assert_eq!(released_leases[0].owner, acquired_leases[0].owner);
+        assert_ne!(
+            acquired_leases[0].owner, "worker-a",
+            "runtime lease owner must include a fencing token"
+        );
+        let lease_owner: serde_json::Value =
+            serde_json::from_str(&acquired_leases[0].owner).unwrap();
+        let lease_owner = lease_owner.as_array().unwrap();
+        assert_eq!(lease_owner[0], "qail-workflow-lease");
+        assert_eq!(lease_owner[2], "worker-a");
+        assert_eq!(lease_owner[3], "runtime_guarded_run");
+        assert_eq!(lease_owner[4], "wf-runtime-run");
+        assert_eq!(lease_owner[6], "run-1");
+        drop(acquired_leases);
+        drop(released_leases);
+        assert_eq!(
+            executor
+                .completed_workflow_operations
+                .lock()
+                .unwrap()
+                .as_slice(),
+            &[("run-1".to_string(), "done".to_string())]
+        );
+    }
+
+    #[test]
+    fn runtime_lease_owner_changes_per_acquire_time() {
+        let first_at = DateTime::parse_from_rfc3339("2026-06-17T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let second_at = DateTime::parse_from_rfc3339("2026-06-17T12:00:01Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let first = runtime_lease_owner(
+            "worker-a",
+            "booking",
+            "wf-1",
+            &WorkflowOperationKind::Resume {
+                event: "vendor.accepted".to_string(),
+            },
+            Some("event-1"),
+            first_at,
+        );
+        let second = runtime_lease_owner(
+            "worker-a",
+            "booking",
+            "wf-1",
+            &WorkflowOperationKind::Resume {
+                event: "vendor.accepted".to_string(),
+            },
+            Some("event-1"),
+            second_at,
+        );
+
+        assert_ne!(
+            first, second,
+            "stale release calls must not share the same lease owner as later acquisitions"
+        );
+    }
+
+    #[tokio::test]
+    async fn lease_rejection_stops_workflow_before_side_effects() {
+        let executor = MockExecutor::new();
+        executor.reject_workflow_leases();
+
+        let wf = WorkflowDefinition::new("lease_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "should_not_send", "customer.email"),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-lease-guard", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+        let options = WorkflowRunOptions::default()
+            .with_lease("worker-a", std::time::Duration::from_secs(30));
+
+        let err = run_workflow_with_options(&executor, &wf, &mut ctx, options)
+            .await
+            .expect_err("lease rejection must fail before executing steps");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("already locked"), "got: {msg}");
+            }
+            other => panic!("expected lock error, got {other:?}"),
+        }
+        assert_eq!(ctx.current_state, "active");
+        assert!(executor.notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resume_idempotency_completion_short_circuits_before_load_and_side_effects() {
+        let executor = MockExecutor::new();
+        executor.set_workflow_operation_status(
+            "event-1",
+            WorkflowOperationStatus::Completed {
+                state: "done".to_string(),
+            },
+        );
+
+        let wf = WorkflowDefinition::new("resume_idempotency_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::wait("payment.success", std::time::Duration::from_secs(3600)),
+                    WorkflowStep::notify(ChannelKind::Email, "paid", "customer.email"),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let result = resume_workflow_with_options(
+            &executor,
+            &wf,
+            "missing-workflow",
+            serde_json::json!({"event": "payment.success"}),
+            WorkflowRunOptions::default().with_idempotency_key("event-1"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result, "done");
+        assert!(executor.notifications.lock().unwrap().is_empty());
+        assert!(
+            executor
+                .completed_workflow_operations
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_operation_short_circuits_before_rejected_lease() {
+        let executor = MockExecutor::new();
+        executor.reject_workflow_leases();
+        executor.set_workflow_operation_status(
+            "run-replay-1",
+            WorkflowOperationStatus::Completed {
+                state: "done".to_string(),
+            },
+        );
+
+        let wf = WorkflowDefinition::new("completed_before_lease")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "should_not_send", "customer.email"),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-completed-before-lease", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+
+        let result = run_workflow_with_options(
+            &executor,
+            &wf,
+            &mut ctx,
+            WorkflowRunOptions::default()
+                .with_idempotency_key("run-replay-1")
+                .with_lease("worker-a", std::time::Duration::from_secs(30)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result, "done");
+        assert!(executor.acquired_leases.lock().unwrap().is_empty());
+        assert!(executor.released_leases.lock().unwrap().is_empty());
+        assert!(executor.notifications.lock().unwrap().is_empty());
+        assert!(
+            executor
+                .completed_workflow_operations
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn started_operation_is_failed_when_lease_is_rejected() {
+        let executor = MockExecutor::new();
+        executor.reject_workflow_leases();
+
+        let wf = WorkflowDefinition::new("started_then_lease_rejected")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "should_not_send", "customer.email"),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-started-lease-rejected", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+
+        let err = run_workflow_with_options(
+            &executor,
+            &wf,
+            &mut ctx,
+            WorkflowRunOptions::default()
+                .with_idempotency_key("run-lock-1")
+                .with_lease("worker-a", std::time::Duration::from_secs(30)),
+        )
+        .await
+        .expect_err("new idempotent operation must not execute without its lease");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("already locked"), "got: {msg}");
+            }
+            other => panic!("expected lock error, got {other:?}"),
+        }
+        assert_eq!(ctx.current_state, "active");
+        assert!(executor.acquired_leases.lock().unwrap().is_empty());
+        assert!(executor.notifications.lock().unwrap().is_empty());
+        assert_eq!(
+            executor
+                .failed_workflow_operations
+                .lock()
+                .unwrap()
+                .as_slice(),
+            &[(
+                "run-lock-1".to_string(),
+                "Workflow 'wf-started-lease-rejected' is already locked".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_idempotency_key_does_not_release_unacquired_lease() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("empty_idempotency_key")
+            .initial_state("active")
+            .transition("active", "done", vec![WorkflowStep::transition("done")]);
+
+        let mut ctx = WorkflowContext::new("wf-empty-idempotency", "active");
+        let err = run_workflow_with_options(
+            &executor,
+            &wf,
+            &mut ctx,
+            WorkflowRunOptions::default()
+                .with_idempotency_key(" ")
+                .with_lease("worker-a", std::time::Duration::from_secs(30)),
+        )
+        .await
+        .expect_err("empty idempotency key must fail before lease acquisition");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("idempotency key must not be empty"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected idempotency validation error, got {other:?}"),
+        }
+        assert!(executor.acquired_leases.lock().unwrap().is_empty());
+        assert!(executor.released_leases.lock().unwrap().is_empty());
+        assert_eq!(ctx.current_state, "active");
+    }
+
+    #[tokio::test]
+    async fn padded_runtime_guard_identity_fails_before_side_effects() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("padded_runtime_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "should_not_send", "customer.email"),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut padded_key_ctx = WorkflowContext::new("wf-padded-idempotency", "active");
+        padded_key_ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+        let err = run_workflow_with_options(
+            &executor,
+            &wf,
+            &mut padded_key_ctx,
+            WorkflowRunOptions::default()
+                .with_idempotency_key(" run-1 ")
+                .with_lease("worker-a", std::time::Duration::from_secs(30)),
+        )
+        .await
+        .expect_err("padded idempotency key must fail before side effects");
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("Workflow idempotency key must not have leading"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected idempotency key validation error, got {other:?}"),
+        }
+
+        let mut padded_owner_ctx = WorkflowContext::new("wf-padded-owner", "active");
+        padded_owner_ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+        let err = run_workflow_with_options(
+            &executor,
+            &wf,
+            &mut padded_owner_ctx,
+            WorkflowRunOptions::default()
+                .with_idempotency_key("run-2")
+                .with_lease(" worker-a ", std::time::Duration::from_secs(30)),
+        )
+        .await
+        .expect_err("padded lease owner must fail before side effects");
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("Workflow lease owner must not have leading"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected lease owner validation error, got {other:?}"),
+        }
+
+        assert!(executor.acquired_leases.lock().unwrap().is_empty());
+        assert!(executor.released_leases.lock().unwrap().is_empty());
+        assert!(executor.notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn operation_begin_failure_does_not_release_unacquired_lease() {
+        let executor = MockExecutor::new();
+        executor.fail_workflow_operation_begin("begin-fails-1");
+
+        let wf = WorkflowDefinition::new("operation_begin_failure")
+            .initial_state("active")
+            .transition("active", "done", vec![WorkflowStep::transition("done")]);
+
+        let mut ctx = WorkflowContext::new("wf-begin-failure", "active");
+        let err = run_workflow_with_options(
+            &executor,
+            &wf,
+            &mut ctx,
+            WorkflowRunOptions::default()
+                .with_idempotency_key("begin-fails-1")
+                .with_lease("worker-a", std::time::Duration::from_secs(30)),
+        )
+        .await
+        .expect_err("operation begin failure must happen before lease acquisition");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("forced operation begin failure"), "got: {msg}");
+            }
+            other => panic!("expected operation begin error, got {other:?}"),
+        }
+        assert!(executor.acquired_leases.lock().unwrap().is_empty());
+        assert!(executor.released_leases.lock().unwrap().is_empty());
+        assert_eq!(ctx.current_state, "active");
+    }
+
+    #[tokio::test]
+    async fn completed_operation_with_invalid_state_is_rejected_before_lease() {
+        let executor = MockExecutor::new();
+        executor.set_workflow_operation_status(
+            "completed-invalid-state-1",
+            WorkflowOperationStatus::Completed {
+                state: " ".to_string(),
+            },
+        );
+
+        let wf = WorkflowDefinition::new("completed_invalid_state")
+            .initial_state("active")
+            .transition("active", "done", vec![WorkflowStep::transition("done")]);
+
+        let mut ctx = WorkflowContext::new("wf-completed-invalid-state", "active");
+        let err = run_workflow_with_options(
+            &executor,
+            &wf,
+            &mut ctx,
+            WorkflowRunOptions::default()
+                .with_idempotency_key("completed-invalid-state-1")
+                .with_lease("worker-a", std::time::Duration::from_secs(30)),
+        )
+        .await
+        .expect_err("invalid completed replay state must be rejected");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("Workflow completed operation state must not be empty"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected completed state validation error, got {other:?}"),
+        }
+        assert!(executor.acquired_leases.lock().unwrap().is_empty());
+        assert!(executor.released_leases.lock().unwrap().is_empty());
+        assert_eq!(ctx.current_state, "active");
+    }
+
+    #[tokio::test]
+    async fn invalid_definition_fails_before_runtime_guards() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("invalid_definition")
+            .version(" v2")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "should_not_send", "customer.email"),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-invalid-definition", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+
+        let err = run_workflow_with_options(
+            &executor,
+            &wf,
+            &mut ctx,
+            WorkflowRunOptions::default()
+                .with_idempotency_key("invalid-run-1")
+                .with_lease("worker-a", std::time::Duration::from_secs(30)),
+        )
+        .await
+        .expect_err("invalid definition must fail before runtime guards");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("Workflow definition version must not have leading"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected definition validation error, got {other:?}"),
+        }
+        assert!(executor.acquired_leases.lock().unwrap().is_empty());
+        assert!(executor.released_leases.lock().unwrap().is_empty());
+        assert!(
+            executor
+                .completed_workflow_operations
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            executor
+                .failed_workflow_operations
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(executor.notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_workflow_id_fails_before_runtime_guards() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("empty_workflow_id")
+            .initial_state("active")
+            .transition("active", "done", vec![WorkflowStep::transition("done")]);
+
+        let mut ctx = WorkflowContext::new(" ", "active");
+        let err = run_workflow_with_options(
+            &executor,
+            &wf,
+            &mut ctx,
+            WorkflowRunOptions::default()
+                .with_idempotency_key("empty-id-1")
+                .with_lease("worker-a", std::time::Duration::from_secs(30)),
+        )
+        .await
+        .expect_err("empty workflow id must fail before runtime guards");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("Workflow id must not be empty"), "got: {msg}");
+            }
+            other => panic!("expected workflow id validation error, got {other:?}"),
+        }
+        assert!(executor.acquired_leases.lock().unwrap().is_empty());
+        assert!(executor.released_leases.lock().unwrap().is_empty());
+        assert!(
+            executor
+                .completed_workflow_operations
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            executor
+                .failed_workflow_operations
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_resume_workflow_id_fails_before_runtime_guards() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("empty_resume_id")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::wait("vendor.ready", std::time::Duration::from_secs(3600)),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let err = resume_workflow_with_options(
+            &executor,
+            &wf,
+            " ",
+            serde_json::json!({"event": "vendor.ready"}),
+            WorkflowRunOptions::default()
+                .with_idempotency_key("empty-resume-id-1")
+                .with_lease("worker-a", std::time::Duration::from_secs(30)),
+        )
+        .await
+        .expect_err("empty workflow id must fail before runtime guards");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("Workflow id must not be empty"), "got: {msg}");
+            }
+            other => panic!("expected workflow id validation error, got {other:?}"),
+        }
+        assert!(executor.acquired_leases.lock().unwrap().is_empty());
+        assert!(executor.released_leases.lock().unwrap().is_empty());
+        assert!(
+            executor
+                .completed_workflow_operations
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            executor
+                .failed_workflow_operations
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn operation_complete_failure_still_releases_lease() {
+        let executor = MockExecutor::new();
+        executor.fail_workflow_operation_complete("complete-fails-1");
+
+        let wf = WorkflowDefinition::new("complete_failure_release")
+            .initial_state("active")
+            .transition("active", "done", vec![WorkflowStep::transition("done")]);
+
+        let mut ctx = WorkflowContext::new("wf-complete-failure-release", "active");
+        let err = run_workflow_with_options(
+            &executor,

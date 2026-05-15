@@ -444,3 +444,114 @@ fn inspect_order_file(root: &Path, modules: &[PathBuf]) -> Result<OrderReport> {
 }
 
 fn collect_module_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let hidden = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'));
+        if hidden {
+            continue;
+        }
+        if path.is_dir() {
+            collect_module_files(&path, out)?;
+            continue;
+        }
+        if path.extension().is_some_and(|e| e == "qail")
+            && path.file_name().is_none_or(|n| n != ORDER_FILE)
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn sorted_table_names(schema: &Schema) -> Vec<String> {
+    let mut names: Vec<String> = schema.tables.keys().cloned().collect();
+    names.sort();
+    names
+}
+
+fn build_globals_schema(schema: &Schema, table_name_set: &HashSet<&str>) -> Schema {
+    let mut globals = Schema::new();
+    globals.extensions = schema.extensions.clone();
+    globals.enums = schema.enums.clone();
+    globals.sequences = schema.sequences.clone();
+    globals.views = schema.views.clone();
+    globals.functions = schema.functions.clone();
+    globals.grants = schema.grants.clone();
+    globals.resources = schema.resources.clone();
+    globals.migrations = schema.migrations.clone();
+    globals.comments = schema
+        .comments
+        .iter()
+        .filter(|c| match &c.target {
+            CommentTarget::Table(t) => !table_name_set.contains(t.as_str()),
+            CommentTarget::Column { table, column: _ } => !table_name_set.contains(table.as_str()),
+            CommentTarget::Raw(_) => true,
+        })
+        .cloned()
+        .collect();
+    globals.indexes = schema
+        .indexes
+        .iter()
+        .filter(|idx| !table_name_set.contains(idx.table.as_str()))
+        .cloned()
+        .collect();
+    globals.policies = schema
+        .policies
+        .iter()
+        .filter(|p| !table_name_set.contains(p.table.as_str()))
+        .cloned()
+        .collect();
+    globals.triggers = schema
+        .triggers
+        .iter()
+        .filter(|t| !table_name_set.contains(t.table.as_str()))
+        .cloned()
+        .collect();
+    globals
+}
+
+fn schema_has_content(schema: &Schema) -> bool {
+    !schema.tables.is_empty()
+        || !schema.indexes.is_empty()
+        || !schema.migrations.is_empty()
+        || !schema.extensions.is_empty()
+        || !schema.comments.is_empty()
+        || !schema.sequences.is_empty()
+        || !schema.enums.is_empty()
+        || !schema.views.is_empty()
+        || !schema.functions.is_empty()
+        || !schema.triggers.is_empty()
+        || !schema.grants.is_empty()
+        || !schema.policies.is_empty()
+        || !schema.resources.is_empty()
+}
+
+fn comment_targets_table(comment: &qail_core::migrate::Comment, table: &str) -> bool {
+    match &comment.target {
+        CommentTarget::Table(t) => t == table,
+        CommentTarget::Column {
+            table: t,
+            column: _,
+        } => t == table,
+        CommentTarget::Raw(_) => false,
+    }
+}
+
+fn canonical_schema_text(schema: &Schema) -> String {
+    let mut out = to_qail_string(schema);
+    if let Some(stripped) = out.strip_prefix(QAIL_HEADER) {
+        out = stripped.to_string();
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        let mut normalized = trimmed.to_string();
+        normalized.push('\n');
+        normalized
+    }
+}
