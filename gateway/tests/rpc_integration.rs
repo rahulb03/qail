@@ -219,3 +219,113 @@ async fn ensure_schema() {
         .expect("create add");
 
         // ── Function with default ──
+        pg.execute_simple(
+            "CREATE FUNCTION qail_test.greet(name text, greeting text DEFAULT 'hi')
+             RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT greeting || ' ' || name $$",
+        )
+        .await
+        .expect("create greet");
+
+        // ── Variadic function ──
+        pg.execute_simple(
+            "CREATE FUNCTION qail_test.sum_all(VARIADIC nums int[])
+             RETURNS int LANGUAGE sql IMMUTABLE AS $$
+               SELECT COALESCE((SELECT sum(n) FROM unnest(nums) AS n), 0)::int
+             $$",
+        )
+        .await
+        .expect("create sum_all");
+
+        pg.execute_simple("CREATE TYPE qail_test.priority AS ENUM ('low', 'high')")
+            .await
+            .expect("create priority enum");
+        pg.execute_simple(
+            "CREATE DOMAIN qail_test.short_text AS text CHECK (char_length(VALUE) <= 16)",
+        )
+        .await
+        .expect("create short_text domain");
+        pg.execute_simple(
+            "CREATE FUNCTION qail_test.echo_priority(v qail_test.priority)
+             RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT v::text $$",
+        )
+        .await
+        .expect("create echo_priority");
+        pg.execute_simple(
+            "CREATE FUNCTION qail_test.echo_short(v qail_test.short_text)
+             RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT v::text $$",
+        )
+        .await
+        .expect("create echo_short");
+
+        // ── Typed return functions for binary decode ──
+        for ddl in [
+            "CREATE FUNCTION qail_test.ret_bool() RETURNS bool LANGUAGE sql IMMUTABLE AS $$ SELECT true $$",
+            "CREATE FUNCTION qail_test.ret_int4() RETURNS int4 LANGUAGE sql IMMUTABLE AS $$ SELECT 42::int4 $$",
+            "CREATE FUNCTION qail_test.ret_int8() RETURNS int8 LANGUAGE sql IMMUTABLE AS $$ SELECT 9223372036854775807::int8 $$",
+            "CREATE FUNCTION qail_test.ret_float8() RETURNS float8 LANGUAGE sql IMMUTABLE AS $$ SELECT 3.14::float8 $$",
+            "CREATE FUNCTION qail_test.ret_numeric() RETURNS numeric LANGUAGE sql IMMUTABLE AS $$ SELECT 99.95::numeric $$",
+            r#"CREATE FUNCTION qail_test.ret_jsonb() RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$ SELECT '{"key":"val"}'::jsonb $$"#,
+            "CREATE FUNCTION qail_test.ret_uuid() RETURNS uuid LANGUAGE sql IMMUTABLE AS $$ SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid $$",
+            "CREATE FUNCTION qail_test.ret_timestamptz() RETURNS timestamptz LANGUAGE sql IMMUTABLE AS $$ SELECT '2025-06-15 12:00:00+00'::timestamptz $$",
+            "CREATE FUNCTION qail_test.ret_text() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'hello'::text $$",
+            "CREATE FUNCTION qail_test.multi_ret(x int, y text DEFAULT 'z')
+             RETURNS TABLE(sum_val int, label text) LANGUAGE sql IMMUTABLE AS $$ SELECT x, y $$",
+        ] {
+            pg.execute_simple(ddl).await.expect(ddl);
+        }
+
+        SCHEMA_READY.store(true, std::sync::atomic::Ordering::Release);
+    } else {
+        // Another test got the Once lock — spin until schema is ready.
+        while !SCHEMA_READY.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// Execute a raw SQL query and return JSON rows using gateway's row_to_json.
+async fn query_json(pg: &mut PgConnection, sql: &str, format: ResultFormat) -> Vec<Value> {
+    let trimmed = sql.trim().trim_end_matches(';');
+    let rows = pg
+        .query_rows_with_result_format(trimmed, &[], result_format_wire_code(format))
+        .await
+        .unwrap_or_else(|e| panic!("query failed: {}\nSQL: {}", e, sql));
+    rows.iter()
+        .map(qail_gateway::handler::row_to_json)
+        .collect()
+}
+
+fn result_format_wire_code(format: ResultFormat) -> i16 {
+    match format {
+        ResultFormat::Text => 0,
+        ResultFormat::Binary => 1,
+    }
+}
+
+async fn query_text(pg: &mut PgConnection, sql: &str) -> Vec<Value> {
+    query_json(pg, sql, ResultFormat::Text).await
+}
+
+async fn query_binary(pg: &mut PgConnection, sql: &str) -> Vec<Value> {
+    query_json(pg, sql, ResultFormat::Binary).await
+}
+
+/// Macro to skip tests when DATABASE_URL is not set.
+macro_rules! require_db {
+    () => {
+        if !has_database_url() {
+            eprintln!("⚠  DATABASE_URL not set — skipping");
+            return;
+        }
+        ensure_schema().await;
+    };
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// 1. Signature Validation Tests
+// ═══════════════════════════════════════════════════════════════════════
+
+/// Mirror of rpc_signature_lookup_sql in handlers.rs.
+fn signature_lookup_sql(schema: &str, function: &str) -> String {
+    format!(
+        "SELECT \
