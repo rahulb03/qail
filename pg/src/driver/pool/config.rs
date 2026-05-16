@@ -448,3 +448,116 @@ pub(crate) fn apply_url_query_params(
             }
             // libpq alias for kerberos service principal name component.
             "krbsrvname" => {
+                if value.is_empty() {
+                    return Err(PgError::Connection(
+                        "gss_service must not be empty".to_string(),
+                    ));
+                }
+                gss_service = value;
+            }
+            "gss_target" => {
+                if value.is_empty() {
+                    return Err(PgError::Connection(
+                        "gss_target must not be empty".to_string(),
+                    ));
+                }
+                gss_target = Some(value);
+            }
+            // libpq alias for GSS target hostname override.
+            "gsshostname" => {
+                if value.is_empty() {
+                    return Err(PgError::Connection(
+                        "gss_target must not be empty".to_string(),
+                    ));
+                }
+                gss_target = Some(value);
+            }
+            // libpq compatibility knob; accepted values are validated but
+            // provider selection remains controlled by qail `gss_provider`.
+            "gsslib" => match value.trim().to_ascii_lowercase().as_str() {
+                "gssapi" | "sspi" => {}
+                _ => {
+                    return Err(PgError::Connection(format!(
+                        "Invalid gsslib value: {} (expected gssapi or sspi)",
+                        value
+                    )));
+                }
+            },
+            "gss_connect_retries" => {
+                let retries = value.parse::<usize>().map_err(|_| {
+                    PgError::Connection(format!("Invalid gss_connect_retries value: {}", value))
+                })?;
+                if retries > 20 {
+                    return Err(PgError::Connection(
+                        "gss_connect_retries must be <= 20".to_string(),
+                    ));
+                }
+                config.gss_connect_retries = retries;
+            }
+            "gss_retry_base_ms" => {
+                let delay_ms = value.parse::<u64>().map_err(|_| {
+                    PgError::Connection(format!("Invalid gss_retry_base_ms value: {}", value))
+                })?;
+                if delay_ms == 0 {
+                    return Err(PgError::Connection(
+                        "gss_retry_base_ms must be greater than 0".to_string(),
+                    ));
+                }
+                config.gss_retry_base_delay = Duration::from_millis(delay_ms);
+            }
+            "gss_circuit_threshold" => {
+                let threshold = value.parse::<usize>().map_err(|_| {
+                    PgError::Connection(format!("Invalid gss_circuit_threshold value: {}", value))
+                })?;
+                if threshold > 100 {
+                    return Err(PgError::Connection(
+                        "gss_circuit_threshold must be <= 100".to_string(),
+                    ));
+                }
+                config.gss_circuit_breaker_threshold = threshold;
+            }
+            "gss_circuit_window_ms" => {
+                let window_ms = value.parse::<u64>().map_err(|_| {
+                    PgError::Connection(format!("Invalid gss_circuit_window_ms value: {}", value))
+                })?;
+                if window_ms == 0 {
+                    return Err(PgError::Connection(
+                        "gss_circuit_window_ms must be greater than 0".to_string(),
+                    ));
+                }
+                config.gss_circuit_breaker_window = Duration::from_millis(window_ms);
+            }
+            "gss_circuit_cooldown_ms" => {
+                let cooldown_ms = value.parse::<u64>().map_err(|_| {
+                    PgError::Connection(format!("Invalid gss_circuit_cooldown_ms value: {}", value))
+                })?;
+                if cooldown_ms == 0 {
+                    return Err(PgError::Connection(
+                        "gss_circuit_cooldown_ms must be greater than 0".to_string(),
+                    ));
+                }
+                config.gss_circuit_breaker_cooldown = Duration::from_millis(cooldown_ms);
+            }
+            _ => {}
+        }
+    }
+
+    match (sslcert.as_deref(), sslkey.as_deref()) {
+        (Some(cert_path), Some(key_path)) => {
+            let mtls = TlsConfig {
+                client_cert_pem: std::fs::read(cert_path).map_err(|e| {
+                    PgError::Connection(format!("Failed to read sslcert '{}': {}", cert_path, e))
+                })?,
+                client_key_pem: std::fs::read(key_path).map_err(|e| {
+                    PgError::Connection(format!("Failed to read sslkey '{}': {}", key_path, e))
+                })?,
+                ca_cert_pem: config.tls_ca_cert_pem.clone(),
+            };
+            config.mtls = Some(mtls);
+            config.tls_mode = TlsMode::Require;
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(PgError::Connection(
+                "Both sslcert and sslkey must be provided together".to_string(),
+            ));
+        }

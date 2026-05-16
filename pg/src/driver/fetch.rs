@@ -468,3 +468,121 @@ impl PgDriver {
 
         if !AstEncoder::encode_cacheable_cmd_sql_to(
             cmd,
+            &mut self.connection.sql_buf,
+            &mut self.connection.params_buf,
+        )? {
+            // Fallback for unsupported actions
+            let (sql, params) =
+                AstEncoder::encode_cmd_sql(cmd).map_err(|e| PgError::Encode(e.to_string()))?;
+            let raw_rows = self
+                .connection
+                .query_cached_with_result_format(&sql, &params, result_format.as_wire_code())
+                .await?;
+            return Ok(raw_rows
+                .into_iter()
+                .map(|data| PgRow {
+                    columns: data,
+                    column_info: None,
+                })
+                .collect());
+        }
+
+        let sql_hash = super::prepared::sql_bytes_hash(&self.connection.sql_buf);
+        let slot = self.connection.resolve_cached_statement_for_sql_buf(
+            sql_hash,
+            super::prepared::ast_stmt_name_from_hash,
+            RecordedName::Reparse,
+        );
+        // Parse + Describe go out unless the name is reused. Only a named
+        // Parse is registered, so only it is rolled back on failure.
+        let is_cache_miss = !matches!(slot, StatementSlot::Reuse(_));
+        let registers = matches!(slot, StatementSlot::Parse(_));
+
+        // Build ALL wire messages into write_buf (single syscall)
+        self.connection.write_buf.clear();
+
+        let stmt_name = match slot {
+            StatementSlot::Reuse(name) => name,
+            StatementSlot::Parse(name) => {
+                // Evict LRU before borrowing sql_buf to avoid borrow conflict
+                self.connection.evict_prepared_if_full();
+
+                let sql_str = encoded_sql_str(&self.connection.sql_buf)?;
+
+                // Buffer Parse + Describe(Statement) for first call
+                use crate::protocol::PgEncoder;
+                let parse_msg = PgEncoder::try_encode_parse(&name, sql_str, &[])?;
+                let describe_msg = PgEncoder::try_encode_describe(false, &name)?;
+                self.connection.write_buf.extend_from_slice(&parse_msg);
+                self.connection.write_buf.extend_from_slice(&describe_msg);
+
+                self.connection.stmt_cache.put(sql_hash, name.clone());
+                self.connection
+                    .prepared_statements
+                    .insert(name.clone(), sql_str.to_string());
+
+                name
+            }
+            StatementSlot::Unnamed => {
+                let sql_str = encoded_sql_str(&self.connection.sql_buf)?;
+                use crate::protocol::PgEncoder;
+                let parse_msg = PgEncoder::try_encode_parse("", sql_str, &[])?;
+                let describe_msg = PgEncoder::try_encode_describe(false, "")?;
+                self.connection.write_buf.extend_from_slice(&parse_msg);
+                self.connection.write_buf.extend_from_slice(&describe_msg);
+                String::new()
+            }
+        };
+
+        // Append Bind + Execute + Sync to same buffer
+        use crate::protocol::PgEncoder;
+        if let Err(e) = PgEncoder::encode_bind_to_with_result_format(
+            &mut self.connection.write_buf,
+            &stmt_name,
+            &self.connection.params_buf,
+            result_format.as_wire_code(),
+        ) {
+            if registers {
+                self.connection.stmt_cache.remove(&sql_hash);
+                self.connection.prepared_statements.remove(&stmt_name);
+                self.connection.column_info_cache.remove(&sql_hash);
+            }
+            return Err(PgError::Encode(e.to_string()));
+        }
+        PgEncoder::encode_execute_to(&mut self.connection.write_buf);
+        PgEncoder::encode_sync_to(&mut self.connection.write_buf);
+
+        // Single write_all syscall for all messages
+        if let Err(err) = self.connection.flush_write_buf().await {
+            if registers {
+                self.connection.stmt_cache.remove(&sql_hash);
+                self.connection.prepared_statements.remove(&stmt_name);
+                self.connection.column_info_cache.remove(&sql_hash);
+            }
+            return Err(err);
+        }
+
+        // On cache hit, use the previously cached ColumnInfo. A Parse gets a
+        // fresh RowDescription; the key's entry may describe other SQL.
+        let cached_column_info = if is_cache_miss {
+            None
+        } else {
+            self.connection.column_info_cache.get(&sql_hash).cloned()
+        };
+
+        let mut rows: Vec<PgRow> = Vec::with_capacity(32);
+        let mut column_info: Option<Arc<ColumnInfo>> = cached_column_info;
+        let mut error: Option<PgError> = None;
+        let mut flow = super::extended_flow::ExtendedFlowTracker::new(
+            super::extended_flow::ExtendedFlowConfig::parse_describe_statement_bind_execute(
+                is_cache_miss,
+            ),
+        );
+
+        loop {
+            let msg = match self.connection.recv().await {
+                Ok(msg) => msg,
+                Err(err) => {
+                    if registers && !flow.saw_parse_complete() {
+                        self.connection.stmt_cache.remove(&sql_hash);
+                        self.connection.prepared_statements.remove(&stmt_name);

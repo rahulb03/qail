@@ -298,3 +298,103 @@ fn mine_examples(root: &Path) -> (Vec<VerifiedExample>, Vec<InvalidExample>, Doc
                 continue;
             };
             let rel = relative(root, &path);
+
+            let mut collector = ParseCallCollector::default();
+            collector.visit_file(&file);
+            for input in collector.inputs {
+                candidates
+                    .entry(normalize(&input))
+                    .or_insert((input, rel.clone()));
+            }
+        }
+    }
+
+    // Source 2: `/// Parse:` doc comments on the productions themselves.
+    for production in extract_grammar(root) {
+        if let Some(example) = production.example {
+            // Doc examples are often fragments ("where col = value"), not whole
+            // queries. Only whole queries can be executed.
+            if starts_with_action(&example) {
+                candidates
+                    .entry(normalize(&example))
+                    .or_insert((example, production.file));
+            }
+        }
+    }
+
+    // Source 3: ```qail fences in the documentation. These are what readers
+    // copy, so they are the ones that most need to be correct.
+    // `docs/` already contains `docs/src/`, so walking it once covers both.
+    let mut doc_candidates: Vec<(String, String)> = Vec::new();
+    collect_doc_fences(&root.join("docs"), root, &mut doc_candidates);
+
+    let mut valid = Vec::new();
+    let mut invalid = Vec::new();
+    let mut doc_failures = Vec::new();
+
+    for (input, source) in candidates.into_values() {
+        match evaluate(&input, &source) {
+            Ok(example) => valid.push(example),
+            Err(example) => invalid.push(example),
+        }
+    }
+
+    // Documentation examples are held to a higher standard: a failure here is a
+    // documentation bug, not an interesting negative example.
+    //
+    // Most ```qail fences in the docs are schema blocks rather than queries, so
+    // both forms are linted — schema against the brace parser, queries against
+    // the query parser. Fragments that are neither are skipped rather than
+    // reported, since a doc may legitimately show a clause in isolation.
+    for (input, source) in doc_candidates {
+        if starts_with_action(&input) {
+            match evaluate(&input, &source) {
+                Ok(example) => valid.push(example),
+                Err(example) => {
+                    doc_failures.push((
+                        example.source.clone(),
+                        example.input.clone(),
+                        example.error,
+                    ));
+                }
+            }
+        } else if looks_like_schema(&input) {
+            // Two brace-dialect schema parsers coexist with different feature
+            // sets: `migrate::parse_qail` drives migrations, while
+            // `build::schema::Schema::parse` drives typed codegen and accepts
+            // options the migration parser does not (`protected`, for one). A
+            // documented block is valid if either accepts it; failing on the
+            // migration parser alone would flag correct codegen documentation.
+            let migrate_err = qail_core::migrate::parse_qail(&input).err();
+            if let Some(err) = migrate_err
+                && let Err(build_err) = qail_core::build::schema::Schema::parse(&input)
+            {
+                doc_failures.push((
+                    source,
+                    first_line(&input),
+                    format!("migrate parser: {err}; build parser: {build_err}"),
+                ));
+            }
+        }
+    }
+
+    valid.sort_by(|a, b| a.input.cmp(&b.input));
+    valid.dedup_by(|a, b| normalize(&a.input) == normalize(&b.input));
+    invalid.sort_by(|a, b| a.input.cmp(&b.input));
+
+    (valid, invalid, doc_failures)
+}
+
+/// Run one candidate through the real parser and transpiler.
+fn evaluate(input: &str, source: &str) -> Result<VerifiedExample, InvalidExample> {
+    if input.len() > MAX_INPUT_LENGTH {
+        return Err(InvalidExample {
+            input: input.to_string(),
+            error: format!("exceeds MAX_INPUT_LENGTH ({MAX_INPUT_LENGTH} bytes)"),
+            source: source.to_string(),
+        });
+    }
+
+    match parse(input) {
+        Ok(cmd) => {
+            let sql = cmd.to_sql_with_dialect(Dialect::Postgres);

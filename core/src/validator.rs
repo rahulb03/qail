@@ -351,3 +351,121 @@ impl Validator {
                 expected: expected_type,
                 got: value_type.to_string(),
             });
+        }
+
+        Ok(())
+    }
+
+    /// Check if expected column type is compatible with value type.
+    /// Allows flexible matching (e.g., INT matches INT4, BIGINT, INTEGER, etc.)
+    fn types_compatible(expected: &str, value_type: &str) -> bool {
+        let expected = expected.to_uppercase();
+        let value_type = value_type.to_uppercase();
+
+        // Exact match
+        if expected == value_type {
+            return true;
+        }
+
+        // Integer family
+        let int_types = [
+            "INT",
+            "INT4",
+            "INT8",
+            "INTEGER",
+            "BIGINT",
+            "SMALLINT",
+            "SERIAL",
+            "BIGSERIAL",
+        ];
+        if int_types.contains(&expected.as_str()) && value_type == "INT" {
+            return true;
+        }
+
+        // Float family — includes "DOUBLE PRECISION" which is how PG stores f64
+        let float_types = [
+            "FLOAT",
+            "FLOAT4",
+            "FLOAT8",
+            "DOUBLE",
+            "DOUBLE PRECISION",
+            "DECIMAL",
+            "NUMERIC",
+            "REAL",
+        ];
+        if float_types.contains(&expected.as_str())
+            && (value_type == "FLOAT" || value_type == "INT")
+        {
+            return true;
+        }
+
+        // Text family - TEXT is very flexible in PostgreSQL
+        let text_types = ["TEXT", "VARCHAR", "CHAR", "CHARACTER", "CITEXT", "NAME"];
+        if text_types.contains(&expected.as_str()) && value_type == "TEXT" {
+            return true;
+        }
+
+        // Boolean
+        if (expected == "BOOLEAN" || expected == "BOOL") && value_type == "BOOLEAN" {
+            return true;
+        }
+
+        // UUID
+        if expected == "UUID" && (value_type == "UUID" || value_type == "TEXT") {
+            return true;
+        }
+
+        // Timestamp family
+        let ts_types = ["TIMESTAMP", "TIMESTAMPTZ", "DATE", "TIME", "TIMETZ"];
+        if ts_types.contains(&expected.as_str())
+            && (value_type == "TIMESTAMP" || value_type == "TEXT")
+        {
+            return true;
+        }
+
+        // JSONB/JSON accepts almost anything
+        if expected == "JSONB" || expected == "JSON" {
+            return true;
+        }
+
+        // Arrays
+        if expected.contains("[]") || expected.starts_with("_") {
+            return value_type == "ARRAY";
+        }
+
+        false
+    }
+
+    /// Validate an entire Qail against the schema.
+    pub fn validate_command(&self, cmd: &Qail) -> ValidationResult {
+        let mut errors = Vec::new();
+
+        if let Err(e) = self.validate_table(&cmd.table) {
+            errors.push(e);
+        }
+
+        // Collect aliases from the SELECT column list so that order_by / having
+        // references to computed aliases (e.g. count().alias("route_count"))
+        // are not flagged as column-not-found errors.
+        let mut aliases: Vec<String> = Vec::new();
+        for col in &cmd.columns {
+            if let Expr::Aliased { alias, .. } = col {
+                aliases.push(alias.clone());
+            }
+            if let Some(name) = Self::extract_column_name(col)
+                && let Err(e) = self.validate_column(&cmd.table, &name)
+            {
+                errors.push(e);
+            }
+        }
+
+        for cage in &cmd.cages {
+            // Skip column validation for Sort cages — ORDER BY can reference
+            // aliases from column_expr (e.g. count().alias("route_count")),
+            // which may not exist as physical columns in the primary table.
+            if matches!(cage.kind, crate::ast::CageKind::Sort(_)) {
+                continue;
+            }
+            for cond in &cage.conditions {
+                if let Some(name) = Self::extract_column_name(&cond.left) {
+                    // Skip validation for columns that match a computed alias
