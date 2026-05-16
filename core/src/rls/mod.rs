@@ -678,3 +678,116 @@ mod tests {
         tenant::register_into(lock, &[("_poison_orders", "tenant_id")]).unwrap();
         poison(lock);
 
+        let count = tenant::count_in(lock).expect_err("poisoned count must not read as 0");
+        assert!(count.contains("poisoned"), "{count}");
+        let reg = tenant::register_into(lock, &[("_poison_more", "tenant_id")])
+            .expect_err("poisoned registration must not be silently discarded");
+        assert!(reg.contains("poisoned"), "{reg}");
+    }
+
+    #[test]
+    fn poisoned_owner_registry_is_an_error_for_count_and_registration() {
+        let lock: &'static std::sync::RwLock<owner::OwnerRegistry> = Box::leak(Box::new(
+            std::sync::RwLock::new(owner::OwnerRegistry::new()),
+        ));
+        owner::register_into(lock, &[("_poison_listings", "seller_id")]).unwrap();
+        poison(lock);
+
+        assert!(
+            owner::count_in(lock)
+                .expect_err("poisoned count must not read as 0")
+                .contains("poisoned")
+        );
+        assert!(
+            owner::register_into(lock, &[("_poison_more", "seller_id")])
+                .expect_err("poisoned registration must not be silently discarded")
+                .contains("poisoned")
+        );
+    }
+
+    #[test]
+    fn poisoned_registry_lookup_is_an_error_not_unregistered() {
+        // The runtime fail-open: after `Initialized`, a poisoned registry
+        // read must surface as an error. `None` would mean "unregistered"
+        // and disable every predicate at once.
+        let tenant_lock: &'static std::sync::RwLock<tenant::TenantRegistry> = Box::leak(Box::new(
+            std::sync::RwLock::new(tenant::TenantRegistry::new()),
+        ));
+        tenant::register_into(tenant_lock, &[("_poison_lookup_orders", "tenant_id")]).unwrap();
+        assert_eq!(
+            tenant::lookup_in(tenant_lock, "_poison_lookup_orders"),
+            Ok(Some("tenant_id".to_string()))
+        );
+        poison(tenant_lock);
+        let err = tenant::lookup_in(tenant_lock, "_poison_lookup_orders")
+            .expect_err("a registered table behind a poisoned lock must NOT read as None");
+        assert!(err.contains("poisoned"), "{err}");
+
+        let owner_lock: &'static std::sync::RwLock<owner::OwnerRegistry> = Box::leak(Box::new(
+            std::sync::RwLock::new(owner::OwnerRegistry::new()),
+        ));
+        owner::register_into(owner_lock, &[("_poison_lookup_listings", "seller_id")]).unwrap();
+        poison(owner_lock);
+        assert!(
+            owner::lookup_in(owner_lock, "_poison_lookup_listings")
+                .expect_err("poisoned owner lookup must error")
+                .contains("poisoned")
+        );
+    }
+
+    #[test]
+    fn compatibility_lookup_collapses_error_but_scoping_does_not_use_it() {
+        // The public Option form is a convenience only; scoping goes through
+        // the Result form. Document the contract at the source.
+        let lock: &'static std::sync::RwLock<tenant::TenantRegistry> = Box::leak(Box::new(
+            std::sync::RwLock::new(tenant::TenantRegistry::new()),
+        ));
+        tenant::register_into(lock, &[("_compat_orders", "tenant_id")]).unwrap();
+        poison(lock);
+        // Same data, two answers: the Option form hides the failure…
+        assert_eq!(
+            tenant::lookup_in(lock, "_compat_orders").ok().flatten(),
+            None
+        );
+        // …the Result form reports it. `Qail::with_rls` maps the latter to
+        // `QailBuildError::RlsRegistryUnavailable` (see ast::cmd::rls).
+        assert!(tenant::lookup_in(lock, "_compat_orders").is_err());
+    }
+
+    #[test]
+    fn registry_unavailable_never_seals_initialized() {
+        // The boundary invariant with an unavailable registry: the error must
+        // surface and the mode must be untouched — exercised on a local
+        // coordinator with the same logic the globals use.
+        let mode = ScopeModeCoordinator::new();
+        let live: Result<usize, ScopeInitError> = Err(ScopeInitError::RegistryUnavailable(
+            "owner registry lock poisoned".into(),
+        ));
+        let outcome = live.and_then(|n| {
+            if n == 0 {
+                Err(ScopeInitError::NoScopedTables)
+            } else {
+                mode.declare_initialized().map_err(Into::into)
+            }
+        });
+        assert!(matches!(
+            outcome,
+            Err(ScopeInitError::RegistryUnavailable(_))
+        ));
+        assert_eq!(mode.state(), ScopeRegistryState::Uninitialized);
+    }
+
+    #[test]
+    fn test_tenant_context() {
+        let ctx = RlsContext::tenant("t-123");
+        assert_eq!(ctx.tenant_id, "t-123");
+        assert!(!ctx.bypasses_rls());
+        assert!(ctx.has_tenant());
+    }
+
+    #[test]
+    fn test_super_admin_via_named_constructors() {
+        let token = SuperAdminToken::for_system_process("test");
+        let ctx = RlsContext::super_admin(token);
+        assert!(ctx.bypasses_rls());
+

@@ -136,3 +136,141 @@ fn generate_resource_module(
     code.push_str(&format!(
         "        fn {}() -> &'static str {{ {} }}\n",
         method_name,
+        rust_string_literal(resource_name)
+    ));
+    code.push_str("    }\n");
+
+    // Add provider constant if specified
+    if let Some(ref provider) = resource.provider {
+        code.push_str(&format!(
+            "\n    pub const PROVIDER: &str = {};\n",
+            rust_string_literal(provider)
+        ));
+    }
+
+    // Add property constants
+    for (key, value) in &resource.properties {
+        let const_name = to_const_ident(key);
+        code.push_str(&format!(
+            "    pub const {}: &str = {};\n",
+            const_name,
+            rust_string_literal(value)
+        ));
+    }
+
+    code.push_str("}\n");
+    code
+}
+
+fn generate_table_module(table_name: &str, table: &crate::build::TableSchema) -> String {
+    let mut code = String::new();
+    let module_name = to_rust_ident(table_name);
+    let struct_name = to_pascal_case(table_name);
+
+    code.push_str(&format!("/// Table: {}\n", table_name));
+    code.push_str(&format!("pub mod {} {{\n", module_name));
+    code.push_str("    use super::*;\n\n");
+
+    // Table struct with Table trait
+    code.push_str(&format!(
+        "    /// Type-safe reference to `{}`\n",
+        table_name
+    ));
+    code.push_str("    #[derive(Debug, Clone, Copy, Default)]\n");
+    code.push_str(&format!("    pub struct {};\n\n", struct_name));
+
+    code.push_str(&format!("    impl Table for {} {{\n", struct_name));
+    code.push_str(&format!(
+        "        fn table_name() -> &'static str {{ {} }}\n",
+        rust_string_literal(table_name)
+    ));
+    code.push_str("    }\n\n");
+
+    // Implement From<Table> for String to work with Qail::get()
+    code.push_str(&format!("    impl From<{}> for String {{\n", struct_name));
+    code.push_str(&format!(
+        "        fn from(_: {}) -> String {{ {}.to_string() }}\n",
+        struct_name,
+        rust_string_literal(table_name)
+    ));
+    code.push_str("    }\n\n");
+
+    // AsRef<str> for TypedQail compatibility
+    code.push_str(&format!("    impl AsRef<str> for {} {{\n", struct_name));
+    code.push_str(&format!(
+        "        fn as_ref(&self) -> &str {{ {} }}\n",
+        rust_string_literal(table_name)
+    ));
+    code.push_str("    }\n\n");
+
+    // RLS trait: RequiresRls for tables with tenant_id, DirectBuild for others
+    if table.rls_enabled {
+        code.push_str("    /// This table has `tenant_id` — queries require `.with_rls()` proof\n");
+        code.push_str(&format!(
+            "    impl RequiresRls for {} {{}}\n\n",
+            struct_name
+        ));
+    } else {
+        code.push_str(&format!(
+            "    impl DirectBuild for {} {{}}\n\n",
+            struct_name
+        ));
+    }
+
+    // Typed column functions
+    let mut col_names: Vec<_> = table.columns.keys().collect();
+    col_names.sort();
+
+    for col_name in &col_names {
+        if let Some(col_type) = table.columns.get(*col_name) {
+            let rust_type = column_type_to_rust(col_type);
+            let fn_name = to_rust_ident(col_name);
+            code.push_str(&format!(
+                "    /// Column `{}` ({})\n",
+                col_name,
+                col_type.to_pg_type()
+            ));
+            code.push_str(&format!(
+                "    pub fn {}() -> TypedColumn<{}> {{ TypedColumn::new({}, {}) }}\n\n",
+                fn_name,
+                rust_type,
+                rust_string_literal(table_name),
+                rust_string_literal(col_name)
+            ));
+        }
+    }
+
+    code.push_str("}\n");
+
+    code
+}
+
+/// Map ColumnType AST enum to Rust types (for codegen).
+/// This is the ONLY place where we map SQL types to Rust types.
+fn column_type_to_rust(col_type: &ColumnType) -> &'static str {
+    match &col_type.native_family() {
+        ColumnType::Uuid => "uuid::Uuid",
+        ColumnType::Text | ColumnType::Varchar(_) => "String",
+        ColumnType::Int | ColumnType::BigInt | ColumnType::Serial | ColumnType::BigSerial => "i64",
+        ColumnType::Bool => "bool",
+        ColumnType::Float | ColumnType::Decimal(_) => "f64",
+        ColumnType::Jsonb => "serde_json::Value",
+        ColumnType::Timestamp | ColumnType::Timestamptz | ColumnType::Date | ColumnType::Time => {
+            "chrono::DateTime<chrono::Utc>"
+        }
+        ColumnType::Bytea => "Vec<u8>",
+        ColumnType::Array(_) => "Vec<serde_json::Value>",
+        ColumnType::Enum { .. } => "String",
+        ColumnType::Range(_) => "String",
+        ColumnType::Interval => "String",
+        ColumnType::Cidr | ColumnType::Inet => "String",
+        ColumnType::MacAddr => "String",
+    }
+}
+
+/// Convert snake_case to PascalCase
+fn to_pascal_case(s: &str) -> String {
+    let pascal: String = s
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(|word| {
