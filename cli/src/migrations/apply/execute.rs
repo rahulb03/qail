@@ -1372,3 +1372,346 @@ async fn verify_table_constraints(
                 if !table_has_foreign_key_constraint(pg, &cmd.table, &expected).await? {
                     failures.push(format!(
                         "expected table '{}' to have FOREIGN KEY ({}) REFERENCES {}({})",
+                        cmd.table,
+                        columns.join(", "),
+                        ref_table,
+                        ref_columns.join(", ")
+                    ));
+                }
+            }
+            TableConstraint::Check {
+                name,
+                not_valid,
+                not_enforced,
+                ..
+            } => {
+                // An unnamed CHECK gets a server-chosen name; nothing to look up.
+                let Some(name) = name else {
+                    continue;
+                };
+                let expected_state = (!*not_valid && !*not_enforced, !*not_enforced);
+                match named_constraint_state(pg, &cmd.table, name, "c").await? {
+                    Some(state) if state == expected_state => {}
+                    live => failures.push(format!(
+                        "expected table '{}' to have CHECK constraint '{}' (validated={}, enforced={}), found {:?}",
+                        cmd.table, name, expected_state.0, expected_state.1, live
+                    )),
+                }
+            }
+            TableConstraint::Exclude { name, .. } => {
+                if named_constraint_state(pg, &cmd.table, name, "x")
+                    .await?
+                    .is_none()
+                {
+                    failures.push(format!(
+                        "expected table '{}' to have EXCLUDE constraint '{}'",
+                        cmd.table, name
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// `(validated, enforced)` of a named constraint of `contype`, or None when absent.
+async fn named_constraint_state(
+    pg: &mut qail_pg::PgDriver,
+    table: &str,
+    name: &str,
+    contype: &str,
+) -> Result<Option<(bool, bool)>> {
+    let (schema, table_name) = split_schema_ident(table);
+    let version_num = crate::introspection::server_version_num(pg).await?;
+    let mut columns = vec!["con.convalidated"];
+    if version_num >= 180_000 {
+        columns.push("con.conenforced");
+    }
+    let cmd = Qail::get("pg_catalog.pg_constraint con")
+        .columns(columns)
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class src",
+            "src.oid",
+            "con.conrelid",
+        )
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_namespace ns",
+            "ns.oid",
+            "src.relnamespace",
+        )
+        .where_eq("ns.nspname", schema)
+        .where_eq("src.relname", table_name)
+        .where_eq("con.conname", name)
+        .where_eq("con.contype", contype)
+        .limit(1);
+    let rows = pg
+        .fetch_all(&cmd)
+        .await
+        .with_context(|| format!("Failed constraint state check for '{}.{}'", table, name))?;
+    Ok(rows.first().map(|row| {
+        let enforced = version_num < 180_000 || row.text(1) == "t";
+        (row.text(0) == "t", enforced)
+    }))
+}
+
+fn column_type_matches(expected: &str, live: &LiveColumnDefinition) -> bool {
+    let expected_element = array_element_type(expected);
+    let live_is_array = live.data_type.eq_ignore_ascii_case("ARRAY");
+    if expected_element.is_some() != live_is_array {
+        return false;
+    }
+    if let Some(expected_element) = expected_element {
+        // information_schema reports an array as data_type 'ARRAY'; the element
+        // type is udt_name with a leading underscore ('_uuid', '_int4').
+        let Some(live_element) = live
+            .udt_name
+            .as_deref()
+            .and_then(|udt| udt.strip_prefix('_'))
+            .filter(|element| !element.is_empty())
+        else {
+            return false;
+        };
+        // Length/precision columns are NULL for array columns, so element
+        // modifiers (varchar(20)[]) are checked for syntax only.
+        return parse_type_modifiers(expected_element).is_some()
+            && normalize_column_type(expected_element) == normalize_column_type(live_element);
+    }
+
+    let live_type = if live.data_type.eq_ignore_ascii_case("USER-DEFINED") {
+        live.udt_name.as_deref().unwrap_or(live.data_type.as_str())
+    } else {
+        live.data_type.as_str()
+    };
+    let expected_type = normalize_column_type(expected);
+    if expected_type != normalize_column_type(live_type) {
+        return false;
+    }
+
+    type_modifiers_match(&expected_type, expected, live)
+}
+
+/// Element type of an expected `T[]` (any number of dimensions; Postgres stores
+/// `T[][]` as the same array type), or `None` when `raw` is not an array type.
+fn array_element_type(raw: &str) -> Option<&str> {
+    let mut element = raw.trim().strip_suffix("[]")?.trim_end();
+    while let Some(inner) = element.strip_suffix("[]") {
+        element = inner.trim_end();
+    }
+    Some(element)
+}
+
+fn live_type_label(live: &LiveColumnDefinition) -> String {
+    match live.udt_name.as_deref() {
+        Some(udt) if live.data_type.eq_ignore_ascii_case("ARRAY") => match udt.strip_prefix('_') {
+            Some(element) if !element.is_empty() => format!("{}[]", element),
+            _ => live.data_type.clone(),
+        },
+        Some(udt) if live.data_type.eq_ignore_ascii_case("USER-DEFINED") => udt.to_string(),
+        _ => live.data_type.clone(),
+    }
+}
+
+fn type_modifiers_match(
+    normalized_expected_type: &str,
+    expected: &str,
+    live: &LiveColumnDefinition,
+) -> bool {
+    let Some(modifiers) = parse_type_modifiers(expected) else {
+        return false;
+    };
+
+    match normalized_expected_type {
+        "character varying" | "character" => match modifiers.first() {
+            Some(expected_len) => live.character_maximum_length == Some(*expected_len),
+            None => live.character_maximum_length.is_none(),
+        },
+        "numeric" => {
+            if modifiers.is_empty() {
+                live.numeric_precision.is_none() && live.numeric_scale.is_none()
+            } else {
+                let expected_precision = modifiers[0];
+                let expected_scale = modifiers.get(1).copied().unwrap_or(0);
+                live.numeric_precision == Some(expected_precision)
+                    && live.numeric_scale == Some(expected_scale)
+            }
+        }
+        "timestamp without time zone"
+        | "timestamp with time zone"
+        | "time without time zone"
+        | "time with time zone" => {
+            let expected_precision = modifiers.first().copied().unwrap_or(6);
+            live.datetime_precision == Some(expected_precision)
+        }
+        // `bit` without a length is bit(1); `bit varying` without one is unbounded.
+        "bit" => live.character_maximum_length == Some(modifiers.first().copied().unwrap_or(1)),
+        "bit varying" => live.character_maximum_length == modifiers.first().copied(),
+        "interval" => {
+            let expected_fields = expected
+                .trim()
+                .split('(')
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_uppercase();
+            let live_fields = live
+                .interval_type
+                .as_deref()
+                .and_then(|fields| fields.split('(').next())
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_uppercase();
+            let expected_precision = modifiers.first().copied().unwrap_or(6);
+            expected_fields == live_fields && live.datetime_precision == Some(expected_precision)
+        }
+        _ => true,
+    }
+}
+
+fn parse_type_modifiers(raw: &str) -> Option<Vec<i32>> {
+    let Some(start) = raw.find('(') else {
+        return Some(Vec::new());
+    };
+    let end = raw[start + 1..].find(')')?;
+    raw[start + 1..start + 1 + end]
+        .split(',')
+        .map(|part| part.trim().parse::<i32>().ok())
+        .collect()
+}
+
+fn normalize_constraint_part(value: &str) -> String {
+    value.trim().trim_matches('"').to_ascii_lowercase()
+}
+
+fn normalized_constraint_columns(columns: &[String]) -> Vec<String> {
+    columns
+        .iter()
+        .map(|column| normalize_constraint_part(column))
+        .collect()
+}
+
+fn constraint_columns_match(live: &[String], expected: &[String]) -> bool {
+    normalized_constraint_columns(live) == normalized_constraint_columns(expected)
+}
+
+fn join_column_eq(left: &str, right: &str) -> Condition {
+    Condition {
+        left: Expr::Named(left.to_string()),
+        op: Operator::Eq,
+        value: Value::Column(right.to_string()),
+        is_array_unnest: false,
+    }
+}
+
+fn normalize_column_type(raw: &str) -> String {
+    let mut normalized = raw.trim().to_ascii_lowercase();
+    if let Some((prefix, _)) = normalized.split_once('(') {
+        normalized = prefix.trim().to_string();
+    }
+    normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    match normalized.as_str() {
+        "serial" | "serial4" => "integer",
+        "bigserial" | "serial8" => "bigint",
+        "smallserial" | "serial2" => "smallint",
+        "int" | "int4" => "integer",
+        "int8" => "bigint",
+        "int2" => "smallint",
+        "bool" => "boolean",
+        "varchar" => "character varying",
+        "char" | "bpchar" => "character",
+        "decimal" => "numeric",
+        "float8" => "double precision",
+        "float4" => "real",
+        "timestamptz" => "timestamp with time zone",
+        "timestamp" => "timestamp without time zone",
+        "timetz" => "time with time zone",
+        "time" => "time without time zone",
+        "varbit" => "bit varying",
+        // `interval day to second` etc.: fields are checked with the modifiers.
+        other if other.starts_with("interval ") => "interval",
+        other => other,
+    }
+    .to_string()
+}
+
+async fn column_has_constraint_type(
+    pg: &mut qail_pg::PgDriver,
+    table: &str,
+    column: &str,
+    constraint_type: &str,
+) -> Result<bool> {
+    let (schema, table_name) = split_schema_ident(table);
+    let cmd = Qail::get("information_schema.table_constraints tc")
+        .column_expr(crate::util::qail_exists_projection())
+        .join(
+            JoinKind::Inner,
+            "information_schema.key_column_usage kcu",
+            "kcu.constraint_name",
+            "tc.constraint_name",
+        )
+        .where_eq("tc.table_schema", schema)
+        .where_eq("tc.table_name", table_name)
+        .where_eq("tc.constraint_type", constraint_type)
+        .where_eq("kcu.table_schema", schema)
+        .where_eq("kcu.table_name", table_name)
+        .where_eq("kcu.column_name", column)
+        .limit(1);
+    let rows = pg.fetch_all(&cmd).await.with_context(|| {
+        format!(
+            "Failed {} constraint check for '{}.{}'",
+            constraint_type, table_name, column
+        )
+    })?;
+    Ok(!rows.is_empty())
+}
+
+async fn table_constraint_exists(
+    pg: &mut qail_pg::PgDriver,
+    table: &str,
+    constraint_name: &str,
+) -> Result<bool> {
+    let (schema, table_name) = split_schema_ident(table);
+    let cmd = Qail::get("information_schema.table_constraints")
+        .column_expr(crate::util::qail_exists_projection())
+        .where_eq("table_schema", schema)
+        .where_eq("table_name", table_name)
+        .where_eq("constraint_name", constraint_name)
+        .limit(1);
+    let rows = pg.fetch_all(&cmd).await.with_context(|| {
+        format!(
+            "Failed constraint existence check for '{}.{}'",
+            table, constraint_name
+        )
+    })?;
+    Ok(!rows.is_empty())
+}
+
+async fn table_has_key_constraint(
+    pg: &mut qail_pg::PgDriver,
+    table: &str,
+    constraint_type: &str,
+    expected_columns: &[String],
+) -> Result<bool> {
+    let (schema, table_name) = split_schema_ident(table);
+    let cmd = Qail::get("information_schema.table_constraints tc")
+        .columns([
+            "tc.constraint_name",
+            "kcu.column_name",
+            "kcu.ordinal_position",
+        ])
+        .join_conds(
+            JoinKind::Inner,
+            "information_schema.key_column_usage kcu",
+            vec![
+                join_column_eq("kcu.constraint_schema", "tc.constraint_schema"),
+                join_column_eq("kcu.constraint_name", "tc.constraint_name"),
+            ],
+        )
+        .where_eq("tc.table_schema", schema)
+        .where_eq("tc.table_name", table_name)
