@@ -342,3 +342,118 @@ impl PgWorkflowStore {
                 finish_tx(&mut driver, result).await
             }
             PgWorkflowBackend::Pool(pool) => {
+                let mut conn = Self::begin_pool_transaction(pool).await?;
+                let result = self.begin_workflow_operation_tx(&mut conn, operation).await;
+                finish_pool_tx(conn, result).await
+            }
+        }
+    }
+
+    async fn begin_workflow_operation_tx<C>(
+        &self,
+        conn: &mut C,
+        operation: &WorkflowOperation,
+    ) -> Result<WorkflowOperationStatus, WorkflowError>
+    where
+        C: PgWorkflowConnection,
+    {
+        let operation_kind = operation_kind_text(&operation.kind);
+        let now = Utc::now();
+        let existing = Qail::get(&self.tables.operations)
+            .columns(["status", "state", "kind", "workflow_name", "updated_at"])
+            .eq("workflow_id", operation.workflow_id.as_str())
+            .eq("idempotency_key", operation.idempotency_key.as_str())
+            .for_update()
+            .limit(1);
+        let rows = conn.fetch_all_ast(&existing).await.map_err(pg_error)?;
+
+        if let Some(row) = rows.first() {
+            let status = required_string(row, 0, "status")?;
+            let stored_kind = required_string(row, 2, "kind")?;
+            if stored_kind != operation_kind {
+                return Err(WorkflowError::Other(format!(
+                    "Workflow operation idempotency key '{}' was previously used for kind {}, not {}",
+                    operation.idempotency_key, stored_kind, operation_kind
+                )));
+            }
+            let stored_workflow_name = required_string(row, 3, "workflow_name")?;
+            if stored_workflow_name != operation.workflow_name {
+                return Err(WorkflowError::Other(format!(
+                    "Workflow operation idempotency key '{}' was previously used for workflow '{}', not '{}'",
+                    operation.idempotency_key, stored_workflow_name, operation.workflow_name
+                )));
+            }
+
+            return match status.as_str() {
+                STATUS_STARTED => {
+                    let updated_at = required_string(row, 4, "updated_at")?;
+                    if is_stale_timestamp(
+                        &updated_at,
+                        now,
+                        self.in_progress_ttl,
+                        "workflow operation updated_at",
+                    )? {
+                        self.mark_started_workflow_operation_started_tx(conn, operation)
+                            .await?;
+                        Ok(WorkflowOperationStatus::Started)
+                    } else {
+                        Ok(WorkflowOperationStatus::InProgress)
+                    }
+                }
+                STATUS_COMPLETED => {
+                    let state = required_string(row, 1, "state")?;
+                    Ok(WorkflowOperationStatus::Completed { state })
+                }
+                STATUS_FAILED => {
+                    self.mark_workflow_operation_started_tx(conn, operation)
+                        .await?;
+                    Ok(WorkflowOperationStatus::Started)
+                }
+                other => Err(WorkflowError::Other(format!(
+                    "Unknown workflow operation status '{other}'"
+                ))),
+            };
+        }
+
+        let now = timestamp(Utc::now());
+        let insert = Qail::add(&self.tables.operations)
+            .columns([
+                "workflow_name",
+                "workflow_id",
+                "idempotency_key",
+                "kind",
+                "status",
+                "state",
+                "error",
+                "created_at",
+                "updated_at",
+            ])
+            .values([
+                QailValue::String(operation.workflow_name.clone()),
+                QailValue::String(operation.workflow_id.clone()),
+                QailValue::String(operation.idempotency_key.clone()),
+                QailValue::String(operation_kind),
+                QailValue::String(STATUS_STARTED.to_string()),
+                QailValue::Null,
+                QailValue::Null,
+                QailValue::String(now.clone()),
+                QailValue::String(now),
+            ]);
+
+        match conn.execute_ast(&insert).await {
+            Ok(_) => Ok(WorkflowOperationStatus::Started),
+            Err(err) if is_duplicate(&err) => Ok(WorkflowOperationStatus::InProgress),
+            Err(err) => Err(pg_error(err)),
+        }
+    }
+
+    fn ensure_in_progress_ttl(&self) -> Result<(), WorkflowError> {
+        if self.in_progress_ttl.is_zero() {
+            return Err(WorkflowError::Other(
+                "Workflow in-progress TTL must be greater than zero".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn mark_started_workflow_operation_started_tx<C>(

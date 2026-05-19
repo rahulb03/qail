@@ -277,3 +277,96 @@ fn numeric_to_json(s: &str) -> serde_json::Value {
     if let Some(integer_part) = integral_decimal_integer_part(trimmed)
         && let Ok(n) = integer_part.parse::<i64>()
     {
+        return serde_json::Value::Number(n.into());
+    }
+
+    if decimal_significant_digits(trimmed) > MAX_JSON_NUMERIC_SIGNIFICANT_DIGITS {
+        return serde_json::Value::String(s.to_string());
+    }
+
+    match trimmed.parse::<f64>() {
+        Ok(f) if f.is_finite() && f.abs() <= MAX_SAFE_JSON_FLOAT_INTEGER => {
+            serde_json::Number::from_f64(f)
+                .map(serde_json::Value::Number)
+                .unwrap_or_else(|| serde_json::Value::String(s.to_string()))
+        }
+        _ => serde_json::Value::String(s.to_string()),
+    }
+}
+
+fn integral_decimal_integer_part(s: &str) -> Option<&str> {
+    if s.contains('e') || s.contains('E') {
+        return None;
+    }
+    let (integer, fractional) = s.split_once('.')?;
+    if fractional.bytes().all(|b| b == b'0') {
+        Some(integer)
+    } else {
+        None
+    }
+}
+
+fn decimal_significant_digits(s: &str) -> usize {
+    let mut count = 0;
+    let mut seen_non_zero = false;
+
+    for byte in s.bytes() {
+        if byte == b'e' || byte == b'E' {
+            break;
+        }
+        if !byte.is_ascii_digit() {
+            continue;
+        }
+        if byte != b'0' {
+            seen_non_zero = true;
+        }
+        if seen_non_zero {
+            count += 1;
+        }
+    }
+
+    count
+}
+
+/// Convert PostgreSQL text-format array (e.g., `{1,2,3}` or `{{1,2},{3,4}}`) to JSON array.
+///
+/// Handles:
+/// - Quoted strings with commas: `{"New York, NY", "London"}`
+/// - Escaped quotes: `{"He said \"Hello\""}`
+/// - Nested arrays: `{{1,2},{3,4}}`
+/// - NULL values: `{1,NULL,3}` vs `{"NULL"}`
+fn pg_array_to_json(s: &str) -> serde_json::Value {
+    let s = s.trim();
+    if s.starts_with('{') && s.ends_with('}') {
+        let inner = &s[1..s.len() - 1];
+        if inner.is_empty() {
+            return serde_json::Value::Array(vec![]);
+        }
+
+        let mut elements = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        let mut escaped = false;
+        let mut brace_depth = 0;
+        let mut was_quoted = false;
+        let mut element_started = false;
+        let mut malformed = false;
+
+        for c in inner.chars() {
+            if escaped {
+                current.push(c);
+                escaped = false;
+                element_started = true;
+                continue;
+            }
+
+            match c {
+                '\\' if brace_depth > 0 => {
+                    current.push(c);
+                    if in_quotes {
+                        escaped = true;
+                    }
+                    element_started = true;
+                }
+                '\\' => {
+                    escaped = true;
