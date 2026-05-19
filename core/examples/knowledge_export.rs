@@ -398,3 +398,103 @@ fn evaluate(input: &str, source: &str) -> Result<VerifiedExample, InvalidExample
     match parse(input) {
         Ok(cmd) => {
             let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+            // Some parser tests probe edge cases that parse but transpile to
+            // SQL carrying an inline error marker. Those are fixtures, not
+            // teaching material — publishing them would demonstrate a broken
+            // pattern as if it were idiomatic.
+            if sql.contains("/* ERROR") {
+                return Err(InvalidExample {
+                    input: input.to_string(),
+                    error: format!("parses, but transpiles to invalid SQL: {sql}"),
+                    source: source.to_string(),
+                });
+            }
+            let action = format!("{:?}", cmd.action).to_lowercase();
+            let table = cmd.table;
+            Ok(VerifiedExample {
+                input: input.to_string(),
+                sql,
+                action,
+                table,
+                source: source.to_string(),
+            })
+        }
+        Err(err) => Err(InvalidExample {
+            input: input.to_string(),
+            error: err.to_string(),
+            source: source.to_string(),
+        }),
+    }
+}
+
+/// QAIL queries begin with an action keyword. Used to separate executable
+/// queries from grammar fragments and schema blocks.
+fn starts_with_action(input: &str) -> bool {
+    let first = input.split_whitespace().next().unwrap_or("");
+    matches!(
+        first.to_lowercase().as_str(),
+        "get" | "add" | "set" | "del" | "merge" | "with" | "export"
+    )
+}
+
+/// A `schema.qail` block declares tables, extensions, indexes or policies.
+fn looks_like_schema(input: &str) -> bool {
+    input.lines().map(str::trim).any(|line| {
+        line.starts_with("table ")
+            || line.starts_with("extension ")
+            || line.starts_with("index ")
+            || line.starts_with("policy ")
+            || line.starts_with("enum ")
+    })
+}
+
+fn first_line(input: &str) -> String {
+    input.lines().next().unwrap_or("").trim().to_string()
+}
+
+fn collect_doc_fences(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+
+    for path in paths {
+        if path.is_dir() {
+            // `internal` holds point-in-time audit snapshots, not documentation.
+            if path.file_name().is_some_and(|n| n == "internal") {
+                continue;
+            }
+            collect_doc_fences(&path, root, out);
+            continue;
+        }
+        if path.extension().is_none_or(|e| e != "md") {
+            continue;
+        }
+
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let rel = relative(root, &path);
+
+        for (index, block) in text.split("```qail").skip(1).enumerate() {
+            let Some(body) = block.split("```").next() else {
+                continue;
+            };
+            let body = body.trim();
+            if body.is_empty() {
+                continue;
+            }
+            out.push((body.to_string(), format!("{rel} (block {})", index + 1)));
+        }
+    }
+}
+
+fn normalize(input: &str) -> String {
+    input
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+

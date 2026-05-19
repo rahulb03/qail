@@ -473,3 +473,122 @@ impl Operator {
             Operator::JsonPathText => "#>>",
             Operator::ArrayElemContainedInText => "CONTAINS_ANY_TOKEN",
             Operator::IsDistinctFrom => "IS DISTINCT FROM",
+            Operator::IsNotDistinctFrom => "IS NOT DISTINCT FROM",
+            Operator::IsTrue => "IS TRUE",
+            Operator::IsNotTrue => "IS NOT TRUE",
+            Operator::IsFalse => "IS FALSE",
+            Operator::IsNotFalse => "IS NOT FALSE",
+            Operator::IsUnknown => "IS UNKNOWN",
+            Operator::IsNotUnknown => "IS NOT UNKNOWN",
+            Operator::BetweenSymmetric => "BETWEEN SYMMETRIC",
+            Operator::NotBetweenSymmetric => "NOT BETWEEN SYMMETRIC",
+        }
+    }
+
+    /// Postfix predicates (IS NULL, IS TRUE, ...), EXISTS and NOT EXISTS don't need values.
+    pub fn needs_value(&self) -> bool {
+        !(self.is_postfix() || matches!(self, Operator::Exists | Operator::NotExists))
+    }
+
+    /// Unary postfix predicates: `left IS NULL`, `left IS TRUE`, ... — the
+    /// condition value is a placeholder and is never rendered or bound.
+    pub fn is_postfix(&self) -> bool {
+        matches!(
+            self,
+            Operator::IsNull
+                | Operator::IsNotNull
+                | Operator::IsTrue
+                | Operator::IsNotTrue
+                | Operator::IsFalse
+                | Operator::IsNotFalse
+                | Operator::IsUnknown
+                | Operator::IsNotUnknown
+        )
+    }
+
+    /// Range predicates whose value is a two-element `[low, high]` array.
+    pub fn is_range(&self) -> bool {
+        matches!(
+            self,
+            Operator::Between
+                | Operator::NotBetween
+                | Operator::BetweenSymmetric
+                | Operator::NotBetweenSymmetric
+        )
+    }
+
+    /// Returns `true` for simple binary operators (=, !=, >, <, LIKE, ILIKE, etc.).
+    pub fn is_simple_binary(&self) -> bool {
+        matches!(
+            self,
+            Operator::Eq
+                | Operator::Ne
+                | Operator::Gt
+                | Operator::Gte
+                | Operator::Lt
+                | Operator::Lte
+                | Operator::Like
+                | Operator::NotLike
+                | Operator::ILike
+                | Operator::NotILike
+                | Operator::IsDistinctFrom
+                | Operator::IsNotDistinctFrom
+        )
+    }
+}
+
+/// Aggregate function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AggregateFunc {
+    /// COUNT(*).
+    Count,
+    /// SUM.
+    Sum,
+    /// AVG.
+    Avg,
+    /// MIN.
+    Min,
+    /// MAX.
+    Max,
+    /// ARRAY_AGG.
+    ArrayAgg,
+    /// STRING_AGG.
+    StringAgg,
+    /// JSON_AGG.
+    JsonAgg,
+    /// JSONB_AGG.
+    JsonbAgg,
+    /// BOOL_AND.
+    BoolAnd,
+    /// BOOL_OR.
+    BoolOr,
+    /// PERCENTILE_CONT (ordered-set: needs WITHIN GROUP).
+    PercentileCont,
+    /// PERCENTILE_DISC (ordered-set: needs WITHIN GROUP).
+    PercentileDisc,
+    /// MODE (ordered-set: needs WITHIN GROUP).
+    Mode,
+}
+
+impl std::fmt::Display for AggregateFunc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AggregateFunc::Count => write!(f, "COUNT"),
+            AggregateFunc::Sum => write!(f, "SUM"),
+            AggregateFunc::Avg => write!(f, "AVG"),
+            AggregateFunc::Min => write!(f, "MIN"),
+            AggregateFunc::Max => write!(f, "MAX"),
+            AggregateFunc::ArrayAgg => write!(f, "ARRAY_AGG"),
+            AggregateFunc::StringAgg => write!(f, "STRING_AGG"),
+            AggregateFunc::JsonAgg => write!(f, "JSON_AGG"),
+            AggregateFunc::JsonbAgg => write!(f, "JSONB_AGG"),
+            AggregateFunc::BoolAnd => write!(f, "BOOL_AND"),
+            AggregateFunc::BoolOr => write!(f, "BOOL_OR"),
+            AggregateFunc::PercentileCont => write!(f, "PERCENTILE_CONT"),
+            AggregateFunc::PercentileDisc => write!(f, "PERCENTILE_DISC"),
+            AggregateFunc::Mode => write!(f, "MODE"),
+        }
+    }
+}
+
+/// Join Type
