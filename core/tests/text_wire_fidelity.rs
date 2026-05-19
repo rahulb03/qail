@@ -336,3 +336,116 @@ fn corpus() -> Vec<(&'static str, Qail)> {
                     index_type: None,
                     include: vec![],
                     concurrently: false,
+                    where_clause: None,
+                    nulls_not_distinct: false,
+                    storage_params: vec![],
+                })),
+                ..Default::default()
+            },
+        ),
+    ]
+}
+
+fn lossy(cases: &[(&'static str, Qail)]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (name, cmd) in cases {
+        let wire = encode_cmd_text(cmd);
+        match decode_cmd_text(&wire) {
+            Ok(decoded) if decoded == *cmd => {}
+            Ok(_) => failures.push(format!("single `{name}` decoded differently: {wire:?}")),
+            Err(err) => failures.push(format!("single `{name}` failed: {err}")),
+        }
+        match decode_cmds_text(&encode_cmds_text(std::slice::from_ref(cmd))) {
+            Ok(decoded) if decoded == std::slice::from_ref(cmd) => {}
+            Ok(_) => failures.push(format!("batch `{name}` decoded differently")),
+            Err(err) => failures.push(format!("batch `{name}` failed: {err}")),
+        }
+    }
+    failures
+}
+
+#[test]
+fn text_wire_round_trips_builder_corpus_exactly() {
+    let failures = lossy(&corpus());
+    assert!(
+        failures.is_empty(),
+        "{} lossy text-wire round trips:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn text_wire_batch_round_trips_whole_corpus_exactly() {
+    let cmds: Vec<Qail> = corpus().into_iter().map(|(_, cmd)| cmd).collect();
+    assert_eq!(decode_cmds_text(&encode_cmds_text(&cmds)).unwrap(), cmds);
+}
+
+#[test]
+fn text_wire_keeps_v1_for_exact_commands() {
+    let cmd = Qail::get("orders")
+        .columns(["id"])
+        .where_eq("id", 1)
+        .limit(1);
+    assert!(encode_cmd_text(&cmd).starts_with("QAIL-CMD/1\n"));
+    assert!(encode_cmds_text(&[cmd.clone(), cmd]).starts_with("QAIL-CMDS/1\n"));
+
+    let lossy = Qail::add("rows")
+        .set_value("id", 1)
+        .set_value("status", "a");
+    assert!(encode_cmd_text(&lossy).starts_with("QAIL-CMD/2\n"));
+    let batch = [Qail::get("orders").limit(1), lossy];
+    assert!(encode_cmds_text(&batch).starts_with("QAIL-CMDS/2\n"));
+}
+
+#[test]
+fn text_wire_rejects_inexact_commands_v2_sanitization_refuses() {
+    // Canonical text of a DO block does not reparse to it, and the v2 decoder
+    // refuses procedural actions: decoding fails instead of running another command.
+    let cmd = Qail::do_block("BEGIN NULL; END", "plpgsql");
+    let wire = encode_cmd_text(&cmd);
+    assert!(wire.starts_with("QAIL-CMD/2\n"));
+    assert!(
+        decode_cmd_text(&wire)
+            .unwrap_err()
+            .contains("procedural/session")
+    );
+    assert!(decode_cmds_text(&encode_cmds_text(&[cmd])).is_err());
+}
+
+proptest! {
+    #[test]
+    fn text_wire_round_trips_composed_selects(
+        picks in proptest::collection::vec(0usize..12, 0..6),
+        limit in proptest::option::of(0i64..1_000),
+        word in "[a-z][a-z0-9_ ']{0,12}",
+    ) {
+        let mut cmd = Qail::get("orders").columns(["id", "status"]);
+        for pick in picks {
+            cmd = match pick {
+                0 => cmd.where_eq("status", word.as_str()),
+                1 => { cmd.distinct = true; cmd }
+                2 => cmd.distinct_on(["status"]),
+                3 => cmd.group_by(["status"]).having_cond(cond(count().build(), Operator::Gt, 1)),
+                4 => cmd.column_expr(window("sum", Some(WindowFrame::Rows {
+                    start: FrameBound::Preceding(1),
+                    end: FrameBound::CurrentRow,
+                    exclude: FrameExclusion::NoOthers,
+                }))),
+                5 => cmd.for_update(),
+                6 => cmd.for_update_skip_locked(),
+                7 => cmd.left_join("customers", "orders.customer_id", "customers.id"),
+                8 => cmd.column_expr(json_path("meta", ["a", "0", "b"]).build()),
+                9 => union_of(cmd, SetOp::UnionAll, Qail::get("archived").columns(["id", "status"])),
+                10 => cmd.with("recent", Qail::get("orders").where_eq("note", word.as_str())),
+                _ => cmd.order_desc("id").offset(5),
+            };
+        }
+        if let Some(limit) = limit {
+            cmd = cmd.limit(limit);
+        }
+        prop_assert_eq!(decode_cmd_text(&encode_cmd_text(&cmd)), Ok(cmd.clone()));
+        let batch = vec![cmd, Qail::add("rows").set_value("note", word.as_str())];
+        prop_assert_eq!(decode_cmds_text(&encode_cmds_text(&batch)), Ok(batch));
+    }
+}

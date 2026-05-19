@@ -347,3 +347,119 @@ fn apply_module_order(root: &Path, all_files: Vec<PathBuf>) -> Result<Vec<PathBu
                 &mut nested,
             )?;
             sort_paths_by_relative_path(root, &mut nested);
+
+            if nested.is_empty() {
+                return Err(format!(
+                    "Order file '{}': line {} directory '{}' has no .qail modules",
+                    order_path.display(),
+                    line_no + 1,
+                    line
+                ));
+            }
+
+            for module in nested {
+                let module_canonical = module.canonicalize().map_err(|e| {
+                    format!(
+                        "Order file '{}': failed to canonicalize module '{}': {}",
+                        order_path.display(),
+                        module.display(),
+                        e
+                    )
+                })?;
+                push_module(module_canonical, line)?;
+            }
+            continue;
+        }
+
+        if canonical.file_name() == Some(OsStr::new(MODULE_ORDER_FILE)) {
+            return Err(format!(
+                "Order file '{}': line {} cannot include '{}' recursively",
+                order_path.display(),
+                line_no + 1,
+                MODULE_ORDER_FILE
+            ));
+        }
+
+        if canonical
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_none_or(|e| !e.eq_ignore_ascii_case("qail"))
+        {
+            return Err(format!(
+                "Order file '{}': line {} must reference .qail files or directories (got '{}')",
+                order_path.display(),
+                line_no + 1,
+                line
+            ));
+        }
+
+        push_module(canonical, line)?;
+    }
+
+    let strict_manifest = if strict_manifest_from_order {
+        true
+    } else {
+        strict_manifest_default_enabled(root)?
+    };
+
+    let mut unlisted = Vec::new();
+    for module in all_files {
+        let canonical = module.canonicalize().map_err(|e| {
+            format!(
+                "Failed to canonicalize schema module '{}': {}",
+                module.display(),
+                e
+            )
+        })?;
+        if seen.insert(canonical) {
+            if strict_manifest {
+                unlisted.push(module);
+            } else {
+                ordered.push(module);
+            }
+        }
+    }
+
+    if strict_manifest && !unlisted.is_empty() {
+        let preview: Vec<String> = unlisted
+            .iter()
+            .take(10)
+            .map(|p| {
+                p.strip_prefix(root)
+                    .ok()
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        let suffix = if unlisted.len() > preview.len() {
+            format!(" (+{} more)", unlisted.len() - preview.len())
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "Order file '{}' has strict manifest enabled, but {} module(s) are unlisted: {}{}",
+            order_path.display(),
+            unlisted.len(),
+            preview.join(", "),
+            suffix
+        ));
+    }
+
+    Ok(ordered)
+}
+
+fn env_var_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn strict_manifest_default_enabled(schema_root: &Path) -> Result<bool, String> {
+    if let Ok(raw) = std::env::var(STRICT_ENV_VAR) {

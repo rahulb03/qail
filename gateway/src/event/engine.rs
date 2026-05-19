@@ -145,3 +145,151 @@ impl EventTriggerEngine {
     }
 
     /// Start the background outbox dispatcher.
+    pub fn start_outbox_worker(&self, pool: qail_pg::PgPool) {
+        if !self.has_enabled_mutation_triggers() {
+            return;
+        }
+        let Some(client) = self.client.as_ref().map(Arc::clone) else {
+            tracing::warn!("Webhook outbox worker disabled: HTTP client is unavailable");
+            return;
+        };
+        spawn_outbox_worker(pool, client, Arc::clone(&self.webhook_semaphore));
+    }
+
+    /// Persist matching trigger deliveries into the outbox inside the caller's
+    /// open mutation transaction.
+    pub async fn enqueue_durable(
+        &self,
+        conn: &mut qail_pg::PooledConnection,
+        table: &str,
+        op: OperationType,
+        mut new_data: Option<Value>,
+        mut old_data: Option<Value>,
+    ) -> Result<usize, qail_pg::PgError> {
+        let matching = self.triggers_for(table, &op);
+        if matching.is_empty() {
+            return Ok(0);
+        }
+
+        let op_str = match op {
+            OperationType::Read => return Ok(0),
+            OperationType::Create => "INSERT",
+            OperationType::Update => "UPDATE",
+            OperationType::Delete => "DELETE",
+        };
+
+        let timestamp = chrono::Utc::now().to_rfc3339();
+        let mut queued = 0;
+        let trigger_count = matching.len();
+        for (idx, trigger) in matching.into_iter().enumerate() {
+            let is_last_trigger = idx + 1 == trigger_count;
+            let payload = WebhookPayload {
+                trigger: trigger.name.clone(),
+                table: table.to_string(),
+                operation: op_str.to_string(),
+                data: WebhookData {
+                    new: if is_last_trigger {
+                        new_data.take()
+                    } else {
+                        new_data.clone()
+                    },
+                    old: if is_last_trigger {
+                        old_data.take()
+                    } else {
+                        old_data.clone()
+                    },
+                },
+                timestamp: timestamp.clone(),
+            };
+            insert_outbox_event(
+                conn,
+                OutboxEventInsert {
+                    trigger_name: &trigger.name,
+                    table,
+                    operation: op_str,
+                    webhook_url: &trigger.webhook_url,
+                    headers: &trigger.headers,
+                    payload: &payload,
+                    retry_count: trigger.retry_count,
+                },
+            )
+            .await?;
+            queued += 1;
+        }
+        Ok(queued)
+    }
+
+    /// Fire matching triggers for a mutation without persistence.
+    ///
+    /// This legacy path is **non-blocking** — each webhook call is spawned as
+    /// a separate tokio task. REST mutations should use [`Self::enqueue_durable`]
+    /// while their database transaction is still open.
+    pub fn fire(
+        &self,
+        table: &str,
+        op: OperationType,
+        mut new_data: Option<Value>,
+        mut old_data: Option<Value>,
+    ) {
+        let matching = self.triggers_for(table, &op);
+        if matching.is_empty() {
+            return;
+        }
+
+        let client = match &self.client {
+            Some(c) => Arc::clone(c),
+            None => return,
+        };
+
+        let op_str = match op {
+            OperationType::Read => return, // No events on reads
+            OperationType::Create => "INSERT",
+            OperationType::Update => "UPDATE",
+            OperationType::Delete => "DELETE",
+        };
+
+        let timestamp = chrono::Utc::now().to_rfc3339();
+
+        let trigger_count = matching.len();
+        for (idx, trigger) in matching.into_iter().enumerate() {
+            let is_last_trigger = idx + 1 == trigger_count;
+            let payload = WebhookPayload {
+                trigger: trigger.name.clone(),
+                table: table.to_string(),
+                operation: op_str.to_string(),
+                data: WebhookData {
+                    new: if is_last_trigger {
+                        new_data.take()
+                    } else {
+                        new_data.clone()
+                    },
+                    old: if is_last_trigger {
+                        old_data.take()
+                    } else {
+                        old_data.clone()
+                    },
+                },
+                timestamp: timestamp.clone(),
+            };
+
+            let client = Arc::clone(&client);
+            let url = trigger.webhook_url.clone();
+            let headers = trigger.headers.clone();
+            let retry_count = trigger.retry_count;
+            let trigger_name = trigger.name.clone();
+            let sem = Arc::clone(&self.webhook_semaphore);
+
+            // SECURITY: Bound both active delivery and queued task count. The
+            // durable outbox path retries later; this legacy fire-and-forget
+            // path must shed immediately instead of spawning unbounded waiters.
+            let Some(permit) = try_acquire_webhook_permit(&sem, &trigger_name) else {
+                continue;
+            };
+
+            tokio::spawn(async move {
+                let _permit = permit;
+                deliver_webhook(client, &url, &headers, &payload, retry_count, &trigger_name).await;
+            });
+        }
+    }
+}
