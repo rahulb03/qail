@@ -237,3 +237,123 @@ fn test_platform_admin_helper_rejects_legacy_qail_platform_admin_claim() {
 #[test]
 fn test_explain_admin_helper_rejects_legacy_roles() {
     let admin = AuthContext {
+        user_id: "legacy-admin".to_string(),
+        role: "admin".to_string(),
+        tenant_id: Some("tenant-123".to_string()),
+        claims: HashMap::new(),
+    };
+    assert!(!admin.can_run_explain_analyze());
+
+    let super_admin = AuthContext {
+        user_id: "legacy-super-admin".to_string(),
+        role: "super_admin".to_string(),
+        tenant_id: Some("tenant-123".to_string()),
+        claims: HashMap::new(),
+    };
+    assert!(!super_admin.can_run_explain_analyze());
+}
+
+#[test]
+fn test_operator_role_does_not_bypass_rls() {
+    let auth = AuthContext {
+        user_id: "test-user-001".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("op-test-001".to_string()),
+        claims: HashMap::new(),
+    };
+    let rls = auth.to_rls_context();
+    assert!(!rls.bypasses_rls(), "operator role should NOT bypass RLS");
+    assert_eq!(rls.tenant_id, "op-test-001");
+}
+
+#[test]
+fn to_rls_context_carries_authenticated_user_id() {
+    let auth = AuthContext {
+        user_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-123".to_string()),
+        claims: HashMap::new(),
+    };
+
+    let rls = auth.to_rls_context();
+
+    assert_eq!(rls.tenant_id, "tenant-123");
+    assert_eq!(rls.user_id(), "550e8400-e29b-41d4-a716-446655440000");
+}
+
+#[test]
+fn to_rls_context_does_not_carry_anonymous_user_id() {
+    let rls = AuthContext::anonymous().to_rls_context();
+
+    assert!(rls.user_id().is_empty());
+}
+
+#[test]
+fn token_expiry_helpers_parse_numeric_and_string_exp() {
+    let numeric = AuthContext {
+        user_id: "u".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims: {
+            let mut c = HashMap::new();
+            c.insert("exp".to_string(), serde_json::Value::from(1_900_000_000u64));
+            c
+        },
+    };
+    assert_eq!(numeric.token_expiry_unix(), Some(1_900_000_000));
+
+    let stringy = AuthContext {
+        user_id: "u".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims: {
+            let mut c = HashMap::new();
+            c.insert("exp".to_string(), serde_json::Value::from("1900000000"));
+            c
+        },
+    };
+    assert_eq!(stringy.token_expiry_unix(), Some(1_900_000_000));
+}
+
+#[test]
+fn token_expiry_helper_marks_past_exp_as_expired() {
+    let auth = AuthContext {
+        user_id: "u".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims: {
+            let mut c = HashMap::new();
+            c.insert("exp".to_string(), serde_json::Value::from(1u64));
+            c
+        },
+    };
+    assert!(auth.is_token_expired_now());
+}
+
+// ══════════════════════════════════════════════════════════════════
+// RED-TEAM: JWT Edge Cases (#6 from adversarial checklist)
+// ══════════════════════════════════════════════════════════════════
+
+#[test]
+fn redteam_jwt_empty_sub_field() {
+    let secret = "test-secret-key-12345";
+    let exp = (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize;
+    let payload = serde_json::json!({
+        "sub": "",
+        "exp": exp,
+    });
+    let token = encode(
+        &Header::default(),
+        &payload,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .unwrap();
+    let config = JwtConfig {
+        secret: Some(secret.to_string()),
+        algorithm: Algorithm::HS256,
+        ..Default::default()
+    };
+    let auth = validate_jwt(&token, &config).unwrap();
+    assert_eq!(auth.user_id, "");
+    // FIXED: empty sub now correctly fails is_authenticated().
+    // Previously this was a documented finding where "" != "anonymous" passed.
