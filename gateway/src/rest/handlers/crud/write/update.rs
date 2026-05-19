@@ -105,3 +105,110 @@ pub(crate) async fn update_handler(
     let body: Value =
         crate::json_input::decode_value(&body, crate::json_input::JsonInputLimits::default())
             .map_err(|e| ApiError::parse_error(e.to_string()))?;
+    let obj = match body {
+        Value::Object(obj) => obj,
+        _ => return Err(ApiError::parse_error("Expected JSON object")),
+    };
+
+    if obj.is_empty() {
+        return Err(ApiError::parse_error("No fields to update"));
+    }
+    // SECURITY: Fail closed on invalid JSON keys instead of silently skipping.
+    super::validate_mutation_payload_keys(&obj, "update")?;
+    reject_primary_key_update(&obj, &pk)?;
+    if let Some(scope_column) = tenant_scope_column.as_deref() {
+        reject_tenant_column_update(&obj, scope_column, auth.tenant_id.as_deref())?;
+    }
+    if let Some(returning) = mutation_params.returning.as_deref() {
+        parse_select_columns(returning).map_err(ApiError::parse_error)?;
+    }
+
+    // Build: set table { col1 = val1 } [pk = $id]
+    let mut cmd = qail_core::ast::Qail::set(&table_name).filter(
+        &pk,
+        Operator::Eq,
+        QailValue::String(id.clone()),
+    );
+    if let Some((scope_column, tenant_id)) = tenant_scope.as_ref() {
+        cmd = cmd.filter(
+            scope_column,
+            Operator::Eq,
+            QailValue::String(tenant_id.clone()),
+        );
+    }
+
+    for (key, value) in &obj {
+        let qail_val = json_to_qail_value(value);
+        cmd = cmd.set_value(key, qail_val);
+    }
+
+    let has_update_triggers = !state
+        .event_engine
+        .triggers_for(&table_name, &OperationType::Update)
+        .is_empty();
+    let response_requested_returning = mutation_params.returning.is_some();
+
+    // Always fetch the changed row internally. Without RETURNING, the current
+    // mutation fetch path cannot distinguish a successful path update from a
+    // zero-row match, and event triggers need the post-update row.
+    cmd = super::apply_table_returning(cmd, table);
+
+    let mut old_cmd = if has_update_triggers {
+        let mut old_cmd = qail_core::ast::Qail::get(&table_name)
+            .filter(&pk, Operator::Eq, QailValue::String(id.clone()))
+            .limit(1);
+        if let Some((scope_column, tenant_id)) = tenant_scope.as_ref() {
+            old_cmd = old_cmd.filter(
+                scope_column,
+                Operator::Eq,
+                QailValue::String(tenant_id.clone()),
+            );
+        }
+        Some(old_cmd)
+    } else {
+        None
+    };
+
+    // Apply RLS
+    state
+        .policy_engine
+        .apply_policies(&auth, &mut cmd)
+        .map_err(|e| ApiError::forbidden(e.to_string()))?;
+    if let Some(ref mut old_cmd) = old_cmd {
+        state
+            .policy_engine
+            .apply_policies(&auth, old_cmd)
+            .map_err(|e| ApiError::forbidden(e.to_string()))?;
+        state.optimize_qail_for_execution(old_cmd);
+        crate::access::check_access_policy(state.as_ref(), &auth, old_cmd)?;
+    }
+    state.optimize_qail_for_execution(&mut cmd);
+    crate::access::check_access_policy(state.as_ref(), &auth, &cmd)?;
+
+    // SECURITY: Check branch admin gate BEFORE acquiring connection
+    let branch_ctx = extract_branch_from_headers(&headers)?;
+    if branch_ctx.branch_name().is_some() && !auth.can_use_branching() {
+        return Err(ApiError::forbidden(
+            "Platform administrator role required for branch overlay writes",
+        ));
+    }
+
+    // Execute
+    let mut conn = state
+        .acquire_with_auth_rls_guarded(&auth, Some(&table_name))
+        .await?;
+
+    // Branch CoW Write: redirect updates to overlay
+    if let Some(branch_name) = branch_ctx.branch_name() {
+        let mut base_row = None;
+        let overlay_rows = match read_branch_overlay_rows(&mut conn, branch_name, &table_name).await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = conn.rollback_and_release().await;
+                return Err(e);
+            }
+        };
+        let overlay_state = match branch_overlay_row_state(&overlay_rows, &id) {
+            Ok(state) => state,
+            Err(e) => {

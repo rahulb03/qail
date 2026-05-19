@@ -125,3 +125,131 @@ async fn startup_accepts_negotiate_protocol_version_full_protocol_value() {
 
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn startup_explicit_protocol_rejection_retries_once_with_3_0() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut first, _) = listener.accept().await.unwrap();
+        let first_version = read_startup_version(&mut first).await;
+        assert_eq!(first_version, PROTOCOL_VERSION_3_2);
+        first
+            .write_all(&error_response(
+                "0A000",
+                "unsupported frontend protocol 3.2: server supports 3.0 to 3.0",
+            ))
+            .await
+            .unwrap();
+        first.flush().await.unwrap();
+        drop(first);
+
+        let (mut second, _) = listener.accept().await.unwrap();
+        let second_version = read_startup_version(&mut second).await;
+        assert_eq!(second_version, PROTOCOL_VERSION_3_0);
+        second.write_all(&auth_ok()).await.unwrap();
+        second.write_all(&ready_idle()).await.unwrap();
+        second.flush().await.unwrap();
+
+        let third = timeout(Duration::from_millis(250), listener.accept()).await;
+        assert!(
+            third.is_err(),
+            "downgrade logic must retry at most once after explicit protocol rejection"
+        );
+    });
+
+    let conn = PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+        .await
+        .unwrap();
+    assert_eq!(conn.requested_protocol_minor(), 0);
+    assert_eq!(conn.negotiated_protocol_minor(), 0);
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_non_protocol_failure_does_not_trigger_downgrade_retry() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut first, _) = listener.accept().await.unwrap();
+        let first_version = read_startup_version(&mut first).await;
+        assert_eq!(first_version, PROTOCOL_VERSION_3_2);
+        first
+            .write_all(&error_response(
+                "28P01",
+                "password authentication failed for user \"test_user\"",
+            ))
+            .await
+            .unwrap();
+        first.flush().await.unwrap();
+        drop(first);
+
+        let second = timeout(Duration::from_millis(250), listener.accept()).await;
+        assert!(
+            second.is_err(),
+            "client must not retry downgrade on non-protocol startup failures"
+        );
+    });
+
+    let err =
+        match PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+            .await
+        {
+            Ok(_) => panic!("startup should fail"),
+            Err(err) => err,
+        };
+    assert!(err.to_string().contains("password authentication failed"));
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_protocol_rejection_stops_after_one_downgrade_retry() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut first, _) = listener.accept().await.unwrap();
+        let first_version = read_startup_version(&mut first).await;
+        assert_eq!(first_version, PROTOCOL_VERSION_3_2);
+        first
+            .write_all(&error_response(
+                "0A000",
+                "unsupported frontend protocol 3.2: server supports 3.0 to 3.0",
+            ))
+            .await
+            .unwrap();
+        first.flush().await.unwrap();
+        drop(first);
+
+        let (mut second, _) = listener.accept().await.unwrap();
+        let second_version = read_startup_version(&mut second).await;
+        assert_eq!(second_version, PROTOCOL_VERSION_3_0);
+        second
+            .write_all(&error_response(
+                "0A000",
+                "unsupported frontend protocol 3.0: server supports 2.0 to 2.0",
+            ))
+            .await
+            .unwrap();
+        second.flush().await.unwrap();
+        drop(second);
+
+        let third = timeout(Duration::from_millis(250), listener.accept()).await;
+        assert!(
+            third.is_err(),
+            "client must not keep retrying after one downgrade attempt"
+        );
+    });
+
+    let err =
+        match PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+            .await
+        {
+            Ok(_) => panic!("connection should fail after downgrade retry"),
+            Err(err) => err,
+        };
+    assert!(err.to_string().to_ascii_lowercase().contains("protocol"));
+
+    server.await.unwrap();
+}

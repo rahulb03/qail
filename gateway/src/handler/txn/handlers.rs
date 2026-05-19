@@ -390,3 +390,102 @@ pub async fn txn_rollback(
             &tenant_id,
             Some(auth.user_id.as_str()),
             &auth_fingerprint,
+            false,
+        )
+        .await
+        .map_err(txn_err_to_api)?;
+
+    Ok(Json(TxnEndResponse {
+        status: "rolled_back".to_string(),
+    }))
+}
+
+/// `POST /txn/savepoint` — Savepoint operations within a transaction.
+///
+/// Requires `X-Transaction-Id` header and JSON body.
+/// Actions: "create", "rollback", "release".
+pub async fn txn_savepoint(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Result<Json<SavepointResponse>, ApiError> {
+    let auth = authenticate_request(&state, &headers).await?;
+    let txn_id = extract_txn_id(&headers)?;
+    let tenant_id = auth.tenant_id.clone().unwrap_or_default();
+    let auth_fingerprint = auth.transaction_scope_fingerprint();
+    let body = axum::body::to_bytes(request.into_body(), state.config.max_request_body_bytes)
+        .await
+        .map_err(|e| ApiError::parse_error(e.to_string()))?;
+    let request: SavepointRequest =
+        crate::json_input::decode_typed(&body, crate::json_input::JsonInputLimits::default())
+            .map_err(|e| ApiError::parse_error(e.to_string()))?;
+
+    validate_savepoint_name(&request.name)?;
+    validate_savepoint_action(&request.action)?;
+
+    let action = request.action.clone();
+    let name = request.name.clone();
+
+    let run_result = if request.action == "rollback" {
+        state
+            .transaction_manager
+            .with_session_allow_aborted(
+                &txn_id,
+                &tenant_id,
+                Some(auth.user_id.as_str()),
+                &auth_fingerprint,
+                |session| run_savepoint_action(session, action.clone(), name.clone()),
+            )
+            .await
+    } else {
+        state
+            .transaction_manager
+            .with_session(
+                &txn_id,
+                &tenant_id,
+                Some(auth.user_id.as_str()),
+                &auth_fingerprint,
+                |session| run_savepoint_action(session, action.clone(), name.clone()),
+            )
+            .await
+    };
+
+    run_result.map_err(txn_err_to_api)?;
+
+    Ok(Json(SavepointResponse {
+        action: request.action,
+        name: request.name,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_savepoint_action, validate_savepoint_name};
+
+    #[test]
+    fn savepoint_action_validation_rejects_before_session_access() {
+        assert!(validate_savepoint_action("create").is_ok());
+        assert!(validate_savepoint_action("rollback").is_ok());
+        assert!(validate_savepoint_action("release").is_ok());
+
+        let err = validate_savepoint_action("drop").unwrap_err();
+        assert_eq!(err.code, "TXN_REJECTED");
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn savepoint_name_validation_is_ascii_and_bounded() {
+        assert!(validate_savepoint_name("sp1").is_ok());
+        assert!(validate_savepoint_name("my_savepoint").is_ok());
+
+        for invalid in ["", "sp;DROP", "sp name", "spé"] {
+            let err = validate_savepoint_name(invalid).unwrap_err();
+            assert_eq!(err.code, "INVALID_SAVEPOINT_NAME");
+            assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        }
+
+        let err = validate_savepoint_name(&"a".repeat(64)).unwrap_err();
+        assert_eq!(err.code, "INVALID_SAVEPOINT_NAME");
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+    }
+}

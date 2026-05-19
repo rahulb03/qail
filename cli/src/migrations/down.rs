@@ -116,3 +116,121 @@ pub async fn migrate_down(
             if !input.trim().eq_ignore_ascii_case("y") {
                 println!("{}", "Rollback cancelled.".yellow());
                 return Ok(());
+            }
+        }
+    }
+
+    println!("{} {} rollback(s) to apply", "Found:".cyan(), cmds.len());
+
+    let (host, port, user, password, database) = parse_pg_url(url)?;
+    let mut driver = if let Some(pwd) = password {
+        PgDriver::connect_with_password(&host, port, &user, &database, &pwd)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to connect: {}", e))?
+    } else {
+        PgDriver::connect(&host, port, &user, &database)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to connect: {}", e))?
+    };
+
+    ensure_migration_table(&mut driver)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to bootstrap migration table: {}", e))?;
+    acquire_migration_lock(
+        &mut driver,
+        "migrate down",
+        wait_for_lock,
+        lock_timeout_secs,
+        Some(database.as_str()),
+    )
+    .await?;
+
+    // Begin transaction for atomic rollback
+    println!("{}", "Starting transaction...".dimmed());
+    let started_ms = now_epoch_ms();
+    driver
+        .begin()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to start transaction: {}", e))?;
+
+    let mut applied = 0;
+    let mut sql_down_all = String::new();
+    for (i, cmd) in cmds.iter().enumerate() {
+        println!(
+            "  {} {} {}",
+            format!("[{}/{}]", i + 1, cmds.len()).cyan(),
+            format!("{}", cmd.action).yellow(),
+            cmd.table
+        );
+
+        sql_down_all.push_str(&cmd.to_sql());
+        sql_down_all.push_str(";\n");
+
+        if let Err(e) = driver.execute(cmd).await {
+            println!("{}", "Rolling back transaction...".red());
+            let _ = driver.rollback().await;
+            return Err(anyhow::anyhow!(
+                "Rollback failed at step {}/{}: {}\nTransaction rolled back - database unchanged.",
+                i + 1,
+                cmds.len(),
+                e
+            ));
+        }
+        applied += 1;
+    }
+
+    let finished_ms = now_epoch_ms();
+    let version = format!("down_{}", crate::time::timestamp_version());
+    let checksum = crate::time::md5_hex(&sql_down_all);
+    let receipt = MigrationReceipt {
+        version: version.clone(),
+        name: format!("rollback_{}", version),
+        checksum,
+        sql_up: sql_down_all,
+        git_sha: runtime_git_sha(),
+        qail_version: env!("CARGO_PKG_VERSION").to_string(),
+        actor: runtime_actor(),
+        started_at_ms: Some(started_ms),
+        finished_at_ms: Some(finished_ms),
+        duration_ms: Some(finished_ms.saturating_sub(started_ms)),
+        affected_rows_est: None,
+        risk_summary: Some(format!("source=down;schema_diff={}", schema_diff_path)),
+        shadow_checksum: None,
+    };
+    write_migration_receipt(&mut driver, &receipt)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to record rollback receipt: {}", e))?;
+
+    // Commit transaction
+    driver
+        .commit()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to commit transaction: {}", e))?;
+
+    println!(
+        "{}",
+        format!("✓ {} rollbacks applied successfully (atomic)", applied)
+            .green()
+            .bold()
+    );
+    println!("  Recorded rollback receipt: {}", version.cyan());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::migrate_down;
+
+    #[tokio::test]
+    async fn invalid_schema_diff_returns_error() {
+        let result = migrate_down(
+            "invalid-schema-diff",
+            "postgres://localhost/testdb",
+            false,
+            false,
+            None,
+        )
+        .await;
+        assert!(result.is_err(), "invalid rollback input must fail");
+    }
+}
