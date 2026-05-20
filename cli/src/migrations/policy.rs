@@ -319,3 +319,110 @@ fn parse_policy_file(path: &Path) -> Result<Option<MigrationPolicy>> {
     if let Some(raw) = policy_tbl
         .get("allow_no_shadow_receipt")
         .or_else(|| policy_tbl.get("allow_shadow_receipt_bypass"))
+    {
+        policy.allow_no_shadow_receipt = raw.as_bool().ok_or_else(|| {
+            anyhow!(
+                "migrations.policy.allow_no_shadow_receipt must be true/false in {}",
+                path.display()
+            )
+        })?;
+    }
+
+    if let Some(raw) = policy_tbl.get("receipt_validation") {
+        let s = raw.as_str().ok_or_else(|| {
+            anyhow!(
+                "migrations.policy.receipt_validation must be string in {}",
+                path.display()
+            )
+        })?;
+        policy.receipt_validation = ReceiptValidationMode::parse(s, path)?;
+    }
+
+    Ok(Some(policy))
+}
+
+/// Compare the declared values, ignoring provenance.
+fn policy_values_differ(a: &MigrationPolicy, b: &MigrationPolicy) -> bool {
+    a.destructive != b.destructive
+        || a.lock_risk != b.lock_risk
+        || a.lock_risk_max_score != b.lock_risk_max_score
+        || a.require_shadow_receipt != b.require_shadow_receipt
+        || a.allow_no_shadow_receipt != b.allow_no_shadow_receipt
+        || a.receipt_validation != b.receipt_validation
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        EnforcementMode, MigrationPolicy, ReceiptValidationMode,
+        ensure_destructive_policy_declared, resolve_migration_policy,
+    };
+    use crate::project::TempTree;
+    use std::path::PathBuf;
+
+    #[test]
+    fn default_policy_is_conservative() {
+        let p = MigrationPolicy::default();
+        assert_eq!(p.destructive, EnforcementMode::RequireFlag);
+        assert_eq!(p.lock_risk, EnforcementMode::RequireFlag);
+        assert_eq!(p.lock_risk_max_score, 90);
+        assert!(p.require_shadow_receipt);
+        assert!(p.allow_no_shadow_receipt);
+        assert_eq!(p.receipt_validation, ReceiptValidationMode::Error);
+        assert!(!p.declared, "a default nobody chose is not a declaration");
+    }
+
+    #[test]
+    fn policy_resolves_the_same_from_any_subdirectory() {
+        let tree = TempTree::new();
+        tree.write(
+            "qail.toml",
+            "[project]\nname = \"t\"\n\n[migrations.policy]\ndestructive = \"deny\"\n",
+        );
+        let nested = tree.dir("gateway/deep/nested");
+
+        for start in [tree.path(""), tree.path("gateway"), nested] {
+            let resolved = resolve_migration_policy(&start).expect("resolve");
+            assert!(resolved.policy.declared, "from {}", start.display());
+            assert_eq!(
+                resolved.policy.destructive,
+                EnforcementMode::Deny,
+                "policy must not depend on the invocation directory (from {})",
+                start.display()
+            );
+            assert_eq!(resolved.policy.source, Some(tree.path("qail.toml")));
+        }
+    }
+
+    #[test]
+    fn nearer_file_without_a_policy_does_not_mask_an_ancestor() {
+        let tree = TempTree::new();
+        tree.write(
+            "qail.toml",
+            "[project]\nname = \"root\"\n\n[migrations.policy]\ndestructive = \"deny\"\n",
+        );
+        // The exact shape that made a `deny` inert: a nearer file that resolves
+        // the project but declares no policy.
+        tree.write("gateway/qail.toml", "[project]\nname = \"gateway\"\n");
+
+        let resolved = resolve_migration_policy(&tree.path("gateway")).expect("resolve");
+
+        assert!(resolved.policy.declared);
+        assert_eq!(resolved.policy.destructive, EnforcementMode::Deny);
+        assert_eq!(resolved.policy.source, Some(tree.path("qail.toml")));
+    }
+
+    #[test]
+    fn a_file_without_a_policy_table_is_not_a_declaration() {
+        let tree = TempTree::new();
+        tree.write(
+            "qail.toml",
+            "[project]\nname = \"t\"\nmode = \"postgres\"\n",
+        );
+        if !tree.ancestors_are_clean() {
+            return; // a stray qail.toml above temp_dir would join the walk
+        }
+
+        let resolved = resolve_migration_policy(&tree.path("")).expect("resolve");
+
+        assert!(

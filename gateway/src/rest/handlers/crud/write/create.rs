@@ -111,3 +111,116 @@ enum UpsertConflictMode {
     ImplicitMerge,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnConflictActionParam {
+    Update,
+    Nothing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZeroRowConflictDisposition {
+    RejectAsConflict,
+    AcceptAsNoop,
+}
+
+fn upsert_update_assignments<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    conflict_cols: &[&str],
+    enforce_tenant_column: bool,
+    tenant_column: &str,
+) -> Vec<(&'a str, Expr)> {
+    obj.keys()
+        .filter(|k| {
+            !conflict_cols
+                .iter()
+                .any(|conflict_col| identifier_matches_column(k, conflict_col))
+        })
+        .filter(|k| !enforce_tenant_column || !identifier_matches_column(k, tenant_column))
+        .filter(|k| crate::rest::filters::is_safe_identifier(k))
+        .map(|k| (k.as_str(), Expr::Named(format!("EXCLUDED.{}", k))))
+        .collect()
+}
+
+fn object_value_for_column<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    column: &str,
+) -> Option<&'a Value> {
+    obj.iter()
+        .find(|(key, _)| identifier_matches_column(key, column))
+        .map(|(_, value)| value)
+}
+
+fn parse_explicit_on_conflict_columns(input: &str) -> Result<Vec<String>, ApiError> {
+    crate::rest::filters::parse_identifier_csv(input).map_err(|msg| {
+        ApiError::bad_request(
+            "VALIDATION_ERROR",
+            format!("Invalid on_conflict parameter: {}", msg),
+        )
+    })
+}
+
+fn parse_explicit_on_conflict_param(input: Option<&str>) -> Result<Option<Vec<String>>, ApiError> {
+    input.map(parse_explicit_on_conflict_columns).transpose()
+}
+
+fn parse_on_conflict_action(input: Option<&str>) -> Result<OnConflictActionParam, ApiError> {
+    let Some(input) = input else {
+        return Ok(OnConflictActionParam::Update);
+    };
+
+    match input.trim().to_ascii_lowercase().as_str() {
+        "update" => Ok(OnConflictActionParam::Update),
+        "nothing" => Ok(OnConflictActionParam::Nothing),
+        _ => Err(ApiError::bad_request(
+            "VALIDATION_ERROR",
+            "Invalid on_conflict_action parameter: expected 'update' or 'nothing'",
+        )),
+    }
+}
+
+fn apply_on_conflict_update_or_noop(
+    cmd: qail_core::ast::Qail,
+    conflict_cols: &[&str],
+    updates: &[(&str, Expr)],
+    mode: UpsertConflictMode,
+) -> Result<qail_core::ast::Qail, ApiError> {
+    if updates.is_empty() {
+        return match mode {
+            UpsertConflictMode::ImplicitMerge => Ok(cmd.on_conflict_nothing(conflict_cols)),
+            UpsertConflictMode::ExplicitUpdate => Err(ApiError::bad_request(
+                "VALIDATION_ERROR",
+                "on_conflict update requires at least one non-conflict updatable column",
+            )),
+        };
+    }
+
+    Ok(cmd.on_conflict_update(conflict_cols, updates))
+}
+
+fn guard_upsert_conflict_update_tenant(
+    cmd: qail_core::ast::Qail,
+    tenant_scope: Option<(&str, &str)>,
+) -> qail_core::ast::Qail {
+    let Some((scope_column, tenant_id)) = tenant_scope else {
+        return cmd;
+    };
+    let has_conflict_update = cmd.on_conflict.as_ref().is_some_and(|on_conflict| {
+        matches!(
+            on_conflict.action,
+            qail_core::ast::ConflictAction::DoUpdate { .. }
+        )
+    });
+    if !has_conflict_update {
+        return cmd;
+    }
+
+    cmd.filter(
+        scope_column,
+        Operator::Eq,
+        QailValue::String(tenant_id.to_string()),
+    )
+}
+
+fn zero_row_conflict_disposition(cmd: &qail_core::ast::Qail) -> Option<ZeroRowConflictDisposition> {
+    match cmd
+        .on_conflict

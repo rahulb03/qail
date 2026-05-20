@@ -234,3 +234,122 @@ fn run_libpq_pipeline_benchmark() -> Result<f64, String> {
 
             PQpipelineSync(conn);
             while PQflush(conn) > 0 {}
+
+            // Collect results
+            loop {
+                while PQisBusy(conn) != 0 {
+                    PQconsumeInput(conn);
+                }
+
+                let res = PQgetResult(conn);
+                if res.is_null() {
+                    continue;
+                }
+
+                let status = PQresultStatus(res);
+                PQclear(res);
+
+                if status == PGRES_PIPELINE_SYNC {
+                    break;
+                }
+            }
+
+            total_time += start.elapsed();
+            PQexitPipelineMode(conn);
+        }
+
+        PQfinish(conn);
+
+        let qps = (BATCH_SIZE * ITERATIONS) as f64 / total_time.as_secs_f64();
+        Ok(qps)
+    }
+}
+
+fn run_libpq_dsl_template_cached_benchmark(cmds: &[Qail]) -> Result<f64, String> {
+    unsafe {
+        let conninfo =
+            CString::new("host=localhost port=5432 user=orion dbname=example_staging").unwrap();
+        let conn = PQconnectdb(conninfo.as_ptr());
+
+        if PQstatus(conn) != CONNECTION_OK {
+            let err = CStr::from_ptr(PQerrorMessage(conn)).to_str().unwrap();
+            return Err(format!("libpq connection failed: {}", err));
+        }
+
+        if PQsetnonblocking(conn, 1) != 0 {
+            return Err("Failed to set non-blocking mode".to_string());
+        }
+
+        // Build exact SQL template + param sequence from QAIL DSL encoding.
+        let mut ordered_sql: Vec<String> = Vec::with_capacity(cmds.len());
+        let mut ordered_params: Vec<Vec<Option<Vec<u8>>>> = Vec::with_capacity(cmds.len());
+        for cmd in cmds {
+            let (sql, params) =
+                AstEncoder::encode_cmd_sql(cmd).map_err(|e| format!("encode_cmd_sql: {e}"))?;
+            ordered_sql.push(sql);
+            ordered_params.push(params);
+        }
+
+        // Prepare each unique SQL template once (outside timed loops).
+        let mut sql_to_idx: HashMap<String, usize> = HashMap::new();
+        let mut unique_sql: Vec<String> = Vec::new();
+        let mut unique_param_counts: Vec<usize> = Vec::new();
+        for (sql, params) in ordered_sql.iter().zip(ordered_params.iter()) {
+            if let Some(idx) = sql_to_idx.get(sql) {
+                let expected = unique_param_counts[*idx];
+                if expected != params.len() {
+                    return Err(format!(
+                        "template param-count drift for SQL `{}`: expected {}, got {}",
+                        sql,
+                        expected,
+                        params.len()
+                    ));
+                }
+            } else {
+                let idx = unique_sql.len();
+                sql_to_idx.insert(sql.clone(), idx);
+                unique_sql.push(sql.clone());
+                unique_param_counts.push(params.len());
+            }
+        }
+
+        let mut stmt_names: Vec<CString> = Vec::with_capacity(unique_sql.len());
+        for (i, sql) in unique_sql.iter().enumerate() {
+            let stmt = CString::new(format!("dsl_stmt_{i:04}"))
+                .map_err(|_| "invalid stmt name (contains NUL)".to_string())?;
+            let sql_c = CString::new(sql.as_str())
+                .map_err(|_| "invalid SQL template (contains NUL)".to_string())?;
+            let n_params = unique_param_counts[i] as c_int;
+
+            let res = PQprepare(conn, stmt.as_ptr(), sql_c.as_ptr(), n_params, ptr::null());
+            let status = PQresultStatus(res);
+            if status != PGRES_COMMAND_OK {
+                let err = CStr::from_ptr(PQerrorMessage(conn))
+                    .to_string_lossy()
+                    .into_owned();
+                PQclear(res);
+                PQfinish(conn);
+                return Err(format!(
+                    "PQprepare failed for template {i} with status {status}: {err}"
+                ));
+            }
+            PQclear(res);
+            stmt_names.push(stmt);
+        }
+
+        let mut calls: Vec<LibpqPreparedCall> = Vec::with_capacity(ordered_sql.len());
+        for (sql, params) in ordered_sql.iter().zip(ordered_params.iter()) {
+            let idx = *sql_to_idx
+                .get(sql)
+                .ok_or_else(|| "internal SQL index mismatch".to_string())?;
+
+            let mut param_storage: Vec<Option<CString>> = Vec::with_capacity(params.len());
+            for param in params {
+                match param {
+                    Some(bytes) => {
+                        let c = CString::new(bytes.as_slice()).map_err(|_| {
+                            "parameter contains NUL byte; unsupported in libpq text mode"
+                                .to_string()
+                        })?;
+                        param_storage.push(Some(c));
+                    }
