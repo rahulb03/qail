@@ -143,3 +143,148 @@ async fn copy_export_rejects_unexpected_stream_message() {
         read_startup_message(&mut sock).await;
         sock.write_all(&auth_ok()).await.unwrap();
         sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(
+            msg_type, b'Q',
+            "COPY command should use simple query protocol"
+        );
+        assert!(
+            payload.starts_with(b"COPY"),
+            "expected COPY SQL payload, got {:?}",
+            String::from_utf8_lossy(&payload)
+        );
+
+        // Valid startup response for COPY OUT.
+        sock.write_all(&copy_out_response_text_zero_cols())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        // Unexpected in copy-out stream loop.
+        sock.write_all(&backend_key_data()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn =
+        PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+            .await
+            .unwrap();
+
+    let cmd = Qail::export("users").columns(["id"]);
+    let err = conn.copy_export(&cmd).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("copy-out raw stream"),
+        "unexpected error message: {msg}"
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn copy_in_raw_rejects_ready_without_commandcomplete() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, _payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+
+        sock.write_all(&copy_in_response_text_zero_cols())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        let (copy_data_type, _copy_data_payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(copy_data_type, b'd', "expected CopyData");
+        let (copy_done_type, _copy_done_payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(copy_done_type, b'c', "expected CopyDone");
+
+        // Missing CommandComplete: should fail closed.
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn =
+        PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+            .await
+            .unwrap();
+
+    let err = conn
+        .copy_in_raw("users", &[String::from("id")], b"1\n")
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("missing CommandComplete"),
+        "unexpected error message: {msg}"
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn copy_export_rejects_ready_without_copydone() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, _payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+
+        sock.write_all(&copy_out_response_text_zero_cols())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        // Missing CopyDone + CommandComplete.
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn =
+        PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+            .await
+            .unwrap();
+
+    let cmd = Qail::export("users").columns(["id"]);
+    let err = conn.copy_export(&cmd).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("missing CopyDone"),
+        "unexpected error message: {msg}"
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn copy_export_rejects_ready_without_commandcomplete() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, _payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+
+        sock.write_all(&copy_out_response_text_zero_cols())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
