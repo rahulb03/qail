@@ -99,3 +99,104 @@ fn allow_list_file_matches_commands_by_ast_and_ignores_sql_lines() {
     let _ = std::fs::remove_file(tmp_path);
 
     let listed = qail_core::ast::Qail::get("users")
+        .columns(["id"])
+        .eq("active", true);
+    assert!(allow_list.allows_command(&listed));
+    assert!(!allow_list.allows_command(&listed.for_update()));
+    assert!(!allow_list.allows_command(&qail_core::ast::Qail::get("orders").columns(["id"])));
+}
+
+#[test]
+fn test_complexity_guard() {
+    let guard = QueryComplexityGuard::new(3, 10, 5);
+
+    // Within limits
+    assert!(guard.check(2, 5, 3).is_ok());
+
+    // Exceeds depth
+    assert!(guard.check(4, 5, 3).is_err());
+
+    // Exceeds filters
+    assert!(guard.check(1, 11, 3).is_err());
+
+    // Exceeds joins
+    assert!(guard.check(1, 5, 6).is_err());
+}
+
+#[test]
+fn test_from_pg_driver_error_unique_violation_sqlstate() {
+    let err = qail_pg::PgError::QueryServer(qail_pg::PgServerError {
+        severity: "ERROR".to_string(),
+        code: "23505".to_string(),
+        message: "duplicate key value violates unique constraint \"users_email_key\"".to_string(),
+        detail: None,
+        hint: None,
+    });
+
+    let api = ApiError::from_pg_driver_error(&err, Some("users"));
+    assert_eq!(api.code, "CONFLICT");
+    assert_eq!(api.status_code(), StatusCode::CONFLICT);
+    assert_eq!(api.table.as_deref(), Some("users"));
+}
+
+#[test]
+fn test_from_pg_driver_error_query_canceled_sqlstate() {
+    let err = qail_pg::PgError::QueryServer(qail_pg::PgServerError {
+        severity: "ERROR".to_string(),
+        code: "57014".to_string(),
+        message: "canceling statement due to statement timeout".to_string(),
+        detail: None,
+        hint: None,
+    });
+
+    let api = ApiError::from_pg_driver_error(&err, Some("users"));
+    assert_eq!(api.code, "TIMEOUT");
+    assert_eq!(api.status_code(), StatusCode::GATEWAY_TIMEOUT);
+}
+
+// ══════════════════════════════════════════════════════════════════
+// Phase 4: Error code → HTTP status contract (exhaustive)
+// ══════════════════════════════════════════════════════════════════
+
+#[test]
+fn error_code_rate_limited_is_429() {
+    assert_eq!(
+        ApiError::rate_limited().status_code(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[test]
+fn error_code_tenant_rate_limited_is_429() {
+    assert_eq!(
+        ApiError::with_code("TENANT_RATE_LIMIT", "slow down").status_code(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[test]
+fn error_code_timeout_is_504() {
+    assert_eq!(
+        ApiError::timeout().status_code(),
+        StatusCode::GATEWAY_TIMEOUT
+    );
+}
+
+#[test]
+fn error_code_parse_error_is_400() {
+    assert_eq!(
+        ApiError::parse_error("test").status_code(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[test]
+fn error_code_validation_error_is_400() {
+    assert_eq!(
+        ApiError::validation_error("t", "c", "msg").status_code(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[test]
+fn error_code_bad_request_codes_are_400() {

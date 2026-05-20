@@ -321,3 +321,111 @@ function augmentQueryError(raw: string, params: any): string {
     } catch {
         return raw;
     }
+
+    const result = parsed?.result;
+    if (!result || result.isError !== true || !Array.isArray(result.content)) {
+        return raw;
+    }
+
+    const errorText = typeof result.content[0]?.text === "string" ? result.content[0].text : "";
+    const query = typeof params?.arguments?.query === "string" ? params.arguments.query : "";
+    if (!errorText || !query) return raw;
+
+    const teaching = teachingForError(query, errorText);
+    if (!teaching) return raw;
+
+    // Keep isError true — the parse still failed. The teaching is an ADDITIONAL
+    // content item, so a client that only reads content[0] still sees the exact
+    // same parser error it saw before this fix.
+    result.content.push({ type: "text", text: teaching });
+    return JSON.stringify(parsed);
+}
+
+async function handleMcpPost(request: Request, env: Env, origin: string | null): Promise<Response> {
+    // Rate limiting, not the CPU cap. `limits.cpu_ms` bounds one pathological
+    // request; it does nothing about a flood of cheap ones. Parsing is
+    // CPU-bound and this endpoint is public and unauthenticated.
+    const rate = await checkRateLimit(env.RATE_LIMITER, request);
+
+    if (rate.outcome === "bypass") {
+        // The limiter did not run. Record it rather than folding it into the
+        // success path — an uncounted bypass is indistinguishable from working
+        // protection, which is how an earlier version of this file reported
+        // 160 allowed against a limit of 120 and called it verified.
+        console.log(
+            JSON.stringify({ event: "ratelimit_bypass", reason: rate.reason }),
+        );
+    }
+
+    if (rate.outcome === "deny" || rate.outcome === "overloaded") {
+        const message =
+            rate.outcome === "overloaded"
+                ? "Too many concurrent requests. Try again shortly."
+                : "Rate limit exceeded. Try again shortly.";
+        console.log(
+            JSON.stringify({ event: "ratelimit_reject", outcome: rate.outcome }),
+        );
+        return new Response(
+            JSON.stringify({
+                jsonrpc: "2.0",
+                id: null,
+                error: { code: -32000, message },
+            }),
+            {
+                status: 429,
+                headers: baseHeaders(origin, {
+                    "Content-Type": "application/json",
+                    "Retry-After": String(rate.retryAfter),
+                }),
+            },
+        );
+    }
+
+    const declared = request.headers.get("MCP-Protocol-Version");
+    if (declared && !SUPPORTED_PROTOCOL_VERSIONS.has(declared)) {
+        return rpcError(
+            -32600,
+            `Unsupported MCP-Protocol-Version: ${declared}. This server implements ${PROTOCOL_VERSION} only.`,
+            400,
+            origin,
+        );
+    }
+
+    const declaredLength = Number(request.headers.get("Content-Length") ?? "0");
+    if (declaredLength > MAX_BODY_BYTES) {
+        return rpcError(-32600, "Request body too large", 413, origin);
+    }
+
+    const body = await request.text();
+    if (body.length > MAX_BODY_BYTES) {
+        return rpcError(-32600, "Request body too large", 413, origin);
+    }
+    if (body.trim() === "") {
+        return rpcError(-32700, "Parse error: empty request body", 400, origin);
+    }
+
+    // The crate returns undefined for notifications, which by JSON-RPC
+    // definition have no response. Over HTTP that is 202 with an empty body.
+    let response: string | undefined;
+    try {
+        response = dispatch(body);
+    } catch (err) {
+        // handle_rpc is written not to throw; reaching here means the module
+        // itself is unhealthy rather than the request being malformed.
+        return rpcError(-32603, `Internal error: ${err}`, 500, origin);
+    }
+
+    if (response === undefined) {
+        return new Response(null, { status: 202, headers: baseHeaders(origin) });
+    }
+
+    // Malformed JSON produces a -32700 envelope rather than a throw, so the
+    // status is corrected here to keep HTTP semantics honest.
+    const status = response.includes('"code":-32700') ? 400 : 200;
+
+    if (wantsSse(request)) {
+        return sseResponse(response, origin);
+    }
+
+    return new Response(response, {
+        status,
