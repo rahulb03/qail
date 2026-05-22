@@ -262,3 +262,135 @@ async fn txn_query_returns_conflict_when_session_lifetime_exceeded() {
             Duration::from_secs(5),
             Duration::from_secs(0),
             0,
+        )
+        .await;
+
+    let app = Router::new()
+        .route("/txn/query", post(txn_query))
+        .with_state(Arc::clone(&state));
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/txn/query")
+                .header("x-transaction-id", txn_id)
+                .header("content-type", "text/plain")
+                .body(Body::from("get users"))
+                .expect("request should build"),
+        )
+        .await
+        .expect("request should execute");
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body should read");
+    assert_eq!(parse_error_code(&body), "TXN_SESSION_EXPIRED");
+}
+
+#[tokio::test]
+async fn txn_begin_preserves_backpressure_error_metadata() {
+    let _serial = crate::metrics::txn_test_serial_guard().await;
+    let config = GatewayConfig {
+        production_strict: false,
+        require_auth: false,
+        db_max_waiters_global: 1,
+        db_max_waiters_per_tenant: 1,
+        max_tenants: 0,
+        ..GatewayConfig::default()
+    };
+
+    let state = build_test_state(config).await;
+    let app = Router::new()
+        .route("/txn/begin", post(txn_begin))
+        .with_state(Arc::clone(&state));
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/txn/begin")
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("request should execute");
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get("x-qail-backpressure-scope")
+            .and_then(|v| v.to_str().ok()),
+        Some("tenant_map")
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get("x-qail-backpressure-reason")
+            .and_then(|v| v.to_str().ok()),
+        Some("tenant_tracker_saturated")
+    );
+
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body should read");
+    assert_eq!(parse_error_code(&body), "POOL_BACKPRESSURE");
+}
+
+#[tokio::test]
+async fn txn_savepoint_returns_conflict_when_statement_limit_exceeded() {
+    let _serial = crate::metrics::txn_test_serial_guard().await;
+    let config = GatewayConfig {
+        production_strict: false,
+        require_auth: false,
+        txn_max_sessions: 4,
+        txn_max_lifetime_secs: 600,
+        txn_max_statements_per_session: 1,
+        ..GatewayConfig::default()
+    };
+
+    let state = build_test_state(config).await;
+    let txn_id = "22222222-2222-2222-2222-222222222222";
+    state
+        .transaction_manager
+        .insert_test_session_no_conn(
+            txn_id,
+            "",
+            Duration::from_secs(0),
+            Duration::from_secs(0),
+            1,
+        )
+        .await;
+
+    let app = Router::new()
+        .route("/txn/savepoint", post(txn_savepoint))
+        .with_state(Arc::clone(&state));
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/txn/savepoint")
+                .header("x-transaction-id", txn_id)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"action":"create","name":"sp1"}"#))
+                .expect("request should build"),
+        )
+        .await
+        .expect("request should execute");
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body should read");
+    assert_eq!(parse_error_code(&body), "TXN_STATEMENT_LIMIT");
+}
