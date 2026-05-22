@@ -368,3 +368,96 @@ fn main() {
     let q = Qail::typed(Orders)
         .typed_column(orders::id)
         .typed_column(orders::status)
+        .typed_column(orders::total_fare)
+        .with_rls(&tenant_ctx) // → Result<RlsQuery<Orders>> (proof sealed)
+        .expect("RLS proof should apply")
+        .build(); // ✅ .build() now available
+
+    println!("✅ Orders query proven isolated to tenant 550e8400...");
+    println!("   Qail:  {}", q);
+    println!("   SQL:   {}\n", q.to_sql());
+
+    // 5b. Chaining AFTER proof — still type-safe
+    let q = Qail::typed(Bookings)
+        .typed_column(bookings::id)
+        .typed_column(bookings::passenger_name)
+        .with_rls(&tenant_ctx)
+        .expect("RLS proof should apply")
+        .column("seat_number") // Can still add columns after proof
+        .filter("seat_number", Operator::IsNotNull, Value::Null)
+        .order_by("passenger_name", SortOrder::Asc)
+        .limit(50)
+        .build();
+
+    println!("✅ Bookings query — chaining after proof works");
+    println!("   Qail:  {}", q);
+    println!("   SQL:   {}\n", q.to_sql());
+
+    // 5c. Super admin — proof still REQUIRED (type-level), but no filter injected
+    let token = qail_core::rls::SuperAdminToken::for_system_process("demo_super_admin");
+    let admin_ctx = RlsContext::super_admin(token);
+    let q = Qail::typed(Orders)
+        .typed_column(orders::id)
+        .typed_column(orders::operator_id)
+        .typed_column(orders::total_fare)
+        .with_rls(&admin_ctx) // Proof satisfied, no filter added
+        .expect("RLS proof should apply")
+        .build();
+
+    println!("✅ Super admin — proof required (type-level), no filter injected");
+    println!("   Qail:  {}", q);
+    println!("   SQL:   {}\n", q.to_sql());
+
+    // The following would NOT compile:
+    // let _leak = Qail::typed(Orders).typed_column(orders::id).build();
+    //   ✗ error[E0599]: method `build` exists for struct `TypedQail<Orders>`,
+    //                    but its trait bounds were not satisfied
+    //     note: `Orders: DirectBuild` is not satisfied
+
+    // ======================================================================
+    // PROOF 6: Combined — All Proofs in One Query
+    //
+    // This is the "full stack" proof: type safety + governance + RLS
+    // ======================================================================
+    println!("━━━ Proof 6: Combined Safety Stack ━━━");
+
+    let q = Qail::typed(Orders)
+        .typed_column(orders::id) // Proof 1: column type checked
+        .typed_column(orders::status) // Proof 1: column type checked
+        .typed_eq(orders::status, "paid") // Proof 2: String == &str ✓
+        .with_rls(&tenant_ctx) // Proof 5: tenant isolation proven
+        .expect("RLS proof should apply")
+        .filter("total_fare", Operator::Gt, 100000i64) // Additional filter
+        .order_by("total_fare", SortOrder::Desc)
+        .limit(20)
+        .build();
+
+    println!("✅ Combined: typed columns + typed filter + RLS proof");
+    println!("   Qail:  {}", q);
+    println!("   SQL:   {}\n", q.to_sql());
+
+    // ======================================================================
+    // SUMMARY: What the compiler proves for you
+    // ======================================================================
+    println!("╔════════════════════════════════════════════════════════════╗");
+    println!("║                  COMPILER PROOF SUMMARY                  ║");
+    println!("╠════════════════════════════════════════════════════════════╣");
+    println!("║  Proof 1: Column types match filter values     [PROVEN]  ║");
+    println!("║  Proof 2: Join relationships are valid          [PROVEN]  ║");
+    println!("║  Proof 3: Multi-table queries have valid paths  [PROVEN]  ║");
+    println!("║  Proof 4: Data governance capabilities checked [PROVEN]  ║");
+    println!("║  Proof 5: Tenant isolation is enforced          [PROVEN]  ║");
+    println!("║  Proof 6: All proofs compose together           [PROVEN]  ║");
+    println!("╠════════════════════════════════════════════════════════════╣");
+    println!("║                                                          ║");
+    println!("║  COMPILE-TIME REJECTIONS (uncomment to verify):          ║");
+    println!("║                                                          ║");
+    println!("║  • typed_eq(age, \"hello\")     → type mismatch            ║");
+    println!("║  • join_related(Unrelated)   → no RelatedTo impl         ║");
+    println!("║  • column_protected(secret)  → insufficient capability   ║");
+    println!("║  • Orders.build()            → missing RLS proof         ║");
+    println!("║                                                          ║");
+    println!("║  No proc macros. No external provers. No DB at compile.  ║");
+    println!("║  The Rust compiler IS the theorem prover.                ║");
+    println!("╚════════════════════════════════════════════════════════════╝");
+}
