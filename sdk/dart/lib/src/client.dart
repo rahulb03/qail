@@ -97,3 +97,102 @@ class QailConfig {
 /// ```
 class QailClient {
   QailClient(this.config)
+      : _baseUrl = config.url.replaceAll(RegExp(r'/+$'), ''),
+        _http = config.httpClient ?? http.Client();
+
+  final QailConfig config;
+  final String _baseUrl;
+  final http.Client _http;
+
+  /// Closes the underlying HTTP client. Call when the client is no
+  /// longer needed (skip if you injected your own [QailConfig.httpClient]).
+  void close() => _http.close();
+
+  /// The effective WebSocket auth mode: [QailConfig.wsAuthMode] when set,
+  /// otherwise the platform default (`header` on `dart:io` platforms,
+  /// `query` on web).
+  WebSocketAuthMode get wsAuthMode =>
+      config.wsAuthMode ?? ws.defaultWebSocketAuthMode;
+
+  // ── Query builder entry points ──────────────────────────────────
+
+  /// Start a SELECT query on a table. Without [fromJson], rows are
+  /// returned as `Map<String, dynamic>`.
+  SelectBuilder<T> from<T>(String table, [RowDecoder<T>? fromJson]) =>
+      SelectBuilder(this, table, fromJson ?? defaultRowDecoder<T>);
+
+  /// Start an INSERT on a table.
+  InsertBuilder<T> into<T>(String table, [RowDecoder<T>? fromJson]) =>
+      InsertBuilder(this, table, fromJson ?? defaultRowDecoder<T>);
+
+  /// Start an UPDATE on a table.
+  UpdateBuilder<T> update<T>(String table, [RowDecoder<T>? fromJson]) =>
+      UpdateBuilder(this, table, fromJson ?? defaultRowDecoder<T>);
+
+  /// Start a DELETE on a table.
+  DeleteBuilder delete(String table) => DeleteBuilder(this, table);
+
+  // ── Raw QAIL text protocol ──────────────────────────────────────
+
+  /// Execute raw Qail DSL text.
+  Future<QueryResponse<T>> query<T>(String dsl, [RowDecoder<T>? fromJson]) =>
+      requestJson(
+        'POST',
+        '/qail',
+        body: dsl,
+        contentType: 'text/plain',
+        decode: (json) => QueryResponse.fromJson(
+          json as Map<String, dynamic>,
+          fromJson ?? defaultRowDecoder<T>,
+        ),
+      );
+
+  /// Execute raw Qail DSL via fast protocol (array-of-arrays).
+  Future<FastQueryResponse> queryFast(String dsl) => requestJson(
+        'POST',
+        '/qail/fast',
+        body: dsl,
+        contentType: 'text/plain',
+        decode: (json) =>
+            FastQueryResponse.fromJson(json as Map<String, dynamic>),
+      );
+
+  /// Execute a batch of Qail DSL queries.
+  Future<BatchResponse<T>> batch<T>(
+    List<String> queries, [
+    RowDecoder<T>? fromJson,
+  ]) =>
+      requestJson(
+        'POST',
+        '/qail/batch',
+        body: {'queries': queries},
+        decode: (json) => BatchResponse.fromJson(
+          json as Map<String, dynamic>,
+          fromJson ?? defaultRowDecoder<T>,
+        ),
+      );
+
+  // ── Utilities ───────────────────────────────────────────────────
+
+  /// Health check.
+  Future<HealthResponse> health() => requestJson(
+        'GET',
+        '/health',
+        decode: (json) => HealthResponse.fromJson(json as Map<String, dynamic>),
+      );
+
+  /// Get OpenAPI spec.
+  Future<Map<String, dynamic>> openapi() => requestJson(
+        'GET',
+        '/api/_openapi',
+        decode: (json) => json as Map<String, dynamic>,
+      );
+
+  /// Get schema introspection.
+  Future<Map<String, dynamic>> schema() => requestJson(
+        'GET',
+        '/api/_schema',
+        decode: (json) => json as Map<String, dynamic>,
+      );
+
+  /// Generate TypeScript interfaces from the gateway schema.

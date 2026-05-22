@@ -342,3 +342,117 @@ fn reject_unsupported_mutation_features(qail: &Qail) -> Result<(), NormalizeMuta
     }
     if !qail.set_ops.is_empty() {
         return Err(NormalizeMutationError::UnsupportedFeature("set operations"));
+    }
+    if !qail.having.is_empty() {
+        return Err(NormalizeMutationError::UnsupportedFeature("HAVING"));
+    }
+    if !qail.group_by_mode.is_simple() {
+        return Err(NormalizeMutationError::UnsupportedFeature("GROUP BY mode"));
+    }
+    if !qail.ctes.is_empty() {
+        return Err(NormalizeMutationError::UnsupportedFeature("CTEs"));
+    }
+    if !qail.distinct_on.is_empty() {
+        return Err(NormalizeMutationError::UnsupportedFeature("DISTINCT ON"));
+    }
+    if qail.channel.is_some() || qail.payload.is_some() {
+        return Err(NormalizeMutationError::UnsupportedFeature(
+            "LISTEN/NOTIFY metadata",
+        ));
+    }
+    if qail.savepoint_name.is_some() {
+        return Err(NormalizeMutationError::UnsupportedFeature(
+            "savepoint metadata",
+        ));
+    }
+    if qail.lock_mode.is_some() || qail.skip_locked || qail.lock_nowait || !qail.lock_of.is_empty()
+    {
+        return Err(NormalizeMutationError::UnsupportedFeature("row locks"));
+    }
+    if qail.fetch.is_some() {
+        return Err(NormalizeMutationError::UnsupportedFeature("FETCH FIRST"));
+    }
+    if qail.sample.is_some() {
+        return Err(NormalizeMutationError::UnsupportedFeature("TABLESAMPLE"));
+    }
+    if qail.vector.is_some()
+        || qail.score_threshold.is_some()
+        || qail.vector_name.is_some()
+        || qail.with_vector
+        || qail.vector_size.is_some()
+        || qail.distance.is_some()
+        || qail.on_disk.is_some()
+    {
+        return Err(NormalizeMutationError::UnsupportedFeature(
+            "vector search fields",
+        ));
+    }
+    if qail.function_def.is_some() || qail.trigger_def.is_some() {
+        return Err(NormalizeMutationError::UnsupportedFeature(
+            "procedural objects",
+        ));
+    }
+
+    Ok(())
+}
+
+fn condition_signature(condition: &Condition) -> String {
+    // Keyed by variant, not symbol: TextSearch and JsonPathMatch share `@@`.
+    format!(
+        "{}|{:?}|{}|{}",
+        expr_signature(&condition.left),
+        condition.op,
+        value_signature(&condition.value),
+        condition.is_array_unnest
+    )
+}
+
+fn expr_signature(expr: &Expr) -> String {
+    format!("{}", expr)
+}
+
+fn value_signature(value: &Value) -> String {
+    format!("{}", value)
+}
+
+fn dedupe_conditions_sorted(mut conditions: Vec<Condition>) -> Vec<Condition> {
+    conditions.sort_by_key(condition_signature);
+
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::with_capacity(conditions.len());
+    for condition in conditions {
+        let signature = condition_signature(&condition);
+        if seen.insert(signature) {
+            deduped.push(condition);
+        }
+    }
+    deduped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{Cage, ConflictAction, Operator};
+
+    fn eq(col: &str, value: Value) -> Condition {
+        Condition {
+            left: Expr::Named(col.to_string()),
+            op: Operator::Eq,
+            value,
+            is_array_unnest: false,
+        }
+    }
+
+    #[test]
+    fn normalize_supported_insert_shape() {
+        let qail = Qail {
+            action: Action::Add,
+            table: "users".to_string(),
+            columns: vec![
+                Expr::Named("id".to_string()),
+                Expr::Named("email".to_string()),
+            ],
+            cages: vec![Cage {
+                kind: CageKind::Payload,
+                logical_op: LogicalOp::And,
+                conditions: vec![
