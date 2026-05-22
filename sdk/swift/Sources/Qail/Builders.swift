@@ -240,3 +240,125 @@ public final class InsertBuilder<T: Decodable> {
     private let client: QailClient
     private let table: String
     private var data: Any = [String: Any]()
+    private var _returning: String?
+    private var _onConflict: String?
+    private var _onConflictAction: String?
+
+    internal init(client: QailClient, table: String) {
+        self.client = client
+        self.table = table
+    }
+
+    /// Set the data to insert (single row or batch).
+    @discardableResult
+    public func values(_ data: [String: Any]) -> Self {
+        self.data = data
+        return self
+    }
+
+    /// Set batch data to insert.
+    @discardableResult
+    public func values(_ data: [[String: Any]]) -> Self {
+        self.data = data
+        return self
+    }
+
+    /// Return specific columns after insert.
+    @discardableResult
+    public func returning(_ columns: String) -> Self {
+        _returning = columns
+        return self
+    }
+
+    /// Upsert: on conflict column.
+    @discardableResult
+    public func onConflict(_ column: String, action: String = "update") -> Self {
+        _onConflict = column
+        _onConflictAction = action
+        return self
+    }
+
+    /// Execute the insert.
+    public func exec() async throws -> MutationResponse<T> {
+        var components = URLComponents()
+        var items: [URLQueryItem] = []
+        if let _returning { items.append(URLQueryItem(name: "returning", value: _returning)) }
+        if let _onConflict { items.append(URLQueryItem(name: "on_conflict", value: _onConflict)) }
+        if let _onConflictAction { items.append(URLQueryItem(name: "on_conflict_action", value: _onConflictAction)) }
+        components.queryItems = items.isEmpty ? nil : items
+        let qs = components.query.map { "?\($0)" } ?? ""
+
+        let body = try JSONSerialization.data(withJSONObject: data)
+        return try await client.request(method: "POST", path: "/api/\(qailEncodePathSegment(table))\(qs)", body: body)
+    }
+}
+
+// MARK: - Update Builder
+
+/// Fluent builder for `PATCH /api/{table}/{id}`.
+///
+/// ```swift
+/// let res: MutationResponse<User> = try await qail.update("users")
+///     .set(["name": "Updated"])
+///     .returning("*")
+///     .exec(id: 1)
+/// ```
+public final class UpdateBuilder<T: Decodable> {
+    private let client: QailClient
+    private let table: String
+    private var data: [String: Any] = [:]
+    private var _returning: String?
+
+    internal init(client: QailClient, table: String) {
+        self.client = client
+        self.table = table
+    }
+
+    /// Set the fields to update.
+    @discardableResult
+    public func set(_ data: [String: Any]) -> Self {
+        self.data = data
+        return self
+    }
+
+    /// Return columns after update.
+    @discardableResult
+    public func returning(_ columns: String) -> Self {
+        _returning = columns
+        return self
+    }
+
+    /// Execute the update on a specific row.
+    public func exec(id: CustomStringConvertible) async throws -> MutationResponse<T> {
+        var components = URLComponents()
+        var items: [URLQueryItem] = []
+        if let _returning { items.append(URLQueryItem(name: "returning", value: _returning)) }
+        components.queryItems = items.isEmpty ? nil : items
+        let qs = components.query.map { "?\($0)" } ?? ""
+
+        let body = try JSONSerialization.data(withJSONObject: data)
+        return try await client.request(method: "PATCH", path: "/api/\(qailEncodePathSegment(table))/\(qailEncodePathSegment(id))\(qs)", body: body)
+    }
+}
+
+// MARK: - Delete Builder
+
+/// Fluent builder for `DELETE /api/{table}/{id}`.
+///
+/// ```swift
+/// let res = try await qail.delete("users").exec(id: 42)
+/// ```
+public final class DeleteBuilder {
+    private let client: QailClient
+    private let table: String
+
+    internal init(client: QailClient, table: String) {
+        self.client = client
+        self.table = table
+    }
+
+    /// Delete a row by primary key.
+    public func exec(id: CustomStringConvertible) async throws -> DeleteResponse {
+        try await client.request(method: "DELETE", path: "/api/\(qailEncodePathSegment(table))/\(qailEncodePathSegment(id))")
+    }
+}
