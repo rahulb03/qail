@@ -144,3 +144,149 @@ impl Metrics {
         Stats {
             label: label.to_string(),
             qps,
+            p50,
+            p95,
+            p99,
+            ok,
+            errors: e4 + e5 + en,
+        }
+    }
+}
+
+#[allow(dead_code)]
+struct Stats {
+    label: String,
+    qps: f64,
+    p50: Duration,
+    p95: Duration,
+    p99: Duration,
+    ok: u64,
+    errors: u64,
+}
+
+// ============================================================================
+// Attack Runner
+// ============================================================================
+
+async fn attack(
+    label: &str,
+    base_url: &str,
+    endpoint: &str,
+    concurrency: usize,
+    duration: Duration,
+    client: &Client,
+) -> Stats {
+    let metrics = Arc::new(Metrics::new());
+    let url = format!("{}{}", base_url, endpoint);
+    let mut handles = Vec::with_capacity(concurrency);
+    let wall_start = Instant::now();
+
+    for _ in 0..concurrency {
+        let client = client.clone();
+        let metrics = Arc::clone(&metrics);
+        let url = url.clone();
+        let deadline = duration;
+
+        handles.push(tokio::spawn(async move {
+            let start = Instant::now();
+            while start.elapsed() < deadline {
+                let req_start = Instant::now();
+                match client.get(&url).send().await {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        let _ = resp.bytes().await; // consume body
+                        metrics.record(req_start.elapsed(), Some(status));
+                    }
+                    Err(_) => {
+                        metrics.record(req_start.elapsed(), None);
+                    }
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+
+    let wall_time = wall_start.elapsed();
+    metrics.report(label, wall_time)
+}
+
+// ============================================================================
+// Main
+// ============================================================================
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::from_env();
+    let client = Client::builder()
+        .pool_max_idle_per_host(config.concurrency * 2)
+        .timeout(Duration::from_secs(30))
+        .build()?;
+
+    println!("╔══════════════════════════════════════════════════════════════════╗");
+    println!("║         A/B CHAOS TEST — Engine REST vs Qail Gateway           ║");
+    println!("╠══════════════════════════════════════════════════════════════════╣");
+    println!("║  Engine:      {:<50}║", config.engine_url);
+    println!("║  Gateway:     {:<50}║", config.gateway_url);
+    println!("║  Concurrency: {:<50}║", config.concurrency);
+    println!(
+        "║  Duration:    {:<50}║",
+        format!("{}s per phase", config.duration.as_secs())
+    );
+    println!("╚══════════════════════════════════════════════════════════════════╝");
+
+    // Health checks
+    print!("\n⏳ Engine health... ");
+    match client
+        .get(format!("{}/health", config.engine_url))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => println!("✅ OK"),
+        Ok(r) => {
+            println!("❌ {}", r.status());
+            return Err("Engine health failed".into());
+        }
+        Err(e) => {
+            println!("❌ {}", e);
+            return Err("Cannot reach engine".into());
+        }
+    }
+    print!("⏳ Gateway health... ");
+    match client
+        .get(format!("{}/health", config.gateway_url))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => println!("✅ OK"),
+        Ok(r) => {
+            println!("❌ {}", r.status());
+            return Err("Gateway health failed".into());
+        }
+        Err(e) => {
+            println!("❌ {}", e);
+            return Err("Cannot reach gateway".into());
+        }
+    }
+
+    // ==== Test 1: GET /api/harbors (list all) ====
+    println!("\n\n🔥 TEST 1: GET /api/harbors — List all active harbors");
+    println!("   (Engine: list_harbors_public → SQLx query)");
+    println!("   (Gateway: auto-REST → Qail AST + prepared stmt)\n");
+
+    let endpoint = "/api/harbors";
+
+    // Warmup both
+    println!("  Warming up...");
+    let _ = attack(
+        "warmup-engine",
+        &config.engine_url,
+        endpoint,
+        5,
+        Duration::from_secs(2),
+        &client,
+    )
+    .await;
+    let _ = attack(

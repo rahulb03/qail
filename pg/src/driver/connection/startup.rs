@@ -224,3 +224,117 @@ impl PgConnection {
                     // message type 112" FATAL in PostgreSQL.
                     if !token.is_empty() {
                         self.send(FrontendMessage::GSSResponse(token)).await?;
+                    }
+                }
+                BackendMessage::AuthenticationCleartextPassword => {
+                    if let Some(flow) = startup_auth_flow {
+                        return Err(PgError::Protocol(format!(
+                            "Received AuthenticationCleartextPassword while {} authentication is in progress",
+                            flow.label()
+                        )));
+                    }
+                    startup_auth_flow = Some(StartupAuthFlow::CleartextPassword);
+
+                    if !auth_settings.allow_cleartext_password {
+                        return Err(PgError::Auth(
+                            "Server requested cleartext authentication, but cleartext is disabled by AuthSettings"
+                                .to_string(),
+                        ));
+                    }
+                    let password = password.ok_or_else(|| {
+                        PgError::Auth("Password required for cleartext authentication".to_string())
+                    })?;
+                    self.send(FrontendMessage::PasswordMessage(password.to_string()))
+                        .await?;
+                }
+                BackendMessage::AuthenticationMD5Password(salt) => {
+                    if let Some(flow) = startup_auth_flow {
+                        return Err(PgError::Protocol(format!(
+                            "Received AuthenticationMD5Password while {} authentication is in progress",
+                            flow.label()
+                        )));
+                    }
+                    startup_auth_flow = Some(StartupAuthFlow::Md5Password);
+
+                    if !auth_settings.allow_md5_password {
+                        return Err(PgError::Auth(
+                            "Server requested MD5 authentication, but MD5 is disabled by AuthSettings"
+                                .to_string(),
+                        ));
+                    }
+                    let password = password.ok_or_else(|| {
+                        PgError::Auth("Password required for MD5 authentication".to_string())
+                    })?;
+                    let md5_password = md5_password_message(user, password, salt);
+                    self.send(FrontendMessage::PasswordMessage(md5_password))
+                        .await?;
+                }
+                BackendMessage::AuthenticationSASL(mechanisms) => {
+                    if let Some(flow) = startup_auth_flow {
+                        return Err(PgError::Protocol(format!(
+                            "Received AuthenticationSASL while {} authentication is in progress",
+                            flow.label()
+                        )));
+                    }
+                    startup_auth_flow = Some(StartupAuthFlow::Scram {
+                        server_final_seen: false,
+                    });
+
+                    if !auth_settings.allow_scram_sha_256 {
+                        return Err(PgError::Auth(
+                            "Server requested SCRAM authentication, but SCRAM is disabled by AuthSettings"
+                                .to_string(),
+                        ));
+                    }
+                    let password = password.ok_or_else(|| {
+                        PgError::Auth("Password required for SCRAM authentication".to_string())
+                    })?;
+
+                    let tls_binding = self.tls_server_end_point_channel_binding();
+                    let (mechanism, channel_binding_data) = select_scram_mechanism(
+                        &mechanisms,
+                        tls_binding,
+                        auth_settings.channel_binding,
+                    )
+                    .map_err(PgError::Auth)?;
+
+                    let client = if let Some(binding_data) = channel_binding_data {
+                        ScramClient::new_with_tls_server_end_point(user, password, binding_data)
+                    } else {
+                        ScramClient::new(user, password)
+                    };
+                    let first_message = client.client_first_message();
+
+                    self.send(FrontendMessage::SASLInitialResponse {
+                        mechanism,
+                        data: first_message,
+                    })
+                    .await?;
+
+                    scram_client = Some(client);
+                }
+                BackendMessage::AuthenticationSASLContinue(server_data) => {
+                    match startup_auth_flow {
+                        Some(StartupAuthFlow::Scram {
+                            server_final_seen: false,
+                        }) => {}
+                        Some(StartupAuthFlow::Scram {
+                            server_final_seen: true,
+                        }) => {
+                            return Err(PgError::Protocol(
+                                "Received AuthenticationSASLContinue after AuthenticationSASLFinal"
+                                    .to_string(),
+                            ));
+                        }
+                        Some(flow) => {
+                            return Err(PgError::Protocol(format!(
+                                "Received AuthenticationSASLContinue while {} authentication is in progress",
+                                flow.label()
+                            )));
+                        }
+                        None => {
+                            return Err(PgError::Auth(
+                                "Received SASL Continue without SASL init".to_string(),
+                            ));
+                        }
+                    }

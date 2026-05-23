@@ -134,3 +134,140 @@ fn test_v2_get_with_sort_asc() {
     let sort_cage = cmd
         .cages
         .iter()
+        .find(|c| matches!(c.kind, CageKind::Sort(_)));
+    assert!(sort_cage.is_some());
+    assert_eq!(sort_cage.unwrap().kind, CageKind::Sort(SortOrder::Asc));
+    assert_eq!(
+        sort_cage.unwrap().conditions[0].left,
+        Expr::Named("id".to_string())
+    );
+}
+
+#[test]
+fn test_v2_get_with_sort_default_asc() {
+    let cmd = parse("get users fields * order by name").unwrap();
+    let sort_cage = cmd
+        .cages
+        .iter()
+        .find(|c| matches!(c.kind, CageKind::Sort(_)));
+    assert!(sort_cage.is_some());
+    // Default is ASC
+    assert_eq!(sort_cage.unwrap().kind, CageKind::Sort(SortOrder::Asc));
+}
+
+#[test]
+fn test_v2_fuzzy_match() {
+    let cmd = parse("get users fields id where name ~ \"john\"").unwrap();
+    assert_eq!(cmd.cages[0].conditions[0].op, Operator::Fuzzy);
+    assert_eq!(
+        cmd.cages[0].conditions[0].value,
+        Value::String("john".to_string())
+    );
+}
+
+#[test]
+fn test_v2_param_in_filter() {
+    let cmd = parse("get users fields id where email = $1").unwrap();
+    assert_eq!(cmd.cages.len(), 1);
+    assert_eq!(cmd.cages[0].conditions[0].value, Value::Param(1));
+}
+
+#[test]
+fn test_v2_in_accepts_named_parameter_array() {
+    let cmd = parse("get users fields id where id in :ids").unwrap();
+    assert_eq!(cmd.cages.len(), 1);
+    assert_eq!(
+        cmd.cages[0].conditions[0].value,
+        Value::NamedParam("ids".to_string())
+    );
+
+    let cmd = parse("get users fields id where id not in :blocked_ids").unwrap();
+    assert_eq!(
+        cmd.cages[0].conditions[0].value,
+        Value::NamedParam("blocked_ids".to_string())
+    );
+}
+
+#[test]
+fn test_v2_rejects_empty_in_lists() {
+    for query in [
+        "get users fields id where id in ()",
+        "get users fields id where id not in ()",
+        "get users fields id where id in ( )",
+        "get users fields count(id) filter (where id in ())",
+        "get users fields count(id) filter (where id not in ())",
+    ] {
+        assert!(parse(query).is_err(), "empty IN list parsed: {query}");
+    }
+}
+
+#[test]
+fn test_v2_numeric_overflow_is_rejected() {
+    let huge = "999999999999999999999999999999999999999999999999";
+
+    assert!(parse(&format!("get users fields * limit {huge}")).is_err());
+    assert!(parse(&format!("get users fields * offset {huge}")).is_err());
+    assert!(parse(&format!("get users fields id where email = ${huge}")).is_err());
+    assert!(parse(&format!("get users fields id where age = {huge}")).is_err());
+    assert!(parse(&format!("get users fields id where age = {huge}d")).is_err());
+}
+
+#[test]
+fn test_v2_rejects_malformed_identifiers_across_query_clauses() {
+    for query in [
+        "get 1users",
+        "get üsers",
+        "get .users",
+        "get users.",
+        "get users..archive",
+        "get users fields .id",
+        "get users fields id.",
+        "get users fields naïve",
+        "get users fields id as 1alias",
+        "get users fields id as alias.",
+        "get users fields id where .active = true",
+        "get users fields id where active. = true",
+        "get users fields id where active = .other",
+        "get users fields id where active = other.",
+        "get users fields id where active = :1active",
+        "get users fields id order by .created_at",
+        "get users fields id order by created_at.",
+        "get distinct on (.id) users fields id",
+        "get distinct on (id.) users fields id",
+    ] {
+        assert!(
+            parse(query).is_err(),
+            "malformed identifier parsed: {query}"
+        );
+    }
+}
+
+#[test]
+fn test_v2_multiple_conditions() {
+    let cmd = parse("get users fields * where active = true and role = \"admin\"").unwrap();
+    assert_eq!(cmd.cages[0].conditions.len(), 2);
+    assert_eq!(
+        cmd.cages[0].conditions[0].left,
+        Expr::Named("active".to_string())
+    );
+    assert_eq!(
+        cmd.cages[0].conditions[1].left,
+        Expr::Named("role".to_string())
+    );
+}
+
+#[test]
+fn test_v2_get_with_or_conditions() {
+    let cmd = parse("get users fields * where active = true or role = \"admin\"").unwrap();
+    assert_eq!(cmd.cages.len(), 1);
+    assert_eq!(cmd.cages[0].kind, CageKind::Filter);
+    assert_eq!(cmd.cages[0].logical_op, LogicalOp::Or);
+    assert_eq!(cmd.cages[0].conditions.len(), 2);
+}
+
+#[test]
+fn test_v2_rejects_case_without_when_and_empty_window_clauses() {
+    for query in [
+        "get users fields CASE ELSE 1 END",
+        "get users fields CASE END",
+        "get users fields row_number() over (partition by) as rn",
