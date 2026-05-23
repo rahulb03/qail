@@ -442,3 +442,114 @@ fn update_from_and_delete_using_require_read_access_on_auxiliary_tables() {
 }
 
 #[test]
+fn auxiliary_tables_with_restrictive_read_columns_fail_closed() {
+    let policy = AccessPolicy::new()
+        .with_table(
+            "orders",
+            TableAccessPolicy::new().allow_operations([AccessOperation::Update]),
+        )
+        .with_table(
+            "accounts",
+            TableAccessPolicy::new()
+                .allow_operations([AccessOperation::Read])
+                .read_columns(ColumnRule::only(["id"])),
+        );
+
+    let cmd = Qail::set("orders")
+        .set_value("status", "paid")
+        .update_from(["accounts"])
+        .filter(
+            "orders.account_id",
+            Operator::Eq,
+            Value::Column("accounts.id".into()),
+        );
+
+    assert_eq!(
+        policy
+            .check_command(&AccessContext::anonymous(), &cmd)
+            .expect_err("restrictive auxiliary source columns cannot be enforced precisely")
+            .kind,
+        AccessErrorKind::AuxiliaryTableColumnPolicyUnsupported
+    );
+}
+
+#[test]
+fn read_column_policy_checks_distinct_on_and_grouping_sets() {
+    let policy = AccessPolicy::new().with_table(
+        "orders",
+        TableAccessPolicy::new()
+            .allow_operations([AccessOperation::Read])
+            .read_columns(ColumnRule::only(["id", "status"])),
+    );
+
+    let distinct = Qail::get("orders")
+        .columns(["id"])
+        .distinct_on(["private_note"]);
+    assert_eq!(
+        policy
+            .check_command(&AccessContext::anonymous(), &distinct)
+            .expect_err("DISTINCT ON denied column should fail")
+            .kind,
+        AccessErrorKind::ColumnDenied {
+            column: "private_note".to_string()
+        }
+    );
+
+    let mut grouping = Qail::get("orders").columns(["id"]);
+    grouping.group_by_mode =
+        crate::ast::GroupByMode::GroupingSets(vec![vec!["private_note".to_string()]]);
+    assert_eq!(
+        policy
+            .check_command(&AccessContext::anonymous(), &grouping)
+            .expect_err("GROUPING SETS denied column should fail")
+            .kind,
+        AccessErrorKind::ColumnDenied {
+            column: "private_note".to_string()
+        }
+    );
+}
+
+#[test]
+fn read_column_policy_checks_window_partition_columns() {
+    let policy = AccessPolicy::new().with_table(
+        "orders",
+        TableAccessPolicy::new()
+            .allow_operations([AccessOperation::Read])
+            .read_columns(ColumnRule::only(["id", "status"])),
+    );
+
+    let window_sort = Expr::Window {
+        name: "ranked_orders".to_string(),
+        func: "row_number".to_string(),
+        params: vec![],
+        filter: None,
+        partition: vec!["private_note".to_string()],
+        order: vec![],
+        frame: None,
+    };
+    let cmd = Qail::get("orders")
+        .columns(["id"])
+        .order_by_expr(window_sort, crate::ast::SortOrder::Asc);
+
+    assert_eq!(
+        policy
+            .check_command(&AccessContext::anonymous(), &cmd)
+            .expect_err("window PARTITION BY denied column should fail")
+            .kind,
+        AccessErrorKind::ColumnDenied {
+            column: "private_note".to_string()
+        }
+    );
+}
+
+#[test]
+fn read_column_policy_checks_window_filter_columns() {
+    let policy = AccessPolicy::new().with_table(
+        "orders",
+        TableAccessPolicy::new()
+            .allow_operations([AccessOperation::Read])
+            .read_columns(ColumnRule::only(["id", "amount"])),
+    );
+
+    // Window projections are refused outright under a column rule; ORDER BY
+    // reaches the column walk.
