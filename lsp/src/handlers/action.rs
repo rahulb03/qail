@@ -118,3 +118,124 @@ fn parse_did_you_mean_replacement(message: &str) -> Option<(String, String)> {
     }
 
     Some((missing, suggestion))
+}
+
+fn extract_first_single_quoted(input: &str) -> Option<String> {
+    let start = input.find('\'')? + 1;
+    let end = start + input.get(start..)?.find('\'')?;
+    Some(input.get(start..end)?.to_string())
+}
+
+fn extract_single_quoted_after(input: &str, marker: &str) -> Option<String> {
+    let start = input.find(marker)? + marker.len();
+    let end = start + input.get(start..)?.find('\'')?;
+    Some(input.get(start..end)?.to_string())
+}
+
+fn range_to_offsets(index: &Utf16Index<'_>, range: &Range) -> Option<(usize, usize)> {
+    let start = index.position_to_offset(range.start)?;
+    let end = index.position_to_offset(range.end)?;
+    (start <= end).then_some((start, end))
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn find_identifier_occurrence(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        return None;
+    }
+
+    let bytes = haystack.as_bytes();
+    let mut cursor = 0usize;
+
+    while let Some(found) = haystack.get(cursor..).and_then(|s| s.find(needle)) {
+        let start = cursor + found;
+        let end = start + needle.len();
+        let prev_is_ident = start
+            .checked_sub(1)
+            .and_then(|idx| bytes.get(idx))
+            .is_some_and(|b| is_ident_byte(*b));
+        let next_is_ident = bytes.get(end).is_some_and(|b| is_ident_byte(*b));
+
+        if !prev_is_ident && !next_is_ident {
+            return Some((start, end));
+        }
+
+        cursor = end;
+    }
+
+    None
+}
+
+fn replacement_edit_for_diagnostic(
+    content: &str,
+    diagnostic: &Diagnostic,
+    from: &str,
+    to: &str,
+) -> Option<TextEdit> {
+    let index = Utf16Index::new(content);
+    let (range_start, range_end) = range_to_offsets(&index, &diagnostic.range)?;
+    let snippet = content.get(range_start..range_end)?;
+    let (local_start, local_end) = find_identifier_occurrence(snippet, from)?;
+    let abs_start = range_start + local_start;
+    let abs_end = range_start + local_end;
+
+    Some(TextEdit {
+        range: Range {
+            start: index.offset_to_position(abs_start),
+            end: index.offset_to_position(abs_end),
+        },
+        new_text: to.to_string(),
+    })
+}
+
+fn with_rls_insertion_rel(snippet: &str) -> Option<usize> {
+    if let Some(build_idx) = find_method_call_outside_non_code(snippet, ".build") {
+        return Some(build_idx);
+    }
+
+    let trimmed_len = snippet.trim_end_matches(char::is_whitespace).len();
+    if trimmed_len == 0 {
+        return None;
+    }
+
+    if snippet.as_bytes().get(trimmed_len.saturating_sub(1)) == Some(&b';') {
+        return Some(trimmed_len.saturating_sub(1));
+    }
+
+    Some(trimmed_len)
+}
+
+fn with_rls_edit_for_diagnostic(content: &str, diagnostic: &Diagnostic) -> Option<TextEdit> {
+    let index = Utf16Index::new(content);
+    let (range_start, range_end) = range_to_offsets(&index, &diagnostic.range)?;
+    let snippet = content.get(range_start..range_end)?;
+
+    if !has_qail_constructor_outside_non_code(snippet)
+        || has_method_call_outside_non_code(snippet, ".with_rls")
+        || has_method_call_outside_non_code(snippet, ".rls")
+    {
+        return None;
+    }
+
+    let insertion_rel = with_rls_insertion_rel(snippet)?;
+    let insertion_offset = range_start + insertion_rel;
+    let pos = index.offset_to_position(insertion_offset);
+
+    Some(TextEdit {
+        range: Range {
+            start: pos,
+            end: pos,
+        },
+        new_text: ".with_rls(&ctx)?".to_string(),
+    })
+}
+
+fn missing_tenant_scope_edit(
+    content: &str,
+    diagnostic: &Diagnostic,
+    new_text: &str,
+) -> Option<TextEdit> {
+    let index = Utf16Index::new(content);

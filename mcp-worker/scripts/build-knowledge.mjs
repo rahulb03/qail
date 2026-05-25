@@ -116,3 +116,121 @@ function areaFor(rel) {
   if (rel.startsWith("docs/src/reference/cli")) return "cli";
   if (rel.startsWith("core/")) return "core";
   if (rel.startsWith("pg/")) return "pg";
+  if (rel.startsWith("gateway/")) return "gateway";
+  if (rel.startsWith("cli/")) return "cli";
+  if (rel.startsWith("workflow")) return "workflow";
+  if (rel.startsWith("qdrant/")) return "qdrant";
+  if (rel.startsWith("lsp/")) return "lsp";
+  if (rel.startsWith("mcp/")) return "mcp";
+  if (rel.startsWith("examples/schema")) return "core";
+  return "docs";
+}
+
+// ------------------------------------------------------- markdown chunking
+
+/**
+ * Split markdown into fence-aware blocks. A fenced code block is always
+ * emitted as one indivisible block, so we can never split inside one.
+ */
+function markdownBlocks(lines) {
+  const blocks = [];
+  let cur = [];
+  let fence = null;
+  const flush = () => {
+    if (cur.length) blocks.push({ text: cur.join("\n"), atomic: false });
+    cur = [];
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const m = line.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/);
+    if (fence === null && m) {
+      flush();
+      fence = m[2][0].repeat(3);
+      cur.push(line);
+      continue;
+    }
+    if (fence !== null) {
+      cur.push(line);
+      if (m && m[2][0] === fence[0] && m[3].trim() === "") {
+        blocks.push({ text: cur.join("\n"), atomic: true });
+        cur = [];
+        fence = null;
+      }
+      continue;
+    }
+    if (line.trim() === "") {
+      flush();
+      continue;
+    }
+    cur.push(line);
+  }
+  if (fence !== null) {
+    // unterminated fence: keep it whole rather than risk splitting inside it
+    blocks.push({ text: cur.join("\n"), atomic: true });
+  } else {
+    flush();
+  }
+  return blocks;
+}
+
+/** Parse a markdown doc into heading-delimited sections (H1/H2/H3 boundaries). */
+function markdownSections(text, fallbackTitle) {
+  const lines = text.split(/\r?\n/);
+  const sections = [];
+  let fence = null;
+  const stack = []; // [{level, title}]
+  let cur = { headingPath: [fallbackTitle], title: fallbackTitle, level: 0, lines: [] };
+
+  for (const line of lines) {
+    const fm = line.match(/^(\s{0,3})(`{3,}|~{3,})/);
+    if (fm) {
+      if (fence === null) fence = fm[2][0];
+      else if (fm[2][0] === fence) fence = null;
+      cur.lines.push(line);
+      continue;
+    }
+    const hm = fence === null ? line.match(/^(#{1,3})\s+(.*\S)\s*$/) : null;
+    if (hm) {
+      const level = hm[1].length;
+      const title = hm[2].replace(/[`*_]/g, "").trim();
+      if (cur.lines.join("").trim() !== "" || sections.length === 0) sections.push(cur);
+      while (stack.length && stack[stack.length - 1].level >= level) stack.pop();
+      stack.push({ level, title });
+      const headingPath = stack.map((s) => s.title);
+      cur = { headingPath, title, level, lines: [] };
+      continue;
+    }
+    cur.lines.push(line);
+  }
+  if (cur.lines.join("").trim() !== "") sections.push(cur);
+
+  return sections
+    .map((s) => ({ ...s, body: s.lines.join("\n").trim() }))
+    .filter((s) => s.body !== "" || s.headingPath.length > 1);
+}
+
+/** Turn one markdown file into chunks. */
+function chunkMarkdown({ rel, text, kind, weight, idPrefix, idBase }) {
+  const fallbackTitle = (text.match(/^#\s+(.*\S)\s*$/m)?.[1] || basename(rel, ".md"))
+    .replace(/[`*_]/g, "")
+    .trim();
+  const sections = markdownSections(text, fallbackTitle);
+
+  // Merge runs of tiny sections so we land nearer the 400-800 token target.
+  const merged = [];
+  for (const s of sections) {
+    const prev = merged[merged.length - 1];
+    const sTok = estTokens(s.body);
+    if (prev) {
+      const prevTok = estTokens(prev.body);
+      if (
+        (prevTok < MIN_MERGE_TOKENS || sTok < MIN_MERGE_TOKENS) &&
+        prevTok + sTok < TARGET_TOKENS
+      ) {
+        prev.body = `${prev.body}\n\n${s.headingPath.length ? "#".repeat(Math.max(s.level, 2)) + " " + s.title + "\n\n" : ""}${s.body}`.trim();
+        continue;
+      }
+    }
+    merged.push({ ...s });
+  }
+

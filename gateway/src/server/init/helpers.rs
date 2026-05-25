@@ -214,3 +214,112 @@ pub(super) async fn verify_schema_drift(
 }
 
 pub(super) fn load_event_engine(
+    config: &GatewayConfig,
+) -> Result<EventTriggerEngine, GatewayError> {
+    let mut event_engine = EventTriggerEngine::new();
+    if let Some(ref events_path) = config.events_path {
+        let canonical =
+            crate::config::validate_config_path(events_path, config.config_root.as_deref())
+                .map_err(GatewayError::Config)?;
+        tracing::info!("Loading event triggers from: {}", canonical.display());
+        event_engine
+            .load_from_file(canonical.to_str().unwrap_or(events_path))
+            .map_err(GatewayError::Config)?;
+    }
+    Ok(event_engine)
+}
+
+pub(super) async fn load_user_tenant_map(
+    pool: &PgPool,
+    process_name: &str,
+    statement_timeout_ms: u32,
+    lock_timeout_ms: u32,
+) -> Result<Arc<RwLock<HashMap<String, String>>>, GatewayError> {
+    // Legacy variable/function name kept to avoid wide call-site churn.
+    // Values are tenant IDs from `users.tenant_id`.
+    let user_tenant_map = Arc::new(RwLock::new(HashMap::new()));
+
+    let token = qail_core::rls::SuperAdminToken::for_system_process(process_name);
+    let rls = qail_core::rls::RlsContext::super_admin(token);
+    let mut conn = pool
+        .acquire_with_rls_timeouts(rls, statement_timeout_ms, lock_timeout_ms)
+        .await
+        .map_err(|e| GatewayError::Database(format!("User lookup connection failed: {}", e)))?;
+
+    let rows_result = conn
+        .fetch_all_uncached(
+            &qail_core::ast::Qail::get("users")
+                .columns(["id", "tenant_id"])
+                .limit(10_000),
+        )
+        .await;
+
+    match rows_result {
+        Ok(rows) => {
+            let mut map = user_tenant_map.write().await;
+            for row in &rows {
+                let uid = row
+                    .try_get_by_name::<String>("id")
+                    .ok()
+                    .or_else(|| row.get_string(0));
+                let tenant_id = row
+                    .try_get_by_name::<String>("tenant_id")
+                    .ok()
+                    .or_else(|| row.get_string(1));
+
+                if let (Some(uid), Some(tenant_id)) = (uid, tenant_id)
+                    && !tenant_id.is_empty()
+                {
+                    map.insert(uid, tenant_id);
+                }
+            }
+            tracing::info!(
+                "Loaded {} user→tenant mappings for JWT resolution",
+                map.len()
+            );
+        }
+        Err(e) => {
+            tracing::warn!("Could not load user→tenant map (non-fatal): {}", e);
+        }
+    }
+
+    conn.release().await;
+    Ok(user_tenant_map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_pool_size_override, validate_pool_size_bounds};
+
+    #[test]
+    fn pool_size_override_rejects_invalid_values() {
+        let err = parse_pool_size_override("POOL_MAX_CONNECTIONS", "not-a-number").unwrap_err();
+
+        assert!(err.to_string().contains("Invalid POOL_MAX_CONNECTIONS"));
+    }
+
+    #[test]
+    fn pool_size_bounds_reject_min_above_max() {
+        let err = validate_pool_size_bounds(8, 4).unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("POOL_MIN_CONNECTIONS (8) must be <= POOL_MAX_CONNECTIONS (4)")
+        );
+    }
+
+    #[test]
+    fn pool_size_bounds_reject_zero_max() {
+        let err = validate_pool_size_bounds(0, 0).unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("POOL_MAX_CONNECTIONS must be greater than 0")
+        );
+    }
+
+    #[test]
+    fn pool_size_bounds_accept_equal_min_and_max() {
+        validate_pool_size_bounds(4, 4).expect("equal pool bounds are valid");
+    }
+}

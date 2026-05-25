@@ -239,3 +239,124 @@ class SelectBuilder<T> {
 ///     .returning('*')
 ///     .exec();
 /// ```
+class InsertBuilder<T> {
+  InsertBuilder(this._client, this._table, this._decodeRow);
+
+  final QailClient _client;
+  final String _table;
+  final RowDecoder<T> _decodeRow;
+
+  Object _data = const <String, Object?>{};
+  String? _returning;
+  String? _onConflict;
+  String? _onConflictAction;
+
+  /// Set the data to insert — a single row map, or a list of maps for batch.
+  InsertBuilder<T> values(Object data) {
+    _data = data;
+    return this;
+  }
+
+  /// Return specific columns after insert.
+  InsertBuilder<T> returning(String columns) {
+    _returning = columns;
+    return this;
+  }
+
+  /// Upsert: on conflict column.
+  InsertBuilder<T> onConflict(String column, [String action = 'update']) {
+    _onConflict = column;
+    _onConflictAction = action;
+    return this;
+  }
+
+  /// Execute the insert.
+  Future<MutationResponse<T>> exec() {
+    final params = <MapEntry<String, String>>[];
+    if (_returning != null) params.add(MapEntry('returning', _returning!));
+    if (_onConflict != null) params.add(MapEntry('on_conflict', _onConflict!));
+    if (_onConflictAction != null) {
+      params.add(MapEntry('on_conflict_action', _onConflictAction!));
+    }
+    final qs = buildEncodedQuery(params);
+
+    return _client.requestJson(
+      'POST',
+      '/api/${encodePathSegment(_table)}$qs',
+      body: _data,
+      decode: (json) =>
+          MutationResponse.fromJson(json as Map<String, dynamic>, _decodeRow),
+    );
+  }
+}
+
+// ─── Update Builder ─────────────────────────────────────────────────
+
+/// Fluent builder for `PATCH /api/{table}/{id}`.
+///
+/// ```dart
+/// final res = await qail.update('users', User.fromJson)
+///     .set({'name': 'Updated'})
+///     .returning('*')
+///     .exec(1);
+/// ```
+class UpdateBuilder<T> {
+  UpdateBuilder(this._client, this._table, this._decodeRow);
+
+  final QailClient _client;
+  final String _table;
+  final RowDecoder<T> _decodeRow;
+
+  Map<String, Object?> _data = const {};
+  String? _returning;
+
+  /// Set the fields to update.
+  UpdateBuilder<T> set(Map<String, Object?> data) {
+    _data = data;
+    return this;
+  }
+
+  /// Return columns after update.
+  UpdateBuilder<T> returning(String columns) {
+    _returning = columns;
+    return this;
+  }
+
+  /// Execute the update on a specific row.
+  Future<MutationResponse<T>> exec(Object id) {
+    final params = <MapEntry<String, String>>[];
+    if (_returning != null) params.add(MapEntry('returning', _returning!));
+    final qs = buildEncodedQuery(params);
+
+    return _client.requestJson(
+      'PATCH',
+      '/api/${encodePathSegment(_table)}/${encodePathSegment(id)}$qs',
+      body: _data,
+      decode: (json) =>
+          MutationResponse.fromJson(json as Map<String, dynamic>, _decodeRow),
+    );
+  }
+}
+
+// ─── Delete Builder ─────────────────────────────────────────────────
+
+/// Fluent builder for `DELETE /api/{table}/{id}`.
+///
+/// ```dart
+/// final res = await qail.delete('users').exec(42);
+/// ```
+class DeleteBuilder {
+  DeleteBuilder(this._client, this._table);
+
+  final QailClient _client;
+  final String _table;
+
+  /// Delete a row by primary key.
+  Future<DeleteResponse> exec(Object id) {
+    return _client.requestJson(
+      'DELETE',
+      '/api/${encodePathSegment(_table)}/${encodePathSegment(id)}',
+      decode: (json) => DeleteResponse.fromJson(json as Map<String, dynamic>),
+    );
+  }
+}
