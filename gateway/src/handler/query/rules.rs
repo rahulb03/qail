@@ -341,3 +341,118 @@ fn expr_is_read_only(expr: &Expr) -> bool {
 pub(crate) fn qail_command_is_read_only(cmd: &qail_core::ast::Qail) -> bool {
     let action_is_read_only = matches!(
         cmd.action,
+        Action::Get | Action::Cnt | Action::JsonTable | Action::With | Action::Export
+    );
+    // Row locks write xmax on the tuple; PostgreSQL refuses them in READ ONLY transactions.
+    action_is_read_only
+        && !qail_command_takes_row_locks(cmd)
+        && cmd.columns.iter().all(expr_is_read_only)
+        && cmd.distinct_on.iter().all(expr_is_read_only)
+        && cmd
+            .returning
+            .as_ref()
+            .is_none_or(|returning| returning.iter().all(expr_is_read_only))
+        && cmd
+            .cages
+            .iter()
+            .flat_map(|cage| &cage.conditions)
+            .all(condition_is_read_only)
+        && cmd.having.iter().all(condition_is_read_only)
+        && cmd
+            .joins
+            .iter()
+            .filter_map(|join| join.on.as_ref())
+            .flatten()
+            .all(condition_is_read_only)
+        && cmd
+            .on_conflict
+            .as_ref()
+            .is_none_or(|on_conflict| match &on_conflict.action {
+                qail_core::ast::ConflictAction::DoNothing => true,
+                qail_core::ast::ConflictAction::DoUpdate { assignments } => {
+                    assignments.iter().all(|(_, expr)| expr_is_read_only(expr))
+                }
+            })
+        && cmd.merge.as_ref().is_none_or(|merge| {
+            let source_is_read_only = match &merge.source {
+                MergeSource::Table { .. } => true,
+                MergeSource::Query { query, .. } => qail_command_is_read_only(query),
+            };
+            source_is_read_only
+                && merge.on.iter().all(condition_is_read_only)
+                && merge.clauses.iter().all(|clause| {
+                    clause.condition.iter().all(condition_is_read_only)
+                        && match &clause.action {
+                            MergeAction::Update { assignments } => {
+                                assignments.iter().all(|(_, expr)| expr_is_read_only(expr))
+                            }
+                            MergeAction::Insert { values, .. } => {
+                                values.iter().all(expr_is_read_only)
+                            }
+                            MergeAction::Delete | MergeAction::DoNothing => true,
+                        }
+                })
+        })
+        && cmd.ctes.iter().all(|cte| {
+            qail_command_is_read_only(&cte.base_query)
+                && cte
+                    .recursive_query
+                    .as_deref()
+                    .is_none_or(qail_command_is_read_only)
+        })
+        && cmd
+            .source_query
+            .as_deref()
+            .is_none_or(qail_command_is_read_only)
+        && from_source_query(cmd).is_none_or(qail_command_is_read_only)
+        && from_source_args(cmd).iter().all(expr_is_read_only)
+        && cmd
+            .set_ops
+            .iter()
+            .all(|(_, set_query)| qail_command_is_read_only(set_query))
+}
+
+/// The derived-table query of `FROM (subquery) AS alias`, if any.
+fn from_source_query(cmd: &qail_core::ast::Qail) -> Option<&qail_core::ast::Qail> {
+    match &cmd.from_source {
+        Some(qail_core::ast::FromSource::Subquery { query, .. }) => Some(query),
+        _ => None,
+    }
+}
+
+/// Arguments of `FROM func(args) AS alias`, if any.
+fn from_source_args(cmd: &qail_core::ast::Qail) -> &[Expr] {
+    match &cmd.from_source {
+        Some(qail_core::ast::FromSource::Function { args, .. }) => args,
+        _ => &[],
+    }
+}
+
+/// `FOR UPDATE` / `FOR SHARE` (and `SKIP LOCKED` / `NOWAIT` variants) anywhere
+/// in the tree. Such a query writes no rows but must reach the server: a cache
+/// hit would return rows without taking (or waiting for) the lock.
+pub(crate) fn qail_command_takes_row_locks(cmd: &qail_core::ast::Qail) -> bool {
+    cmd.lock_mode.is_some()
+        || cmd.skip_locked
+        || cmd.ctes.iter().any(|cte| {
+            qail_command_takes_row_locks(&cte.base_query)
+                || cte
+                    .recursive_query
+                    .as_deref()
+                    .is_some_and(qail_command_takes_row_locks)
+        })
+        || cmd
+            .source_query
+            .as_deref()
+            .is_some_and(qail_command_takes_row_locks)
+        // `FROM (SELECT ... FOR UPDATE) AS t`; FROM function args are walked
+        // by validate_embedded_subqueries below.
+        || from_source_query(cmd).is_some_and(qail_command_takes_row_locks)
+        || cmd
+            .set_ops
+            .iter()
+            .any(|(_, set_query)| qail_command_takes_row_locks(set_query))
+        || validate_embedded_subqueries(cmd, &mut |query| {
+            if qail_command_takes_row_locks(query) {
+                Err(ApiError::internal("row lock in subquery"))
+            } else {

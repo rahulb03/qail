@@ -241,3 +241,125 @@ fn transform_truncate(sql: &str) -> String {
 
 fn transform_explain(sql: &str) -> String {
     let normalized = normalize_whitespace(sql);
+    let mut rest = normalized.trim_start();
+
+    if starts_with_keyword(rest, "EXPLAIN") {
+        rest = rest["EXPLAIN".len()..].trim_start();
+    }
+
+    let mut analyze = false;
+    if starts_with_keyword(rest, "ANALYZE") {
+        analyze = true;
+        rest = rest["ANALYZE".len()..].trim_start();
+    }
+
+    let inner = sql_to_qail(rest).unwrap_or_else(|_| "// Could not parse SQL".to_string());
+
+    if analyze {
+        format!(
+            "// EXPLAIN ANALYZE wrapper:\n
+             // Use Qail::explain_analyze(table) instead of Qail::get(table)\n\n{}",
+            inner
+        )
+    } else {
+        format!(
+            "// EXPLAIN wrapper:\n
+             // Use Qail::explain(table) instead of Qail::get(table)\n\n{}",
+            inner
+        )
+    }
+}
+
+#[derive(Debug)]
+struct ParsedSelect {
+    table: String,
+    columns: Vec<String>,
+    where_clause: Option<Vec<String>>,
+    order_by: Option<(String, bool)>,
+    limit: Option<u64>,
+}
+
+fn parse_select(sql: &str) -> ParsedSelect {
+    ParsedSelect {
+        table: extract_table_name_from_select(sql).unwrap_or_else(|| "table".to_string()),
+        columns: extract_columns_from_select(sql),
+        where_clause: extract_where_clause(sql),
+        order_by: extract_order_by(sql),
+        limit: extract_limit(sql),
+    }
+}
+
+fn normalize_whitespace(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_first_cte(sql: &str) -> Option<(String, String)> {
+    if !starts_with_keyword(sql, "WITH") {
+        return None;
+    }
+
+    let mut cursor = skip_ws(sql, "WITH".len());
+    let (cte_name, next) = parse_sql_object_name(sql, cursor)?;
+    cursor = skip_ws(sql, next);
+
+    let as_idx = find_keyword_top_level_from(sql, "AS", cursor)?;
+    let open_idx = skip_ws(sql, as_idx + "AS".len());
+    let close_idx = find_matching_paren(sql, open_idx)?;
+
+    let inner_sql = sql.get(open_idx + 1..close_idx)?.trim().to_string();
+    Some((cte_name, inner_sql))
+}
+
+fn extract_table_name_from_select(sql: &str) -> Option<String> {
+    let from_idx = find_keyword_top_level(sql, "FROM")?;
+    let start = from_idx + "FROM".len();
+    let (table, _) = parse_sql_object_name(sql, start)?;
+    Some(table)
+}
+
+fn extract_columns_from_select(sql: &str) -> Vec<String> {
+    let select_idx = find_keyword_top_level(sql, "SELECT").unwrap_or(0);
+    let from_idx = match find_keyword_top_level_from(sql, "FROM", select_idx + "SELECT".len()) {
+        Some(idx) => idx,
+        None => return vec!["\"*\"".to_string()],
+    };
+
+    let cols_raw = sql
+        .get(select_idx + "SELECT".len()..from_idx)
+        .unwrap_or("*")
+        .trim();
+
+    if cols_raw == "*" || cols_raw.is_empty() {
+        return vec!["\"*\"".to_string()];
+    }
+
+    split_top_level(cols_raw, ',')
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|expr| {
+            let expr = strip_alias(expr);
+            let first = expr.split_whitespace().next().unwrap_or(expr);
+            let normalized = normalize_ref_name(first);
+            format!("\"{}\"", normalized)
+        })
+        .collect()
+}
+
+fn strip_alias(expr: &str) -> &str {
+    if let Some(as_idx) = find_keyword_top_level(expr, "AS") {
+        return expr.get(..as_idx).unwrap_or(expr).trim();
+    }
+    expr.trim()
+}
+
+fn extract_where_clause(sql: &str) -> Option<Vec<String>> {
+    let where_idx = find_keyword_top_level(sql, "WHERE")?;
+    let content_start = where_idx + "WHERE".len();
+
+    let order_idx = find_keyword_top_level_from(sql, "ORDER BY", content_start);
+    let limit_idx = find_keyword_top_level_from(sql, "LIMIT", content_start);
+    let end = match (order_idx, limit_idx) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
