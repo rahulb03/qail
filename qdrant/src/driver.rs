@@ -220,3 +220,114 @@ fn validate_condition_groups_finite(
 fn validate_payload_value_finite(
     value: &crate::point::PayloadValue,
     label: &str,
+) -> QdrantResult<()> {
+    use crate::point::PayloadValue;
+
+    match value {
+        PayloadValue::Float(value) if !value.is_finite() => Err(encode_error(format!(
+            "Qdrant {label} contains non-finite payload float: {value}"
+        ))),
+        PayloadValue::List(items) => {
+            for item in items {
+                validate_payload_value_finite(item, label)?;
+            }
+            Ok(())
+        }
+        PayloadValue::Object(map) => validate_payload_finite(map, label),
+        _ => Ok(()),
+    }
+}
+
+fn validate_payload_finite(payload: &Payload, label: &str) -> QdrantResult<()> {
+    for (key, value) in payload {
+        validate_payload_field_name(key)?;
+        validate_payload_value_finite(value, label)?;
+    }
+    Ok(())
+}
+
+fn validate_points_finite(points: &[Point]) -> QdrantResult<()> {
+    if points.is_empty() {
+        return Err(encode_error("Qdrant upsert point list must not be empty"));
+    }
+    for (idx, point) in points.iter().enumerate() {
+        validate_point_id(&point.id, &format!("upsert point {idx}"))?;
+        validate_vector_finite(&format!("upsert point {idx}"), &point.vector)?;
+        validate_payload_finite(&point.payload, &format!("upsert point {idx}"))?;
+    }
+    Ok(())
+}
+
+/// High-performance gRPC driver for Qdrant.
+///
+/// Uses gRPC/HTTP2 with zero-copy protobuf encoding:
+/// - Encodes protobuf directly with pre-computed headers
+/// - Reuses buffers to minimize allocations
+/// - Uses memcpy for vector data (no per-element loop)
+///
+/// # Example
+/// ```ignore
+/// use qail_qdrant::QdrantDriver;
+/// use qail_core::prelude::*;
+///
+/// let driver = QdrantDriver::connect("localhost", 6334).await?;
+///
+/// let results = driver.search(
+///     "products",
+///     &embedding,
+///     10,
+///     Some(0.5),
+/// ).await?;
+/// ```
+pub struct QdrantDriver {
+    /// gRPC client for HTTP/2 transport
+    client: GrpcClient,
+    /// Reusable encoding buffer
+    buffer: BytesMut,
+}
+
+impl QdrantDriver {
+    /// Connect to Qdrant gRPC endpoint (default port 6334).
+    pub async fn connect(host: &str, port: u16) -> QdrantResult<Self> {
+        let client = GrpcClient::connect(host, port).await?;
+        Ok(Self {
+            client,
+            buffer: BytesMut::with_capacity(8192),
+        })
+    }
+
+    /// Connect with address string.
+    pub async fn connect_addr(addr: &str) -> QdrantResult<Self> {
+        let (host_part, port_part) = addr.rsplit_once(':').ok_or_else(|| {
+            QdrantError::Connection("Invalid address format, expected host:port".to_string())
+        })?;
+        let host = host_part
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host_part);
+        if host.is_empty() {
+            return Err(QdrantError::Connection(
+                "Invalid address format, empty host".to_string(),
+            ));
+        }
+        let port: u16 = port_part
+            .parse()
+            .map_err(|_| QdrantError::Connection("Invalid port".to_string()))?;
+        Self::connect(host, port).await
+    }
+
+    /// Connect to Qdrant gRPC endpoint with TLS (rustls).
+    ///
+    /// Uses Mozilla root certificates — no system openssl required.
+    pub async fn connect_tls(host: &str, port: u16) -> QdrantResult<Self> {
+        let client = GrpcClient::connect_tls(host, port).await?;
+        Ok(Self {
+            client,
+            buffer: BytesMut::with_capacity(8192),
+        })
+    }
+
+    /// Connect with URL auto-detection (https = TLS, http = plain).
+    pub async fn connect_url(url: &str) -> QdrantResult<Self> {
+        let client = GrpcClient::connect_url(url).await?;
+        Ok(Self {

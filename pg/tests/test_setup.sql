@@ -100,3 +100,106 @@ CREATE TABLE odysseys (
   operator_id UUID NOT NULL REFERENCES operators(id),
   is_active BOOLEAN NOT NULL DEFAULT true,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Phase 4: Seed Data
+-- Operator A: 00000000-0000-0000-0000-000000000001
+-- Operator B: 00000000-0000-0000-0000-000000000002
+INSERT INTO operators (id, name, slug, operator_id) VALUES
+  ('00000000-0000-0000-0000-000000000001', 'Operator Alpha', 'operator-alpha', '00000000-0000-0000-0000-000000000001'),
+  ('00000000-0000-0000-0000-000000000002', 'Operator Beta',  'operator-beta',  '00000000-0000-0000-0000-000000000002');
+
+-- Users (for basic integration tests: expects at least 2)
+INSERT INTO users (name, email, active, operator_id) VALUES
+  ('Alice',   'alice@test.com',   true,  '00000000-0000-0000-0000-000000000001'),
+  ('Bob',     'bob@test.com',     true,  '00000000-0000-0000-0000-000000000001'),
+  ('Charlie', 'charlie@test.com', false, '00000000-0000-0000-0000-000000000002'),
+  ('Diana',   'diana@test.com',   true,  '00000000-0000-0000-0000-000000000002');
+
+-- Operator A: 11 vessels (RLS tests expect exactly 11 for Operator A)
+INSERT INTO vessels (name, slug, operator_id) VALUES
+  ('Alpha Vessel 1',  'av1',  '00000000-0000-0000-0000-000000000001'),
+  ('Alpha Vessel 2',  'av2',  '00000000-0000-0000-0000-000000000001'),
+  ('Alpha Vessel 3',  'av3',  '00000000-0000-0000-0000-000000000001'),
+  ('Alpha Vessel 4',  'av4',  '00000000-0000-0000-0000-000000000001'),
+  ('Alpha Vessel 5',  'av5',  '00000000-0000-0000-0000-000000000001'),
+  ('Alpha Vessel 6',  'av6',  '00000000-0000-0000-0000-000000000001'),
+  ('Alpha Vessel 7',  'av7',  '00000000-0000-0000-0000-000000000001'),
+  ('Alpha Vessel 8',  'av8',  '00000000-0000-0000-0000-000000000001'),
+  ('Alpha Vessel 9',  'av9',  '00000000-0000-0000-0000-000000000001'),
+  ('Alpha Vessel 10', 'av10', '00000000-0000-0000-0000-000000000001'),
+  ('Alpha Vessel 11', 'av11', '00000000-0000-0000-0000-000000000001');
+
+-- Operator B: 5 vessels (different count for isolation test: a_count != b_count)
+INSERT INTO vessels (name, slug, operator_id) VALUES
+  ('Beta Vessel 1', 'bv1', '00000000-0000-0000-0000-000000000002'),
+  ('Beta Vessel 2', 'bv2', '00000000-0000-0000-0000-000000000002'),
+  ('Beta Vessel 3', 'bv3', '00000000-0000-0000-0000-000000000002'),
+  ('Beta Vessel 4', 'bv4', '00000000-0000-0000-0000-000000000002'),
+  ('Beta Vessel 5', 'bv5', '00000000-0000-0000-0000-000000000002');
+
+-- Agents
+INSERT INTO agents (name, slug, operator_id) VALUES
+  ('Agent Smith', 'agent-smith', '00000000-0000-0000-0000-000000000001'),
+  ('Agent Jones', 'agent-jones', '00000000-0000-0000-0000-000000000002');
+
+-- Destinations
+INSERT INTO destinations (name, slug, operator_id) VALUES
+  ('Nusa Penida', 'nusa-penida', '00000000-0000-0000-0000-000000000001'),
+  ('Gili Islands', 'gili-islands', '00000000-0000-0000-0000-000000000002');
+
+-- Orders (for EXPLAIN join tests)
+INSERT INTO orders (status, total_amount, operator_id, agent_id) VALUES
+  ('Confirmed', 500000, '00000000-0000-0000-0000-000000000001', (SELECT id FROM agents WHERE slug = 'agent-smith')),
+  ('Draft',     250000, '00000000-0000-0000-0000-000000000001', (SELECT id FROM agents WHERE slug = 'agent-smith')),
+  ('Confirmed', 750000, '00000000-0000-0000-0000-000000000002', (SELECT id FROM agents WHERE slug = 'agent-jones'));
+
+-- Odysseys (for RLS multi-table tests)
+INSERT INTO odysseys (name, operator_id) VALUES
+  ('Morning Express',  '00000000-0000-0000-0000-000000000001'),
+  ('Sunset Cruise',    '00000000-0000-0000-0000-000000000001'),
+  ('Evening Crossing', '00000000-0000-0000-0000-000000000002');
+
+-- Phase 5: RLS Policies
+ALTER TABLE vessels ENABLE ROW LEVEL SECURITY;
+ALTER TABLE vessels FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY vessels_operator_isolation ON vessels
+  FOR ALL
+  USING (
+    current_setting('app.is_super_admin', true) = 'true'
+    OR operator_id::text = current_setting('app.current_tenant_id', true)
+  );
+
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE orders FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY orders_operator_isolation ON orders
+  FOR ALL
+  USING (
+    current_setting('app.is_super_admin', true) = 'true'
+    OR operator_id::text = current_setting('app.current_tenant_id', true)
+  );
+
+ALTER TABLE odysseys ENABLE ROW LEVEL SECURITY;
+ALTER TABLE odysseys FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY odysseys_operator_isolation ON odysseys
+  FOR ALL
+  USING (
+    current_setting('app.is_super_admin', true) = 'true'
+    OR operator_id::text = current_setting('app.current_tenant_id', true)
+  );
+
+-- Phase 6: Grants
+-- qail_user is superuser — bypasses RLS, used for EXPLAIN/red-team tests
+-- qail_app is restricted — subject to RLS, used for isolation tests
+GRANT CONNECT ON DATABASE qail_test TO qail, qail_user, qail_app;
+GRANT USAGE ON SCHEMA public TO qail, qail_user, qail_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO qail, qail_user, qail_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO qail, qail_user, qail_app;
+
+-- Allow qail_app to create schemas (for RPC tests that create qail_test schema)
+GRANT CREATE ON DATABASE qail_test TO qail_app, qail, qail_user;
+
+\echo '✅ qail_test database ready for integration tests'

@@ -490,3 +490,127 @@ impl LinuxKrb5Session {
                 0,
                 std::ptr::null_mut(),
                 input_ptr,
+                std::ptr::null_mut(),
+                &mut output,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        self.context = context;
+
+        let token = take_gss_buffer(&mut output);
+
+        if is_gss_error(major) {
+            return Err(format!(
+                "gss_init_sec_context failed: {}",
+                format_gss_error(major, minor)
+            ));
+        }
+
+        let complete = major == GSS_S_COMPLETE;
+        let continue_needed = (major & GSS_S_CONTINUE_NEEDED) != 0;
+
+        if !complete && !continue_needed {
+            return Err(format!(
+                "gss_init_sec_context returned unexpected status {}",
+                major
+            ));
+        }
+
+        Ok((token, complete))
+    }
+}
+
+impl Drop for LinuxKrb5Session {
+    fn drop(&mut self) {
+        let mut minor: OmUint32 = 0;
+
+        if !self.context.is_null() {
+            // SAFETY: `self.context` is owned by this session and is nulled
+            // immediately after release to prevent double-free.
+            let _ = unsafe {
+                gss_delete_sec_context(
+                    &mut minor,
+                    &mut self.context,
+                    std::ptr::null_mut::<GssBufferDesc>(),
+                )
+            };
+            self.context = std::ptr::null_mut();
+        }
+
+        if !self.target_name.is_null() {
+            // SAFETY: `self.target_name` was returned by GSSAPI and is owned by
+            // this session until drop.
+            let _ = unsafe { gss_release_name(&mut minor, &mut self.target_name) };
+            self.target_name = std::ptr::null_mut();
+        }
+    }
+}
+
+fn is_gss_error(major: OmUint32) -> bool {
+    (major & 0xFF00_0000) != 0
+}
+
+fn format_gss_error(major: OmUint32, minor: OmUint32) -> String {
+    format!(
+        "major={} ({}) minor={} ({})",
+        major,
+        status_messages(major, GSS_C_GSS_CODE),
+        minor,
+        status_messages(minor, GSS_C_MECH_CODE),
+    )
+}
+
+fn status_messages(status: OmUint32, status_type: i32) -> String {
+    let mut messages = Vec::new();
+    let mut message_context: OmUint32 = 0;
+
+    loop {
+        let mut minor: OmUint32 = 0;
+        let mut msg_buf = GssBufferDesc {
+            length: 0,
+            value: std::ptr::null_mut(),
+        };
+
+        // SAFETY: `msg_buf` is a valid out-buffer and `message_context` is kept
+        // across calls as required by `gss_display_status`.
+        let major = unsafe {
+            gss_display_status(
+                &mut minor,
+                status,
+                status_type,
+                std::ptr::null_mut(),
+                &mut message_context,
+                &mut msg_buf,
+            )
+        };
+
+        let line = take_gss_buffer(&mut msg_buf);
+        if !line.is_empty() {
+            messages.push(String::from_utf8_lossy(&line).to_string());
+        }
+
+        if is_gss_error(major) || message_context == 0 {
+            break;
+        }
+    }
+
+    if messages.is_empty() {
+        format!("code {}", status)
+    } else {
+        messages.join("; ")
+    }
+}
+
+fn take_gss_buffer(buffer: &mut GssBufferDesc) -> Vec<u8> {
+    let bytes = if buffer.length == 0 || buffer.value.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: Non-null GSS buffers point to `length` bytes owned by GSSAPI
+        // until `gss_release_buffer` below.
+        unsafe { std::slice::from_raw_parts(buffer.value as *const u8, buffer.length).to_vec() }
+    };
+
+    let mut minor: OmUint32 = 0;
+    // SAFETY: The buffer was allocated by GSSAPI and may be safely released once.
+    let _ = unsafe { gss_release_buffer(&mut minor, buffer) };
