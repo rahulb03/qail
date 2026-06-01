@@ -791,3 +791,117 @@ mod tests {
         let ctx = RlsContext::super_admin(token);
         assert!(ctx.bypasses_rls());
 
+        let token = SuperAdminToken::for_webhook("test");
+        let ctx = RlsContext::super_admin(token);
+        assert!(ctx.bypasses_rls());
+
+        let token = SuperAdminToken::for_auth("test");
+        let ctx = RlsContext::super_admin(token);
+        assert!(ctx.bypasses_rls());
+    }
+
+    #[test]
+    fn test_display() {
+        let token = SuperAdminToken::for_system_process("test_display");
+        assert_eq!(
+            RlsContext::super_admin(token).to_string(),
+            "RlsContext(super_admin)"
+        );
+        assert_eq!(RlsContext::tenant("x").to_string(), "RlsContext(tenant=x)");
+    }
+
+    #[test]
+    fn test_equality() {
+        let a = RlsContext::tenant("t-1");
+        let b = RlsContext::tenant("t-1");
+        let c = RlsContext::tenant("t-2");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn test_empty_context() {
+        let ctx = RlsContext::empty();
+        assert!(!ctx.has_tenant());
+        assert!(!ctx.bypasses_rls());
+        assert!(!ctx.is_global());
+    }
+
+    #[test]
+    fn test_global_context() {
+        let ctx = RlsContext::global();
+        assert!(!ctx.has_tenant());
+        assert!(!ctx.bypasses_rls());
+        assert!(ctx.is_global());
+        assert_eq!(ctx.to_string(), "RlsContext(global)");
+    }
+
+    #[test]
+    fn test_for_system_process() {
+        let token = SuperAdminToken::for_system_process("cron::check_expired_holds");
+        let ctx = RlsContext::super_admin(token);
+        assert!(ctx.bypasses_rls());
+    }
+
+    #[test]
+    fn test_for_webhook() {
+        let token = SuperAdminToken::for_webhook("xendit_callback");
+        let ctx = RlsContext::super_admin(token);
+        assert!(ctx.bypasses_rls());
+    }
+
+    #[test]
+    fn test_for_auth() {
+        let token = SuperAdminToken::for_auth("login");
+        let ctx = RlsContext::super_admin(token);
+        assert!(ctx.bypasses_rls());
+    }
+
+    #[test]
+    fn test_all_constructors_produce_equal_tokens() {
+        let a = SuperAdminToken::for_system_process("a");
+        let b = SuperAdminToken::for_webhook("b");
+        let c = SuperAdminToken::for_auth("c");
+        // All tokens are structurally identical
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+    }
+
+    #[test]
+    fn test_user_context() {
+        let ctx = RlsContext::user("550e8400-e29b-41d4-a716-446655440000");
+        assert!(!ctx.has_tenant());
+        assert!(!ctx.bypasses_rls());
+        assert!(!ctx.is_global());
+        assert!(ctx.has_user());
+        assert_eq!(ctx.user_id(), "550e8400-e29b-41d4-a716-446655440000");
+    }
+
+    #[test]
+    fn test_with_user_preserves_tenant_scope() {
+        let ctx = RlsContext::tenant("tenant-1").with_user("user-1");
+
+        assert_eq!(ctx.tenant_id, "tenant-1");
+        assert_eq!(ctx.user_id(), "user-1");
+        assert!(ctx.has_tenant());
+        assert!(ctx.has_user());
+        assert!(!ctx.bypasses_rls());
+    }
+
+    #[test]
+    fn test_user_context_display() {
+        let ctx = RlsContext::user("u-123");
+        assert_eq!(ctx.to_string(), "RlsContext(none)");
+        // user context doesn't have tenant, so Display falls through to "none"
+        // (user_id is an orthogonal axis, not a tenant scope)
+    }
+
+    #[test]
+    fn test_other_constructors_have_no_user() {
+        assert!(!RlsContext::tenant("t-1").has_user());
+        assert!(!RlsContext::global().has_user());
+        assert!(!RlsContext::empty().has_user());
+        let token = SuperAdminToken::for_auth("test");
+        assert!(!RlsContext::super_admin(token).has_user());
+    }
+}
