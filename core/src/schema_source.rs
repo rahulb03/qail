@@ -463,3 +463,119 @@ fn env_var_enabled(name: &str) -> bool {
 
 fn strict_manifest_default_enabled(schema_root: &Path) -> Result<bool, String> {
     if let Ok(raw) = std::env::var(STRICT_ENV_VAR) {
+        let normalized = raw.trim().to_ascii_lowercase();
+        return Ok(matches!(normalized.as_str(), "1" | "true" | "yes" | "on"));
+    }
+
+    for dir in schema_root.ancestors() {
+        let candidate = dir.join("qail.toml");
+        if !candidate.is_file() {
+            continue;
+        }
+        match crate::config::QailConfig::load_from(&candidate) {
+            Ok(cfg) => return Ok(cfg.project.schema_strict_manifest.unwrap_or(false)),
+            Err(err) => {
+                if env_var_enabled(STRICT_CONFIG_ERROR_ENV_VAR) {
+                    return Err(format!(
+                        "Failed to load strict-manifest defaults from '{}': {}",
+                        candidate.display(),
+                        err
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct StrictEnvGuard {
+        strict_manifest: Option<String>,
+        strict_manifest_config: Option<String>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for StrictEnvGuard {
+        fn drop(&mut self) {
+            match &self.strict_manifest {
+                Some(value) => {
+                    // SAFETY: test-only restoration while holding the env lock.
+                    unsafe { std::env::set_var(STRICT_ENV_VAR, value) };
+                }
+                None => {
+                    // SAFETY: test-only restoration while holding the env lock.
+                    unsafe { std::env::remove_var(STRICT_ENV_VAR) };
+                }
+            }
+
+            match &self.strict_manifest_config {
+                Some(value) => {
+                    // SAFETY: test-only restoration while holding the env lock.
+                    unsafe { std::env::set_var(STRICT_CONFIG_ERROR_ENV_VAR, value) };
+                }
+                None => {
+                    // SAFETY: test-only restoration while holding the env lock.
+                    unsafe { std::env::remove_var(STRICT_CONFIG_ERROR_ENV_VAR) };
+                }
+            }
+        }
+    }
+
+    fn strict_env_guard() -> StrictEnvGuard {
+        let lock = ENV_LOCK.lock().expect("env lock");
+        let strict_manifest = std::env::var(STRICT_ENV_VAR).ok();
+        let strict_manifest_config = std::env::var(STRICT_CONFIG_ERROR_ENV_VAR).ok();
+
+        // SAFETY: test-only env isolation while holding the env lock.
+        unsafe {
+            std::env::remove_var(STRICT_ENV_VAR);
+            std::env::remove_var(STRICT_CONFIG_ERROR_ENV_VAR);
+        }
+
+        StrictEnvGuard {
+            strict_manifest,
+            strict_manifest_config,
+            _lock: lock,
+        }
+    }
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let base = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock ok")
+            .as_nanos();
+        base.join(format!("qail_schema_source_{name}_{nanos}"))
+    }
+
+    #[test]
+    fn resolve_schema_qail_no_implicit_schema_dir_fallback() {
+        let root = tmp_dir("fallback");
+        fs::create_dir_all(root.join("schema")).expect("mkdir schema");
+        fs::write(
+            root.join("schema").join("auth.qail"),
+            "table auth_users {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write auth");
+        fs::write(
+            root.join("schema").join("user.qail"),
+            "table users {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write user");
+
+        let requested = root.join("schema.qail");
+        let err = resolve_schema_source(&requested).expect_err("missing schema.qail must fail");
+        assert!(err.contains("not found"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resolve_single_file() {

@@ -614,3 +614,126 @@ fn take_gss_buffer(buffer: &mut GssBufferDesc) -> Vec<u8> {
     let mut minor: OmUint32 = 0;
     // SAFETY: The buffer was allocated by GSSAPI and may be safely released once.
     let _ = unsafe { gss_release_buffer(&mut minor, buffer) };
+
+    bytes
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// GSSENC Transport: GssEncStream + handshake
+// ══════════════════════════════════════════════════════════════════════
+
+use std::io;
+use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+
+/// Max GSSENC data packet size (matches PostgreSQL `PQ_GSS_MAX_PACKET_SIZE`).
+/// This is the maximum length of a single wrapped data frame on the wire.
+const PQ_GSS_MAX_PACKET: usize = 16384;
+
+/// Max GSSENC auth-handshake buffer (matches PostgreSQL `PQ_GSS_AUTH_BUFFER_SIZE`).
+/// GSSAPI library can produce larger tokens during authentication exchange.
+const PQ_GSS_AUTH_BUFFER: usize = 65536;
+
+/// Read-side state machine for length-prefixed GSSENC framing.
+///
+/// Tracks partial progress so that `poll_read` resuming from `Pending`
+/// does not lose data or duplicate reads.
+enum ReadState {
+    /// No in-flight read; need a new packet.
+    Idle,
+    /// Partially read the 4-byte length header.
+    ReadingHeader { buf: [u8; 4], filled: usize },
+    /// Partially reading the wrapped payload.
+    ReadingPayload { buf: Vec<u8>, filled: usize },
+}
+
+/// Pending outbound write state.
+///
+/// Stores the already-wrapped (length-prefixed) packet and how much
+/// has been written to TCP, so `poll_write` can resume after `Pending`.
+struct PendingWrite {
+    /// The full wrapped packet (4-byte length + GSS token).
+    data: Vec<u8>,
+    /// Bytes of `data` already written to TCP.
+    written: usize,
+    /// Original plaintext byte count (reported to caller on completion).
+    plaintext_len: usize,
+}
+
+/// GSSAPI-encrypted stream wrapping a raw TCP connection.
+///
+/// All traffic is framed as length-prefixed (4-byte big-endian) GSS-wrapped
+/// packets, following PostgreSQL’s GSSAPI Session Encryption protocol
+/// (§54.2.11).
+///
+/// The stream holds the established GSS security context and performs
+/// `gss_wrap`/`gss_unwrap` on every write/read.  Read and write sides
+/// maintain state machines so that partial progress across `Pending`
+/// returns is preserved.
+pub struct GssEncStream {
+    /// Underlying TCP stream.
+    tcp: TcpStream,
+    /// Established GSS security context handle.
+    context: GssContext,
+    /// Target name (kept alive for context lifetime).
+    _target_name: GssName,
+    /// Buffer for decrypted plaintext not yet consumed by read.
+    read_buf: Vec<u8>,
+    /// Current read offset into `read_buf`.
+    read_pos: usize,
+    /// Read-side state machine for framing.
+    read_state: ReadState,
+    /// Pending outbound write (None when idle).
+    pending_write: Option<PendingWrite>,
+}
+
+// SAFETY: The GSS context handle (*mut c_void) is only accessed
+// synchronously within poll_read/poll_write. The stream is exclusively
+// owned and never shared across threads without Mutex.
+unsafe impl Send for GssEncStream {}
+// SAFETY: Async I/O polls require pinned mutable access; the opaque GSS handle
+// is not accessed concurrently through shared references.
+unsafe impl Sync for GssEncStream {}
+
+impl GssEncStream {
+    /// Create a new GSSENC stream with an established context.
+    fn new(tcp: TcpStream, context: GssContext, target_name: GssName) -> Self {
+        Self {
+            tcp,
+            context,
+            _target_name: target_name,
+            read_buf: Vec::new(),
+            read_pos: 0,
+            read_state: ReadState::Idle,
+            pending_write: None,
+        }
+    }
+
+    /// Wrap plaintext with `gss_wrap` and return the length-prefixed packet.
+    fn wrap(&self, plaintext: &[u8]) -> io::Result<Vec<u8>> {
+        let mut minor: OmUint32 = 0;
+        let mut conf_state: i32 = 0;
+        let input = GssBufferDesc {
+            length: plaintext.len(),
+            value: plaintext.as_ptr() as *mut c_void,
+        };
+        let mut output = GssBufferDesc {
+            length: 0,
+            value: std::ptr::null_mut(),
+        };
+
+        // SAFETY: `input` borrows `plaintext` for the duration of the call and
+        // `output` is released through `take_gss_buffer`.
+        let major = unsafe {
+            gss_wrap(
+                &mut minor,
+                self.context,
+                1, // conf_req_flag: request confidentiality
+                0, // default QOP
+                &input,
+                &mut conf_state,
+                &mut output,
+            )
+        };
