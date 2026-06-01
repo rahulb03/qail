@@ -460,3 +460,119 @@ impl Formatter {
                         "{unit} between {} and {}{}",
                         frame_bound_text(start),
                         frame_bound_text(end),
+                        frame_exclusion_text(exclude)
+                    ));
+                }
+                write!(self.buffer, " over ({}) as {}", over_parts.join(" "), name)?;
+            }
+            Expr::Case {
+                when_clauses,
+                else_value,
+                alias,
+            } => {
+                write!(self.buffer, "case")?;
+                for (cond, val) in when_clauses {
+                    write!(self.buffer, " when ")?;
+                    self.format_conditions(std::slice::from_ref(cond), LogicalOp::And)?;
+                    write!(self.buffer, " then {}", val)?;
+                }
+                if let Some(e) = else_value {
+                    write!(self.buffer, " else {}", e)?;
+                }
+                write!(self.buffer, " end")?;
+                if let Some(a) = alias {
+                    write!(self.buffer, " as {}", a)?;
+                }
+            }
+            Expr::JsonAccess {
+                column,
+                path_segments,
+                alias,
+            } => {
+                write!(self.buffer, "{}", column)?;
+                for (segment, as_text) in path_segments {
+                    let op = if *as_text { "->>" } else { "->" };
+                    write!(self.buffer, "{}{}", op, segment)?;
+                }
+                if let Some(a) = alias {
+                    write!(self.buffer, " as {}", a)?;
+                }
+            }
+            Expr::Cast {
+                expr,
+                target_type,
+                alias,
+            } => {
+                write!(self.buffer, "{}::{}", expr, target_type)?;
+                if let Some(a) = alias {
+                    write!(self.buffer, " as {}", a)?;
+                }
+            }
+            Expr::Binary {
+                left,
+                op,
+                right,
+                alias,
+            } => {
+                write!(self.buffer, "({} {} {})", left, op, right)?;
+                if let Some(a) = alias {
+                    write!(self.buffer, " as {}", a)?;
+                }
+            }
+            Expr::SpecialFunction { name, args, alias } => {
+                write!(self.buffer, "{}(", name)?;
+                for (i, (keyword, expr)) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(self.buffer, " ")?;
+                    }
+                    if let Some(kw) = keyword {
+                        write!(self.buffer, "{} ", kw)?;
+                    }
+                    write!(self.buffer, "{}", expr)?;
+                }
+                write!(self.buffer, ")")?;
+                if let Some(a) = alias {
+                    write!(self.buffer, " as {}", a)?;
+                }
+            }
+            Expr::Literal(val) => self.format_value(val)?,
+            Expr::Def {
+                name,
+                data_type,
+                constraints,
+            } => {
+                write!(self.buffer, "{}:{}", name, data_type)?;
+                for c in constraints {
+                    write!(self.buffer, "^{}", c)?;
+                }
+            }
+            Expr::Mod { kind, col } => {
+                let prefix = match kind {
+                    crate::ast::ModKind::Add => "+",
+                    crate::ast::ModKind::Drop => "-",
+                };
+                write!(self.buffer, "{}{}", prefix, col)?;
+            }
+            Expr::ArrayConstructor { elements, alias } => {
+                write!(self.buffer, "ARRAY[")?;
+                for (i, elem) in elements.iter().enumerate() {
+                    if i > 0 {
+                        write!(self.buffer, ", ")?;
+                    }
+                    self.format_column(elem)?;
+                }
+                write!(self.buffer, "]")?;
+                if let Some(a) = alias {
+                    write!(self.buffer, " as {}", a)?;
+                }
+            }
+            Expr::RowConstructor { elements, alias } => {
+                write!(self.buffer, "ROW(")?;
+                for (i, elem) in elements.iter().enumerate() {
+                    if i > 0 {
+                        write!(self.buffer, ", ")?;
+                    }
+                    self.format_column(elem)?;
+                }
+                write!(self.buffer, ")")?;
+                if let Some(a) = alias {
