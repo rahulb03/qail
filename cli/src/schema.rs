@@ -230,3 +230,119 @@ pub fn check_schema(
                     println!("  {} No Qail queries found in {}", "ℹ".dimmed(), src);
                 } else {
                     // Run validation + RLS audit
+                    let diagnostics = qail_core::build::validate_against_schema_diagnostics(
+                        &build_schema,
+                        &usages,
+                    );
+
+                    // Separate schema errors from RLS warnings
+                    let schema_errors: Vec<_> = diagnostics
+                        .iter()
+                        .filter(|d| {
+                            matches!(
+                                d.kind,
+                                qail_core::build::ValidationDiagnosticKind::SchemaError
+                            )
+                        })
+                        .collect();
+                    source_schema_error_count = schema_errors.len();
+                    let rls_warnings: Vec<_> = diagnostics
+                        .iter()
+                        .filter(|d| {
+                            matches!(
+                                d.kind,
+                                qail_core::build::ValidationDiagnosticKind::RlsWarning
+                            )
+                        })
+                        .collect();
+
+                    // Query stats
+                    let total_queries = usages.len();
+                    let rls_coverage = rls_coverage_stats(&build_schema, &usages);
+
+                    println!(
+                        "  {} {} queries scanned in {}",
+                        "✓".green(),
+                        total_queries,
+                        src
+                    );
+
+                    // Schema validation results
+                    if schema_errors.is_empty() {
+                        println!("  {} All queries valid against schema", "✓".green());
+                    } else {
+                        println!("  {} {} schema error(s):", "✗".red(), schema_errors.len());
+                        for err in &schema_errors {
+                            println!("    {}", err.message.red());
+                        }
+                    }
+
+                    // RLS audit results
+                    if let Some(coverage) = rls_coverage {
+                        println!();
+                        println!(
+                            "  {} RLS Coverage: {}/{} queries scoped ({}%)",
+                            if rls_warnings.is_empty() {
+                                "✓".green()
+                            } else {
+                                "⚠".yellow()
+                            },
+                            coverage.scoped,
+                            coverage.total_on_rls_tables,
+                            if coverage.percent == 100 {
+                                format!("{}", coverage.percent).green()
+                            } else {
+                                format!("{}", coverage.percent).yellow()
+                            }
+                        );
+
+                        if !rls_warnings.is_empty() {
+                            println!();
+                            println!(
+                                "  {} {} unscoped query(ies) on RLS tables:",
+                                "⚠".yellow(),
+                                rls_warnings.len()
+                            );
+                            for warn in &rls_warnings {
+                                println!("    {}", warn.message.yellow());
+                            }
+                        }
+                    }
+                }
+
+                // ── N+1 Detection ──────────────────────────────────────
+                println!();
+                println!("{}", "── N+1 Query Detection ──".cyan().bold());
+
+                let diagnostics =
+                    qail_core::analyzer::detect_n_plus_one_in_dir(std::path::Path::new(src));
+
+                if diagnostics.is_empty() {
+                    println!("  {} No N+1 patterns detected", "✓".green());
+                } else {
+                    let errors: Vec<_> = diagnostics
+                        .iter()
+                        .filter(|d| d.severity == qail_core::analyzer::NPlusOneSeverity::Error)
+                        .collect();
+                    let warnings: Vec<_> = diagnostics
+                        .iter()
+                        .filter(|d| d.severity == qail_core::analyzer::NPlusOneSeverity::Warning)
+                        .collect();
+
+                    if !errors.is_empty() {
+                        println!("  {} {} N+1 error(s):", "✗".red(), errors.len());
+                        for diag in &errors {
+                            println!("    {} {}", diag.code.as_str().red(), diag);
+                        }
+                    }
+                    if !warnings.is_empty() {
+                        println!("  {} {} N+1 warning(s):", "⚠".yellow(), warnings.len());
+                        for diag in &warnings {
+                            println!("    {} {}", diag.code.as_str().yellow(), diag);
+                        }
+                    }
+
+                    if nplus1_deny {
+                        return Err(anyhow::anyhow!(
+                            "N+1 detection: {} diagnostic(s) found (--nplus1-deny is set)",
+                            diagnostics.len()

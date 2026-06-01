@@ -141,3 +141,146 @@ impl FrontendMessage {
                 buf.push(b'p');
                 let mut content = Vec::with_capacity(password.len() + 1);
                 content.extend_from_slice(password.as_bytes());
+                content.push(0);
+                let len = Self::content_len_to_wire_len(content.len())?;
+                buf.extend_from_slice(&len.to_be_bytes());
+                buf.extend_from_slice(&content);
+                Ok(buf)
+            }
+            FrontendMessage::Parse {
+                name,
+                query,
+                param_types,
+            } => {
+                if Self::has_nul(name) {
+                    return Err(FrontendEncodeError::InteriorNul("name"));
+                }
+                if Self::has_nul(query) {
+                    return Err(FrontendEncodeError::InteriorNul("query"));
+                }
+                if param_types.len() > i16::MAX as usize {
+                    return Err(FrontendEncodeError::TooManyParams(param_types.len()));
+                }
+                let mut buf = Vec::new();
+                buf.push(b'P');
+
+                let mut content = Vec::new();
+                content.extend_from_slice(name.as_bytes());
+                content.push(0);
+                content.extend_from_slice(query.as_bytes());
+                content.push(0);
+                let param_count = i16::try_from(param_types.len())
+                    .map_err(|_| FrontendEncodeError::TooManyParams(param_types.len()))?;
+                content.extend_from_slice(&param_count.to_be_bytes());
+                for oid in param_types {
+                    content.extend_from_slice(&oid.to_be_bytes());
+                }
+
+                let len = Self::content_len_to_wire_len(content.len())?;
+                buf.extend_from_slice(&len.to_be_bytes());
+                buf.extend_from_slice(&content);
+                Ok(buf)
+            }
+            FrontendMessage::Bind {
+                portal,
+                statement,
+                params,
+            } => {
+                if Self::has_nul(portal) {
+                    return Err(FrontendEncodeError::InteriorNul("portal"));
+                }
+                if Self::has_nul(statement) {
+                    return Err(FrontendEncodeError::InteriorNul("statement"));
+                }
+                if params.len() > i16::MAX as usize {
+                    return Err(FrontendEncodeError::TooManyParams(params.len()));
+                }
+                if let Some(too_large) = params
+                    .iter()
+                    .flatten()
+                    .find(|p| p.len() > i32::MAX as usize)
+                {
+                    return Err(FrontendEncodeError::MessageTooLarge(too_large.len()));
+                }
+
+                let mut buf = Vec::new();
+                buf.push(b'B');
+
+                let mut content = Vec::new();
+                content.extend_from_slice(portal.as_bytes());
+                content.push(0);
+                content.extend_from_slice(statement.as_bytes());
+                content.push(0);
+                content.extend_from_slice(&0i16.to_be_bytes());
+                let param_count = i16::try_from(params.len())
+                    .map_err(|_| FrontendEncodeError::TooManyParams(params.len()))?;
+                content.extend_from_slice(&param_count.to_be_bytes());
+                for param in params {
+                    match param {
+                        Some(data) => {
+                            let data_len = i32::try_from(data.len())
+                                .map_err(|_| FrontendEncodeError::MessageTooLarge(data.len()))?;
+                            content.extend_from_slice(&data_len.to_be_bytes());
+                            content.extend_from_slice(data);
+                        }
+                        None => content.extend_from_slice(&(-1i32).to_be_bytes()),
+                    }
+                }
+                content.extend_from_slice(&0i16.to_be_bytes());
+
+                let len = Self::content_len_to_wire_len(content.len())?;
+                buf.extend_from_slice(&len.to_be_bytes());
+                buf.extend_from_slice(&content);
+                Ok(buf)
+            }
+            FrontendMessage::Execute { portal, max_rows } => {
+                if Self::has_nul(portal) {
+                    return Err(FrontendEncodeError::InteriorNul("portal"));
+                }
+                if *max_rows < 0 {
+                    return Err(FrontendEncodeError::InvalidMaxRows(*max_rows));
+                }
+                let mut buf = Vec::new();
+                buf.push(b'E');
+                let mut content = Vec::new();
+                content.extend_from_slice(portal.as_bytes());
+                content.push(0);
+                content.extend_from_slice(&max_rows.to_be_bytes());
+                let len = Self::content_len_to_wire_len(content.len())?;
+                buf.extend_from_slice(&len.to_be_bytes());
+                buf.extend_from_slice(&content);
+                Ok(buf)
+            }
+            FrontendMessage::Sync => Ok(vec![b'S', 0, 0, 0, 4]),
+            FrontendMessage::CopyFail(msg) => {
+                if Self::has_nul(msg) {
+                    return Err(FrontendEncodeError::InteriorNul("copy_fail"));
+                }
+                let mut buf = Vec::new();
+                buf.push(b'f');
+                let mut content = Vec::with_capacity(msg.len() + 1);
+                content.extend_from_slice(msg.as_bytes());
+                content.push(0);
+                let len = Self::content_len_to_wire_len(content.len())?;
+                buf.extend_from_slice(&len.to_be_bytes());
+                buf.extend_from_slice(&content);
+                Ok(buf)
+            }
+            FrontendMessage::Close { is_portal, name } => {
+                if Self::has_nul(name) {
+                    return Err(FrontendEncodeError::InteriorNul("name"));
+                }
+                let mut buf = Vec::new();
+                buf.push(b'C');
+                let type_byte = if *is_portal { b'P' } else { b'S' };
+                let mut content = vec![type_byte];
+                content.extend_from_slice(name.as_bytes());
+                content.push(0);
+                let len = Self::content_len_to_wire_len(content.len())?;
+                buf.extend_from_slice(&len.to_be_bytes());
+                buf.extend_from_slice(&content);
+                Ok(buf)
+            }
+        }
+    }
+}

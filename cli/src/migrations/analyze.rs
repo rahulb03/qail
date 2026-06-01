@@ -111,3 +111,117 @@ pub fn migrate_analyze(
                 warnings: Vec::new(),
             };
             println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!(
+                "{}",
+                "✓ No migrations needed - schemas are identical".green()
+            );
+        }
+        return Ok(());
+    }
+
+    // Format codebase path for human readability
+    let display_path = {
+        let p = codebase_path.to_string();
+        if let Ok(home) = std::env::var("HOME") {
+            if p.starts_with(&home) {
+                p.replacen(&home, "~", 1)
+            } else {
+                p
+            }
+        } else {
+            p
+        }
+    };
+
+    if !json_mode {
+        println!("  Codebase: {}", display_path.yellow());
+        println!();
+    }
+
+    // Scan codebase
+    let scanner = CodebaseScanner::new();
+    let code_path = Path::new(codebase_path);
+
+    if !code_path.exists() {
+        return Err(anyhow::anyhow!(
+            "Codebase path not found: {}",
+            codebase_path
+        ));
+    }
+
+    if !json_mode {
+        println!("{}", "Scanning codebase...".dimmed());
+    }
+    let scan_result = scanner.scan_with_details(code_path);
+
+    // Show per-file analysis breakdown with badges
+    if !json_mode {
+        println!("🔍 {}", "Analyzing files...".dimmed());
+        for file_analysis in &scan_result.files {
+            let relative_path = file_analysis
+                .file
+                .strip_prefix(code_path)
+                .unwrap_or(&file_analysis.file);
+            let mode_badge = match file_analysis.mode {
+                qail_core::analyzer::AnalysisMode::RustAST => "🦀",
+                qail_core::analyzer::AnalysisMode::TextSemantic => {
+                    match file_analysis.file.extension().and_then(|e| e.to_str()) {
+                        Some("ts") | Some("tsx") | Some("js") | Some("jsx") => "📘",
+                        Some("py") => "🐍",
+                        _ => "📄",
+                    }
+                }
+            };
+            let mode_name = match file_analysis.mode {
+                qail_core::analyzer::AnalysisMode::RustAST => "AST",
+                qail_core::analyzer::AnalysisMode::TextSemantic => "TextSemantic",
+            };
+            println!(
+                "   ├── {} {} ({}: {} refs)",
+                mode_badge,
+                relative_path.display().to_string().cyan(),
+                mode_name.dimmed(),
+                file_analysis.ref_count
+            );
+        }
+        if !scan_result.files.is_empty() {
+            println!("   └── {} files analyzed", scan_result.files.len());
+        }
+        println!();
+    }
+
+    let code_refs = &scan_result.refs;
+    if !json_mode {
+        println!("  Found {} query references\n", code_refs.len());
+    }
+
+    // Analyze impact
+    let impact = MigrationImpact::analyze(&cmds, code_refs, &old_schema, &new_schema);
+
+    if json_mode {
+        let report = build_json_report(
+            schema_diff_path,
+            codebase_path,
+            ci_mode,
+            &scan_result,
+            &impact,
+            code_path,
+        );
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if ci_mode && !impact.safe_to_run {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if impact.safe_to_run {
+        if ci_mode {
+            println!("✅ No verified Qail AST breaking changes detected");
+            print_ci_warnings(&impact, code_path);
+        } else {
+            println!(
+                "{}",
+                "✓ No verified Qail AST breaking changes detected"
+                    .green()
+                    .bold()

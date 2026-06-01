@@ -472,3 +472,121 @@ impl<T: Table> TypedQail<T> {
     /// Only compiles if `T: RelatedTo<U>` is satisfied.
     /// The `RelatedTo` impls are generated from `ref:` annotations in schema.qail.
     ///
+    /// ```ignore
+    /// // posts has: user_id UUID ref:users.id
+    /// // Generated: impl RelatedTo<posts::Posts> for users::Users
+    ///
+    /// Qail::typed(users::table)
+    ///     .join_related(posts::table)   // Compiles ✓
+    ///     .build()
+    /// ```
+    pub fn join_related<U: Table>(mut self, _target: U) -> Self
+    where
+        T: RelatedTo<U>,
+    {
+        let (from_col, to_col) = T::join_columns();
+        self.inner = self.inner.left_join(U::table_name(), from_col, to_col);
+        self
+    }
+
+    /// Add a typed column to the query.
+    pub fn typed_column<C>(mut self, col: TypedColumn<C>) -> Self {
+        use crate::ast::Expr;
+        self.inner.columns.push(Expr::Named(col.name().to_string()));
+        self
+    }
+
+    /// Add multiple typed columns to the query.
+    pub fn typed_columns<C>(mut self, cols: impl IntoIterator<Item = TypedColumn<C>>) -> Self {
+        use crate::ast::Expr;
+        for col in cols {
+            self.inner.columns.push(Expr::Named(col.name().to_string()));
+        }
+        self
+    }
+
+    /// Type-safe equality filter.
+    ///
+    /// # Arguments
+    ///
+    /// * `col` — Typed column descriptor.
+    /// * `value` — Value whose type must match the column's type marker.
+    pub fn typed_eq<C, V>(mut self, col: TypedColumn<C>, value: V) -> Self
+    where
+        V: Into<crate::ast::Value> + ColumnValue<C>,
+    {
+        self.inner = self.inner.typed_eq(col, value);
+        self
+    }
+
+    /// Type-safe filter with custom operator.
+    ///
+    /// # Arguments
+    ///
+    /// * `col` — Typed column descriptor.
+    /// * `op` — Comparison operator.
+    /// * `value` — Value whose type must match the column's type marker.
+    pub fn typed_filter<C, V>(
+        mut self,
+        col: TypedColumn<C>,
+        op: crate::ast::Operator,
+        value: V,
+    ) -> Self
+    where
+        V: Into<crate::ast::Value> + ColumnValue<C>,
+    {
+        self.inner = self.inner.typed_filter(col, op, value);
+        self
+    }
+
+    /// Add a string-based filter (untyped).
+    ///
+    /// # Arguments
+    ///
+    /// * `column` — Column name.
+    /// * `op` — Comparison operator.
+    /// * `value` — Filter value.
+    pub fn filter(
+        mut self,
+        column: impl AsRef<str>,
+        op: crate::ast::Operator,
+        value: impl Into<crate::ast::Value>,
+    ) -> Self {
+        self.inner = self.inner.filter(column, op, value);
+        self
+    }
+
+    /// Add a string-based column (untyped).
+    pub fn column(mut self, name: impl AsRef<str>) -> Self {
+        self.inner = self.inner.column(name);
+        self
+    }
+
+    /// Set limit.
+    pub fn limit(mut self, n: i64) -> Self {
+        self.inner = self.inner.limit(n);
+        self
+    }
+
+    /// Set offset.
+    pub fn offset(mut self, n: i64) -> Self {
+        self.inner = self.inner.offset(n);
+        self
+    }
+
+    /// Add ordering.
+    pub fn order_by(mut self, column: impl AsRef<str>, order: crate::ast::SortOrder) -> Self {
+        self.inner = self.inner.order_by(column, order);
+        self
+    }
+
+    /// Upgrade to capability-aware query.
+    pub fn with_cap<C: Capability>(self, cap: &C) -> CapQuery<C> {
+        self.inner.with_cap(cap)
+    }
+
+    /// Apply RLS context (tenant scoping) — available on all typed queries.
+    /// For tables that `impl RequiresRls`, prefer the dedicated `.with_rls()?` → `RlsQuery<T>` path.
+    pub fn rls(mut self, ctx: &crate::rls::RlsContext) -> crate::error::QailBuildResult<Self> {
+        self.inner = self.inner.with_rls(ctx)?;
+        Ok(self)
