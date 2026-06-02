@@ -548,3 +548,113 @@ impl FromPg for Json {
                     "Unsupported JSONB format code: {}",
                     other
                 )));
+            }
+            _ => {
+                return Err(TypeError::UnexpectedOid {
+                    expected: "json/jsonb",
+                    got: oid_val,
+                });
+            }
+        };
+        Ok(Json(json_str))
+    }
+}
+
+impl ToPg for Json {
+    fn to_pg(&self) -> (Vec<u8>, u32, i16) {
+        // Send as JSONB with version byte
+        let mut buf = Vec::with_capacity(1 + self.0.len());
+        buf.push(1); // JSONB version
+        buf.extend_from_slice(self.0.as_bytes());
+        (buf, oid::JSONB, 1)
+    }
+}
+
+// ==================== Arrays ====================
+
+/// One-dimensional arrays without NULLs and with lower bound 1. Other shapes
+/// are errors; decode them with [`PgArray`]. Binary results accept
+/// text/varchar/bpchar/name elements only.
+impl FromPg for Vec<String> {
+    fn from_pg(bytes: &[u8], _oid: u32, format: i16) -> Result<Self, TypeError> {
+        if format == 1 {
+            return array::decode_binary_vec(bytes, "Vec<String>", array::is_text_like_oid);
+        }
+        let s = std::str::from_utf8(bytes).map_err(|e| TypeError::InvalidData(e.to_string()))?;
+        try_decode_text_array(s).map_err(TypeError::InvalidData)
+    }
+}
+
+/// One-dimensional arrays without NULLs and with lower bound 1. Other shapes
+/// are errors; decode them with [`PgArray`]. Binary results accept
+/// int2/int4/int8 elements.
+impl FromPg for Vec<i64> {
+    fn from_pg(bytes: &[u8], _oid: u32, format: i16) -> Result<Self, TypeError> {
+        if format == 1 {
+            return array::decode_binary_vec(bytes, "Vec<i64>", |element_oid| {
+                matches!(element_oid, oid::INT2 | oid::INT4 | oid::INT8)
+            });
+        }
+        let s = std::str::from_utf8(bytes).map_err(|e| TypeError::InvalidData(e.to_string()))?;
+        crate::protocol::types::decode_int_array(s).map_err(TypeError::InvalidData)
+    }
+}
+
+// ==================== Option<T> ====================
+
+impl<T: FromPg> FromPg for Option<T> {
+    fn from_pg(bytes: &[u8], oid_val: u32, format: i16) -> Result<Self, TypeError> {
+        // This is for non-null; actual NULL handling is done at row level
+        Ok(Some(T::from_pg(bytes, oid_val, format)?))
+    }
+}
+
+// ==================== Bytes ====================
+
+/// Text bytea in either `bytea_output` format. Hex output always starts with
+/// `\x`; escape output writes a data backslash as `\\`, so it never does.
+fn decode_bytea_text(bytes: &[u8]) -> Result<Vec<u8>, TypeError> {
+    if !bytes.starts_with(br"\x") {
+        return decode_bytea_escape_text(bytes);
+    }
+
+    let hex = &bytes[2..];
+    if !hex.len().is_multiple_of(2) {
+        return Err(TypeError::InvalidData(
+            "Invalid bytea hex text length".to_string(),
+        ));
+    }
+
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_chunks::<2>().0 {
+        let hi = decode_hex_nibble(pair[0])?;
+        let lo = decode_hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+/// `bytea_output = 'escape'`: `\\` is a backslash, `\ooo` an octal byte,
+/// every other byte is itself (the same input rules as PostgreSQL's byteain).
+fn decode_bytea_escape_text(bytes: &[u8]) -> Result<Vec<u8>, TypeError> {
+    if !bytes.contains(&b'\\') {
+        return Ok(bytes.to_vec());
+    }
+
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte != b'\\' {
+            out.push(byte);
+            rest = tail;
+            continue;
+        }
+        match tail {
+            [b'\\', after @ ..] => {
+                out.push(b'\\');
+                rest = after;
+            }
+            [
+                a @ b'0'..=b'3',
+                b @ b'0'..=b'7',
+                c @ b'0'..=b'7',

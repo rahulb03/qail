@@ -219,3 +219,114 @@ pub(crate) fn parse_binary_array(bytes: &[u8]) -> Result<RawBinaryArray<'_>, Typ
 /// Decode a one-dimensional, NULL-free binary array into `Vec<T>`, refusing
 /// every shape a `Vec` cannot hold instead of flattening it.
 pub(crate) fn decode_binary_vec<T: FromPg>(
+    bytes: &[u8],
+    target: &str,
+    accepts_element: impl Fn(u32) -> bool,
+) -> Result<Vec<T>, TypeError> {
+    let raw = parse_binary_array(bytes)?;
+    match raw.dimensions.as_slice() {
+        [] => return Ok(Vec::new()),
+        [dim] if dim.lower_bound == 1 => {}
+        [dim] => {
+            return Err(TypeError::InvalidData(format!(
+                "array lower bound {} cannot be represented as {target}; use PgArray",
+                dim.lower_bound
+            )));
+        }
+        _ => {
+            return Err(TypeError::InvalidData(format!(
+                "multidimensional array cannot be represented as {target}; use PgArray"
+            )));
+        }
+    }
+    if !accepts_element(raw.element_oid) {
+        return Err(TypeError::InvalidData(format!(
+            "binary array element OID {} cannot be decoded as {target}; use PgArray with a matching element type",
+            raw.element_oid
+        )));
+    }
+    raw.elements
+        .into_iter()
+        .enumerate()
+        .map(|(idx, element)| match element {
+            Some(bytes) => T::from_pg(bytes, raw.element_oid, 1)
+                .map_err(|e| TypeError::InvalidData(format!("array element {}: {}", idx, e))),
+            None => Err(TypeError::InvalidData(format!(
+                "array element {idx} is NULL, which {target} cannot represent; use PgArray"
+            ))),
+        })
+        .collect()
+}
+
+/// Text element OIDs whose binary form is the UTF-8 text itself.
+pub(crate) fn is_text_like_oid(element_oid: u32) -> bool {
+    matches!(
+        element_oid,
+        oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::NAME
+    )
+}
+
+struct TextArrayParser<'a> {
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    delimiter: char,
+    /// Length seen at each nesting depth; every sibling must match.
+    lens: Vec<Option<usize>>,
+    /// Depth at which elements (not sub-arrays) appear.
+    leaf_depth: Option<usize>,
+    elements: Vec<Option<String>>,
+}
+
+fn invalid(msg: impl Into<String>) -> TypeError {
+    TypeError::InvalidData(msg.into())
+}
+
+/// Parse `array_out` text: optional `[lb:ub]...=` bounds, then nested braces.
+fn parse_text_array(
+    s: &str,
+    delimiter: char,
+) -> Result<(Vec<ArrayDimension>, Vec<Option<String>>), TypeError> {
+    let (bounds, body) = match s.strip_prefix('[') {
+        Some(_) => {
+            let eq = s
+                .find("={")
+                .ok_or_else(|| invalid("array bounds must be followed by '='"))?;
+            (Some(parse_text_bounds(&s[..eq])?), &s[eq + 1..])
+        }
+        None => (None, s),
+    };
+
+    let mut parser = TextArrayParser {
+        chars: body.chars().peekable(),
+        delimiter,
+        lens: Vec::new(),
+        leaf_depth: None,
+        elements: Vec::new(),
+    };
+    if parser.chars.peek() != Some(&'{') {
+        return Err(invalid("Array must be enclosed in braces"));
+    }
+    parser.parse_level(0)?;
+    if parser.chars.next().is_some() {
+        return Err(invalid(
+            "array has trailing characters after its closing brace",
+        ));
+    }
+
+    if parser.elements.is_empty() {
+        if bounds.is_some() {
+            return Err(invalid("empty array cannot carry explicit bounds"));
+        }
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let lens: Vec<usize> = parser
+        .lens
+        .iter()
+        .map(|len| len.ok_or_else(|| invalid("array has an empty sub-array")))
+        .collect::<Result<_, _>>()?;
+    let dimensions = match bounds {
+        None => lens
+            .iter()
+            .map(|&len| ArrayDimension {
+                len,
+                lower_bound: 1,

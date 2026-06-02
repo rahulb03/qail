@@ -196,3 +196,102 @@ it is not an identity broker and does not replace enterprise SSO tooling.
     };
 
     let _driver = PgDriver::connect_with_options(
+        "db.internal", 5432, "app_user", "app_db", None, options
+    ).await?;
+}
+```
+
+### Unix Socket
+
+```rust
+let conn = PgConnection::connect_unix(
+    "/var/run/postgresql",  // socket directory
+    "user",
+    "db"
+).await?;
+```
+
+---
+
+## AST-Native Queries
+
+All queries are constructed through the typed AST — no raw SQL strings.
+
+```rust
+use qail_core::Qail;
+
+let cmd = Qail::get("users").select_all().limit(10);
+
+// Fetch all rows
+let rows = driver.fetch_all(&cmd).await?;
+
+// Fetch one row
+let row = driver.fetch_one(&cmd).await?;
+
+// Execute mutation (returns affected rows)
+let affected = driver.execute(&cmd).await?;
+```
+
+---
+
+## Statement Cache (LRU)
+
+Prepared statements are cached automatically. The AST is hashed by structure, so identical query shapes reuse the same prepared statement.
+
+Cached execution includes one-shot self-heal for common server-side invalidation cases
+(`prepared statement does not exist`, `cached plan must be replanned`): local cache state is
+cleared and the statement is retried once automatically.
+
+```rust
+// Cache is bounded (default: 100 statements)
+// Auto-evicts least recently used when full
+
+let (size, capacity) = driver.cache_stats();  // (42, 100)
+
+// Manual clear if needed
+driver.clear_cache();
+```
+
+| Method | Description |
+|--------|-------------|
+| `fetch_all()` | Uses cache (~25,000 q/s) |
+| `fetch_all_with_format(cmd, ResultFormat::Binary)` | Cached fetch with binary column format |
+| `fetch_all_uncached()` | Skips cache |
+| `fetch_all_uncached_with_format(...)` | Uncached fetch with text/binary result format |
+| `cache_stats()` | Returns (current, max) |
+| `clear_cache()` | Frees all cached statements |
+
+---
+
+## Pipeline Methods
+
+Pipelining sends multiple queries in a **single network round-trip**. This is the key to high throughput. Choose based on your needs:
+
+```
+Do you need return values from each query?
+├── Yes
+│   └── pipeline_ast()              — full parse/bind/execute per query, returns rows
+│
+└── No (fire-and-forget mutations)
+    ├── Repeating the same query shape with different params?
+    │   ├── pipeline_ast_cached()   — hash-based statement reuse
+    │   └── pipeline_prepared_fast()— named prepared statement reuse
+    │
+    └── Different query shapes?
+        ├── pipeline_ast_fast()     — parse+bind+execute, discard results
+        ├── pipeline_simple_fast()  — simple query protocol (no params)
+        └── pipeline_bytes_fast()   — pre-encoded buffers (fastest possible)
+```
+
+### Quick Reference
+
+| Method | Returns Rows? | Statement Caching | Relative Speed |
+|--------|:---:|:---:|:---:|
+| `pipeline_ast()` | ✅ | Hash-based | ★★★ |
+| `pipeline_ast_fast()` | ❌ | None | ★★★★ |
+| `pipeline_ast_cached()` | ❌ | Hash + LRU | ★★★★★ |
+| `pipeline_bytes_fast()` | ❌ | Pre-encoded | ★★★★★ |
+| `pipeline_prepared_fast()` | ❌ | Named | ★★★★★ |
+| `pipeline_prepared_zerocopy()` | ❌ | Named + zero-copy | ★★★★★ |
+| `pipeline_prepared_ultra()` | ❌ | Named + ultra | ★★★★★+ |
+

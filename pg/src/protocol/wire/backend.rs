@@ -104,3 +104,109 @@ impl BackendMessage {
                 }
                 BackendMessage::EmptyQueryResponse
             }
+            b'N' => BackendMessage::NoticeResponse(Self::parse_error_fields(payload)?),
+            _ => return Err(format!("Unknown message type: {}", msg_type as char)),
+        };
+
+        Ok((message, frame_len))
+    }
+
+    fn decode_auth(payload: &[u8]) -> Result<Self, String> {
+        if payload.len() < 4 {
+            return Err("Auth payload too short".to_string());
+        }
+        let auth_type = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+        match auth_type {
+            0 => {
+                if payload.len() != 4 {
+                    return Err(format!(
+                        "AuthenticationOk invalid payload length: {}",
+                        payload.len()
+                    ));
+                }
+                Ok(BackendMessage::AuthenticationOk)
+            }
+            2 => {
+                if payload.len() != 4 {
+                    return Err(format!(
+                        "AuthenticationKerberosV5 invalid payload length: {}",
+                        payload.len()
+                    ));
+                }
+                Ok(BackendMessage::AuthenticationKerberosV5)
+            }
+            3 => {
+                if payload.len() != 4 {
+                    return Err(format!(
+                        "AuthenticationCleartextPassword invalid payload length: {}",
+                        payload.len()
+                    ));
+                }
+                Ok(BackendMessage::AuthenticationCleartextPassword)
+            }
+            5 => {
+                if payload.len() != 8 {
+                    return Err("MD5 auth payload too short (need salt)".to_string());
+                }
+                let mut salt = [0u8; 4];
+                salt.copy_from_slice(&payload[4..8]);
+                Ok(BackendMessage::AuthenticationMD5Password(salt))
+            }
+            6 => {
+                if payload.len() != 4 {
+                    return Err(format!(
+                        "AuthenticationSCMCredential invalid payload length: {}",
+                        payload.len()
+                    ));
+                }
+                Ok(BackendMessage::AuthenticationSCMCredential)
+            }
+            7 => {
+                if payload.len() != 4 {
+                    return Err(format!(
+                        "AuthenticationGSS invalid payload length: {}",
+                        payload.len()
+                    ));
+                }
+                Ok(BackendMessage::AuthenticationGSS)
+            }
+            8 => Ok(BackendMessage::AuthenticationGSSContinue(
+                payload[4..].to_vec(),
+            )),
+            9 => {
+                if payload.len() != 4 {
+                    return Err(format!(
+                        "AuthenticationSSPI invalid payload length: {}",
+                        payload.len()
+                    ));
+                }
+                Ok(BackendMessage::AuthenticationSSPI)
+            }
+            10 => {
+                // SASL - parse mechanism list
+                let mut mechanisms = Vec::new();
+                let mut pos = 4;
+                while pos < payload.len() {
+                    if payload[pos] == 0 {
+                        break; // list terminator
+                    }
+                    let end = payload[pos..]
+                        .iter()
+                        .position(|&b| b == 0)
+                        .map(|p| pos + p)
+                        .ok_or("SASL mechanism list missing null terminator")?;
+                    mechanisms.push(decode_utf8(&payload[pos..end], "SASL mechanism")?);
+                    pos = end + 1;
+                }
+                if pos >= payload.len() {
+                    return Err("SASL mechanism list missing final terminator".to_string());
+                }
+                if pos + 1 != payload.len() {
+                    return Err("SASL mechanism list has trailing bytes".to_string());
+                }
+                if mechanisms.is_empty() {
+                    return Err("SASL mechanism list is empty".to_string());
+                }
+                Ok(BackendMessage::AuthenticationSASL(mechanisms))
+            }
+            11 => {
