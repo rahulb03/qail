@@ -442,3 +442,114 @@ impl Qail {
         self
     }
 
+    /// `RETURNING WITH (OLD AS before, NEW AS after)` (PostgreSQL 18).
+    ///
+    /// Renames the row aliases that RETURNING expressions qualify columns
+    /// with, e.g. `.returning(["o.status", "n.status"])` after
+    /// `.returning_aliases(Some("o"), Some("n"))`. Both `None` clears it.
+    pub fn returning_aliases(mut self, before: Option<&str>, after: Option<&str>) -> Self {
+        let aliases = crate::ast::ReturningAliases {
+            before: before.map(str::to_string),
+            after: after.map(str::to_string),
+        };
+        self.returning_aliases = aliases.sql_parts().is_some().then_some(aliases);
+        self
+    }
+
+    /// Add payload values (INSERT positional).
+    pub fn values<I, V>(mut self, vals: I) -> Self
+    where
+        I: IntoIterator<Item = V>,
+        V: Into<Value>,
+    {
+        self.cages.push(Cage {
+            kind: CageKind::Payload,
+            conditions: vals
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| Condition {
+                    left: Expr::Named(format!("${}", i + 1)),
+                    op: Operator::Eq,
+                    value: v.into(),
+                    is_array_unnest: false,
+                })
+                .collect(),
+            logical_op: LogicalOp::And,
+        });
+        self
+    }
+
+    /// Set a column = value pair for UPDATE or INSERT.
+    pub fn set_value(mut self, column: impl AsRef<str>, value: impl Into<Value>) -> Self {
+        let payload_cage = self
+            .cages
+            .iter_mut()
+            .find(|c| matches!(c.kind, CageKind::Payload));
+
+        let condition = Condition {
+            left: Expr::Named(column.as_ref().to_string()),
+            op: Operator::Eq,
+            value: value.into(),
+            is_array_unnest: false,
+        };
+
+        if let Some(cage) = payload_cage {
+            // Collapse only IDEMPOTENT duplicates: the exact same column,
+            // operator, value, and array flag. `.with_rls(ctx)` called
+            // before the payload is built auto-sets the tenant column; an
+            // explicit `.set_value("tenant_id", <same ctx tenant>)` after
+            // it must not fail the INSERT with "assigns column more than
+            // once" (production usage metering, 2026-08-24). A CONFLICTING
+            // duplicate is preserved on purpose so the existing encoder
+            // error still fires — a later set_value must never be able to
+            // silently override an injected RLS scope value.
+            let idempotent = cage.conditions.iter().any(|cond| {
+                matches!((&cond.left, &condition.left),
+                    (Expr::Named(a), Expr::Named(b)) if a == b)
+                    && cond.op == condition.op
+                    && cond.value == condition.value
+                    && cond.is_array_unnest == condition.is_array_unnest
+            });
+            if !idempotent {
+                cage.conditions.push(condition);
+            }
+        } else {
+            self.cages.push(Cage {
+                kind: CageKind::Payload,
+                conditions: vec![condition],
+                logical_op: LogicalOp::And,
+            });
+        }
+        self
+    }
+
+    /// Set value only if Some, skip entirely if None
+    /// This is ergonomic for optional fields - the column is not included in the INSERT at all if None
+    pub fn set_opt<T>(self, column: impl AsRef<str>, value: Option<T>) -> Self
+    where
+        T: Into<Value>,
+    {
+        match value {
+            Some(v) => self.set_value(column, v),
+            None => self, // Skip entirely, don't add column
+        }
+    }
+
+    /// Set column to COALESCE(new_value, existing_column) for partial updates.
+    ///
+    /// This is useful for UPDATE operations where you want to keep the existing
+    /// value if the new value is NULL.
+    ///
+    /// # Example
+    /// ```ignore
+    /// Qail::set("users")
+    ///     .set_coalesce("name", "Alice")  // name = COALESCE('Alice', name)
+    ///     .eq("id", 1)
+    /// ```
+    pub fn set_coalesce(mut self, column: impl AsRef<str>, value: impl Into<Value>) -> Self {
+        use crate::ast::builders::coalesce;
+
+        let col_name = column.as_ref().to_string();
+        let coalesce_expr =
+            coalesce([Expr::Literal(value.into()), Expr::Named(col_name.clone())]).build();
+

@@ -234,3 +234,121 @@ function chunkMarkdown({ rel, text, kind, weight, idPrefix, idBase }) {
     merged.push({ ...s });
   }
 
+  const chunks = [];
+  for (const s of merged) {
+    const headingPath = s.headingPath.filter(Boolean);
+    const prefix = headingPath.join(" > ");
+    const pieces = [];
+
+    if (estTokens(s.body) <= HARD_MAX_TOKENS) {
+      pieces.push(s.body);
+    } else {
+      // Overflow: repack fence-aware blocks up to TARGET_TOKENS.
+      const blocks = markdownBlocks(s.body.split(/\r?\n/));
+      let acc = [];
+      let accTok = 0;
+      for (const b of blocks) {
+        const bTok = estTokens(b.text);
+        if (acc.length && accTok + bTok > TARGET_TOKENS) {
+          pieces.push(acc.join("\n\n"));
+          acc = [];
+          accTok = 0;
+        }
+        acc.push(b.text);
+        accTok += bTok;
+      }
+      if (acc.length) pieces.push(acc.join("\n\n"));
+    }
+
+    pieces.forEach((body, i) => {
+      if (!body.trim()) return;
+      const content = `${prefix}\n\n${body}`.trim();
+      const slug = slugify(s.title) + (pieces.length > 1 ? `-${i + 1}` : "");
+      chunks.push({
+        id: `${idPrefix}/${idBase}#${slug}`,
+        path: rel,
+        kind,
+        area: areaFor(rel),
+        title: s.title,
+        headingPath,
+        content,
+        tokens: estTokens(content),
+        weight,
+        dialect: detectDialect(content),
+      });
+    });
+  }
+  return chunks;
+}
+
+/** Turn one Rust example file into chunks, splitting only at `fn ` boundaries. */
+function chunkRust({ rel, text }) {
+  const title = basename(rel, ".rs");
+  const mk = (body, slug, fnName) => {
+    const content = `${rel}\n\n${body}`.trim();
+    const tokens = estTokens(content);
+    const c = {
+      id: `example-code/${title}#${slug}`,
+      path: rel,
+      kind: "example-code",
+      area: areaFor(rel),
+      title: fnName ? `${title}: ${fnName}` : title,
+      headingPath: fnName ? [title, fnName] : [title],
+      content,
+      tokens,
+      weight: 1.0,
+      dialect: detectDialect(body),
+    };
+    // A single fn body can legitimately exceed the hard max: the chunking
+    // contract forbids splitting mid-fn. Flag it so retrieval can budget for it
+    // rather than being surprised by an oversized chunk.
+    if (tokens > HARD_MAX_TOKENS) c.atomic = true;
+    return c;
+  };
+
+  if (estTokens(text) <= HARD_MAX_TOKENS) return [mk(text, "all", null)];
+
+  const lines = text.split(/\r?\n/);
+  const starts = [];
+  for (let i = 0; i < lines.length; i++) {
+    // top-level-ish fn declarations only; never mid-expression
+    const m = lines[i].match(/^\s{0,4}(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)/);
+    if (m) starts.push({ line: i, name: m[1] });
+  }
+  if (starts.length === 0) return [mk(text, "all", null)];
+
+  const chunks = [];
+  const preamble = lines.slice(0, starts[0].line).join("\n").trim();
+  if (preamble) chunks.push(mk(preamble, "preamble", null));
+
+  for (let s = 0; s < starts.length; s++) {
+    const from = starts[s].line;
+    const to = s + 1 < starts.length ? starts[s + 1].line : lines.length;
+    const body = lines.slice(from, to).join("\n").trim();
+    if (!body) continue;
+    chunks.push(mk(body, slugify(starts[s].name) + `-${s + 1}`, starts[s].name));
+  }
+  return chunks;
+}
+
+// ---------------------------------------------------------------- collection
+
+const corpus = [];
+const addAll = (cs) => cs.forEach((c) => corpus.push(c));
+
+// 1. mdbook pages: docs/src/**  (exclude changelog.md)
+{
+  const files = walk(join(REPO, "docs", "src"), (rel) => rel.endsWith(".md"))
+    .filter(({ rel }) => rel !== "docs/src/changelog.md")
+    .sort((a, b) => a.rel.localeCompare(b.rel));
+  if (files.length === 0) throw new Error("no mdbook pages found under docs/src");
+  for (const { abs, rel } of files) {
+    const text = readTextFile(abs, rel);
+    if (text === null) continue;
+    const idBase = rel.replace(/^docs\/src\//, "").replace(/\.md$/, "");
+    addAll(chunkMarkdown({ rel, text, kind: "guide", weight: 2.0, idPrefix: "guide", idBase }));
+  }
+}
+
+// 2. top-level guides: docs/*.md  (docs/internal/** never walked)
+{
