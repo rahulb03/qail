@@ -226,3 +226,117 @@ fn test_string_literal_preserves_nul_for_downstream_rejection() {
 
     let cmd = Qail::get("users").filter("name", Operator::Eq, "Ana\0 O'Reilly");
     let sql = cmd.to_sql();
+
+    assert!(sql.contains('\0'));
+    assert_eq!(sql, "SELECT * FROM users WHERE name = 'Ana\0 O''Reilly'");
+}
+
+#[test]
+fn test_identifier_preserves_nul_for_downstream_rejection() {
+    use crate::ast::Qail;
+
+    let sql = Qail::get("users\0_archive").to_sql();
+
+    assert!(sql.contains('\0'));
+    assert_eq!(sql, "SELECT * FROM \"users\0_archive\"");
+}
+
+#[test]
+fn test_fuzzy_fallback_escapes_rendered_value() {
+    use crate::ast::{Operator, Qail, Value};
+
+    let cmd = Qail::get("users").filter(
+        "name",
+        Operator::Fuzzy,
+        Value::Function("x'; DROP TABLE users; --".to_string()),
+    );
+
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT * FROM users WHERE name ILIKE '%x''; DROP TABLE users; --%'"
+    );
+}
+
+#[test]
+fn test_where_accepts_safe_raw_function_condition_value() {
+    use crate::ast::{Operator, Qail, Value};
+
+    let cmd = Qail::get("users").filter(
+        "updated_at",
+        Operator::Lt,
+        Value::Function("NOW()".to_string()),
+    );
+
+    assert_eq!(cmd.to_sql(), "SELECT * FROM users WHERE updated_at < NOW()");
+}
+
+#[test]
+fn test_where_rejects_unsafe_raw_function_condition_value() {
+    use crate::ast::{Operator, Qail, Value};
+
+    let cmd = Qail::get("users").filter(
+        "updated_at",
+        Operator::Lt,
+        Value::Function("NOW(); DROP TABLE users; --".to_string()),
+    );
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("updated_at < /* ERROR: Invalid function expression */"),
+        "unsafe raw function value should fail closed: {sql}"
+    );
+    assert!(
+        !sql.contains("DROP TABLE"),
+        "unsafe raw function value leaked into WHERE SQL: {sql}"
+    );
+}
+
+#[test]
+fn test_where_rejects_unsafe_named_parameter_value() {
+    use crate::ast::{Operator, Qail, Value};
+
+    let cmd = Qail::get("users").filter(
+        "id",
+        Operator::Eq,
+        Value::NamedParam("id); DROP TABLE users; --".to_string()),
+    );
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("id = /* ERROR: Invalid parameter name */"),
+        "unsafe named parameter should fail closed: {sql}"
+    );
+    assert!(
+        !sql.contains("DROP TABLE"),
+        "unsafe named parameter leaked into WHERE SQL: {sql}"
+    );
+}
+
+#[test]
+fn test_fuzzy_rejects_unsafe_named_parameter_value() {
+    use crate::ast::{Operator, Qail, Value};
+
+    let cmd = Qail::get("users").filter(
+        "name",
+        Operator::Fuzzy,
+        Value::NamedParam("term); DROP TABLE users; --".to_string()),
+    );
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("/* ERROR: Invalid parameter name */"),
+        "unsafe fuzzy named parameter should fail closed: {sql}"
+    );
+    assert!(
+        !sql.contains("DROP TABLE"),
+        "unsafe fuzzy named parameter leaked into WHERE SQL: {sql}"
+    );
+}
+
+// OR conditions - using manual Qail construction
+#[test]
+fn test_or_conditions() {
+    use crate::ast::*;
+    let mut cmd = Qail::get("users");
+    cmd.cages.push(Cage {
+        kind: CageKind::Filter,
