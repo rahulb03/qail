@@ -135,3 +135,141 @@ async fn gssenc_negotiate_server_rejects_n_require_fails() {
         sock.read_exact(&mut buf).await.unwrap();
         sock.write_all(b"N").await.unwrap();
         sock.flush().await.unwrap();
+    });
+
+    let opts = ConnectOptions {
+        gss_enc_mode: GssEncMode::Require,
+        tls_mode: TlsMode::Disable,
+        ..Default::default()
+    };
+
+    let result =
+        PgConnection::connect_with_options("127.0.0.1", port, "test", "testdb", None, opts).await;
+
+    assert!(result.is_err());
+    let msg = format!("{}", result.err().unwrap());
+    assert!(
+        msg.contains("gssencmode=require but server rejected"),
+        "Expected require rejection error, got: {msg}"
+    );
+
+    server.await.unwrap();
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// GSSENCRequest: Server responds 'E' (ErrorMessage)
+// ══════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn gssenc_negotiate_server_error_response() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 8];
+        sock.read_exact(&mut buf).await.unwrap();
+        // Respond with 'E' (ErrorMessage indicator)
+        sock.write_all(b"E").await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let opts = ConnectOptions {
+        gss_enc_mode: GssEncMode::Prefer,
+        tls_mode: TlsMode::Disable,
+        ..Default::default()
+    };
+
+    // With prefer + ServerError, should fall through to plain.
+    // The plain path will fail because the mock is gone, but the
+    // GSSENC negotiation should not error out.
+    let result =
+        PgConnection::connect_with_options("127.0.0.1", port, "test", "testdb", None, opts).await;
+
+    assert!(result.is_err());
+    let msg = format!("{}", result.err().unwrap());
+    // Should NOT contain gssenc error; should be a connection error from the plain path
+    assert!(
+        !msg.contains("gssencmode=require"),
+        "Prefer+ServerError should fall through, got: {msg}"
+    );
+
+    server.await.unwrap();
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// GSSENCRequest: Server responds 'E' — require must fail
+// ══════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn gssenc_negotiate_server_error_require_fails() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 8];
+        sock.read_exact(&mut buf).await.unwrap();
+        sock.write_all(b"E").await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let opts = ConnectOptions {
+        gss_enc_mode: GssEncMode::Require,
+        tls_mode: TlsMode::Disable,
+        ..Default::default()
+    };
+
+    let result =
+        PgConnection::connect_with_options("127.0.0.1", port, "test", "testdb", None, opts).await;
+
+    assert!(result.is_err());
+    let msg = format!("{}", result.err().unwrap());
+    assert!(
+        msg.contains("gssencmode=require but server rejected"),
+        "Expected require rejection, got: {msg}"
+    );
+
+    server.await.unwrap();
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// GSSENCRequest: Malformed response (unexpected byte)
+// ══════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn gssenc_negotiate_malformed_response() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 8];
+        sock.read_exact(&mut buf).await.unwrap();
+        // Send a byte that is neither G, N, nor E
+        sock.write_all(b"X").await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let opts = ConnectOptions {
+        gss_enc_mode: GssEncMode::Require,
+        tls_mode: TlsMode::Disable,
+        ..Default::default()
+    };
+
+    let result =
+        PgConnection::connect_with_options("127.0.0.1", port, "test", "testdb", None, opts).await;
+
+    assert!(result.is_err());
+    let msg = format!("{}", result.err().unwrap());
+    assert!(
+        msg.contains("Unexpected response to GSSENCRequest: 0x58"),
+        "Expected malformed response error, got: {msg}"
+    );
+
+    server.await.unwrap();
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// CVE-2021-23222: Buffer-stuffing attack — extra bytes after 'G'
+// ══════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn gssenc_negotiate_buffer_stuffing_attack() {

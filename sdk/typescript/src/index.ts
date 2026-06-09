@@ -204,3 +204,106 @@ export class QailClient {
     async query<T = Record<string, unknown>>(dsl: string): Promise<QueryResponse<T>> {
         return this.request('POST', '/qail', dsl, 'text/plain');
     }
+
+    /** Execute raw Qail DSL via fast protocol (array-of-arrays) */
+    async queryFast(dsl: string): Promise<FastQueryResponse> {
+        return this.request('POST', '/qail/fast', dsl, 'text/plain');
+    }
+
+    /** Execute a batch of Qail DSL queries */
+    async batch<T = Record<string, unknown>>(queries: string[]): Promise<BatchResponse<T>> {
+        return this.request('POST', '/qail/batch', JSON.stringify({ queries }));
+    }
+
+    // ── Utilities ───────────────────────────────────────────────────
+
+    /** Health check */
+    async health(): Promise<HealthResponse> {
+        return this.request('GET', '/health');
+    }
+
+    /** Get OpenAPI spec */
+    async openapi(): Promise<unknown> {
+        return this.request('GET', '/api/_openapi');
+    }
+
+    /** Get schema introspection */
+    async schema(): Promise<unknown> {
+        return this.request('GET', '/api/_schema');
+    }
+
+    /**
+     * Generate TypeScript interfaces from the gateway schema.
+     *
+     * Returns a string containing valid TypeScript interface declarations
+     * that can be written to a `.d.ts` file for type-safe queries.
+     *
+     * @example
+     * ```ts
+     * const types = await qail.generateTypes();
+     * // Write to file: fs.writeFileSync('db.d.ts', types);
+     * ```
+     */
+    async generateTypes(): Promise<string> {
+        return this.requestText('GET', '/api/_schema/typescript');
+    }
+
+    // ── Transactions ────────────────────────────────────────────────
+
+    /** Start a new transaction session */
+    async beginTxn(): Promise<QailTxnSession> {
+        const res = await this.request<TxnBeginResponse>('POST', '/txn/begin');
+        return new QailTxnSession(this, res.txn_id);
+    }
+
+    // ── Realtime (WebSocket) ────────────────────────────────────────
+
+    /** Subscribe to a Postgres LISTEN channel via WebSocket */
+    subscribe(channel: string, onMessage: (payload: string) => void): QailSubscription {
+        let alive = true;
+        let ws: WebSocket | undefined;
+        const WS_CONNECTING = 0;
+        const WS_OPEN = 1;
+
+        void (async () => {
+            try {
+                const token = await this.resolveToken();
+                if (!alive) return;
+
+                const wsUrl = this.buildWebSocketUrl(token);
+                const headers: Record<string, string> = token
+                    ? { Authorization: `Bearer ${token}` }
+                    : {};
+                ws = this.webSocketFactory(wsUrl, { token, headers });
+
+                ws.onopen = () => {
+                    if (!alive) {
+                        ws?.close();
+                        return;
+                    }
+                    ws?.send(JSON.stringify({ type: 'subscribe', channel }));
+                };
+
+                ws.onmessage = (event) => {
+                    if (!alive || typeof event.data !== 'string') return;
+                    try {
+                        const msg = JSON.parse(event.data);
+                        if (msg.channel === channel && msg.payload) {
+                            onMessage(msg.payload);
+                        }
+                    } catch {
+                        // Non-JSON message, ignore
+                    }
+                };
+
+                ws.onclose = () => {
+                    alive = false;
+                };
+            } catch {
+                alive = false;
+            }
+        })();
+
+        return {
+            unsubscribe: () => {
+                alive = false;

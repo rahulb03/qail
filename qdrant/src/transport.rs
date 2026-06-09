@@ -574,3 +574,118 @@ fn grpc_unframe(mut data: Bytes) -> QdrantResult<Bytes> {
         return Err(QdrantError::Decode(format!(
             "Trailing bytes after gRPC response frame: expected {} bytes, got {}",
             len,
+            data.len()
+        )));
+    }
+    if len == 0 {
+        return Ok(Bytes::new());
+    }
+
+    Ok(data.slice(0..len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_grpc_frame() {
+        let message = Bytes::from_static(b"hello");
+        let framed = grpc_frame(message).unwrap();
+
+        assert_eq!(framed.len(), 10);
+        assert_eq!(framed[0], 0);
+        assert_eq!(&framed[1..5], &[0, 0, 0, 5]);
+        assert_eq!(&framed[5..], b"hello");
+    }
+
+    #[test]
+    fn test_grpc_frame_rejects_oversized_message_len() {
+        let len = u32::MAX as usize + 1;
+        let err = grpc_frame_len(len).unwrap_err();
+        assert!(matches!(err, QdrantError::Encode(msg) if msg.contains("too large")));
+    }
+
+    #[test]
+    fn test_grpc_unframe() {
+        let mut data = BytesMut::new();
+        data.put_u8(0);
+        data.put_u32(5);
+        data.extend_from_slice(b"hello");
+
+        let result = grpc_unframe(data.freeze()).unwrap();
+        assert_eq!(&result[..], b"hello");
+    }
+
+    #[test]
+    fn test_grpc_unframe_rejects_compressed_frame() {
+        let mut data = BytesMut::new();
+        data.put_u8(1);
+        data.put_u32(5);
+        data.extend_from_slice(b"hello");
+
+        let err = grpc_unframe(data.freeze()).unwrap_err();
+        assert!(matches!(err, QdrantError::Decode(msg) if msg.contains("compressed")));
+    }
+
+    #[test]
+    fn test_grpc_unframe_rejects_oversized_declared_frame() {
+        let mut data = BytesMut::new();
+        data.put_u8(0);
+        data.put_u32((MAX_GRPC_RESPONSE_BYTES - 4) as u32);
+
+        let err = grpc_unframe(data.freeze()).unwrap_err();
+        assert!(matches!(err, QdrantError::Decode(msg) if msg.contains("too large")));
+    }
+
+    #[test]
+    fn test_grpc_unframe_rejects_trailing_bytes() {
+        let mut data = BytesMut::new();
+        data.put_u8(0);
+        data.put_u32(5);
+        data.extend_from_slice(b"hello");
+        data.extend_from_slice(b"extra");
+
+        let err = grpc_unframe(data.freeze()).unwrap_err();
+        assert!(matches!(err, QdrantError::Decode(msg) if msg.contains("Trailing bytes")));
+    }
+
+    #[test]
+    fn test_grpc_unframe_rejects_zero_length_frame_with_trailing_bytes() {
+        let mut data = BytesMut::new();
+        data.put_u8(0);
+        data.put_u32(0);
+        data.put_u8(0);
+
+        let err = grpc_unframe(data.freeze()).unwrap_err();
+        assert!(matches!(err, QdrantError::Decode(msg) if msg.contains("Trailing bytes")));
+    }
+
+    #[test]
+    fn test_grpc_status_headers_accept_zero_and_missing() {
+        let missing = http::HeaderMap::new();
+        reject_nonzero_grpc_status(&missing).unwrap();
+
+        let mut ok = http::HeaderMap::new();
+        ok.insert("grpc-status", http::HeaderValue::from_static("0"));
+        reject_nonzero_grpc_status(&ok).unwrap();
+    }
+
+    #[test]
+    fn test_grpc_status_headers_reject_nonzero() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("grpc-status", http::HeaderValue::from_static("7"));
+        headers.insert(
+            "grpc-message",
+            http::HeaderValue::from_static("permission denied"),
+        );
+
+        let err = reject_nonzero_grpc_status(&headers).unwrap_err();
+        assert!(
+            matches!(err, QdrantError::Grpc(msg) if msg.contains("gRPC status 7") && msg.contains("permission denied"))
+        );
+    }
+
+    #[test]
+    fn test_default_timeout() {
+        assert_eq!(DEFAULT_TIMEOUT, Duration::from_secs(30));
