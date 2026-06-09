@@ -120,3 +120,126 @@ async fn hybrid_rag_search_flow() {
             price_idr BIGINT,
             created_at TIMESTAMP DEFAULT NOW()
         )",
+        TABLE
+    ))
+    .await
+    .expect("Failed to create PG table");
+    println!("  ✓ PG table '{}' created", TABLE);
+
+    // Create Qdrant collection
+    qd.create_collection(COLLECTION, VECTOR_DIM, QdrantDistance::Cosine, false)
+        .await
+        .expect("Failed to create Qdrant collection");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    println!(
+        "  ✓ Qdrant collection '{}' created (dim={})",
+        COLLECTION, VECTOR_DIM
+    );
+
+    // ── 3. Insert documents into Postgres ───────────────────────────
+    println!("\n▸ Phase 3: Inserting documents into Postgres...");
+    let documents = vec![
+        (
+            1,
+            "Bali Fast Ferry",
+            "Express fast ferry service from Java to Bali. Quick crossing.",
+            "Ketapang",
+            "Gilimanuk",
+            85_000i64,
+        ),
+        (
+            2,
+            "Lombok Scenic Cruise",
+            "Scenic luxury cruise from Bali to Lombok. Beautiful views.",
+            "Padang Bai",
+            "Lembar",
+            350_000,
+        ),
+        (
+            3,
+            "Java Budget Ferry",
+            "Budget ferry connecting East Java ports. Affordable.",
+            "Surabaya",
+            "Madura",
+            25_000,
+        ),
+        (
+            4,
+            "Bali Luxury Yacht",
+            "Private luxury yacht charter around Bali. Premium service.",
+            "Benoa",
+            "Nusa Penida",
+            2_500_000,
+        ),
+        (
+            5,
+            "Fast Lombok Express",
+            "Fast ferry crossing from Bali to Lombok. Speed matters.",
+            "Serangan",
+            "Bangsal",
+            150_000,
+        ),
+        (
+            6,
+            "Java Scenic Ferry",
+            "Scenic ferry ride along Java northern coast. Enjoy the view.",
+            "Semarang",
+            "Karimunjawa",
+            180_000,
+        ),
+        (
+            7,
+            "Bali Budget Boat",
+            "Budget boat transfer to Bali islands. Backpacker friendly.",
+            "Sanur",
+            "Nusa Lembongan",
+            35_000,
+        ),
+    ];
+
+    for (id, title, content, origin, dest, price) in &documents {
+        pg.execute_simple(&format!(
+            "INSERT INTO {} (id, title, content, origin, destination, price_idr) VALUES ({}, '{}', '{}', '{}', '{}', {})",
+            TABLE, id, title, content, origin, dest, price
+        )).await.unwrap();
+    }
+    // Reset sequence
+    pg.execute_simple(&format!(
+        "SELECT setval(pg_get_serial_sequence('{}', 'id'), 7)",
+        TABLE
+    ))
+    .await
+    .ok();
+    println!("  ✓ {} documents inserted into Postgres", documents.len());
+
+    // ── 4. Generate embeddings and upsert to Qdrant ─────────────────
+    println!("\n▸ Phase 4: Generating embeddings and upserting to Qdrant...");
+    let points: Vec<Point> = documents
+        .iter()
+        .map(|(id, title, content, origin, dest, price)| {
+            let text = format!("{} {} {} {}", title, content, origin, dest);
+            let embedding = fake_embed(&text);
+            Point::new(*id as u64, embedding)
+                .with_payload("title", *title)
+                .with_payload("price_idr", *price)
+        })
+        .collect();
+
+    qd.upsert(COLLECTION, &points, false)
+        .await
+        .expect("Qdrant upsert failed");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    println!("  ✓ {} embeddings upserted to Qdrant", points.len());
+
+    // ── 5. Semantic search: "fast Bali ferry" ───────────────────────
+    println!("\n▸ Phase 5: Semantic search — 'fast Bali ferry'...");
+    let query_embedding = fake_embed("fast Bali ferry");
+    println!("  Query vector: {:?}", query_embedding);
+
+    let search_results = qd
+        .search(COLLECTION, &query_embedding, 3, None)
+        .await
+        .expect("Qdrant search failed");
+
+    println!("  Qdrant returned {} results:", search_results.len());
+    let matched_ids: Vec<u64> = search_results

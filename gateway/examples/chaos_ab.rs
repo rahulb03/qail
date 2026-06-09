@@ -290,3 +290,149 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await;
     let _ = attack(
+        "warmup-gateway",
+        &config.gateway_url,
+        endpoint,
+        5,
+        Duration::from_secs(2),
+        &client,
+    )
+    .await;
+
+    let mut all_results: Vec<(String, Vec<Stats>)> = Vec::new();
+
+    // Run at different concurrency levels
+    for concurrency in [
+        config.concurrency,
+        config.concurrency * 2,
+        config.concurrency * 4,
+    ] {
+        println!(
+            "\n  ── {} concurrent workers, {}s ──",
+            concurrency,
+            config.duration.as_secs()
+        );
+
+        let engine_stats = attack(
+            &format!("Engine REST ({concurrency}c)"),
+            &config.engine_url,
+            endpoint,
+            concurrency,
+            config.duration,
+            &client,
+        )
+        .await;
+
+        let gateway_stats = attack(
+            &format!("Qail Gateway ({concurrency}c)"),
+            &config.gateway_url,
+            endpoint,
+            concurrency,
+            config.duration,
+            &client,
+        )
+        .await;
+
+        // Quick comparison
+        let speedup = gateway_stats.qps / engine_stats.qps.max(1.0);
+        println!(
+            "\n  → Gateway is {:.1}× the throughput of Engine at {}c",
+            speedup, concurrency
+        );
+
+        all_results.push((
+            format!("{}c", concurrency),
+            vec![engine_stats, gateway_stats],
+        ));
+    }
+
+    // ==== Test 2: GET /api/harbors?limit=5 (paginated) ====
+    println!("\n\n🔥 TEST 2: GET /api/harbors?limit=5 — Paginated (small)");
+    let endpoint2 = "/api/harbors?limit=5";
+
+    let engine_s = attack(
+        "Engine REST (paginated)",
+        &config.engine_url,
+        endpoint2,
+        config.concurrency,
+        config.duration,
+        &client,
+    )
+    .await;
+
+    let gateway_s = attack(
+        "Qail Gateway (paginated)",
+        &config.gateway_url,
+        endpoint2,
+        config.concurrency,
+        config.duration,
+        &client,
+    )
+    .await;
+
+    let speedup2 = gateway_s.qps / engine_s.qps.max(1.0);
+    println!(
+        "\n  → Gateway is {:.1}× the throughput of Engine (paginated)",
+        speedup2
+    );
+
+    // ==== Final Summary ====
+    println!(
+        "\n\n╔══════════════════════════════════════════════════════════════════════════════════════════╗"
+    );
+    println!(
+        "║  FINAL RESULTS                                                                         ║"
+    );
+    println!(
+        "╠══════════════════════════════════════════════════════════════════════════════════════════╣"
+    );
+
+    for (label, stats) in &all_results {
+        for s in stats {
+            println!(
+                "║  {:40} {:>7.0} QPS  p50 {:>8.2}ms  p99 {:>8.2}ms  ok={} err={} ║",
+                s.label,
+                s.qps,
+                s.p50.as_secs_f64() * 1000.0,
+                s.p99.as_secs_f64() * 1000.0,
+                s.ok,
+                s.errors,
+            );
+        }
+        if stats.len() == 2 {
+            let ratio = stats[1].qps / stats[0].qps.max(1.0);
+            println!(
+                "║  {:40} → Gateway = {:.1}× Engine{}║",
+                label,
+                ratio,
+                " ".repeat(30 - format!("{:.1}", ratio).len()),
+            );
+        }
+    }
+
+    // Paginated
+    println!(
+        "║  {:40} {:>7.0} QPS  p50 {:>8.2}ms  p99 {:>8.2}ms  ok={} err={} ║",
+        engine_s.label,
+        engine_s.qps,
+        engine_s.p50.as_secs_f64() * 1000.0,
+        engine_s.p99.as_secs_f64() * 1000.0,
+        engine_s.ok,
+        engine_s.errors
+    );
+    println!(
+        "║  {:40} {:>7.0} QPS  p50 {:>8.2}ms  p99 {:>8.2}ms  ok={} err={} ║",
+        gateway_s.label,
+        gateway_s.qps,
+        gateway_s.p50.as_secs_f64() * 1000.0,
+        gateway_s.p99.as_secs_f64() * 1000.0,
+        gateway_s.ok,
+        gateway_s.errors
+    );
+
+    println!(
+        "╚══════════════════════════════════════════════════════════════════════════════════════════╝"
+    );
+
+    Ok(())
+}
