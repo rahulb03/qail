@@ -429,3 +429,111 @@ async function handleMcpPost(request: Request, env: Env, origin: string | null):
 
     return new Response(response, {
         status,
+        headers: baseHeaders(origin, { "Content-Type": "application/json" }),
+    });
+}
+
+/**
+ * Cloudflare rate-limiting binding. Optional so `wrangler dev` and any
+ * deployment without the binding still run — the limiter is then skipped rather
+ * than crashing, and the absence is visible at /mcp/health.
+ */
+interface Env {
+    RATE_LIMITER?: DurableObjectNamespace;
+}
+
+/** Build metadata, for humans and for the docs-site drift check. */
+function handleHealth(env: Env, origin: string | null): Response {
+    return new Response(
+        JSON.stringify(
+            {
+                status: "ok",
+                qail_version: version(),
+                protocol_version: PROTOCOL_VERSION,
+                transport: "streamable-http",
+                stateless: true,
+                rate_limited: Boolean(env.RATE_LIMITER),
+            },
+            null,
+            2,
+        ),
+        { status: 200, headers: baseHeaders(origin, { "Content-Type": "application/json" }) },
+    );
+}
+
+export { RateLimiter };
+
+export default {
+    async fetch(request: Request, env: Env): Promise<Response> {
+        const url = new URL(request.url);
+        const path = url.pathname.replace(/\/+$/, "") || "/";
+        const origin = request.headers.get("Origin");
+
+        // The transport spec requires servers to validate Origin, to stop a
+        // page on an attacker's domain from driving this server with the
+        // victim's network position (DNS rebinding). A browser always sends
+        // Origin; native clients never do, so an absent Origin is allowed and
+        // a present-but-unrecognised one is refused outright.
+        if (origin !== null && !isAllowedOrigin(origin)) {
+            return new Response(
+                JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: null,
+                    error: { code: -32600, message: `Origin not allowed: ${origin}` },
+                }),
+                {
+                    status: 403,
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Cache-Control": "no-store",
+                        Vary: "Origin",
+                    },
+                },
+            );
+        }
+
+        if (request.method === "OPTIONS") {
+            return new Response(null, { status: 204, headers: baseHeaders(origin) });
+        }
+
+        if (path === "/mcp/health" || path === "/health") {
+            return handleHealth(env, origin);
+        }
+
+        if (path !== "/mcp" && path !== "/") {
+            return rpcError(-32600, `Not found: ${url.pathname}`, 404, origin);
+        }
+
+        switch (request.method) {
+            case "POST":
+                return handleMcpPost(request, env, origin);
+
+            // This server offers no server-initiated stream and has no session
+            // to tear down, so both are 405 rather than unimplemented stubs.
+            case "GET":
+            case "DELETE":
+                return new Response(
+                    JSON.stringify({
+                        jsonrpc: "2.0",
+                        id: null,
+                        error: {
+                            code: -32600,
+                            message:
+                                "This MCP server is stateless: it supports POST only. " +
+                                "There is no server-initiated stream (GET) and no session to delete (DELETE).",
+                        },
+                    }),
+                    {
+                        status: 405,
+                        headers: baseHeaders(origin, {
+                            "Content-Type": "application/json",
+                            Allow: "POST, OPTIONS",
+                        }),
+                    },
+                );
+
+            default:
+                return rpcError(-32600, `Method not allowed: ${request.method}`, 405, origin);
+        }
+    },
+};
