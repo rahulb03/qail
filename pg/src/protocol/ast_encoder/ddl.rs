@@ -693,3 +693,235 @@ fn references_target_to_sql(target: &str) -> String {
         columns
             .iter()
             .map(|col| escape_identifier(col))
+            .collect::<Vec<_>>()
+            .join(", "),
+        tail
+    )
+}
+
+fn fk_action_option_to_sql(action: &str) -> Option<&'static str> {
+    match action
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', " ")
+        .as_str()
+    {
+        "cascade" => Some("CASCADE"),
+        "restrict" => Some("RESTRICT"),
+        "no action" => Some("NO ACTION"),
+        "set null" => Some("SET NULL"),
+        "set default" => Some("SET DEFAULT"),
+        _ => None,
+    }
+}
+
+fn fk_deferrable_option_to_sql(deferrable: &str) -> Option<&'static str> {
+    match deferrable
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', " ")
+        .as_str()
+    {
+        "deferrable" => Some("DEFERRABLE"),
+        "deferrable initially deferred" | "initially deferred" => {
+            Some("DEFERRABLE INITIALLY DEFERRED")
+        }
+        "deferrable initially immediate" | "initially immediate" => {
+            Some("DEFERRABLE INITIALLY IMMEDIATE")
+        }
+        _ => None,
+    }
+}
+
+/// `EXCLUDE ...` definition body, validated as one statement fragment.
+fn checked_exclude_definition(definition: &str) -> Result<&str, crate::protocol::EncodeError> {
+    let definition = definition.trim();
+    let well_formed = definition
+        .get(..7)
+        .is_some_and(|keyword| keyword.eq_ignore_ascii_case("EXCLUDE"))
+        && definition
+            .get(7..)
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        && !definition.contains('\0')
+        && !contains_unquoted_statement_delimiter(definition);
+    if !well_formed {
+        return Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "invalid EXCLUDE constraint definition: {definition:?}"
+        )));
+    }
+    Ok(definition)
+}
+
+/// `in_alter`: the constraint is encoded for `ALTER TABLE ... ADD`. PostgreSQL
+/// silently ignores NOT VALID inside CREATE TABLE, so it is rejected there.
+fn encode_table_constraint(
+    constraint: &TableConstraint,
+    buf: &mut BytesMut,
+    in_alter: bool,
+) -> Result<(), crate::protocol::EncodeError> {
+    match constraint {
+        TableConstraint::Unique(cols) => {
+            buf.extend_from_slice(b"UNIQUE (");
+            push_joined_ident_list(buf, cols);
+            buf.extend_from_slice(b")");
+        }
+        TableConstraint::PrimaryKey(cols) => {
+            buf.extend_from_slice(b"PRIMARY KEY (");
+            push_joined_ident_list(buf, cols);
+            buf.extend_from_slice(b")");
+        }
+        TableConstraint::TemporalKey {
+            name,
+            primary,
+            columns,
+            period,
+        } => {
+            if let Some(name) = name {
+                buf.extend_from_slice(b"CONSTRAINT ");
+                push_identifier(buf, name);
+                buf.extend_from_slice(b" ");
+            }
+            buf.extend_from_slice(if *primary {
+                b"PRIMARY KEY (" as &[u8]
+            } else {
+                b"UNIQUE ("
+            });
+            for column in columns {
+                push_identifier(buf, column);
+                buf.extend_from_slice(b", ");
+            }
+            push_identifier(buf, period);
+            buf.extend_from_slice(b" WITHOUT OVERLAPS)");
+        }
+        TableConstraint::Check {
+            name,
+            expr,
+            not_valid,
+            not_enforced,
+        } => {
+            if *not_valid && !in_alter {
+                return Err(crate::protocol::EncodeError::InvalidAst(
+                    "NOT VALID CHECK constraints require ALTER TABLE ADD".to_string(),
+                ));
+            }
+            let expr = checked_sql_expr_fragment(expr, "check constraint expression")?;
+            if let Some(name) = name {
+                buf.extend_from_slice(b"CONSTRAINT ");
+                push_identifier(buf, name);
+                buf.extend_from_slice(b" ");
+            }
+            buf.extend_from_slice(b"CHECK (");
+            buf.extend_from_slice(expr.as_bytes());
+            buf.extend_from_slice(b")");
+            if *not_enforced {
+                buf.extend_from_slice(b" NOT ENFORCED");
+            }
+            if *not_valid {
+                buf.extend_from_slice(b" NOT VALID");
+            }
+        }
+        TableConstraint::Exclude { name, definition } => {
+            let definition = checked_exclude_definition(definition)?;
+            buf.extend_from_slice(b"CONSTRAINT ");
+            push_identifier(buf, name);
+            buf.extend_from_slice(b" ");
+            buf.extend_from_slice(definition.as_bytes());
+        }
+        TableConstraint::ForeignKey {
+            name,
+            columns,
+            ref_table,
+            ref_columns,
+            period,
+            on_delete,
+            on_update,
+            deferrable,
+            options,
+        } => {
+            if options.not_valid && !in_alter {
+                return Err(crate::protocol::EncodeError::InvalidAst(
+                    "NOT VALID foreign keys require ALTER TABLE ADD".to_string(),
+                ));
+            }
+            if let Some(name) = name {
+                buf.extend_from_slice(b"CONSTRAINT ");
+                push_identifier(buf, name);
+                buf.extend_from_slice(b" ");
+            }
+            buf.extend_from_slice(b"FOREIGN KEY (");
+            push_fk_column_list(buf, columns, *period)?;
+            buf.extend_from_slice(b") REFERENCES ");
+            push_identifier(buf, ref_table);
+            buf.extend_from_slice(b"(");
+            push_fk_column_list(buf, ref_columns, *period)?;
+            buf.extend_from_slice(b")");
+            if options.match_full {
+                buf.extend_from_slice(b" MATCH FULL");
+            }
+            if let Some(action) = on_delete {
+                let Some(action) = fk_action_option_to_sql(action) else {
+                    return Err(crate::protocol::EncodeError::InvalidAst(
+                        "invalid foreign key ON DELETE action".to_string(),
+                    ));
+                };
+                buf.extend_from_slice(b" ON DELETE ");
+                buf.extend_from_slice(action.as_bytes());
+                if !options.on_delete_columns.is_empty() {
+                    if !matches!(action, "SET NULL" | "SET DEFAULT") {
+                        return Err(crate::protocol::EncodeError::InvalidAst(
+                            "ON DELETE column list requires SET NULL or SET DEFAULT".to_string(),
+                        ));
+                    }
+                    buf.extend_from_slice(b" (");
+                    push_joined_ident_list(buf, &options.on_delete_columns);
+                    buf.extend_from_slice(b")");
+                }
+            } else if !options.on_delete_columns.is_empty() {
+                return Err(crate::protocol::EncodeError::InvalidAst(
+                    "ON DELETE column list requires SET NULL or SET DEFAULT".to_string(),
+                ));
+            }
+            if let Some(action) = on_update {
+                let Some(action) = fk_action_option_to_sql(action) else {
+                    return Err(crate::protocol::EncodeError::InvalidAst(
+                        "invalid foreign key ON UPDATE action".to_string(),
+                    ));
+                };
+                buf.extend_from_slice(b" ON UPDATE ");
+                buf.extend_from_slice(action.as_bytes());
+            }
+            if let Some(deferrable) = deferrable {
+                let Some(deferrable) = fk_deferrable_option_to_sql(deferrable) else {
+                    return Err(crate::protocol::EncodeError::InvalidAst(
+                        "invalid foreign key DEFERRABLE clause".to_string(),
+                    ));
+                };
+                buf.extend_from_slice(b" ");
+                buf.extend_from_slice(deferrable.as_bytes());
+            }
+            if options.not_enforced {
+                buf.extend_from_slice(b" NOT ENFORCED");
+            }
+            if options.not_valid {
+                buf.extend_from_slice(b" NOT VALID");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_column_check_constraint(
+    name: &str,
+    vals: &[String],
+    buf: &mut BytesMut,
+) -> Result<(), crate::protocol::EncodeError> {
+    if vals.len() == 1
+        && vals[0]
+            .trim_start()
+            .to_ascii_uppercase()
+            .starts_with("CONSTRAINT ")
+    {
+        buf.extend_from_slice(b" ");
+        if vals[0].contains('\0') || contains_unquoted_statement_delimiter(&vals[0]) {
+            return Err(crate::protocol::EncodeError::InvalidAst(format!(
+                "invalid column check constraint for {name:?}: {:?}",
