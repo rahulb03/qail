@@ -348,3 +348,120 @@ fn parse_copy_data_message(payload: &[u8]) -> PgResult<ReplicationStreamMessage>
                 reply_requested,
             }))
         }
+        tag => Err(PgError::Protocol(format!(
+            "Unsupported replication CopyData tag '{}'",
+            if tag.is_ascii_graphic() {
+                tag as char
+            } else {
+                '?'
+            }
+        ))),
+    }
+}
+
+fn postgres_epoch_micros_now() -> i64 {
+    const PG_UNIX_EPOCH_DIFF_SECS: i64 = 946_684_800;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let unix_micros = (now.as_secs() as i64) * 1_000_000 + i64::from(now.subsec_micros());
+    unix_micros - PG_UNIX_EPOCH_DIFF_SECS * 1_000_000
+}
+
+fn build_standby_status_update_payload(
+    write_lsn: u64,
+    flush_lsn: u64,
+    apply_lsn: u64,
+    reply_requested: bool,
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(1 + 8 + 8 + 8 + 8 + 1);
+    payload.push(b'r');
+    payload.extend_from_slice(&write_lsn.to_be_bytes());
+    payload.extend_from_slice(&flush_lsn.to_be_bytes());
+    payload.extend_from_slice(&apply_lsn.to_be_bytes());
+    payload.extend_from_slice(&postgres_epoch_micros_now().to_be_bytes());
+    payload.push(if reply_requested { 1 } else { 0 });
+    payload
+}
+
+#[inline]
+fn return_with_desync<T>(conn: &mut PgConnection, err: PgError) -> PgResult<T> {
+    if matches!(
+        err,
+        PgError::Protocol(_) | PgError::Connection(_) | PgError::Timeout(_)
+    ) {
+        conn.mark_io_desynced();
+    }
+    Err(err)
+}
+
+impl PgConnection {
+    #[inline]
+    fn ensure_replication_mode(&self, operation: &str) -> PgResult<()> {
+        if self.replication_mode_enabled {
+            return Ok(());
+        }
+        Err(PgError::Protocol(format!(
+            "{} requires connection startup param replication=database",
+            operation
+        )))
+    }
+
+    #[inline]
+    fn ensure_replication_control_idle(&self, operation: &str) -> PgResult<()> {
+        if !self.replication_stream_active {
+            return Ok(());
+        }
+        Err(PgError::Protocol(format!(
+            "{} cannot run while replication stream is active",
+            operation
+        )))
+    }
+
+    #[inline]
+    fn advance_replication_wal_end(&mut self, source: &str, wal_end: u64) -> PgResult<()> {
+        if let Some(prev_wal_end) = self.last_replication_wal_end
+            && wal_end < prev_wal_end
+        {
+            self.replication_stream_active = false;
+            self.last_replication_wal_end = None;
+            return return_with_desync(
+                self,
+                PgError::Protocol(format!(
+                    "Replication {} wal_end regressed: previous {}, current {}",
+                    source, prev_wal_end, wal_end
+                )),
+            );
+        }
+        self.last_replication_wal_end = Some(wal_end);
+        Ok(())
+    }
+
+    /// Run `IDENTIFY_SYSTEM` on a replication connection.
+    pub async fn identify_system(&mut self) -> PgResult<IdentifySystem> {
+        self.ensure_replication_mode("IDENTIFY_SYSTEM")?;
+        self.ensure_replication_control_idle("IDENTIFY_SYSTEM")?;
+        let rows = self.simple_query("IDENTIFY_SYSTEM").await?;
+        let row = rows
+            .first()
+            .ok_or_else(|| PgError::Protocol("IDENTIFY_SYSTEM returned no rows".to_string()))?;
+        parse_identify_system_row(row)
+    }
+
+    /// Create a logical replication slot.
+    ///
+    /// `slot_name` and `output_plugin` are strict SQL identifiers.
+    pub async fn create_logical_replication_slot(
+        &mut self,
+        slot_name: &str,
+        output_plugin: &str,
+        temporary: bool,
+        two_phase: bool,
+    ) -> PgResult<ReplicationSlotInfo> {
+        self.ensure_replication_mode("CREATE_REPLICATION_SLOT")?;
+        self.ensure_replication_control_idle("CREATE_REPLICATION_SLOT")?;
+        let sql = build_create_logical_replication_slot_sql(
+            slot_name,
+            output_plugin,
+            temporary,
+            two_phase,

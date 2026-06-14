@@ -96,3 +96,101 @@ impl GatewayState {
             config.max_query_depth,
             config.max_query_filters,
             config.max_query_joins,
+        );
+
+        let allow_list = helpers::load_allow_list(&config)?;
+        let rpc_allow_list = helpers::load_rpc_allow_list_from_config(&config)?;
+        let jwks_store = helpers::load_jwks_store().await;
+
+        let jwt_allowed_algorithms =
+            crate::auth::parse_allowed_algorithms(&config.jwt_allowed_algorithms)?;
+
+        let blocked_tables: HashSet<String> = config.blocked_tables.iter().cloned().collect();
+        let allowed_tables: HashSet<String> = config.allowed_tables.iter().cloned().collect();
+
+        let txn_max = if config.txn_max_sessions > 0 {
+            config.txn_max_sessions
+        } else {
+            std::cmp::max(pool.max_connections() / 2, 2)
+        };
+        let txn_manager = Arc::new(crate::transaction::TransactionSessionManager::new(
+            txn_max,
+            config.txn_session_timeout_secs,
+            config.txn_max_lifetime_secs,
+            config.txn_max_statements_per_session,
+        ));
+        tracing::info!(
+            "Embedded transaction sessions: max_sessions={}, idle_timeout={}s, max_lifetime={}s, max_statements={}",
+            txn_max,
+            config.txn_session_timeout_secs,
+            config.txn_max_lifetime_secs,
+            config.txn_max_statements_per_session
+        );
+        crate::transaction::spawn_reaper(Arc::clone(&txn_manager));
+
+        let state = GatewayState {
+            pool,
+            policy_engine,
+            access_policy,
+            event_engine,
+            schema,
+            cache,
+            config,
+            rate_limiter,
+            tenant_rate_limiter,
+            explain_cache,
+            explain_config: explain_cfg,
+            tenant_semaphore,
+            db_backpressure,
+            user_tenant_map,
+            #[cfg(feature = "qdrant")]
+            qdrant_pool,
+            prometheus_handle,
+            complexity_guard,
+            allow_list,
+            rpc_allow_list,
+            rpc_signature_cache: moka::sync::Cache::builder()
+                .max_capacity(512)
+                .time_to_live(std::time::Duration::from_secs(300))
+                .build(),
+            parse_cache: moka::sync::Cache::builder()
+                .max_capacity(1024)
+                .time_to_live(std::time::Duration::from_secs(300))
+                .build(),
+            idempotency_store: crate::idempotency::IdempotencyStore::production(),
+            jwks_store,
+            jwt_allowed_algorithms,
+            blocked_tables,
+            allowed_tables,
+            transaction_manager: txn_manager,
+        };
+
+        if !state.allowed_tables.is_empty() {
+            tracing::info!(
+                "SECURITY: allowlist mode — {} table(s) allowed for auto-REST: {}",
+                state.allowed_tables.len(),
+                state
+                    .allowed_tables
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        } else if !state.blocked_tables.is_empty() {
+            tracing::info!(
+                "SECURITY: {} table(s) blocked from auto-REST: {}",
+                state.blocked_tables.len(),
+                state
+                    .blocked_tables
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+
+        tracing::info!("Gateway (embedded) initialized");
+
+        Ok(state)
+    }
+}

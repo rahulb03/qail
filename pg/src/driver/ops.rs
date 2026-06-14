@@ -230,3 +230,120 @@ impl PgDriver {
                 ));
             }
         };
+
+        Ok((completed, plan))
+    }
+
+    /// Execute commands with runtime auto strategy.
+    #[inline]
+    pub async fn execute_count_auto(&mut self, cmds: &[Qail]) -> PgResult<usize> {
+        let (completed, _plan) = self.execute_count_auto_with_plan(cmds).await?;
+        Ok(completed)
+    }
+
+    /// Execute multiple Qail ASTs with an explicit pipeline strategy.
+    ///
+    /// Use [`AstPipelineMode::Cached`] for repeated templates in large batches,
+    /// or [`AstPipelineMode::OneShot`] for tiny one-off batches.
+    pub async fn pipeline_execute_count_with_mode(
+        &mut self,
+        cmds: &[Qail],
+        mode: AstPipelineMode,
+    ) -> PgResult<usize> {
+        self.connection
+            .pipeline_execute_count_ast_with_mode(cmds, mode)
+            .await
+    }
+
+    /// Execute multiple Qail ASTs and return full row data.
+    pub async fn pipeline_execute_rows(&mut self, cmds: &[Qail]) -> PgResult<Vec<Vec<PgRow>>> {
+        let raw_results = self.connection.pipeline_execute_rows_ast(cmds).await?;
+
+        let results: Vec<Vec<PgRow>> = raw_results
+            .into_iter()
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|columns| PgRow {
+                        columns,
+                        column_info: None,
+                    })
+                    .collect()
+            })
+            .collect();
+
+        Ok(results)
+    }
+
+    /// Run `EXPLAIN (FORMAT JSON)` on a Qail AST command and return parsed estimates.
+    ///
+    /// Returns `Ok(None)` when PostgreSQL returns an unexpected JSON shape.
+    pub async fn explain_estimate(
+        &mut self,
+        cmd: &Qail,
+    ) -> PgResult<Option<crate::driver::explain::ExplainEstimate>> {
+        let (sql, params) =
+            AstEncoder::encode_cmd_sql(cmd).map_err(|e| PgError::Encode(e.to_string()))?;
+        let explain_sql = format!("EXPLAIN (FORMAT JSON) {}", sql);
+        let rows = self.connection.query(&explain_sql, &params).await?;
+
+        let mut json_output = String::new();
+        for row in &rows {
+            if let Some(Some(val)) = row.first()
+                && let Ok(text) = std::str::from_utf8(val)
+            {
+                json_output.push_str(text);
+            }
+        }
+
+        Ok(crate::driver::explain::parse_explain_json(&json_output))
+    }
+
+    /// Prepare a SQL statement for repeated execution.
+    pub async fn prepare(&mut self, sql: &str) -> PgResult<PreparedStatement> {
+        self.connection.prepare(sql).await
+    }
+
+    /// Execute a prepared statement pipeline in FAST mode (count only).
+    pub async fn pipeline_execute_prepared_count(
+        &mut self,
+        stmt: &PreparedStatement,
+        params_batch: &[Vec<Option<Vec<u8>>>],
+    ) -> PgResult<usize> {
+        self.connection
+            .pipeline_execute_prepared_count(stmt, params_batch)
+            .await
+    }
+
+    /// Bulk insert data using PostgreSQL COPY protocol (AST-native).
+    /// Uses a Qail::Add to get validated table and column names from the AST,
+    /// not user-provided strings. This is the sound, AST-native approach.
+    /// # Example
+    /// ```ignore
+    /// // Create a Qail::Add to define table and columns
+    /// let cmd = Qail::add("users")
+    ///     .columns(["id", "name", "email"]);
+    /// // Bulk insert rows
+    /// let rows: Vec<Vec<Value>> = vec![
+    ///     vec![Value::Int(1), Value::String("Alice"), Value::String("alice@ex.com")],
+    ///     vec![Value::Int(2), Value::String("Bob"), Value::String("bob@ex.com")],
+    /// ];
+    /// driver.copy_bulk(&cmd, &rows).await?;
+    /// ```
+    pub async fn copy_bulk(
+        &mut self,
+        cmd: &Qail,
+        rows: &[Vec<qail_core::ast::Value>],
+    ) -> PgResult<u64> {
+        use qail_core::ast::Action;
+
+        if cmd.action != Action::Add {
+            return Err(PgError::Query(
+                "copy_bulk requires Qail::Add action".to_string(),
+            ));
+        }
+
+        let table = &cmd.table;
+
+        let columns: Vec<String> = cmd
+            .columns
+            .iter()
