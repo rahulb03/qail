@@ -576,3 +576,118 @@ impl Formatter {
                 }
                 write!(self.buffer, ")")?;
                 if let Some(a) = alias {
+                    write!(self.buffer, " as {}", a)?;
+                }
+            }
+            Expr::Subscript { expr, index, alias } => {
+                self.format_subscript_base(expr)?;
+                write!(self.buffer, "[")?;
+                self.format_column(index)?;
+                write!(self.buffer, "]")?;
+                if let Some(a) = alias {
+                    write!(self.buffer, " as {}", a)?;
+                }
+            }
+            Expr::ArraySlice {
+                expr,
+                lower,
+                upper,
+                alias,
+            } => {
+                self.format_subscript_base(expr)?;
+                write!(self.buffer, "[")?;
+                if let Some(lower) = lower {
+                    self.format_column(lower)?;
+                }
+                write!(self.buffer, ":")?;
+                if let Some(upper) = upper {
+                    self.format_column(upper)?;
+                }
+                write!(self.buffer, "]")?;
+                if let Some(a) = alias {
+                    write!(self.buffer, " as {}", a)?;
+                }
+            }
+            Expr::FunctionArg {
+                name,
+                variadic,
+                value,
+            } => {
+                if *variadic {
+                    write!(self.buffer, "variadic ")?;
+                }
+                if let Some(name) = name {
+                    write!(self.buffer, "{} => ", name)?;
+                }
+                self.format_column(value)?;
+            }
+            Expr::Collate {
+                expr,
+                collation,
+                alias,
+            } => {
+                self.format_column(expr)?;
+                write!(self.buffer, " COLLATE \"{}\"", collation)?;
+                if let Some(a) = alias {
+                    write!(self.buffer, " as {}", a)?;
+                }
+            }
+            Expr::FieldAccess { expr, field, alias } => {
+                write!(self.buffer, "(")?;
+                self.format_column(expr)?;
+                write!(self.buffer, ").{}", field)?;
+                if let Some(a) = alias {
+                    write!(self.buffer, " as {}", a)?;
+                }
+            }
+            Expr::Subquery { query, alias } => {
+                write!(self.buffer, "(")?;
+                self.visit_cmd(query)?;
+                write!(self.buffer, ")")?;
+                if let Some(a) = alias {
+                    write!(self.buffer, " as {}", a)?;
+                }
+            }
+            Expr::Exists {
+                query,
+                negated,
+                alias,
+            } => {
+                if *negated {
+                    write!(self.buffer, "not ")?;
+                }
+                write!(self.buffer, "exists (")?;
+                self.visit_cmd(query)?;
+                write!(self.buffer, ")")?;
+                if let Some(a) = alias {
+                    write!(self.buffer, " as {}", a)?;
+                }
+            }
+            Expr::Default => write!(self.buffer, "default")?,
+        }
+        Ok(())
+    }
+
+    fn format_subscript_base(&mut self, expr: &Expr) -> Result {
+        if expr.needs_parens_for_subscript() {
+            write!(self.buffer, "(")?;
+            self.format_column(expr)?;
+            write!(self.buffer, ")")
+        } else {
+            self.format_column(expr)
+        }
+    }
+
+    fn format_join(&mut self, join: &Join) -> Result {
+        match join.kind {
+            crate::ast::JoinKind::Inner => write!(self.buffer, "join {}", join.table)?,
+            crate::ast::JoinKind::Left => write!(self.buffer, "left join {}", join.table)?,
+            crate::ast::JoinKind::Right => write!(self.buffer, "right join {}", join.table)?,
+            crate::ast::JoinKind::Full => write!(self.buffer, "full join {}", join.table)?,
+            crate::ast::JoinKind::Cross => write!(self.buffer, "cross join {}", join.table)?,
+            crate::ast::JoinKind::Lateral => write!(self.buffer, "lateral join {}", join.table)?,
+        }
+
+        if let Some(conditions) = &join.on
+            && !conditions.is_empty()
+        {

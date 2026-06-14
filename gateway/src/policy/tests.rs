@@ -1319,3 +1319,223 @@ fn test_read_column_blacklist_rejects_filter_on_denied_column() {
 
     let mut cmd =
         Qail::get("users")
+            .columns(["id"])
+            .filter("password_hash", Operator::Eq, "secret");
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("denies Read on column 'password_hash'")
+    );
+}
+
+#[test]
+fn test_read_column_blacklist_matches_schema_qualified_short_table_ref() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "hide_password".to_string(),
+        table: "public.users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec!["password_hash".into()],
+    });
+
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::get("public.users").columns(["id"]).filter(
+        "users.password_hash",
+        Operator::Eq,
+        "secret",
+    );
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("denies Read on column 'password_hash'")
+    );
+}
+
+#[test]
+fn test_read_column_whitelist_rejects_sort_on_unlisted_column() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "users_read".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec!["id".into(), "email".into()],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::get("users")
+        .columns(["id"])
+        .order_by("password_hash", SortOrder::Asc);
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("does not allow Read on column 'password_hash'")
+    );
+}
+
+#[test]
+fn test_read_column_whitelist_rejects_grouping_set_on_unlisted_column() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "users_read".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec!["id".into(), "email".into()],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::get("users").columns(["id"]);
+    cmd.group_by_mode = GroupByMode::GroupingSets(vec![vec!["password_hash".into()]]);
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("does not allow Read on column 'password_hash'")
+    );
+}
+
+#[test]
+fn test_count_column_blacklist_rejects_filter_on_denied_column() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "hide_password".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec!["password_hash".into()],
+    });
+
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd =
+        Qail::get("users")
+            .columns(["id"])
+            .filter("password_hash", Operator::Eq, "secret");
+    cmd.action = Action::Cnt;
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("denies Read on column 'password_hash'")
+    );
+}
+
+#[test]
+fn test_column_whitelist_rejects_expression_projection() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "users_whitelist".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec!["id".into(), "name".into()],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::get("users");
+    cmd.columns = vec![Expr::FunctionCall {
+        name: "coalesce".to_string(),
+        args: vec![
+            Expr::Named("name".to_string()),
+            Expr::Literal(Value::String("n/a".to_string())),
+        ],
+        alias: Some("display_name".to_string()),
+    }];
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+    assert!(err.to_string().contains("expression projections"));
+}
+
+#[test]
+fn test_column_blacklist_rejects_expression_projection() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "users_blacklist".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec!["password_hash".into()],
+    });
+
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::get("users");
+    cmd.columns = vec![Expr::FunctionCall {
+        name: "lower".to_string(),
+        args: vec![Expr::Named("email".to_string())],
+        alias: Some("email_lc".to_string()),
+    }];
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+    assert!(err.to_string().contains("expression projections"));
+}
+
+#[test]
+fn test_update_column_blacklist_rejects_payload_column() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "users_update".to_string(),
+        table: "users".to_string(),
+        filter: Some("tenant_id = $tenant_id".to_string()),
+        role: None,
+        operations: vec![OperationType::Update],
+        allowed_columns: vec![],
+        denied_columns: vec!["is_admin".into(), "password_hash".into()],
+    });
+
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "support".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
