@@ -114,3 +114,119 @@ impl PgDriver {
         self.connection.execute_simple(sql).await
     }
 
+    /// Execute trusted administrative SQL and return rows.
+    ///
+    /// This is the row-returning counterpart to `execute_simple`; prefer AST
+    /// APIs for application data access.
+    pub async fn simple_query(&mut self, sql: &str) -> PgResult<Vec<PgRow>> {
+        self.connection.simple_query(sql).await
+    }
+
+    // ==================== RLS (MULTI-TENANT) ====================
+
+    /// Set the RLS context for multi-tenant data isolation.
+    ///
+    /// Configures PostgreSQL session variables (`app.current_tenant_id`, etc.)
+    /// so that RLS policies automatically filter data by tenant.
+    ///
+    /// Since `PgDriver` takes `&mut self`, the borrow checker guarantees
+    /// that `set_config` and all subsequent queries execute on the **same
+    /// connection** — no pool race conditions possible.
+    ///
+    /// # Example
+    /// ```ignore
+    /// driver.set_rls_context(RlsContext::tenant("tenant-123")).await?;
+    /// let orders = driver.fetch_all(&Qail::get("orders")).await?;
+    /// // orders only contains rows for tenant-123
+    /// ```
+    pub async fn set_rls_context(&mut self, ctx: rls::RlsContext) -> PgResult<()> {
+        let sql = rls::context_to_sql(&ctx);
+        if sql.as_bytes().contains(&0) {
+            return Err(crate::PgError::Protocol(
+                "SQL contains NULL byte (0x00) which is invalid in PostgreSQL".to_string(),
+            ));
+        }
+        self.connection.execute_simple(&sql).await?;
+        self.rls_context = Some(ctx);
+        Ok(())
+    }
+
+    /// Clear the RLS context, resetting session variables to safe defaults.
+    ///
+    /// After clearing, all RLS-protected queries will return zero rows
+    /// (empty tenant scope matches nothing).
+    ///
+    /// Clearing COMMITs the context's transaction. When the server answers
+    /// that COMMIT with `ROLLBACK` (a statement under the context had
+    /// failed), the context is still cleared and the lost writes are
+    /// returned as an error.
+    pub async fn clear_rls_context(&mut self) -> PgResult<()> {
+        let sql = rls::reset_sql();
+        if sql.as_bytes().contains(&0) {
+            return Err(crate::PgError::Protocol(
+                "SQL contains NULL byte (0x00) which is invalid in PostgreSQL".to_string(),
+            ));
+        }
+        let tags = self.connection.execute_simple_tags(sql).await?;
+        self.rls_context = None;
+        super::transaction::commit_outcome(&tags, "clear_rls_context COMMIT")
+    }
+
+    /// Get the current RLS context, if any.
+    pub fn rls_context(&self) -> Option<&rls::RlsContext> {
+        self.rls_context.as_ref()
+    }
+
+    // ==================== PIPELINE (BATCH) ====================
+
+    /// Execute multiple Qail ASTs in a single network round-trip (PIPELINING).
+    /// # Example
+    /// ```ignore
+    /// let cmds: Vec<Qail> = (1..=1000)
+    ///     .map(|i| Qail::get("harbors").columns(["id", "name"]).limit(i))
+    ///     .collect();
+    /// let count = driver.pipeline_execute_count(&cmds).await?;
+    /// assert_eq!(count, 1000);
+    /// ```
+    pub async fn pipeline_execute_count(&mut self, cmds: &[Qail]) -> PgResult<usize> {
+        self.pipeline_execute_count_with_mode(cmds, AstPipelineMode::Auto)
+            .await
+    }
+
+    /// Execute commands with runtime auto strategy and return both count and plan.
+    ///
+    /// Strategy:
+    /// - `len <= 1`: single cached query path
+    /// - `2..8`: one-shot pipeline
+    /// - `>= 8`: cached pipeline
+    pub async fn execute_count_auto_with_plan(
+        &mut self,
+        cmds: &[Qail],
+    ) -> PgResult<(usize, AutoCountPlan)> {
+        let plan = AutoCountPlan::for_driver(cmds.len());
+
+        let completed = match plan.path {
+            AutoCountPath::SingleCached => {
+                if cmds.is_empty() {
+                    0
+                } else {
+                    let _ = self.fetch_all_cached(&cmds[0]).await?;
+                    1
+                }
+            }
+            AutoCountPath::PipelineOneShot => {
+                self.connection
+                    .pipeline_execute_count_ast_with_mode(cmds, AstPipelineMode::OneShot)
+                    .await?
+            }
+            AutoCountPath::PipelineCached => {
+                self.connection
+                    .pipeline_execute_count_ast_with_mode(cmds, AstPipelineMode::Cached)
+                    .await?
+            }
+            AutoCountPath::PoolParallel => {
+                return Err(PgError::Protocol(
+                    "driver auto planner returned pool-parallel path".to_string(),
+                ));
+            }
+        };

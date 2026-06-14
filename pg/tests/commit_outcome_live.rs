@@ -111,3 +111,117 @@ async fn release_checked_reports_a_commit_the_server_rolled_back() -> PgResult<(
         .execute_simple(&format!("INSERT INTO {table} VALUES (2)"))
         .await?;
     conn.release_checked().await?;
+    assert_eq!(kept_ids(&mut driver, &table).await?, 1);
+
+    driver
+        .execute_simple(&format!("DROP TABLE {table}"))
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires local Podman PostgreSQL qail-pg18-lab on 127.0.0.1:55432"]
+async fn release_logs_a_commit_the_server_rolled_back_with_its_caller() -> PgResult<()> {
+    let capture = WarnCapture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    let table = scratch_table(&mut driver).await?;
+    let pool = pool().await?;
+
+    let mut conn = pool.acquire_with_rls(RlsContext::global()).await?;
+    conn.get_mut()?
+        .execute_simple(&format!("INSERT INTO {table} VALUES (1)"))
+        .await?;
+    let duplicate = conn
+        .get_mut()?
+        .execute_simple(&format!("INSERT INTO {table} VALUES (1)"))
+        .await;
+    assert!(
+        duplicate.is_err(),
+        "the duplicate key aborts the transaction"
+    );
+    let release_line = line!() + 1;
+    conn.release().await;
+    let kept = kept_ids(&mut driver, &table).await?;
+    let lines = capture.lines();
+    println!("release after an aborted transaction logged: {lines:#?}; rows kept: {kept}");
+    assert_eq!(kept, 0, "the server kept nothing");
+    let rolled_back: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("pool_release_rolled_back"))
+        .collect();
+    assert_eq!(rolled_back.len(), 1, "{lines:#?}");
+    let line = rolled_back[0];
+    assert!(line.starts_with("WARN "), "{line}");
+    assert!(
+        line.contains(&format!("caller={}:{release_line}:", file!())),
+        "{line}"
+    );
+    assert!(line.contains("ROLLBACK"), "{line}");
+
+    // A release whose COMMIT lands logs nothing.
+    let mut conn = pool.acquire_with_rls(RlsContext::global()).await?;
+    conn.get_mut()?
+        .execute_simple(&format!("INSERT INTO {table} VALUES (2)"))
+        .await?;
+    conn.release().await;
+    assert_eq!(kept_ids(&mut driver, &table).await?, 1);
+    assert_eq!(capture.lines().len(), lines.len(), "{:#?}", capture.lines());
+
+    driver
+        .execute_simple(&format!("DROP TABLE {table}"))
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires local Podman PostgreSQL qail-pg18-lab on 127.0.0.1:55432"]
+async fn release_checked_keeps_a_commit_that_landed() -> PgResult<()> {
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    let table = scratch_table(&mut driver).await?;
+    let pool = pool().await?;
+
+    let mut conn = pool.acquire_with_rls(RlsContext::global()).await?;
+    conn.get_mut()?
+        .execute_simple(&format!("INSERT INTO {table} VALUES (1)"))
+        .await?;
+    conn.release_checked().await?;
+    assert_eq!(kept_ids(&mut driver, &table).await?, 1);
+
+    driver
+        .execute_simple(&format!("DROP TABLE {table}"))
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires local Podman PostgreSQL qail-pg18-lab on 127.0.0.1:55432"]
+async fn commit_reports_a_transaction_the_server_rolled_back() -> PgResult<()> {
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    let table = scratch_table(&mut driver).await?;
+
+    driver.begin().await?;
+    driver
+        .execute_simple(&format!("INSERT INTO {table} VALUES (1)"))
+        .await?;
+    let duplicate = driver
+        .execute_simple(&format!("INSERT INTO {table} VALUES (1)"))
+        .await;
+    assert!(
+        duplicate.is_err(),
+        "the duplicate key aborts the transaction"
+    );
+    let outcome = driver.commit().await;
+    // The transaction is over either way: the connection takes the next
+    // statement outside it.
+    let kept = kept_ids(&mut driver, &table).await?;
+    println!("commit after an aborted transaction: {outcome:?}; rows kept: {kept}");
+    let err = outcome.expect_err("a COMMIT answered ROLLBACK must not read as success");
+    assert!(err.to_string().contains("ROLLBACK"), "{err}");
+    assert_eq!(kept, 0, "the server kept nothing");
+
+    driver
+        .execute_simple(&format!("DROP TABLE {table}"))
+        .await?;
+    Ok(())
+}

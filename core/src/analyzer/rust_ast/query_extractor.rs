@@ -476,3 +476,122 @@ fn find_raw_string_end(bytes: &[u8], mut idx: usize, hashes: usize) -> Option<us
     while idx < bytes.len() {
         if bytes[idx] == b'"' {
             let mut ok = true;
+            for off in 0..hashes {
+                if bytes.get(idx + 1 + off).copied() != Some(b'#') {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Some(idx);
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn extract_first_argument(args: &str) -> &str {
+    let bytes = args.as_bytes();
+    let mut i = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+
+    while i < bytes.len() {
+        if starts_with(bytes, i, b"//") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if starts_with(bytes, i, b"/*") {
+            i = consume_block_comment(bytes, i);
+            continue;
+        }
+        if let Some(next) = consume_rust_literal(bytes, i) {
+            i = next;
+            continue;
+        }
+
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b',' if paren == 0 && bracket == 0 && brace == 0 => {
+                return args.get(..i).unwrap_or(args).trim();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    args.trim()
+}
+
+fn extract_first_string_literal(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if starts_with(bytes, i, b"//") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if starts_with(bytes, i, b"/*") {
+            i = consume_block_comment(bytes, i);
+            continue;
+        }
+
+        if let Some((_, content_start, hashes)) = raw_string_prefix(bytes, i)
+            && let Some(end_quote) = find_raw_string_end(bytes, content_start, hashes)
+            && let Some(raw) = input.get(content_start..end_quote)
+        {
+            return Some(raw.to_string());
+        }
+
+        if bytes.get(i).copied() == Some(b'"') || starts_with(bytes, i, b"b\"") {
+            let quote_offset = if bytes.get(i).copied() == Some(b'"') {
+                i
+            } else {
+                i + 1
+            };
+
+            let mut j = quote_offset + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j = (j + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[j] == b'"' {
+                    if let Some(raw) = input.get(quote_offset + 1..j) {
+                        return Some(unescape_rust_string(raw));
+                    }
+                    return None;
+                }
+                j += 1;
+            }
+            return None;
+        }
+
+        i += 1;
+    }
+
+    None
+}
+
+fn extract_bind_args(chain: &str) -> Vec<String> {
+    let bytes = chain.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if starts_with(bytes, i, b"//") {
+            i += 2;
