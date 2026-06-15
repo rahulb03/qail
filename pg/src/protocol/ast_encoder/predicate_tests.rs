@@ -289,3 +289,100 @@ fn returning_preview_and_native_agree() {
         cmd.returning = Some(returning.clone());
         let (native, _) = encode(&cmd);
         let preview = cmd.to_sql();
+        assert!(native.ends_with(tail), "{native}");
+        assert!(preview.ends_with(tail), "{preview}");
+
+        for absent in [None, Some(Vec::new())] {
+            let mut cmd = base.clone();
+            cmd.returning = absent;
+            let (native, _) = encode(&cmd);
+            assert!(!native.contains("RETURNING"), "{native}");
+            assert!(!cmd.to_sql().contains("RETURNING"), "{}", cmd.to_sql());
+        }
+
+        let all = base.returning_all();
+        assert!(encode(&all).0.ends_with(" RETURNING *"));
+        assert!(all.to_sql().ends_with(" RETURNING *"), "{}", all.to_sql());
+    }
+
+    let mut merge = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update(&[("name", Expr::Named("s.name".to_string()))]);
+    merge.returning = Some(vec![Expr::FunctionCall {
+        name: "merge_action".to_string(),
+        args: Vec::new(),
+        alias: Some("action_taken".to_string()),
+    }]);
+    let tail = " RETURNING MERGE_ACTION() AS action_taken";
+    assert!(encode(&merge).0.ends_with(tail));
+    assert!(merge.to_sql().ends_with(tail), "{}", merge.to_sql());
+}
+
+#[test]
+fn join_left_expression_text_is_unchanged() {
+    // Engine leg joins: `leg_ids[1] = legs.id` must keep its exact text.
+    let cmd = Qail::get("odyssey_connections")
+        .columns(["odyssey_connections.id"])
+        .inner_join_conds(
+            "odyssey_legs",
+            vec![Condition {
+                left: Expr::Subscript {
+                    expr: Box::new(col("odyssey_connections.leg_ids")),
+                    index: Box::new(Expr::Literal(Value::Int(1))),
+                    alias: None,
+                },
+                op: Operator::Eq,
+                value: Value::Column("odyssey_legs.id".to_string()),
+                is_array_unnest: false,
+            }],
+        );
+    let (sql, params) = encode(&cmd);
+    assert_eq!(
+        sql,
+        "SELECT odyssey_connections.id FROM odyssey_connections INNER JOIN odyssey_legs \
+         ON odyssey_connections.leg_ids[1] = odyssey_legs.id"
+    );
+    assert!(params.is_empty());
+}
+
+#[test]
+fn null_safe_and_boolean_predicates_in_every_context() {
+    let cmd = Qail::get("orders o")
+        .columns(["o.id"])
+        .filter_cond(condition(
+            "o.status",
+            Operator::IsDistinctFrom,
+            Value::String("paid".to_string()),
+        ))
+        .filter_cond(condition(
+            "o.coupon",
+            Operator::IsNotDistinctFrom,
+            Value::Null,
+        ))
+        .filter_cond(condition("o.flag", Operator::IsNotTrue, Value::Null))
+        .filter_cond(condition(
+            "o.amount",
+            Operator::BetweenSymmetric,
+            Value::Array(vec![Value::Int(9), Value::Int(1)]),
+        ));
+    let (sql, params) = encode(&cmd);
+    assert_eq!(
+        sql,
+        "SELECT o.id FROM orders o WHERE o.status IS DISTINCT FROM $1 \
+         AND o.coupon IS NOT DISTINCT FROM $2 AND o.flag IS NOT TRUE \
+         AND o.amount BETWEEN SYMMETRIC $3 AND $4"
+    );
+    assert_eq!(text_params(&params), ["paid", "NULL", "9", "1"]);
+
+    let case = case_when(
+        condition("o.flag", Operator::IsUnknown, Value::Null),
+        Expr::Literal(Value::Int(0)),
+    )
+    .when(
+        condition(
+            "o.status",
+            Operator::IsNotDistinctFrom,
+            Value::String("paid".to_string()),
+        ),
+        Expr::Literal(Value::Int(1)),

@@ -120,3 +120,125 @@ impl PgConnection {
                         )),
                     );
                 }
+
+                if self.buffer.len() > msg_len {
+                    let msg_bytes = self.buffer.split_to(msg_len + 1);
+                    let (msg, _) = match BackendMessage::decode(&msg_bytes) {
+                        Ok(decoded) => decoded,
+                        Err(err) => return return_with_desync(self, PgError::Protocol(err)),
+                    };
+
+                    match msg {
+                        BackendMessage::NotificationResponse {
+                            process_id,
+                            channel,
+                            payload,
+                        } => {
+                            let notification = Notification {
+                                process_id,
+                                channel,
+                                payload,
+                            };
+                            if got_ready {
+                                return Ok(notification);
+                            }
+                            self.buffer_notification(notification)?;
+                            continue;
+                        }
+                        BackendMessage::EmptyQueryResponse => continue,
+                        BackendMessage::NoticeResponse(_) => continue,
+                        BackendMessage::ParameterStatus { .. } => continue,
+                        BackendMessage::CommandComplete(_) => continue,
+                        BackendMessage::ReadyForQuery(_) => {
+                            got_ready = true;
+                            // Check buffer for notifications that arrived with this batch
+                            if let Some(n) = self.notifications.pop_front() {
+                                return Ok(n);
+                            }
+                            continue;
+                        }
+                        BackendMessage::ErrorResponse(err) => {
+                            self.mark_io_desynced();
+                            return Err(PgError::QueryServer(err.into()));
+                        }
+                        msg if is_ignorable_session_message(&msg) => continue,
+                        other => {
+                            return return_with_desync(
+                                self,
+                                unexpected_backend_message("listen/notify wait", &other),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Read from socket — use tokio read (no timeout!) if we've
+            // already gotten ReadyForQuery (now we're just waiting for NOTIFY)
+            if self.buffer.capacity() - self.buffer.len() < 65536 {
+                self.buffer.reserve(131072);
+            }
+
+            if got_ready {
+                // LISTEN connections can stay idle for hours (empty buffer),
+                // but a partially buffered backend frame should still timeout
+                // to fail-closed on slowloris-style partial writes.
+                let n = if self.buffer.is_empty() {
+                    self.read_without_timeout().await?
+                } else {
+                    self.read_with_timeout().await?
+                };
+                if n == 0 {
+                    return return_with_desync(
+                        self,
+                        PgError::Connection("Connection closed".to_string()),
+                    );
+                }
+            } else {
+                // Initial flush — use the normal timeout to avoid hanging
+                // if the server is unresponsive during the empty query
+                let n = self.read_with_timeout().await?;
+                if n == 0 {
+                    return return_with_desync(
+                        self,
+                        PgError::Connection("Connection closed".to_string()),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::return_with_desync;
+    use crate::driver::{PgConnection, PgError};
+
+    #[cfg(unix)]
+    fn test_conn_with_peer() -> (PgConnection, tokio::net::UnixStream) {
+        use crate::driver::connection::StatementCache;
+        use crate::driver::stream::PgStream;
+        use bytes::BytesMut;
+        use std::collections::{HashMap, VecDeque};
+        use std::num::NonZeroUsize;
+        use tokio::net::UnixStream;
+
+        let (unix_stream, peer) = UnixStream::pair().expect("unix stream pair");
+        (
+            PgConnection {
+                stream: PgStream::Unix(unix_stream),
+                buffer: BytesMut::with_capacity(1024),
+                write_buf: BytesMut::with_capacity(1024),
+                sql_buf: BytesMut::with_capacity(256),
+                params_buf: Vec::new(),
+                prepared_statements: HashMap::new(),
+                stmt_cache: StatementCache::new(NonZeroUsize::new(2).expect("non-zero")),
+                column_info_cache: HashMap::new(),
+                process_id: 0,
+                cancel_key_bytes: Vec::new(),
+                requested_protocol_minor: PgConnection::default_protocol_minor(),
+                negotiated_protocol_minor: PgConnection::default_protocol_minor(),
+                notifications: VecDeque::new(),
+                replication_stream_active: false,
+                replication_mode_enabled: false,
+                last_replication_wal_end: None,
+                io_desynced: false,

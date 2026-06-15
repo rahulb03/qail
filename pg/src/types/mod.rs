@@ -768,3 +768,114 @@ mod tests {
 
     #[test]
     fn test_uuid_from_pg_binary() {
+        let uuid_bytes: [u8; 16] = [
+            0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
+            0x00, 0x00,
+        ];
+        let result = Uuid::from_pg(&uuid_bytes, oid::UUID, 1).unwrap();
+        assert_eq!(result.0, "550e8400-e29b-41d4-a716-446655440000");
+    }
+
+    #[test]
+    fn test_uuid_from_pg_binary_rejects_bad_length() {
+        let err = Uuid::from_pg(b"550e8400-e29b-41d4-a716-446655440000", oid::UUID, 1).unwrap_err();
+
+        assert!(matches!(err, TypeError::InvalidData(msg) if msg.contains("16 bytes")));
+    }
+
+    #[cfg(feature = "uuid")]
+    #[test]
+    fn test_std_uuid_from_pg_binary() {
+        let uuid_bytes: [u8; 16] = [
+            0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
+            0x00, 0x00,
+        ];
+        let result = uuid::Uuid::from_pg(&uuid_bytes, oid::UUID, 1).unwrap();
+        assert_eq!(result.to_string(), "550e8400-e29b-41d4-a716-446655440000");
+    }
+
+    #[test]
+    fn test_inet_from_pg_text() {
+        let inet = Inet::from_pg(b"10.0.0.1", oid::INET, 0).unwrap();
+        assert_eq!(inet.0, "10.0.0.1");
+    }
+
+    #[test]
+    fn test_inet_from_pg_binary_ipv4() {
+        // family=2 (IPv4), bits=32, is_cidr=0, addr_len=4, addr=10.1.2.3
+        let bytes = [2u8, 32, 0, 4, 10, 1, 2, 3];
+        let inet = Inet::from_pg(&bytes, oid::INET, 1).unwrap();
+        assert_eq!(inet.0, "10.1.2.3");
+    }
+
+    #[test]
+    fn test_bytea_text_hex_decodes_to_bytes() {
+        let bytes = Vec::<u8>::from_pg(br"\x000102ff", oid::BYTEA, 0).unwrap();
+        assert_eq!(bytes, vec![0, 1, 2, 255]);
+    }
+
+    #[test]
+    fn test_binary_arrays_reject_truncated_payloads() {
+        assert!(Vec::<String>::from_pg(b"\0\0\0\0", oid::TEXT_ARRAY, 1).is_err());
+        assert!(Vec::<i64>::from_pg(b"\0\0\0\0", oid::INT8_ARRAY, 1).is_err());
+    }
+
+    #[test]
+    fn test_cidr_from_pg_binary_ipv4() {
+        // family=2 (IPv4), bits=24, is_cidr=1, addr_len=4, addr=192.168.1.0
+        let bytes = [2u8, 24, 1, 4, 192, 168, 1, 0];
+        let cidr = Cidr::from_pg(&bytes, oid::CIDR, 1).unwrap();
+        assert_eq!(cidr.0, "192.168.1.0/24");
+    }
+
+    #[test]
+    fn test_network_types_reject_malformed_binary_payloads() {
+        assert!(Inet::from_pg(&[2u8, 33, 0, 4, 10, 1, 2, 3], oid::INET, 1).is_err());
+        assert!(Inet::from_pg(&[2u8, 32, 0, 1, 10], oid::INET, 1).is_err());
+        assert!(Inet::from_pg(&[2u8, 32, 2, 4, 10, 1, 2, 3], oid::INET, 1).is_err());
+
+        let mut ipv6 = vec![3u8, 129, 0, 16];
+        ipv6.extend_from_slice(&[0u8; 16]);
+        assert!(Inet::from_pg(&ipv6, oid::INET, 1).is_err());
+    }
+
+    #[test]
+    fn test_macaddr_from_pg_binary() {
+        let bytes = [0x08u8, 0x00, 0x2b, 0x01, 0x02, 0x03];
+        let mac = MacAddr::from_pg(&bytes, oid::MACADDR, 1).unwrap();
+        assert_eq!(mac.0, "08:00:2b:01:02:03");
+    }
+
+    #[test]
+    fn test_network_types_to_pg_oids() {
+        let inet = Inet::new("10.0.0.0/8");
+        let (_, inet_oid, inet_format) = inet.to_pg();
+        assert_eq!(inet_oid, oid::INET);
+        assert_eq!(inet_format, 0);
+
+        let cidr = Cidr::new("10.0.0.0/8");
+        let (_, cidr_oid, cidr_format) = cidr.to_pg();
+        assert_eq!(cidr_oid, oid::CIDR);
+        assert_eq!(cidr_format, 0);
+
+        let mac = MacAddr::new("08:00:2b:01:02:03");
+        let (_, mac_oid, mac_format) = mac.to_pg();
+        assert_eq!(mac_oid, oid::MACADDR);
+        assert_eq!(mac_format, 0);
+    }
+
+    #[test]
+    fn test_json_from_pg_honors_oid_and_format() {
+        let json = Json::from_pg(br#"{"ok":true}"#, oid::JSON, 0).unwrap();
+        assert_eq!(json.0, r#"{"ok":true}"#);
+
+        let jsonb_text = Json::from_pg(br#"{"ok":true}"#, oid::JSONB, 0).unwrap();
+        assert_eq!(jsonb_text.0, r#"{"ok":true}"#);
+
+        let jsonb_binary = Json::from_pg(&[1, b'{', b'}'], oid::JSONB, 1).unwrap();
+        assert_eq!(jsonb_binary.0, "{}");
+
+        assert!(Json::from_pg(&[], oid::JSONB, 1).is_err());
+        assert!(Json::from_pg(b"42", oid::INT4, 0).is_err());
+    }
+}

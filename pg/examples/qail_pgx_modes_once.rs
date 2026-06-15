@@ -348,3 +348,120 @@ impl BenchDbConfig {
 
         let (auth_part, host_db_part) = if let Some(at_pos) = after_scheme.rfind('@') {
             (Some(&after_scheme[..at_pos]), &after_scheme[at_pos + 1..])
+        } else {
+            (None, after_scheme)
+        };
+
+        let (user, password) = if let Some(auth) = auth_part {
+            let parts: Vec<&str> = auth.splitn(2, ':').collect();
+            if parts.len() == 2 {
+                (percent_decode(parts[0]), Some(percent_decode(parts[1])))
+            } else {
+                (percent_decode(parts[0]), None)
+            }
+        } else {
+            return Err("invalid DATABASE_URL: missing user".to_string());
+        };
+
+        let (host_port, database) = if let Some(slash_pos) = host_db_part.find('/') {
+            let raw_db = &host_db_part[slash_pos + 1..];
+            let db = raw_db.split('?').next().unwrap_or(raw_db).to_string();
+            (&host_db_part[..slash_pos], db)
+        } else {
+            return Err("invalid DATABASE_URL: missing database name".to_string());
+        };
+
+        let (host, port) = if let Some(colon_pos) = host_port.rfind(':') {
+            let port_str = &host_port[colon_pos + 1..];
+            let port = port_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid DATABASE_URL port '{}'", port_str))?;
+            (host_port[..colon_pos].to_string(), port)
+        } else {
+            (host_port.to_string(), 5432)
+        };
+
+        let tls_mode = url
+            .split('?')
+            .nth(1)
+            .and_then(|query| {
+                query.split('&').find_map(|pair| {
+                    let mut kv = pair.splitn(2, '=');
+                    let key = kv.next()?.trim();
+                    let value = kv.next().unwrap_or_default().trim();
+                    key.eq_ignore_ascii_case("sslmode")
+                        .then(|| TlsMode::parse_sslmode(value))
+                        .flatten()
+                })
+            })
+            .unwrap_or(TlsMode::Disable);
+
+        Ok(Self {
+            host,
+            port,
+            user,
+            database,
+            password,
+            tls_mode,
+        })
+    }
+}
+
+fn env_override(primary: &str, fallback: &str) -> Option<String> {
+    std::env::var(primary)
+        .ok()
+        .or_else(|| std::env::var(fallback).ok())
+}
+
+fn percent_decode(s: &str) -> String {
+    let mut result = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            let hex: String = chars.by_ref().take(2).collect();
+            if hex.len() == 2
+                && let Ok(byte) = u8::from_str_radix(&hex, 16)
+            {
+                result.push(byte as char);
+                continue;
+            }
+            result.push('%');
+            result.push_str(&hex);
+        } else {
+            result.push(c);
+        }
+    }
+
+    result
+}
+
+async fn connect_bench_connection(
+    cfg: &BenchDbConfig,
+) -> Result<PgConnection, Box<dyn std::error::Error>> {
+    let options = ConnectOptions {
+        tls_mode: cfg.tls_mode,
+        ..Default::default()
+    };
+    Ok(PgConnection::connect_with_options(
+        &cfg.host,
+        cfg.port,
+        &cfg.user,
+        &cfg.database,
+        cfg.password.as_deref(),
+        options,
+    )
+    .await?)
+}
+
+async fn connect_bench_pool(cfg: &BenchDbConfig) -> Result<PgPool, Box<dyn std::error::Error>> {
+    let mut config = PoolConfig::new_dev(&cfg.host, cfg.port, &cfg.user, &cfg.database)
+        .max_connections(POOL_SIZE)
+        .min_connections(POOL_SIZE)
+        .tls_mode(cfg.tls_mode);
+    if let Some(password) = &cfg.password {
+        config = config.password(password);
+    }
+    Ok(PgPool::connect(config).await?)
+}
+
