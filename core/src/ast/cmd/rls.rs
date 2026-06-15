@@ -643,3 +643,326 @@ impl Qail {
                 .ok_or_else(|| {
                     self.invalid_insert_scope("retained scope does not match the target relation")
                 })
+        };
+        let mut ctx = RlsContext::empty();
+        if let Some(column) = &tenant {
+            let condition = find(column)?;
+            ctx = match (&condition.op, &condition.value) {
+                (Operator::Eq, Value::String(value)) if !value.is_empty() => {
+                    RlsContext::tenant(value)
+                }
+                (Operator::IsNull, Value::Null) => RlsContext::global(),
+                _ => return Err(self.invalid_insert_scope("invalid retained tenant identity")),
+            };
+        }
+        if let Some(column) = &owner {
+            let condition = find(column)?;
+            match (&condition.op, &condition.value) {
+                (Operator::Eq, Value::String(value)) if !value.is_empty() => {
+                    ctx = ctx.with_user(value)
+                }
+                _ => return Err(self.invalid_insert_scope("invalid retained owner identity")),
+            }
+        }
+        if self.source_query.is_none() {
+            // A SELECT can be replaced with VALUES through public AST fields.
+            // Check positions actually emitted by both SQL renderers, not just
+            // the names used to construct a payload.
+            let mut payloads = self.cages.iter().filter(|c| c.kind == CageKind::Payload);
+            let Some(payload) = payloads.next() else {
+                return Err(self
+                    .invalid_insert_scope("scoped INSERT requires an explicit payload or source"));
+            };
+            if payloads.next().is_some() {
+                return Err(self.invalid_insert_scope("multiple INSERT payloads are ambiguous"));
+            }
+            let inferred;
+            let columns = if self.columns.is_empty() {
+                inferred = payload
+                    .conditions
+                    .iter()
+                    .map(|c| c.left.clone())
+                    .collect::<Vec<_>>();
+                &inferred
+            } else {
+                &self.columns
+            };
+            if columns.len() != payload.conditions.len() {
+                return Err(self.invalid_insert_scope("payload and target column counts differ"));
+            }
+            let mut seen = std::collections::HashSet::new();
+            if columns
+                .iter()
+                .any(|c| !matches!(c, Expr::Named(n) if simple_scope_ident(n) && seen.insert(n)))
+            {
+                return Err(
+                    self.invalid_insert_scope("payload requires distinct simple target columns")
+                );
+            }
+            for column in [tenant.as_deref(), owner.as_deref()].into_iter().flatten() {
+                let position = columns
+                    .iter()
+                    .position(|c| matches!(c, Expr::Named(n) if n == column))
+                    .ok_or_else(|| self.invalid_insert_scope("payload omitted a scope column"))?;
+                if payload.conditions[position].value != find(column)?.value {
+                    return Err(self.invalid_insert_scope(
+                        "emitted payload value does not match retained scope",
+                    ));
+                }
+            }
+        }
+        // Compare all nested expressions and relations, including RETURNING and
+        // conflict assignments. Root payload/AND-guard ordering is immaterial
+        // after the emitted positions and mandatory guards were checked above.
+        let mut scoped = self.clone().scope_nested_rls(&ctx)?;
+        if self.source_query.is_some() {
+            for column in [tenant.as_deref(), owner.as_deref()].into_iter().flatten() {
+                scoped = scoped.scope_insert_select_value(column, find(column)?.value.clone())?;
+            }
+        }
+        if scoped != *self {
+            return Err(self.invalid_insert_scope("AST mutation invalidated applied INSERT scope"));
+        }
+        Ok(())
+    }
+
+    fn scope_tenant_dimension(self, tenant_col: &str, ctx: &RlsContext) -> QailBuildResult<Self> {
+        let scoped = self;
+        if ctx.is_global() {
+            return match scoped.action {
+                Action::Get
+                | Action::Cnt
+                | Action::Del
+                | Action::Over
+                | Action::Gen
+                | Action::Export
+                | Action::Explain
+                | Action::ExplainAnalyze
+                | Action::Search
+                | Action::Scroll => {
+                    let condition_col = scoped.primary_tenant_condition_col(tenant_col);
+                    Ok(scoped.scope_to_global(&condition_col))
+                }
+                Action::Set => scoped.scope_update_global(tenant_col),
+                Action::Add | Action::Upsert | Action::Put => {
+                    scoped.scope_insert_global(tenant_col)
+                }
+                Action::Merge => scoped.scope_merge_global(tenant_col),
+                _ => Ok(scoped),
+            };
+        }
+
+        match scoped.action {
+            // Read / Update / Delete → inject WHERE filter
+            Action::Get
+            | Action::Cnt
+            | Action::Del
+            | Action::Over
+            | Action::Gen
+            | Action::Export
+            | Action::Explain
+            | Action::ExplainAnalyze
+            | Action::Search
+            | Action::Scroll => {
+                let condition_col = scoped.primary_tenant_condition_col(tenant_col);
+                Ok(scoped.scope_to_tenant(&condition_col, ctx))
+            }
+            Action::Set => scoped.scope_update_tenant(tenant_col, ctx),
+            // Insert / Upsert → auto-set tenant column in payload
+            Action::Add | Action::Upsert | Action::Put => {
+                scoped.scope_insert_tenant(tenant_col, ctx)
+            }
+            Action::Merge => scoped.scope_merge_tenant(tenant_col, ctx),
+            // DDL, transactions, etc. → no injection
+            _ => Ok(scoped),
+        }
+    }
+
+    /// Owner-scope injection: `owner_col = ctx.user_id`.
+    ///
+    /// Orthogonal to tenant scoping — a table registered for both gets both
+    /// predicates ANDed. Global contexts carry no user, so they are rejected
+    /// earlier by the fail-closed check in [`Qail::with_rls`].
+    fn scope_owner_dimension(self, owner_col: &str, ctx: &RlsContext) -> QailBuildResult<Self> {
+        let user_id = Value::String(ctx.user_id().to_string());
+        match self.action {
+            Action::Get
+            | Action::Cnt
+            | Action::Del
+            | Action::Over
+            | Action::Gen
+            | Action::Export
+            | Action::Explain
+            | Action::ExplainAnalyze
+            | Action::Search
+            | Action::Scroll => {
+                let condition_col = self.primary_tenant_condition_col(owner_col);
+                Ok(self.scope_to_value(&condition_col, user_id))
+            }
+            Action::Set => {
+                self.reject_tenant_payload_mutation(owner_col)?;
+                let condition_col = self.primary_tenant_condition_col(owner_col);
+                Ok(self.scope_to_value(&condition_col, user_id))
+            }
+            Action::Add | Action::Upsert | Action::Put => {
+                self.scope_insert_value(owner_col, user_id)
+            }
+            Action::Merge => Err(QailBuildError::RlsOwnerMergeUnsupported {
+                table: self.table,
+                owner_column: owner_col.to_string(),
+            }),
+            _ => Ok(self),
+        }
+    }
+
+    /// Declare that this query's tenant isolation is DELIBERATELY delegated to
+    /// the database's row-level-security policies (Phase 2 session variable +
+    /// Phase 3 `CREATE POLICY`) instead of AST injection.
+    ///
+    /// Use this for queries that are *intentionally cross-tenant by policy* —
+    /// e.g. a reseller storefront reading an operator's rows through a
+    /// contract-scope policy (`... OR tenant_id IN (SELECT principal_tenant_id
+    /// FROM tenant_contracts ...)`), or an insert whose payload `tenant_id`
+    /// must NOT be overwritten with the session tenant (settlement/payout
+    /// attribution). Calling [`Qail::with_rls`] on such a query would inject
+    /// `WHERE tenant_col = ctx.tenant` (hiding the policy-granted rows) or
+    /// overwrite the payload tenant; leaving the query bare trips the
+    /// build-time RLS audit. This marker is the explicit, auditable middle
+    /// ground: the AST is left untouched and the audit treats the query as
+    /// consciously scoped.
+    ///
+    /// The `RlsContext` argument is not applied to the AST — it documents (and
+    /// type-checks) which session context the caller runs the query under.
+    /// Policy delegation only isolates when the connection was acquired with
+    /// an RLS context (`acquire_with_rls`) so `app.current_tenant_id` is set
+    /// for the policies to read; it is NOT a bypass.
+    ///
+    /// # Example
+    /// ```ignore
+    /// // Reseller storefront reads the operator's package via the
+    /// // charter contract-scope DB policy — do NOT inject
+    /// // WHERE tenant_id = <reseller>.
+    /// let ctx = tenant.to_rls_context();
+    /// let query = Qail::get("charter_packages")
+    ///     .eq("slug", slug)
+    ///     .with_rls_policy(&ctx);
+    /// ```
+    #[must_use]
+    pub fn with_rls_policy(self, _ctx: &RlsContext) -> Self {
+        self
+    }
+
+    fn scope_boxed_query_rls(query: &mut Box<Qail>, ctx: &RlsContext) -> QailBuildResult<()> {
+        let nested = std::mem::take(query.as_mut());
+        **query = nested.with_rls(ctx)?;
+        Ok(())
+    }
+
+    fn scope_nested_rls(mut self, ctx: &RlsContext) -> QailBuildResult<Self> {
+        for cte in &mut self.ctes {
+            Self::scope_boxed_query_rls(&mut cte.base_query, ctx)?;
+            if let Some(ref mut recursive_query) = cte.recursive_query {
+                Self::scope_boxed_query_rls(recursive_query, ctx)?;
+            }
+        }
+
+        if let Some(ref mut source_query) = self.source_query {
+            Self::scope_boxed_query_rls(source_query, ctx)?;
+        }
+
+        // A FROM subquery reads its own tables: the outer `table` is only the
+        // derived alias, so the inner query carries the scope.
+        match &mut self.from_source {
+            Some(FromSource::Subquery { query, .. }) => {
+                Self::scope_boxed_query_rls(query, ctx)?;
+            }
+            Some(FromSource::Function { args, .. }) => {
+                for arg in args {
+                    Self::scope_expr_nested_rls(arg, ctx)?;
+                }
+            }
+            None => {}
+        }
+
+        for (_, set_query) in &mut self.set_ops {
+            Self::scope_boxed_query_rls(set_query, ctx)?;
+        }
+
+        self.scope_embedded_expr_rls(ctx)?;
+
+        Ok(self)
+    }
+
+    fn scope_value_nested_rls(value: &mut Value, ctx: &RlsContext) -> QailBuildResult<()> {
+        match value {
+            Value::Array(values) => {
+                for value in values {
+                    Self::scope_value_nested_rls(value, ctx)?;
+                }
+            }
+            Value::Subquery(query) => {
+                Self::scope_boxed_query_rls(query, ctx)?;
+            }
+            Value::Expr(expr) => Self::scope_expr_nested_rls(expr, ctx)?,
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    fn scope_condition_nested_rls(
+        condition: &mut Condition,
+        ctx: &RlsContext,
+    ) -> QailBuildResult<()> {
+        Self::scope_expr_nested_rls(&mut condition.left, ctx)?;
+        Self::scope_value_nested_rls(&mut condition.value, ctx)
+    }
+
+    fn scope_expr_nested_rls(expr: &mut Expr, ctx: &RlsContext) -> QailBuildResult<()> {
+        match expr {
+            Expr::Aggregate {
+                filter,
+                args,
+                order_by,
+                within_group,
+                ..
+            } => {
+                for expr in args {
+                    Self::scope_expr_nested_rls(expr, ctx)?;
+                }
+                for condition in filter.iter_mut().flatten() {
+                    Self::scope_condition_nested_rls(condition, ctx)?;
+                }
+                for cage in order_by.iter_mut().chain(within_group.iter_mut()) {
+                    for condition in &mut cage.conditions {
+                        Self::scope_condition_nested_rls(condition, ctx)?;
+                    }
+                }
+            }
+            Expr::Cast { expr, .. }
+            | Expr::Mod { col: expr, .. }
+            | Expr::Collate { expr, .. }
+            | Expr::FunctionArg { value: expr, .. } => {
+                Self::scope_expr_nested_rls(expr, ctx)?;
+            }
+            Expr::Window {
+                params,
+                filter,
+                order,
+                ..
+            } => {
+                for expr in params {
+                    Self::scope_expr_nested_rls(expr, ctx)?;
+                }
+                for condition in filter.iter_mut().flatten() {
+                    Self::scope_condition_nested_rls(condition, ctx)?;
+                }
+                for cage in order {
+                    for condition in &mut cage.conditions {
+                        Self::scope_condition_nested_rls(condition, ctx)?;
+                    }
+                }
+            }
+            Expr::Case {
+                when_clauses,
+                else_value,

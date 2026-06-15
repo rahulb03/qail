@@ -450,3 +450,154 @@ fn fk_column_list(
     Ok(parts.join(", "))
 }
 
+/// `EXCLUDE ...` definition body, validated as one statement fragment.
+pub(crate) fn checked_exclude_definition(definition: &str) -> Option<&str> {
+    let definition = definition.trim();
+    let keyword = definition.get(..7)?;
+    let rest = definition.get(7..)?;
+    if !keyword.eq_ignore_ascii_case("EXCLUDE")
+        || !rest.starts_with(char::is_whitespace)
+        || definition.contains('\0')
+        || contains_unquoted_statement_delimiter(definition)
+    {
+        return None;
+    }
+    Some(definition)
+}
+
+/// `in_alter`: the constraint is rendered for `ALTER TABLE ... ADD`. PostgreSQL
+/// silently ignores NOT VALID inside CREATE TABLE, so it is rejected there.
+fn table_constraint_to_sql(
+    constraint: &TableConstraint,
+    generator: &dyn SqlGenerator,
+    in_alter: bool,
+) -> Result<String, String> {
+    match constraint {
+        TableConstraint::Unique(cols) => {
+            Ok(format!("UNIQUE ({})", quoted_column_list(cols, generator)))
+        }
+        TableConstraint::PrimaryKey(cols) => Ok(format!(
+            "PRIMARY KEY ({})",
+            quoted_column_list(cols, generator)
+        )),
+        TableConstraint::TemporalKey {
+            name,
+            primary,
+            columns,
+            period,
+        } => {
+            let mut sql = String::new();
+            if let Some(name) = name {
+                sql.push_str("CONSTRAINT ");
+                sql.push_str(&generator.quote_identifier(name));
+                sql.push(' ');
+            }
+            sql.push_str(if *primary {
+                "PRIMARY KEY ("
+            } else {
+                "UNIQUE ("
+            });
+            for column in columns {
+                sql.push_str(&generator.quote_identifier(column));
+                sql.push_str(", ");
+            }
+            sql.push_str(&generator.quote_identifier(period));
+            sql.push_str(" WITHOUT OVERLAPS)");
+            Ok(sql)
+        }
+        TableConstraint::Check {
+            name,
+            expr,
+            not_valid,
+            not_enforced,
+        } => {
+            if *not_valid && !in_alter {
+                return Err(
+                    "/* ERROR: NOT VALID CHECK constraints require ALTER TABLE ADD */".to_string(),
+                );
+            }
+            let expr = checked_sql_expr_fragment(expr, "check constraint expression")?;
+            let mut sql = String::new();
+            if let Some(name) = name {
+                sql.push_str("CONSTRAINT ");
+                sql.push_str(&generator.quote_identifier(name));
+                sql.push(' ');
+            }
+            sql.push_str(&format!("CHECK ({expr})"));
+            if *not_enforced {
+                sql.push_str(" NOT ENFORCED");
+            }
+            if *not_valid {
+                sql.push_str(" NOT VALID");
+            }
+            Ok(sql)
+        }
+        TableConstraint::Exclude { name, definition } => {
+            let Some(definition) = checked_exclude_definition(definition) else {
+                return Err("/* ERROR: Invalid EXCLUDE constraint definition */".to_string());
+            };
+            Ok(format!(
+                "CONSTRAINT {} {}",
+                generator.quote_identifier(name),
+                definition
+            ))
+        }
+        TableConstraint::ForeignKey {
+            name,
+            columns,
+            ref_table,
+            ref_columns,
+            period,
+            on_delete,
+            on_update,
+            deferrable,
+            options,
+        } => {
+            if options.not_valid && !in_alter {
+                return Err(
+                    "/* ERROR: NOT VALID foreign keys require ALTER TABLE ADD */".to_string(),
+                );
+            }
+            let mut sql = String::new();
+            if let Some(name) = name {
+                sql.push_str("CONSTRAINT ");
+                sql.push_str(&generator.quote_identifier(name));
+                sql.push(' ');
+            }
+            sql.push_str("FOREIGN KEY (");
+            sql.push_str(&fk_column_list(columns, *period, generator)?);
+            sql.push_str(") REFERENCES ");
+            sql.push_str(&generator.quote_identifier(ref_table));
+            sql.push('(');
+            sql.push_str(&fk_column_list(ref_columns, *period, generator)?);
+            sql.push(')');
+            if options.match_full {
+                sql.push_str(" MATCH FULL");
+            }
+            if let Some(action) = on_delete {
+                let Some(action) = fk_action_option_to_sql(action) else {
+                    return Err("/* ERROR: Invalid foreign key ON DELETE action */".to_string());
+                };
+                sql.push_str(" ON DELETE ");
+                sql.push_str(action);
+                if !options.on_delete_columns.is_empty() {
+                    if !matches!(action, "SET NULL" | "SET DEFAULT") {
+                        return Err(
+                            "/* ERROR: ON DELETE column list requires SET NULL or SET DEFAULT */"
+                                .to_string(),
+                        );
+                    }
+                    sql.push_str(" (");
+                    sql.push_str(&quoted_column_list(&options.on_delete_columns, generator));
+                    sql.push(')');
+                }
+            } else if !options.on_delete_columns.is_empty() {
+                return Err(
+                    "/* ERROR: ON DELETE column list requires SET NULL or SET DEFAULT */"
+                        .to_string(),
+                );
+            }
+            if let Some(action) = on_update {
+                let Some(action) = fk_action_option_to_sql(action) else {
+                    return Err("/* ERROR: Invalid foreign key ON UPDATE action */".to_string());
+                };

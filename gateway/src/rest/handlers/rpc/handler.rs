@@ -319,3 +319,110 @@ pub(crate) async fn rpc_handler(
         crate::metrics::record_rpc_call(
             started_at.elapsed().as_secs_f64() * 1000.0,
             false,
+            result_format_label,
+        );
+        return Err(ApiError::from_pg_driver_error(&e, None));
+    }
+
+    let rows = match execute_rpc_rows(&mut conn, &row_query, result_format).await {
+        Ok(rows) => {
+            if row_probe_uses_savepoint && let Err(e) = release_rpc_result_probe(&mut conn).await {
+                let _ = conn.rollback_and_release().await;
+                crate::metrics::record_rpc_call(
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                    false,
+                    result_format_label,
+                );
+                return Err(ApiError::from_pg_driver_error(&e, None));
+            }
+            rows
+        }
+        Err(e)
+            if matches!(execution_mode, super::signature::RpcExecutionMode::Unknown)
+                && is_rpc_void_context_error(&e) =>
+        {
+            if let Err(cleanup_err) = rollback_rpc_result_probe(&mut conn).await {
+                let _ = conn.rollback_and_release().await;
+                crate::metrics::record_rpc_call(
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                    false,
+                    result_format_label,
+                );
+                return Err(ApiError::from_pg_driver_error(&cleanup_err, None));
+            }
+
+            let scalar_query =
+                match build_rpc_bound_sql(&function, args.as_ref(), signature.as_ref(), true) {
+                    Ok(query) => query,
+                    Err(err) => {
+                        conn.release().await;
+                        crate::metrics::record_rpc_call(
+                            started_at.elapsed().as_secs_f64() * 1000.0,
+                            false,
+                            result_format_label,
+                        );
+                        return Err(err);
+                    }
+                };
+
+            if let Err(void_err) = execute_rpc_rows(&mut conn, &scalar_query, result_format).await {
+                let _ = conn.rollback_and_release().await;
+                crate::metrics::record_rpc_call(
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                    false,
+                    result_format_label,
+                );
+                return Err(ApiError::from_pg_driver_error(&void_err, None));
+            }
+
+            if let Err(e) = conn.release_checked().await {
+                state.cache.invalidate_all();
+                crate::metrics::record_rpc_call(
+                    started_at.elapsed().as_secs_f64() * 1000.0,
+                    false,
+                    result_format_label,
+                );
+                return Err(ApiError::from_pg_driver_error(&e, None));
+            }
+            state.cache.invalidate_all();
+            crate::metrics::record_rpc_call(
+                started_at.elapsed().as_secs_f64() * 1000.0,
+                true,
+                result_format_label,
+            );
+            return Ok(Json(json!({
+                "data": [],
+                "count": 0,
+                "function": function.canonical(),
+                "result_format": result_format_label,
+            })));
+        }
+        Err(e) => {
+            if row_probe_uses_savepoint {
+                let _ = rollback_rpc_result_probe(&mut conn).await;
+            }
+            let _ = conn.rollback_and_release().await;
+            crate::metrics::record_rpc_call(
+                started_at.elapsed().as_secs_f64() * 1000.0,
+                false,
+                result_format_label,
+            );
+            return Err(ApiError::from_pg_driver_error(&e, None));
+        }
+    };
+
+    let data: Vec<Value> = rows.iter().map(row_to_json).collect();
+    if let Some(ref tenant_id) = auth.tenant_id
+        && let Err(v) = crate::tenant_guard::verify_tenant_boundary(
+            &data,
+            tenant_id,
+            &state.config.tenant_column,
+            &function.canonical(),
+            "rest_rpc",
+        )
+    {
+        tracing::error!("{}", v);
+        let _ = conn.rollback_and_release().await;
+        crate::metrics::record_rpc_call(
+            started_at.elapsed().as_secs_f64() * 1000.0,
+            false,
