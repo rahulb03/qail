@@ -422,3 +422,216 @@ impl PolicyEngine {
     fn target_column_refs_for_cmd(
         cmd: &Qail,
         base_table: &str,
+        base_qualifier: &str,
+    ) -> BTreeSet<String> {
+        let mut refs = Self::target_column_refs(base_table, base_qualifier);
+        if let Some(target_alias) = cmd
+            .merge
+            .as_ref()
+            .and_then(|merge| merge.target_alias.as_deref())
+        {
+            let normalized = Self::normalized_policy_ref_part(target_alias);
+            if !normalized.is_empty() {
+                refs.insert(normalized);
+            }
+        }
+        refs
+    }
+
+    fn parse_column_ref(name: &str) -> Option<(Option<String>, String)> {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed == "*"
+            || trimmed.ends_with(".*")
+            || trimmed.contains('(')
+            || trimmed.contains(')')
+            || trimmed.split_whitespace().count() != 1
+        {
+            return None;
+        }
+
+        let parts: Vec<String> = trimmed
+            .split('.')
+            .map(Self::normalized_policy_ref_part)
+            .filter(|part| !part.is_empty())
+            .collect();
+        let column = parts.last()?.clone();
+        let qualifier = (parts.len() > 1).then(|| parts[..parts.len() - 1].join("."));
+        Some((qualifier, column))
+    }
+
+    fn column_ref_matches_target(qualifier: Option<&str>, target_refs: &BTreeSet<String>) -> bool {
+        qualifier.is_none_or(|qualifier| target_refs.contains(qualifier))
+    }
+
+    fn projects_all_columns(expr: &Expr) -> bool {
+        match expr {
+            Expr::Star => true,
+            Expr::Named(name) => {
+                let trimmed = name.trim();
+                trimmed == "*" || trimmed.ends_with(".*")
+            }
+            _ => false,
+        }
+    }
+
+    fn write_target_column_name(expr: &Expr, context: &str) -> Result<String, GatewayError> {
+        match expr {
+            Expr::Named(name)
+                if !Self::projects_all_columns(expr)
+                    && !name.trim().is_empty()
+                    && Self::is_safe_policy_column_name(name) =>
+            {
+                Ok(Self::normalized_policy_column(name))
+            }
+            other => Err(GatewayError::AccessDenied(format!(
+                "Policy column restrictions cannot be enforced on {} target expression {:?}",
+                context, other
+            ))),
+        }
+    }
+
+    fn payload_column_from_condition(
+        cmd: &Qail,
+        condition: &Condition,
+    ) -> Result<String, GatewayError> {
+        match &condition.left {
+            Expr::Named(name)
+                if name.starts_with('$') && name[1..].chars().all(|c| c.is_ascii_digit()) =>
+            {
+                let index: usize = name[1..].parse().map_err(|_| {
+                    GatewayError::AccessDenied(format!(
+                        "Policy column restrictions cannot map positional payload '{}'",
+                        name
+                    ))
+                })?;
+                if index == 0 || cmd.columns.is_empty() {
+                    return Err(GatewayError::AccessDenied(
+                        "Policy column restrictions require explicit columns for positional mutation payloads"
+                            .to_string(),
+                    ));
+                }
+                let expr = cmd.columns.get(index - 1).ok_or_else(|| {
+                    GatewayError::AccessDenied(format!(
+                        "Policy column restrictions cannot map positional payload '{}' to a target column",
+                        name
+                    ))
+                })?;
+                Self::write_target_column_name(expr, "positional mutation payload")
+            }
+            Expr::Named(name) if Self::is_safe_policy_column_name(name) => {
+                Ok(Self::normalized_policy_column(name))
+            }
+            other => Err(GatewayError::AccessDenied(format!(
+                "Policy column restrictions cannot be enforced on mutation payload expression {:?}",
+                other
+            ))),
+        }
+    }
+
+    fn write_payload_columns(cmd: &Qail) -> Result<Vec<String>, GatewayError> {
+        if cmd.source_query.is_some() {
+            if cmd.columns.is_empty() {
+                return Err(GatewayError::AccessDenied(
+                    "Policy column restrictions require explicit target columns for INSERT ... SELECT"
+                        .to_string(),
+                ));
+            }
+
+            return cmd
+                .columns
+                .iter()
+                .map(|expr| Self::write_target_column_name(expr, "INSERT ... SELECT"))
+                .collect();
+        }
+
+        let mut columns = Vec::new();
+        for cage in &cmd.cages {
+            if !matches!(cage.kind, CageKind::Payload) {
+                continue;
+            }
+            for condition in &cage.conditions {
+                columns.push(Self::payload_column_from_condition(cmd, condition)?);
+            }
+        }
+        Ok(columns)
+    }
+
+    fn conflict_update_columns(cmd: &Qail) -> Result<Vec<String>, GatewayError> {
+        let Some(on_conflict) = cmd.on_conflict.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let ConflictAction::DoUpdate { assignments } = &on_conflict.action else {
+            return Ok(Vec::new());
+        };
+
+        assignments
+            .iter()
+            .map(|(column, _)| {
+                if Self::is_safe_policy_column_name(column) {
+                    Ok(Self::normalized_policy_column(column))
+                } else {
+                    Err(GatewayError::AccessDenied(format!(
+                        "Policy column restrictions rejected unsupported conflict update column '{}'",
+                        column
+                    )))
+                }
+            })
+            .collect()
+    }
+
+    fn merge_required_operations(cmd: &Qail) -> Result<Vec<OperationType>, GatewayError> {
+        let Some(merge) = cmd.merge.as_ref() else {
+            return Err(GatewayError::AccessDenied(
+                "MERGE action is missing merge specification".to_string(),
+            ));
+        };
+
+        let mut operations = Vec::new();
+        for clause in &merge.clauses {
+            let operation = match &clause.action {
+                MergeAction::Insert { .. } => Some(OperationType::Create),
+                MergeAction::Update { .. } => Some(OperationType::Update),
+                MergeAction::Delete => Some(OperationType::Delete),
+                MergeAction::DoNothing => None,
+            };
+            if let Some(operation) = operation
+                && !operations.contains(&operation)
+            {
+                operations.push(operation);
+            }
+        }
+
+        if operations.is_empty() {
+            return Err(GatewayError::AccessDenied(
+                "MERGE requires at least one mutating action".to_string(),
+            ));
+        }
+
+        Ok(operations)
+    }
+
+    fn required_operations_for_command(cmd: &Qail) -> Result<Vec<OperationType>, GatewayError> {
+        if cmd.action == Action::Merge {
+            return Self::merge_required_operations(cmd);
+        }
+
+        OperationType::required_for_action(cmd.action)
+            .map(|operations| operations.to_vec())
+            .ok_or_else(|| {
+                GatewayError::AccessDenied(format!(
+                    "Action {:?} is not permitted by policy engine",
+                    cmd.action
+                ))
+            })
+    }
+
+    fn merge_write_columns(
+        cmd: &Qail,
+        operation: OperationType,
+    ) -> Result<Vec<String>, GatewayError> {
+        let Some(merge) = cmd.merge.as_ref() else {
+            return Ok(Vec::new());
+        };
+
+        let mut columns = Vec::new();

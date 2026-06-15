@@ -809,3 +809,408 @@ pub async fn pull_schema(url_str: &str, _format: SchemaOutputFormat) -> Result<(
             ));
         }
     };
+
+    let mut schema = schema;
+    let preserved = preserve_owner_declarations("schema.qail", &mut schema)?;
+
+    // Always output .qail format now
+    let qail = with_lossy_header(&to_qail_string(&schema), &lossy);
+    // Consumers parse this file at startup; never write one they would reject.
+    qail_core::migrate::parse_qail(&qail)
+        .map_err(|e| anyhow!("Pulled schema does not reparse, schema.qail left unchanged: {e}"))?;
+    write_atomically("schema.qail", &qail)?;
+    if !lossy.is_empty() {
+        eprintln!(
+            "{} {} database detail(s) could not be represented in schema.qail:",
+            "⚠".yellow(),
+            lossy.len()
+        );
+        for note in &lossy {
+            eprintln!("    {note}");
+        }
+        eprintln!(
+            "    {}",
+            "These stay in the database but will NOT be recreated from schema.qail (listed in its header)."
+                .dimmed()
+        );
+    }
+    println!("{}", "✓ Schema synced to schema.qail".green().bold());
+    println!("  Tables: {}", schema.tables.len());
+    if !preserved.kept.is_empty() {
+        println!(
+            "  Owner declarations preserved: {}",
+            preserved.kept.join(", ")
+        );
+    }
+    for (table, column) in &preserved.dropped {
+        println!(
+            "{} owner declaration '{}' on table '{}' dropped — the column no longer exists in the database",
+            "⚠".yellow(),
+            column,
+            table
+        );
+    }
+
+    Ok(())
+}
+
+/// Record what the pull could not represent at the top of the file, so the
+/// loss travels with the schema instead of only scrolling past on stderr.
+pub(crate) fn with_lossy_header(qail: &str, lossy: &[String]) -> String {
+    if lossy.is_empty() {
+        return qail.to_string();
+    }
+    let mut out =
+        String::from("# LOSSY PULL: not represented below, not recreated from this file:\n");
+    for note in lossy {
+        out.push_str("#   - ");
+        out.push_str(&note.replace(['\r', '\n'], " "));
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str(qail);
+    out
+}
+
+/// Write via a uniquely-created sibling temp file + rename so a crash or
+/// disk-full mid-write never leaves a truncated `schema.qail` behind, and two
+/// concurrent pulls never share a temp file (each `create_new`s its own; the
+/// last rename wins whole, never a blend). The existing file's permissions
+/// are carried over so replacement does not change its mode.
+fn write_atomically(path: &str, content: &str) -> Result<()> {
+    use std::io::Write as _;
+
+    let target = std::path::Path::new(path);
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("Invalid schema path: {}", path))?;
+    let existing_perms = std::fs::metadata(target).ok().map(|m| m.permissions());
+
+    let mut tmp = None;
+    let mut file = None;
+    for attempt in 0..64u32 {
+        let candidate = target.with_file_name(format!(
+            ".{}.{}.{}.tmp",
+            file_name,
+            std::process::id(),
+            attempt
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(anyhow!(
+                    "Failed to create temp file {}: {}",
+                    candidate.display(),
+                    e
+                ));
+            }
+        }
+    }
+    let (tmp, mut file) = match (tmp, file) {
+        (Some(t), Some(f)) => (t, f),
+        _ => {
+            return Err(anyhow!(
+                "Could not create a unique temp file beside {}",
+                path
+            ));
+        }
+    };
+
+    let written = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.sync_all())
+        .and_then(|_| match &existing_perms {
+            Some(perms) => std::fs::set_permissions(&tmp, perms.clone()),
+            None => Ok(()),
+        });
+    drop(file);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow!("Failed to write {}: {}", tmp.display(), e));
+    }
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow!("Failed to replace {}: {}", path, e));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PreservedOwners {
+    /// `table.column` declarations carried forward.
+    pub(crate) kept: Vec<String>,
+    /// `(table, column)` declarations that could not be carried forward.
+    pub(crate) dropped: Vec<(String, String)>,
+}
+
+/// `owner <column>` is application metadata with no DDL footprint, so
+/// PostgreSQL introspection cannot recover it. A pull that overwrote
+/// `schema.qail` without this step would silently demote every owner-scoped
+/// table to an unscoped `.with_rls()` no-op. Carry the declarations forward
+/// from the existing file whenever the table and column still exist.
+pub(crate) fn preserve_owner_declarations(
+    existing_path: &str,
+    pulled: &mut Schema,
+) -> Result<PreservedOwners> {
+    // Only a genuinely absent file means "nothing to preserve". Any other
+    // failure (permissions, invalid UTF-8, I/O) means we cannot inspect what
+    // we are about to overwrite — refuse rather than silently drop metadata.
+    let existing = match std::fs::read_to_string(existing_path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PreservedOwners::default());
+        }
+        Err(e) => {
+            return Err(anyhow!(
+                "Refusing to overwrite {}: cannot read it ({}) so owner declarations cannot be preserved",
+                existing_path,
+                e
+            ));
+        }
+    };
+    let existing = match qail_core::migrate::parse_qail(&existing) {
+        Ok(schema) => schema,
+        Err(e) => {
+            return Err(anyhow!(
+                "Refusing to overwrite {}: it does not parse ({}) so owner declarations cannot be preserved",
+                existing_path,
+                e
+            ));
+        }
+    };
+    Ok(merge_owner_declarations(&existing, pulled))
+}
+
+pub(crate) fn merge_owner_declarations(existing: &Schema, pulled: &mut Schema) -> PreservedOwners {
+    let mut out = PreservedOwners::default();
+    let mut names: Vec<&String> = existing.tables.keys().collect();
+    names.sort();
+    for name in names {
+        let Some(column) = existing.tables[name].owner_column.as_deref() else {
+            continue;
+        };
+        match pulled.tables.get_mut(name) {
+            Some(table) if table.columns.iter().any(|c| c.name == column) => {
+                table.owner_column = Some(column.to_string());
+                out.kept.push(format!("{name}.{column}"));
+            }
+            _ => out.dropped.push((name.clone(), column.to_string())),
+        }
+    }
+    out
+}
+
+async fn inspect_postgres(url: &str) -> Result<(Schema, Vec<String>)> {
+    let (host, port, user, password, database) = parse_pg_url(url)?;
+
+    let mut driver = if let Some(pwd) = password {
+        PgDriver::connect_with_password(&host, port, &user, &database, &pwd)
+            .await
+            .map_err(|e| anyhow!("Failed to connect: {}", e))?
+    } else {
+        PgDriver::connect(&host, port, &user, &database)
+            .await
+            .map_err(|e| anyhow!("Failed to connect: {}", e))?
+    };
+
+    // Resolve public namespace OID once; OID columns cannot be filtered with subquery text.
+    let public_ns_cmd = Qail::get("pg_catalog.pg_namespace")
+        .columns(["oid"])
+        .filter("nspname", Operator::Eq, "public");
+    let public_ns_rows = driver
+        .fetch_all(&public_ns_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query public namespace OID: {}", e))?;
+    let public_namespace_oid = public_ns_rows
+        .first()
+        .map(|r| r.text(0))
+        .ok_or_else(|| anyhow!("Public schema not found in pg_namespace"))?;
+    let version_num = server_version_num(&mut driver).await?;
+    let nulls_not_distinct_indexes =
+        fetch_nulls_not_distinct_indexes(&mut driver, &public_namespace_oid, version_num).await?;
+
+    // Pull reads one schema. Objects elsewhere are reported, and references
+    // that would bind to a different (same-named) public object refuse.
+    let mut lossy: Vec<String> = Vec::new();
+    let leaving_fks =
+        crate::pull_catalog::foreign_keys_leaving_namespace(&mut driver, &public_namespace_oid)
+            .await?;
+    if !leaving_fks.is_empty() {
+        return Err(anyhow!(
+            "Pull reads the public schema only, but these foreign keys reference tables in other schemas: {}. \
+             schema.qail cannot qualify them; refusing to write a file that would point them at public tables.",
+            leaving_fks.join(", ")
+        ));
+    }
+    lossy.extend(
+        crate::pull_catalog::schemas_outside_pull(&mut driver, &public_namespace_oid).await?,
+    );
+    let column_catalog =
+        crate::pull_catalog::fetch_column_catalog(&mut driver, &public_namespace_oid).await?;
+    let sequence_catalog =
+        crate::pull_catalog::fetch_sequence_catalog(&mut driver, &public_namespace_oid).await?;
+
+    // ── 0. Enums (must be before columns to resolve enum column types) ──
+    let enum_cmd = Qail::get("pg_catalog.pg_type")
+        .columns(["typname", "oid"])
+        .filter("typtype", Operator::Eq, "e") // 'e' = enum type
+        .filter("typnamespace", Operator::Eq, public_namespace_oid.clone())
+        .order_by("typname", qail_core::ast::SortOrder::Asc);
+
+    let enum_rows = driver
+        .fetch_all(&enum_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query enum types: {}", e))?;
+
+    let mut enum_types: Vec<qail_core::migrate::EnumType> = Vec::new();
+    let mut enum_names: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for row in &enum_rows {
+        let type_name = row.text(0);
+        let oid = row.text(1);
+
+        // Logical enum order is enumsortorder (labels added BEFORE/AFTER an
+        // existing one get fractional positions), not OID or physical order.
+        let values_cmd = Qail::get("pg_catalog.pg_enum")
+            .columns(["enumlabel"])
+            .filter("enumtypid", Operator::Eq, oid.clone())
+            .order_by("enumsortorder", qail_core::ast::SortOrder::Asc);
+
+        let val_rows = driver
+            .fetch_all(&values_cmd)
+            .await
+            .map_err(|e| anyhow!("Failed to query enum values for {}: {}", type_name, e))?;
+
+        let values: Vec<String> = val_rows.iter().map(|r| r.text(0)).collect();
+        enum_names.insert(type_name.clone(), values.clone());
+        enum_types.push(qail_core::migrate::EnumType {
+            name: type_name,
+            values,
+        });
+    }
+
+    // ── 0b. Base Tables (exclude views/materialized views) ──────────────
+    let base_tables_cmd = Qail::get("information_schema.tables")
+        .columns(["table_name", "table_type"])
+        .filter("table_schema", Operator::Eq, "public");
+    let base_table_rows = driver
+        .fetch_all(&base_tables_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query table list: {}", e))?;
+    let mut base_tables: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for row in base_table_rows {
+        let table_name = row.text(0);
+        let table_type = row.text(1);
+        if table_type.eq_ignore_ascii_case("BASE TABLE") && !is_internal_qail_relation(&table_name)
+        {
+            base_tables.insert(table_name);
+        }
+    }
+
+    let attnum_cmd = Qail::get("pg_catalog.pg_attribute")
+        .table_alias("a")
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class c",
+            "c.oid",
+            "a.attrelid",
+        )
+        .columns(["c.relname", "a.attnum", "a.attname"])
+        .filter("c.relnamespace", Operator::Eq, public_namespace_oid.clone())
+        .filter("a.attnum", Operator::Gt, 0)
+        .filter("a.attisdropped", Operator::Eq, false);
+    let attnum_rows = driver
+        .fetch_all(&attnum_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query attribute ordinals: {}", e))?;
+    let mut attnum_columns = std::collections::HashMap::<(String, i32), String>::new();
+    for row in attnum_rows {
+        let table = row.text(0);
+        if !base_tables.contains(&table) {
+            continue;
+        }
+        let attnum = parse_required_i32(row.get_string(1), "pg_attribute.attnum")?;
+        let column = row.text(2);
+        attnum_columns.insert((table, attnum), column);
+    }
+
+    // ── 0b. PostgreSQL 18 temporal keys (pg_constraint.conperiod) ───────
+    let IntrospectedTemporalConstraints {
+        keys: mut temporal_keys,
+        key_names: temporal_key_names,
+        foreign_keys: temporal_fks,
+    } = introspect_temporal_constraints(
+        &mut driver,
+        &public_namespace_oid,
+        &base_tables,
+        &attnum_columns,
+    )
+    .await?;
+
+    // CHECK/FK validation and enforcement state, MATCH mode, ON DELETE column
+    // subsets, and EXCLUDE constraints are not in information_schema.
+    let constraint_catalog = fetch_constraint_catalog(
+        &mut driver,
+        &public_namespace_oid,
+        version_num,
+        &base_tables,
+        &attnum_columns,
+    )
+    .await?;
+
+    // ── 1. Columns + Defaults (AST-native) ──────────────────────────────
+    let columns_cmd = Qail::get("information_schema.columns")
+        .columns([
+            "table_name",
+            "column_name",
+            "udt_name",
+            "data_type",
+            "character_maximum_length",
+            "numeric_precision",
+            "numeric_scale",
+            "is_nullable",
+            "column_default",
+            "is_identity",
+            "identity_generation",
+            "is_generated",
+            "generation_expression",
+            "ordinal_position",
+        ])
+        .filter("table_schema", Operator::Eq, "public")
+        // Without ORDER BY the view returns heap order, which changes after
+        // a re-create; pull must emit columns in table order.
+        .order_asc("table_name")
+        .order_asc("ordinal_position");
+
+    let rows = driver
+        .fetch_all(&columns_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query columns: {}", e))?;
+
+    // Column order is CREATE TABLE order; the view returns rows unordered.
+    let mut ordered_columns: std::collections::HashMap<String, Vec<(i32, Column)>> =
+        std::collections::HashMap::new();
+
+    // A nextval default is a `serial` only when it uses the exact sequence
+    // serial would create for that column; any other sequence is pulled as a
+    // sequence plus an explicit default so its settings and name survive.
+    let mut plain_serial_sequences: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    let mut identity_options: std::collections::HashMap<
+        (String, String),
+        qail_core::ast::IdentityOptions,
+    > = std::collections::HashMap::new();
+    for seq in &sequence_catalog {
+        let Some((table, column)) = &seq.owner else {
+            continue;
+        };

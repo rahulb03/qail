@@ -347,3 +347,119 @@ impl PgDriver {
         let columns: Vec<String> = cmd
             .columns
             .iter()
+            .filter_map(|expr| {
+                use qail_core::ast::Expr;
+                match expr {
+                    Expr::Named(name) => Some(name.clone()),
+                    Expr::Aliased { name, .. } => Some(name.clone()),
+                    Expr::Star => None, // Can't COPY with *
+                    _ => None,
+                }
+            })
+            .collect();
+
+        if columns.is_empty() {
+            return Err(PgError::Query(
+                "copy_bulk requires columns in Qail".to_string(),
+            ));
+        }
+
+        // Use optimized COPY path: direct Value → bytes encoding, single syscall
+        self.connection.copy_in_fast(table, &columns, rows).await
+    }
+
+    /// **Fastest** bulk insert using pre-encoded COPY data.
+    /// Accepts raw COPY text format bytes. Use when caller has already
+    /// encoded rows to avoid any encoding overhead.
+    /// # Format
+    /// Data should be tab-separated rows with newlines (COPY text format):
+    /// `1\thello\t3.14\n2\tworld\t2.71\n`
+    /// # Example
+    /// ```ignore
+    /// let cmd = Qail::add("users").columns(["id", "name"]);
+    /// let data = b"1\tAlice\n2\tBob\n";
+    /// driver.copy_bulk_bytes(&cmd, data).await?;
+    /// ```
+    pub async fn copy_bulk_bytes(&mut self, cmd: &Qail, data: &[u8]) -> PgResult<u64> {
+        use qail_core::ast::Action;
+
+        if cmd.action != Action::Add {
+            return Err(PgError::Query(
+                "copy_bulk_bytes requires Qail::Add action".to_string(),
+            ));
+        }
+
+        let table = &cmd.table;
+        let columns: Vec<String> = cmd
+            .columns
+            .iter()
+            .filter_map(|expr| {
+                use qail_core::ast::Expr;
+                match expr {
+                    Expr::Named(name) => Some(name.clone()),
+                    Expr::Aliased { name, .. } => Some(name.clone()),
+                    _ => None,
+                }
+            })
+            .collect();
+
+        if columns.is_empty() {
+            return Err(PgError::Query(
+                "copy_bulk_bytes requires columns in Qail".to_string(),
+            ));
+        }
+
+        // Direct to raw COPY - zero encoding!
+        self.connection.copy_in_raw(table, &columns, data).await
+    }
+
+    /// Export table data using PostgreSQL COPY TO STDOUT (zero-copy streaming).
+    /// Returns rows as tab-separated bytes for direct re-import via copy_bulk_bytes.
+    /// # Example
+    /// ```ignore
+    /// let data = driver.copy_export_table("users", &["id", "name"]).await?;
+    /// shadow_driver.copy_bulk_bytes(&cmd, &data).await?;
+    /// ```
+    pub async fn copy_export_table(
+        &mut self,
+        table: &str,
+        columns: &[String],
+    ) -> PgResult<Vec<u8>> {
+        let cols: Vec<String> = columns
+            .iter()
+            .map(|c| super::copy::quote_copy_column_ident(c))
+            .collect::<PgResult<_>>()?;
+        let sql = format!(
+            "COPY {} ({}) TO STDOUT",
+            super::copy::quote_copy_table_ref(table)?,
+            cols.join(", ")
+        );
+
+        self.connection.copy_out_raw(&sql).await
+    }
+
+    /// Stream table export using COPY TO STDOUT with bounded memory usage.
+    ///
+    /// Chunks are forwarded directly from PostgreSQL to `on_chunk`.
+    pub async fn copy_export_table_stream<F, Fut>(
+        &mut self,
+        table: &str,
+        columns: &[String],
+        on_chunk: F,
+    ) -> PgResult<()>
+    where
+        F: FnMut(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = PgResult<()>>,
+    {
+        let cols: Vec<String> = columns
+            .iter()
+            .map(|c| super::copy::quote_copy_column_ident(c))
+            .collect::<PgResult<_>>()?;
+        let sql = format!(
+            "COPY {} ({}) TO STDOUT",
+            super::copy::quote_copy_table_ref(table)?,
+            cols.join(", ")
+        );
+        self.connection.copy_out_raw_stream(&sql, on_chunk).await
+    }
+

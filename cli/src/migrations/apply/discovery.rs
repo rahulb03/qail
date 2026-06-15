@@ -280,3 +280,97 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
                 };
                 current.push_str(delim);
                 i += delim.len();
+                dollar_quote = Some(delim.to_string());
+            }
+            '-' if sql[i + ch.len_utf8()..].starts_with('-') => {
+                in_line_comment = true;
+                current.push(' ');
+                i += ch.len_utf8() + 1;
+            }
+            '/' if sql[i + ch.len_utf8()..].starts_with('*') => {
+                in_block_comment = true;
+                current.push(' ');
+                i += ch.len_utf8() + 1;
+            }
+            ';' => {
+                let statement = current.trim();
+                if !statement.is_empty() {
+                    statements.push(statement.to_string());
+                }
+                current.clear();
+                i += ch.len_utf8();
+            }
+            _ => {
+                current.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    let tail = current.trim();
+    if !tail.is_empty() {
+        statements.push(tail.to_string());
+    }
+
+    statements
+}
+
+fn sql_dollar_quote_delimiter_at(raw: &str, idx: usize) -> Option<&str> {
+    let bytes = raw.as_bytes();
+    if bytes.get(idx) != Some(&b'$') {
+        return None;
+    }
+
+    let mut end = idx + 1;
+    while end < bytes.len() {
+        match bytes[end] {
+            b'$' => return Some(&raw[idx..=end]),
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' => end += 1,
+            _ => return None,
+        }
+    }
+
+    None
+}
+
+/// Discover migration files in both flat and subdirectory layouts.
+///
+/// Supported layouts:
+///   Flat:   `deltas/001_name.up.qail`
+///   Subdir: `deltas/20251207000000_name/{expand,backfill,contract}.qail`
+///
+/// Raw `.sql` files are rejected to enforce the type-safe barrier.
+pub(crate) fn discover_migrations(
+    migrations_dir: &Path,
+    direction: MigrateDirection,
+) -> Result<Vec<MigrationFile>> {
+    let suffix = match direction {
+        MigrateDirection::Up => "up",
+        MigrateDirection::Down => "down",
+    };
+
+    let mut migrations = Vec::new();
+    let mut unsupported_sql = Vec::new();
+
+    for entry in fs::read_dir(migrations_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy().to_string();
+
+        if path.is_dir() {
+            // Subdirectory layout:
+            //   phased:   <dir>/expand.qail, backfill.qail, contract.qail
+            if matches!(direction, MigrateDirection::Up) {
+                let phased = [
+                    ("expand.qail", MigrationPhase::Expand),
+                    ("backfill.qail", MigrationPhase::Backfill),
+                    ("contract.qail", MigrationPhase::Contract),
+                ];
+                let mut found_phased = false;
+
+                for (filename, phase) in phased {
+                    let qail_file = path.join(filename);
+                    let sql_file = path.join(filename.replace(".qail", ".sql"));
+                    if sql_file.exists() && !qail_file.exists() {
+                        unsupported_sql.push(format!(
