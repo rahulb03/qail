@@ -839,3 +839,213 @@ fn validate_dml_command(
 
     if cmd.skip_locked && cmd.lock_mode.is_none() {
         return Err(crate::protocol::EncodeError::InvalidAst(
+            "SKIP LOCKED requires a row lock mode".to_string(),
+        ));
+    }
+    if cmd.lock_nowait && cmd.lock_mode.is_none() {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "NOWAIT requires a row lock mode".to_string(),
+        ));
+    }
+    if !cmd.lock_of.is_empty() && cmd.lock_mode.is_none() {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "row lock OF requires a row lock mode".to_string(),
+        ));
+    }
+    if cmd.lock_nowait && cmd.skip_locked {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "NOWAIT and SKIP LOCKED are mutually exclusive".to_string(),
+        ));
+    }
+    for name in &cmd.lock_of {
+        // PostgreSQL rejects qualified names here: OF takes FROM names or aliases.
+        validate_ident_atom("lock_of", name)?;
+    }
+
+    if let Some((_, true)) = cmd.fetch {
+        let has_order_by = cmd
+            .cages
+            .iter()
+            .any(|cage| matches!(cage.kind, CageKind::Sort(_)) && !cage.conditions.is_empty());
+        if !has_order_by {
+            return Err(crate::protocol::EncodeError::InvalidAst(
+                "FETCH WITH TIES requires ORDER BY".to_string(),
+            ));
+        }
+    }
+
+    for column in projection_columns {
+        validate_expr_ref("columns", column)?;
+    }
+
+    for expr in &cmd.distinct_on {
+        validate_expr_ref("distinct_on", expr)?;
+    }
+
+    for join in &cmd.joins {
+        validate_table_ref("join.table", &join.table)?;
+        if let Some(conditions) = &join.on {
+            // Only Value::Column names a column; a Value::String is always a literal.
+            validate_conditions("join.on", conditions)?;
+        }
+    }
+
+    for cage in &cmd.cages {
+        validate_cage_conditions(
+            "cage.condition",
+            cage.kind == CageKind::Payload,
+            &cage.conditions,
+        )?;
+    }
+
+    for condition in &cmd.having {
+        validate_condition("having", condition)?;
+    }
+
+    if let GroupByMode::GroupingSets(sets) = &cmd.group_by_mode {
+        for set in sets {
+            for column in set {
+                validate_qualified_ident("group_by.grouping_set", column, true)?;
+            }
+        }
+    }
+
+    for cte in &cmd.ctes {
+        validate_ident_atom("cte.name", &cte.name)?;
+        for column in &cte.columns {
+            validate_ident_atom("cte.column", column)?;
+        }
+        validate_cte_search_cycle(cte)?;
+        validate_dml_command(&cte.base_query, &cte.base_query.columns)?;
+        if let Some(recursive_query) = &cte.recursive_query {
+            validate_dml_command(recursive_query, &recursive_query.columns)?;
+        }
+    }
+
+    for (_, set_query) in &cmd.set_ops {
+        validate_dml_command(set_query, &set_query.columns)?;
+    }
+
+    if let Some(source_query) = &cmd.source_query {
+        validate_dml_command(source_query, &source_query.columns)?;
+    }
+
+    for table in &cmd.from_tables {
+        validate_table_ref("from_tables", table)?;
+    }
+    for table in &cmd.using_tables {
+        validate_table_ref("using_tables", table)?;
+    }
+
+    if let Some(returning) = &cmd.returning {
+        for expr in returning {
+            validate_expr_ref("returning", expr)?;
+        }
+    }
+    validate_returning_aliases(cmd)?;
+
+    if let Some(on_conflict) = &cmd.on_conflict {
+        for column in &on_conflict.columns {
+            validate_qualified_ident("on_conflict.column", column, false)?;
+        }
+        if let ConflictAction::DoUpdate { assignments } = &on_conflict.action {
+            for (column, expr) in assignments {
+                validate_qualified_ident("on_conflict.assignment.column", column, false)?;
+                validate_expr_ref("on_conflict.assignment.expr", expr)?;
+            }
+            validate_conditions(
+                "on_conflict.where_conditions",
+                &on_conflict.where_conditions,
+            )?;
+        }
+    }
+
+    if let Some(merge) = &cmd.merge {
+        if let Some(alias) = &merge.target_alias {
+            validate_ident_atom("merge.target_alias", alias)?;
+        }
+        match &merge.source {
+            MergeSource::Table { name, alias, .. } => {
+                validate_table_ref("merge.source.table", name)?;
+                if let Some(alias) = alias {
+                    validate_ident_atom("merge.source.alias", alias)?;
+                }
+            }
+            MergeSource::Query { query, alias } => {
+                validate_dml_command(query, &query.columns)?;
+                if let Some(alias) = alias {
+                    validate_ident_atom("merge.source.alias", alias)?;
+                }
+            }
+        }
+        validate_conditions("merge.on", &merge.on)?;
+        for clause in &merge.clauses {
+            validate_conditions("merge.clause.condition", &clause.condition)?;
+            match &clause.action {
+                MergeAction::Update { assignments } => {
+                    for (column, expr) in assignments {
+                        validate_qualified_ident("merge.update.column", column, false)?;
+                        validate_write_value_ref("merge.update.expr", expr)?;
+                    }
+                }
+                MergeAction::Insert {
+                    columns, values, ..
+                } => {
+                    for column in columns {
+                        validate_qualified_ident("merge.insert.column", column, false)?;
+                    }
+                    for value in values {
+                        validate_write_value_ref("merge.insert.value", value)?;
+                    }
+                }
+                MergeAction::Delete | MergeAction::DoNothing => {}
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Call arguments: the only place `Expr::FunctionArg` may appear.
+fn validate_function_call_args(
+    field: &str,
+    args: &[Expr],
+) -> Result<(), crate::protocol::EncodeError> {
+    qail_core::ast::validate_function_args(args)
+        .map_err(|error| crate::protocol::EncodeError::InvalidAst(format!("{field}: {error}")))?;
+    for arg in args {
+        match arg {
+            Expr::FunctionArg { name, value, .. } => {
+                if let Some(name) = name {
+                    validate_ident_atom(&format!("{field}.arg_name"), name)?;
+                }
+                validate_expr_ref(&format!("{field}.arg"), value)?;
+            }
+            other => validate_expr_ref(&format!("{field}.arg"), other)?,
+        }
+    }
+    Ok(())
+}
+
+fn validate_from_source(cmd: &Qail) -> Result<(), crate::protocol::EncodeError> {
+    let Some(source) = &cmd.from_source else {
+        return Ok(());
+    };
+    if let Some(error) = qail_core::transpiler::dml::select::from_source_error(cmd, source) {
+        return Err(crate::protocol::EncodeError::InvalidAst(error));
+    }
+    validate_ident_atom("from_source.alias", source.alias())?;
+    for column in source.column_alias_list() {
+        validate_ident_atom("from_source.column_alias", column)?;
+    }
+    match source {
+        FromSource::Subquery { query, .. } => {
+            validate_read_only_select_query_with_message(
+                query,
+                "FROM subquery requires a read-only get/with query",
+            )?;
+            validate_dml_command(query, &query.columns)?;
+        }
+        FromSource::Function { name, args, .. } => {
+            validate_qualified_ident("from_source.function", name, false)?;
+            validate_function_call_args("from_source", args)?;
