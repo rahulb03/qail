@@ -658,3 +658,113 @@ fn decode_bytea_escape_text(bytes: &[u8]) -> Result<Vec<u8>, TypeError> {
                 a @ b'0'..=b'3',
                 b @ b'0'..=b'7',
                 c @ b'0'..=b'7',
+                after @ ..,
+            ] => {
+                out.push(((a - b'0') << 6) | ((b - b'0') << 3) | (c - b'0'));
+                rest = after;
+            }
+            _ => {
+                return Err(TypeError::InvalidData(
+                    "Invalid bytea escape sequence".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_hex_nibble(byte: u8) -> Result<u8, TypeError> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(TypeError::InvalidData(format!(
+            "Invalid bytea hex digit: {}",
+            byte as char
+        ))),
+    }
+}
+
+impl FromPg for Vec<u8> {
+    fn from_pg(bytes: &[u8], oid_val: u32, format: i16) -> Result<Self, TypeError> {
+        if format == 0 && oid_val == oid::BYTEA {
+            return decode_bytea_text(bytes);
+        }
+        Ok(bytes.to_vec())
+    }
+}
+
+impl ToPg for Vec<u8> {
+    fn to_pg(&self) -> (Vec<u8>, u32, i16) {
+        (self.clone(), oid::BYTEA, 1)
+    }
+}
+
+impl ToPg for &[u8] {
+    fn to_pg(&self) -> (Vec<u8>, u32, i16) {
+        (self.to_vec(), oid::BYTEA, 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_string_from_pg() {
+        let result = String::from_pg(b"hello", oid::TEXT, 0).unwrap();
+        assert_eq!(result, "hello");
+    }
+
+    #[test]
+    fn test_i32_from_pg_text() {
+        let result = i32::from_pg(b"42", oid::INT4, 0).unwrap();
+        assert_eq!(result, 42);
+    }
+
+    #[test]
+    fn test_i32_from_pg_binary() {
+        let bytes = 42i32.to_be_bytes();
+        let result = i32::from_pg(&bytes, oid::INT4, 1).unwrap();
+        assert_eq!(result, 42);
+    }
+
+    #[test]
+    fn test_i32_from_pg_binary_accepts_int2_oid() {
+        let bytes = 123i16.to_be_bytes();
+        let result = i32::from_pg(&bytes, oid::INT2, 1).unwrap();
+        assert_eq!(result, 123);
+    }
+
+    #[test]
+    fn test_i64_from_pg_binary_accepts_int4_oid() {
+        let bytes = 123_456i32.to_be_bytes();
+        let result = i64::from_pg(&bytes, oid::INT4, 1).unwrap();
+        assert_eq!(result, 123_456);
+    }
+
+    #[test]
+    fn test_f64_from_pg_binary_accepts_float4_oid() {
+        let bytes = 1.5f32.to_be_bytes();
+        let result = f64::from_pg(&bytes, oid::FLOAT4, 1).unwrap();
+        assert_eq!(result, 1.5);
+    }
+
+    #[test]
+    fn test_bool_from_pg() {
+        assert!(bool::from_pg(b"t", oid::BOOL, 0).unwrap());
+        assert!(!bool::from_pg(b"f", oid::BOOL, 0).unwrap());
+        assert!(bool::from_pg(&[1], oid::BOOL, 1).unwrap());
+        assert!(!bool::from_pg(&[0], oid::BOOL, 1).unwrap());
+    }
+
+    #[test]
+    fn test_bool_from_pg_rejects_malformed_values() {
+        assert!(bool::from_pg(&[], oid::BOOL, 1).is_err());
+        assert!(bool::from_pg(&[2], oid::BOOL, 1).is_err());
+        assert!(bool::from_pg(b"trash", oid::BOOL, 0).is_err());
+        assert!(bool::from_pg(b"falsey", oid::BOOL, 0).is_err());
+    }
+
+    #[test]
+    fn test_uuid_from_pg_binary() {

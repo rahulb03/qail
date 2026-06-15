@@ -457,3 +457,118 @@ impl PgWorkflowStore {
     }
 
     async fn mark_started_workflow_operation_started_tx<C>(
+        &self,
+        conn: &mut C,
+        operation: &WorkflowOperation,
+    ) -> Result<(), WorkflowError>
+    where
+        C: PgWorkflowConnection,
+    {
+        self.refresh_workflow_operation_started_tx(conn, operation, STATUS_STARTED)
+            .await
+    }
+
+    async fn mark_workflow_operation_started_tx<C>(
+        &self,
+        conn: &mut C,
+        operation: &WorkflowOperation,
+    ) -> Result<(), WorkflowError>
+    where
+        C: PgWorkflowConnection,
+    {
+        self.refresh_workflow_operation_started_tx(conn, operation, STATUS_FAILED)
+            .await
+    }
+
+    async fn refresh_workflow_operation_started_tx<C>(
+        &self,
+        conn: &mut C,
+        operation: &WorkflowOperation,
+        expected_status: &str,
+    ) -> Result<(), WorkflowError>
+    where
+        C: PgWorkflowConnection,
+    {
+        let operation_kind = operation_kind_text(&operation.kind);
+        let cmd = Qail::set(&self.tables.operations)
+            .set_value("status", STATUS_STARTED)
+            .set_value("state", QailValue::Null)
+            .set_value("error", QailValue::Null)
+            .set_value("updated_at", timestamp(Utc::now()))
+            .eq("workflow_name", operation.workflow_name.as_str())
+            .eq("workflow_id", operation.workflow_id.as_str())
+            .eq("idempotency_key", operation.idempotency_key.as_str())
+            .eq("kind", operation_kind.as_str())
+            .eq("status", expected_status);
+        let affected = conn.execute_ast(&cmd).await.map_err(pg_error)?;
+        if affected == 0 {
+            return Err(WorkflowError::Other(format!(
+                "Workflow operation '{}' was not found in {expected_status} state",
+                operation.idempotency_key,
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn complete_workflow_operation(
+        &self,
+        operation: &WorkflowOperation,
+        state: &str,
+    ) -> Result<(), WorkflowError> {
+        let operation_kind = operation_kind_text(&operation.kind);
+        let cmd = Qail::set(&self.tables.operations)
+            .set_value("status", STATUS_COMPLETED)
+            .set_value("state", state)
+            .set_value("error", QailValue::Null)
+            .set_value("updated_at", timestamp(Utc::now()))
+            .eq("workflow_name", operation.workflow_name.as_str())
+            .eq("workflow_id", operation.workflow_id.as_str())
+            .eq("idempotency_key", operation.idempotency_key.as_str())
+            .eq("kind", operation_kind.as_str())
+            .eq("status", STATUS_STARTED);
+        let affected = self.execute_command(&cmd).await?;
+        if affected == 0 {
+            return Err(missing_started_row(
+                "operation",
+                operation.idempotency_key.as_str(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn fail_workflow_operation(
+        &self,
+        operation: &WorkflowOperation,
+        error: &str,
+    ) -> Result<(), WorkflowError> {
+        let operation_kind = operation_kind_text(&operation.kind);
+        let cmd = Qail::set(&self.tables.operations)
+            .set_value("status", STATUS_FAILED)
+            .set_value("error", error)
+            .set_value("updated_at", timestamp(Utc::now()))
+            .eq("workflow_name", operation.workflow_name.as_str())
+            .eq("workflow_id", operation.workflow_id.as_str())
+            .eq("idempotency_key", operation.idempotency_key.as_str())
+            .eq("kind", operation_kind.as_str())
+            .eq("status", STATUS_STARTED);
+        let affected = self.execute_command(&cmd).await?;
+        if affected == 0 {
+            return Err(missing_started_row(
+                "operation",
+                operation.idempotency_key.as_str(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn load_due_workflow_timeouts(
+        &self,
+        workflow_name: &str,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<String>, WorkflowError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        if self.timeout_claim_ttl.is_zero() {
+            return Err(WorkflowError::Other(
