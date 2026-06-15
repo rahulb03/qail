@@ -186,3 +186,97 @@ describe('QailClient', () => {
             expect(url).not.toContain('name.eq=A&B=1 C');
         });
     });
+
+    describe('InsertBuilder', () => {
+        it('POST /api/users with body', async () => {
+            const fetch = mockFetch({ data: { id: 1, name: 'New' }, count: 1 });
+            const client = createClient(fetch);
+
+            await client.into('users')
+                .values({ name: 'New', email: 'new@test.com' })
+                .returning('*')
+                .exec();
+
+            const url = fetch.mock.calls[0][0] as string;
+            expect(url).toContain('/api/users?returning=*');
+            expect(fetch.mock.calls[0][1].method).toBe('POST');
+            expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ name: 'New', email: 'new@test.com' });
+        });
+
+        it('supports upsert via onConflict', async () => {
+            const fetch = mockFetch({ data: {}, count: 1 });
+            const client = createClient(fetch);
+
+            await client.into('users')
+                .values({ id: 1, name: 'Updated' })
+                .onConflict('id', 'update')
+                .exec();
+
+            const url = fetch.mock.calls[0][0] as string;
+            expect(url).toContain('on_conflict=id');
+            expect(url).toContain('on_conflict_action=update');
+        });
+    });
+
+    describe('UpdateBuilder', () => {
+        it('PATCH /api/users/:id', async () => {
+            const fetch = mockFetch({ data: { id: 1, name: 'Updated' }, count: 1 });
+            const client = createClient(fetch);
+
+            await client.update('users')
+                .set({ name: 'Updated' })
+                .returning('*')
+                .exec(1);
+
+            const url = fetch.mock.calls[0][0] as string;
+            expect(url).toBe('http://localhost:8080/api/users/1?returning=*');
+            expect(fetch.mock.calls[0][1].method).toBe('PATCH');
+        });
+
+        it('encodes update ids as path segments', async () => {
+            const fetch = mockFetch({ data: { id: 'tenant/a?b#c' }, count: 1 });
+            const client = createClient(fetch);
+
+            await client.update('users').set({ name: 'Updated' }).exec('tenant/a?b#c');
+
+            expect(fetch.mock.calls[0][0]).toBe(
+                'http://localhost:8080/api/users/tenant%2Fa%3Fb%23c',
+            );
+        });
+    });
+
+    describe('DeleteBuilder', () => {
+        it('DELETE /api/users/:id', async () => {
+            const fetch = mockFetch({ deleted: true });
+            const client = createClient(fetch);
+
+            const res = await client.delete('users').exec(42);
+            expect(res.deleted).toBe(true);
+            expect(fetch.mock.calls[0][0]).toBe('http://localhost:8080/api/users/42');
+            expect(fetch.mock.calls[0][1].method).toBe('DELETE');
+        });
+
+        it('encodes delete ids as path segments', async () => {
+            const fetch = mockFetch({ deleted: true });
+            const client = createClient(fetch);
+
+            await client.delete('users').exec('tenant/a?b#c');
+
+            expect(fetch.mock.calls[0][0]).toBe(
+                'http://localhost:8080/api/users/tenant%2Fa%3Fb%23c',
+            );
+        });
+    });
+
+    describe('error handling', () => {
+        it('throws QailError on 4xx', async () => {
+            const fetch = mockFetch({ error: 'Not found', code: 'NOT_FOUND' }, 404);
+            const client = createClient(fetch);
+
+            await expect(client.from('nonexistent').all()).rejects.toThrow(QailError);
+            await expect(client.from('nonexistent').all()).rejects.toMatchObject({
+                status: 404,
+                code: 'NOT_FOUND',
+            });
+        });
+
