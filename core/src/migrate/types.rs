@@ -210,3 +210,110 @@ impl std::str::FromStr for ColumnType {
             }
             let inner_ty = match inner.parse::<ColumnType>() {
                 Ok(ty) => ty,
+                Err(_) if is_custom_array_type_name(inner) => Self::Range(inner.to_uppercase()),
+                Err(_) => return Err(()),
+            };
+            return Ok(Self::Array(Box::new(inner_ty)));
+        }
+
+        if let Some(inner) = lower
+            .strip_prefix("varchar(")
+            .and_then(|v| v.strip_suffix(')'))
+        {
+            let inner = inner.trim();
+            if let Ok(len) = inner.parse::<u16>() {
+                return Ok(Self::Varchar(Some(len)));
+            }
+            if inner.parse::<u32>().is_ok() {
+                return Ok(Self::Range(format!("VARCHAR({inner})")));
+            }
+            return Err(());
+        }
+
+        if let Some(inner) = lower
+            .strip_prefix("character varying(")
+            .and_then(|v| v.strip_suffix(')'))
+        {
+            let inner = inner.trim();
+            if let Ok(len) = inner.parse::<u16>() {
+                return Ok(Self::Varchar(Some(len)));
+            }
+            if inner.parse::<u32>().is_ok() {
+                return Ok(Self::Range(format!("VARCHAR({inner})")));
+            }
+            return Err(());
+        }
+
+        if let Some(inner) = lower
+            .strip_prefix("char(")
+            .and_then(|v| v.strip_suffix(')'))
+            .or_else(|| {
+                lower
+                    .strip_prefix("character(")
+                    .and_then(|v| v.strip_suffix(')'))
+            })
+        {
+            let inner = inner.trim();
+            if inner.parse::<u32>().is_ok() {
+                return Ok(Self::Range(format!("CHARACTER({inner})")));
+            }
+            return Err(());
+        }
+
+        if let Some(inner) = lower
+            .strip_prefix("decimal(")
+            .and_then(|v| v.strip_suffix(')'))
+        {
+            let parts: Vec<&str> = inner.split(',').map(|p| p.trim()).collect();
+            if parts.len() == 2 {
+                if let (Ok(p), Ok(s)) = (parts[0].parse::<u8>(), parts[1].parse::<u8>()) {
+                    return Ok(Self::Decimal(Some((p, s))));
+                }
+                if parts[0].parse::<u16>().is_ok() && parts[1].parse::<u16>().is_ok() {
+                    return Ok(Self::Range(format!("DECIMAL({},{})", parts[0], parts[1])));
+                }
+            }
+            return Err(());
+        }
+
+        if let Some(inner) = lower
+            .strip_prefix("numeric(")
+            .and_then(|v| v.strip_suffix(')'))
+        {
+            let parts: Vec<&str> = inner.split(',').map(|p| p.trim()).collect();
+            if parts.len() == 2 {
+                if let (Ok(p), Ok(s)) = (parts[0].parse::<u8>(), parts[1].parse::<u8>()) {
+                    return Ok(Self::Decimal(Some((p, s))));
+                }
+                if parts[0].parse::<u16>().is_ok() && parts[1].parse::<u16>().is_ok() {
+                    return Ok(Self::Range(format!("DECIMAL({},{})", parts[0], parts[1])));
+                }
+            }
+            return Err(());
+        }
+
+        if let Some(exact) = parse_exact_raw_type(&lower) {
+            return Ok(Self::Range(exact));
+        }
+
+        match lower.as_str() {
+            "uuid" => Ok(Self::Uuid),
+            "text" | "string" | "str" => Ok(Self::Text),
+            "varchar" | "character varying" => Ok(Self::Varchar(None)),
+            // Fixed-length character types are distinct from VARCHAR; bare
+            // `char` / `character` is char(1) in PostgreSQL.
+            "char" | "character" => Ok(Self::Range("CHARACTER(1)".to_string())),
+            "bpchar" => Ok(Self::Range("BPCHAR".to_string())),
+            "smallint" | "int2" => Ok(Self::Range("SMALLINT".to_string())),
+            "int" | "integer" | "i32" | "int4" => Ok(Self::Int),
+            "bigint" | "i64" | "int8" => Ok(Self::BigInt),
+            "serial" => Ok(Self::Serial),
+            "bigserial" => Ok(Self::BigSerial),
+            "bool" | "boolean" => Ok(Self::Bool),
+            "float" | "f64" | "double" | "double precision" | "float8" => Ok(Self::Float),
+            // REAL (float4) and JSON keep their identity: they are not
+            // DOUBLE PRECISION / JSONB.
+            "real" | "float4" => Ok(Self::Range("REAL".to_string())),
+            "decimal" | "numeric" | "dec" => Ok(Self::Decimal(None)),
+            "jsonb" => Ok(Self::Jsonb),
+            "json" => Ok(Self::Range("JSON".to_string())),

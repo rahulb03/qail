@@ -457,3 +457,117 @@ begin
 ```sql
 BEGIN TRANSACTION;
 ```
+
+```qail
+commit
+```
+```sql
+COMMIT;
+```
+
+```qail
+rollback
+```
+```sql
+ROLLBACK;
+```
+
+### 4.12 Session commands
+
+`session set <key> = <value>`, `session show <key>`, `session reset <key>`.
+
+```qail
+session set statement_timeout = '5000'
+```
+```sql
+SET statement_timeout = '5000'
+```
+
+Dotted keys work, which is how RLS tenant context is set:
+
+```qail
+session set app.current_tenant_id = 'tenant-1'
+```
+```sql
+SET app.current_tenant_id = 'tenant-1'
+```
+
+```qail
+session show statement_timeout
+```
+```sql
+SHOW statement_timeout
+```
+
+```qail
+session reset statement_timeout
+```
+```sql
+RESET statement_timeout
+```
+
+### 4.13 Procedural commands
+
+```qail
+call refresh_materialized_views()
+```
+```sql
+CALL refresh_materialized_views()
+```
+
+```qail
+do $$ BEGIN RAISE NOTICE 'ok'; END; $$ language plpgsql
+```
+```sql
+DO $$  BEGIN RAISE NOTICE 'ok'; END;  $$ LANGUAGE plpgsql
+```
+
+### 4.14 DDL: `index` and `make`
+
+No verified example covers these two, so this section gives the **grammar shape** rather than a
+worked example — the shapes below are transcribed from the doc comments on `parse_create_index`
+and `parse_create_table` in `core/src/parser/grammar/ddl.rs`. Run any concrete query through
+`qail_parse_query` (or `cargo run -p qail-core --example test_query_parse`) before relying on it.
+
+`index` takes a **bare, unparenthesised** column list, and `unique` **trails** the columns:
+
+```text
+index <name> on <table> <col>[, <col>...] [unique]
+```
+
+The SQL-shaped reading — `index idx on users (email)` — is a parse error. Note that this is the
+opposite of the schema-file form (§8), where `unique` *prefixes* `index` and the column list *is*
+parenthesised. The two are different grammars for the same concept; do not carry one into the other.
+
+`make` is colon-delimited per column, and shares nothing with either the SQL paren form or the
+brace schema dialect of §8:
+
+```text
+make <table> <col>:<type>[:<constraint>...][, <col>:<type>[:<constraint>...]...]
+```
+
+Constraint shorthands are `pk` / `primarykey`, `unique` / `uniq`, `nullable` / `null`,
+`default=<value>` / `def=<value>`, and `check=<expr>`. Columns are `NOT NULL` unless marked
+`nullable`. Every SQL-shaped guess fails: `make users (id uuid)`, `make table users (...)`, and
+`create table users (...)` are all parse errors.
+
+`make` is the ad-hoc query form for creating a table. It is unrelated to the brace schema dialect
+in §8, which is what you should actually be writing for anything persistent.
+
+---
+
+## 5. Expressions
+
+### 5.1 Operator precedence
+
+From `parse_expression`, lowest to highest:
+
+1. `||` (concatenation)
+2. `+` `-`
+3. `*` `/` `%`
+4. atoms — functions, `CASE`, literals, identifiers, `*`, parenthesised groups
+
+### 5.2 Comparison operators
+
+Recognised by `parse_operator`:
+

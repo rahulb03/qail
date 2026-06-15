@@ -426,3 +426,110 @@ mod tests {
         let resolved = resolve_migration_policy(&tree.path("")).expect("resolve");
 
         assert!(
+            !resolved.policy.declared,
+            "[project] without [migrations.policy] must not read as a policy"
+        );
+        assert_eq!(
+            resolved.policy.source,
+            Some(tree.path("qail.toml")),
+            "the file that was read is still reported, so the message can name it"
+        );
+    }
+
+    #[test]
+    fn undeclared_policy_blocks_destructive_operations() {
+        let policy = MigrationPolicy::default();
+
+        let err = ensure_destructive_policy_declared(&policy, "DROP COLUMN users.email")
+            .expect_err("an undeclared policy must fail closed");
+        let msg = err.to_string();
+
+        assert!(msg.contains("Migration blocked"), "{msg}");
+        assert!(msg.contains("DROP COLUMN users.email"), "{msg}");
+        assert!(
+            msg.contains("[migrations.policy]"),
+            "the error must say what to add: {msg}"
+        );
+    }
+
+    #[test]
+    fn undeclared_policy_names_the_file_it_read() {
+        let policy = MigrationPolicy {
+            source: Some(PathBuf::from("/repo/qail.toml")),
+            ..Default::default()
+        };
+
+        let err = ensure_destructive_policy_declared(&policy, "DROP TABLE orders")
+            .expect_err("must fail closed");
+
+        assert!(
+            err.to_string().contains("/repo/qail.toml"),
+            "the error must name the file it looked in: {err}"
+        );
+    }
+
+    #[test]
+    fn declared_policy_passes_the_guard() {
+        let tree = TempTree::new();
+        tree.write(
+            "qail.toml",
+            "[project]\nname = \"t\"\n\n[migrations.policy]\ndestructive = \"require-flag\"\n",
+        );
+
+        let resolved = resolve_migration_policy(&tree.path("")).expect("resolve");
+
+        assert!(resolved.policy.declared);
+        ensure_destructive_policy_declared(&resolved.policy, "DROP COLUMN t.c")
+            .expect("a declared policy governs on its own terms");
+    }
+
+    #[test]
+    fn conflicting_ancestor_policies_are_reported() {
+        let tree = TempTree::new();
+        tree.write(
+            "qail.toml",
+            "[project]\nname = \"root\"\n\n[migrations.policy]\ndestructive = \"deny\"\n",
+        );
+        tree.write(
+            "gateway/qail.toml",
+            "[project]\nname = \"gw\"\n\n[migrations.policy]\ndestructive = \"allow\"\n",
+        );
+
+        let resolved = resolve_migration_policy(&tree.path("gateway")).expect("resolve");
+
+        assert_eq!(resolved.policy.destructive, EnforcementMode::Allow);
+        assert!(
+            resolved.conflicts.contains(&tree.path("qail.toml")),
+            "the ignored declaration must be surfaced, not silently dropped"
+        );
+    }
+
+    #[test]
+    fn agreeing_policies_are_not_reported_as_conflicts() {
+        let tree = TempTree::new();
+        let same = "[migrations.policy]\ndestructive = \"deny\"\n";
+        tree.write("qail.toml", same);
+        tree.write("gateway/qail.toml", same);
+
+        let resolved = resolve_migration_policy(&tree.path("gateway")).expect("resolve");
+
+        assert!(resolved.conflicts.is_empty());
+    }
+
+    #[test]
+    fn an_invalid_value_is_an_error_not_a_default() {
+        let tree = TempTree::new();
+        tree.write(
+            "qail.toml",
+            "[migrations.policy]\ndestructive = \"sort-of\"\n",
+        );
+
+        let err = resolve_migration_policy(&tree.path("")).expect_err("must reject");
+
+        assert!(err.to_string().contains("sort-of"), "{err}");
+        assert!(
+            err.to_string().contains("qail.toml"),
+            "the error must name the offending file: {err}"
+        );
+    }
+}

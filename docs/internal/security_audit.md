@@ -228,3 +228,119 @@ let cache_key = format!("{}:{}:{}", tenant, auth.user_id, shape_cache_key(cmd));
 ---
 
 ### E3. Bincode Deserialization — Allocation Bombs (Medium)
+
+**File:** `gateway/src/handler.rs:165`
+
+**Issue:** `bincode::deserialize::<Qail>(&body)` uses default bincode options. A crafted payload can trigger excessive allocation or deeply nested deserialization (OOM / CPU exhaustion).
+
+**Remediation:** Use `bincode::options()` with byte limit:
+```rust
+bincode::options().with_limit(64 * 1024) // 64 KiB max
+    .with_fixint_encoding()
+    .deserialize(&body)
+```
+
+---
+
+### E4. Event Trigger Webhook — SSRF (Medium)
+
+**File:** `gateway/src/event.rs:220-227`
+
+**Issue:** Webhook URLs come from YAML config. If an attacker can influence the events config (e.g. via file write or misconfig), they could use `http://169.254.169.254/` (AWS metadata), `http://localhost:22`, or `file:///etc/passwd`. The reqwest client will POST to whatever URL is configured.
+
+**Remediation:**
+- Block private IP ranges, `localhost`, link-local, `file://`, etc.
+- Validate URL scheme (https only in production).
+- Consider allowlist of domains.
+
+---
+
+### E5. WebSocket LiveQuery — `table` Not Validated (Low)
+
+**File:** `gateway/src/ws.rs:392-398`
+
+**Issue:** `LiveQuery { table }` uses `table` directly in the NOTIFY channel name: `format!("{}_qail_table_{}", tenant_id, table)`. No validation that `table` exists in schema or matches expected pattern. Malformed names could cause odd behavior or errors.
+
+**Remediation:** Validate `table` against `state.schema.table_names()` before use.
+
+---
+
+### E6. Branch Endpoints — No Role Check (Low)
+
+**Files:** `gateway/src/rest.rs:2096-2159`, `2195-2243`, `2247-2381`
+
+**Issue:** Branch create/delete/merge require `auth.is_authenticated()` but not a specific role. Any authenticated user can create or merge branches, which can affect data virtualization.
+
+**Remediation:** Require `admin` or `super_admin` (or a configurable role) for branch operations.
+
+---
+
+### E7. Config File Path Traversal (Low)
+
+**File:** `gateway/src/schema.rs:103`, `gateway/src/policy.rs:71`, `gateway/src/event.rs:121`
+
+**Issue:** `load_from_file(path)` uses `fs::read_to_string(path)` with paths from config. If config is attacker-controlled, `../../../etc/passwd` could be used.
+
+**Remediation:** Resolve path with `std::path::Path::canonicalize()` and enforce it stays under a configured root. Config is usually ops-controlled, so this is defense-in-depth.
+
+---
+
+### E8. EXPLAIN Pre-Check Fail-Open (Low)
+
+**File:** `gateway/src/rest.rs:636-654`
+
+**Issue:** When EXPLAIN parse fails or the query fails, the code logs and **allows** the query:
+```rust
+Ok(None) => { /* Parse failure — allow */ ... }
+Err(e) => { /* EXPLAIN failed — allow */ ... }
+```
+
+**Impact:** Under error conditions, cost/row checks are bypassed; expensive queries can run.
+
+**Remediation:** In `ExplainMode::Enforce`, reject when EXPLAIN fails. In `Precheck`, document the fail-open behavior as a tradeoff.
+
+---
+
+## Recommended Actions (Priority Order)
+
+1. **Fix or disable webhook auth** (C1). ✅ Removed.
+2. **Add `tenant_id` to cache keys** (E1). ✅ Fixed.
+3. **Add `$tenant_id` to policy `expand_filter`** (H1). ✅ Fixed.
+4. **Downgrade or sanitize query logging** (H2). ✅ Fixed.
+5. **Add batch query limit** (E2). ✅ Fixed.
+6. **Add bincode deserialization limits** (E3). ✅ Fixed.
+7. **Harden CORS and dev mode** for production (M1, M2). ✅ Fixed.
+8. **Protect `/api/_schema` and `/metrics`** or restrict by network (M4). ⏳ Deferred (requires new config).
+9. **Validate WebSocket `table` and restrict branch operations** (E5, E6). ✅ Fixed.
+10. **Event webhook SSRF** (E4). ✅ Fixed.
+11. **EXPLAIN fail-open** (E8). ✅ Fixed.
+12. **Config path traversal** (E7). ✅ Fixed.
+13. **FFI null checks** (M3). ⏳ Deferred (encoder crate).
+14. **Document webhook auth** (L1). ⏳ Pending (docs task).
+15. **Document FFI pointer lifetime** (L2). ⏳ Pending (docs task).
+
+---
+
+## Remediation Status (2026-02-13)
+
+| Finding | Severity | Status | Evidence |
+|---------|----------|--------|----------|
+| C1 | Critical | ✅ Fixed | `try_webhook_auth` removed from `auth.rs` |
+| H1 | High | ✅ Fixed | `$tenant_id` expanded in `policy.rs:176` |
+| H2 | High | ✅ Fixed | `handler.rs:136` uses `tracing::debug!` |
+| M1 | Medium | ✅ Fixed | `cors_strict` config flag + warning in `router.rs:114` |
+| M2 | Medium | ✅ Fixed | `check_dev_mode_safety()` in `server.rs:291` |
+| M3 | Medium | ⏳ Deferred | FFI encoder crate — out of gateway scope |
+| M4 | Medium | ⏳ Deferred | Requires new auth middleware for internal endpoints |
+| L1 | Low | ⏳ Pending | Docs update needed |
+| L2 | Low | ⏳ Pending | FFI doc comment needed |
+| L3 | Low | ❌ Removed | cargo audit not used |
+| E1 | High | ✅ Fixed | Cache key includes tenant at `handler.rs:298` |
+| E2 | Medium | ✅ Fixed | `max_batch_queries` at `handler.rs:452` |
+| E3 | Medium | ✅ Fixed | `bincode::options().with_limit(64*1024)` at `handler.rs:195` |
+| E4 | Medium | ✅ Fixed | `validate_webhook_url()` at `event.rs:283` |
+| E5 | Low | ✅ Fixed | Schema validation at `ws.rs:342` |
+| E6 | Low | ✅ Fixed | Admin role check at `rest.rs:2124` |
+| E7 | Low | ✅ Fixed | `validate_config_path()` at `config.rs:240`, wired in `server.rs` |
+| E8 | Low | ✅ Fixed | Reject in `Enforce` mode at `rest.rs:641` |
+

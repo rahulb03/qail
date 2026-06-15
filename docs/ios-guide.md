@@ -97,3 +97,102 @@ do {
     print(error.code)      // "CONFLICT"
     print(error.message)   // "A record with this value already exists."
     print(error.hint)      // "Use a different value or update the existing record"
+    print(error.table)     // "users"
+    print(error.column)    // "email"
+    print(error.status)    // 409
+}
+```
+
+### Health Check
+
+```swift
+let health = try await qail.health()
+print(health.status)   // "ok"
+print(health.version)  // "0.20.1"
+```
+
+---
+
+## Option 2: OpenAPI Codegen
+
+Apple's [swift-openapi-generator](https://github.com/apple/swift-openapi-generator) can auto-generate typed Swift clients from the gateway's built-in OpenAPI spec.
+
+### Step 1: Download the spec
+
+```bash
+curl -H "Authorization: Bearer <token>" \
+     https://engine.example.com/api/_openapi \
+     -o openapi.json
+```
+
+### Step 2: Add dependencies
+
+In your `Package.swift`:
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/apple/swift-openapi-generator", from: "1.0.0"),
+    .package(url: "https://github.com/apple/swift-openapi-runtime", from: "1.0.0"),
+    .package(url: "https://github.com/apple/swift-openapi-urlsession", from: "1.0.0"),
+],
+```
+
+### Step 3: Configure
+
+Create `openapi-generator-config.yaml`:
+
+```yaml
+generate:
+  - types
+  - client
+accessModifier: public
+```
+
+### Step 4: Add the plugin
+
+```swift
+targets: [
+    .target(
+        name: "MyApp",
+        dependencies: [
+            .product(name: "OpenAPIRuntime", package: "swift-openapi-runtime"),
+            .product(name: "OpenAPIURLSession", package: "swift-openapi-urlsession"),
+        ],
+        plugins: [
+            .plugin(name: "OpenAPIGenerator", package: "swift-openapi-generator"),
+        ]
+    ),
+]
+```
+
+### Step 5: Use
+
+```swift
+import OpenAPIRuntime
+import OpenAPIURLSession
+
+let client = Client(
+    serverURL: URL(string: "https://engine.example.com")!,
+    transport: URLSessionTransport()
+)
+
+// Auto-generated typed methods
+let response = try await client.listUsers(.init(
+    query: .init(limit: 10, active_eq: true)
+))
+```
+
+---
+
+## When to use which?
+
+| | Native SDK | OpenAPI Codegen |
+|---|---|---|
+| **Setup time** | 5 min | 30 min |
+| **Fluent builders** | ✅ | ❌ (method-per-endpoint) |
+| **Raw DSL** | ✅ | ❌ |
+| **Auto-typed from schema** | ❌ (manual Codable) | ✅ |
+| **WebSocket / Realtime** | Planned | ❌ |
+| **Dependencies** | Zero | 3 Apple packages |
+
+**Recommendation:** Use the native SDK for most apps. Use OpenAPI codegen if you want auto-generated types without maintaining Codable models.
