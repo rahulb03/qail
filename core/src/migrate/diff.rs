@@ -964,3 +964,325 @@ fn unquote_simple_lowercase_identifiers(input: &str) -> String {
         let Some(end_idx) = end else {
             out.push('"');
             out.push_str(&input[content_start..]);
+            return out;
+        };
+
+        if is_simple_lowercase_identifier(&content) {
+            out.push_str(&content);
+        } else {
+            out.push('"');
+            out.push_str(&input[content_start..end_idx]);
+            out.push('"');
+        }
+        last = end_idx + 1;
+    }
+
+    out.push_str(&input[last..]);
+    out
+}
+
+fn is_simple_lowercase_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    matches!(chars.next(), Some(ch) if ch.is_ascii_lowercase() || ch == '_')
+        && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+}
+
+fn compact_sql_for_index_compare(input: &str) -> String {
+    let mut out = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.trim().chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' if !in_double => {
+                out.push(ch);
+                if in_single && chars.peek().is_some_and(|next| *next == '\'') {
+                    out.push('\'');
+                    chars.next();
+                } else {
+                    in_single = !in_single;
+                }
+            }
+            '"' if !in_single => {
+                out.push(ch);
+                if in_double && chars.peek().is_some_and(|next| *next == '"') {
+                    out.push('"');
+                    chars.next();
+                } else {
+                    in_double = !in_double;
+                }
+            }
+            _ if !in_single && !in_double && ch.is_whitespace() => {}
+            _ if !in_single && !in_double => out.extend(ch.to_lowercase()),
+            _ => out.push(ch),
+        }
+    }
+
+    out
+}
+
+fn strip_redundant_outer_parens(input: &str) -> String {
+    let mut s = input;
+    while s.starts_with('(') && s.ends_with(')') && outer_parens_wrap_entire_fragment(s) {
+        s = &s[1..s.len() - 1];
+    }
+    s.to_string()
+}
+
+fn outer_parens_wrap_entire_fragment(input: &str) -> bool {
+    let mut depth = 0_i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\'' if !in_double => {
+                if in_single && chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                    chars.next();
+                } else {
+                    in_single = !in_single;
+                }
+            }
+            '"' if !in_single => {
+                if in_double && chars.peek().is_some_and(|(_, next)| *next == '"') {
+                    chars.next();
+                } else {
+                    in_double = !in_double;
+                }
+            }
+            '(' if !in_single && !in_double => depth += 1,
+            ')' if !in_single && !in_double => {
+                depth -= 1;
+                if depth == 0 && idx != input.len() - 1 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    depth == 0 && !in_single && !in_double
+}
+
+fn simplify_parenthesized_identifiers(input: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = input.chars().collect();
+    let mut idx = 0;
+
+    while idx < chars.len() {
+        if chars[idx] != '(' {
+            out.push(chars[idx]);
+            idx += 1;
+            continue;
+        }
+
+        let Some(end) = matching_paren_chars(&chars, idx) else {
+            out.push(chars[idx]);
+            idx += 1;
+            continue;
+        };
+        let inner: String = chars[idx + 1..end].iter().collect();
+        let preceded_by_identifier = idx > 0 && is_compact_identifier_char(chars[idx - 1]);
+        if !preceded_by_identifier && is_compact_identifier_path(&inner) {
+            out.push_str(&inner);
+            idx = end + 1;
+        } else {
+            out.push(chars[idx]);
+            idx += 1;
+        }
+    }
+
+    out
+}
+
+fn matching_paren_chars(chars: &[char], start: usize) -> Option<usize> {
+    let mut depth = 0_i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut idx = start;
+
+    while idx < chars.len() {
+        match chars[idx] {
+            '\'' if !in_double => {
+                if in_single && chars.get(idx + 1).is_some_and(|next| *next == '\'') {
+                    idx += 1;
+                } else {
+                    in_single = !in_single;
+                }
+            }
+            '"' if !in_single => {
+                if in_double && chars.get(idx + 1).is_some_and(|next| *next == '"') {
+                    idx += 1;
+                } else {
+                    in_double = !in_double;
+                }
+            }
+            '(' if !in_single && !in_double => depth += 1,
+            ')' if !in_single && !in_double => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    None
+}
+
+fn is_compact_identifier_path(input: &str) -> bool {
+    !input.is_empty() && input.chars().all(is_compact_identifier_char)
+}
+
+fn is_compact_identifier_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '.'
+}
+
+fn normalize_any_array_predicate(input: &str) -> String {
+    const ANY_ARRAY: &str = "=any(array[";
+
+    let Some(pos) = input.find(ANY_ARRAY) else {
+        return input.to_string();
+    };
+    if !input.ends_with("])") {
+        return input.to_string();
+    }
+
+    let left = &input[..pos];
+    let values = &input[pos + ANY_ARRAY.len()..input.len() - 2];
+    format!("{left}in({values})")
+}
+
+fn table_references_table(table: &super::schema::Table, target: &str) -> bool {
+    table.columns.iter().any(|col| {
+        col.foreign_key
+            .as_ref()
+            .is_some_and(|fk| fk.table == target)
+    }) || table
+        .multi_column_fks
+        .iter()
+        .any(|fk| fk.ref_table == target)
+}
+
+/// Validate that a schema pair is fully supported by state-based diff.
+///
+/// Returns an error when object families outside table/index/hint coverage are present.
+pub fn validate_state_diff_support(old: &Schema, new: &Schema) -> Result<(), String> {
+    validate_schema_for_state_diff("source", old)?;
+    validate_schema_for_state_diff("target", new)?;
+
+    let mut unsupported = unsupported_state_diff_features(old);
+    unsupported.extend(unsupported_state_diff_features(new));
+
+    if !unsupported.is_empty() {
+        let detail = unsupported.into_iter().collect::<Vec<_>>().join(", ");
+        return Err(format!(
+            "State-based diff currently supports tables, columns, indexes, and migration hints only. \
+             Unsupported schema object families present: {}. \
+             Use folder-based strict migrations for these objects.",
+            detail
+        ));
+    }
+
+    let constraint_state_changes = unsupported_constraint_state_changes(old, new);
+    if !constraint_state_changes.is_empty() {
+        return Err(format!(
+            "State-based diff cannot create or change NOT VALID / NOT ENFORCED constraints \
+             or EXCLUDE constraints: {}. Use folder-based strict migrations for these constraints.",
+            constraint_state_changes.join(", ")
+        ));
+    }
+
+    let unconfirmed_drops = unconfirmed_drop_hints(new);
+    if !unconfirmed_drops.is_empty() {
+        return Err(format!(
+            "State-based diff refuses unconfirmed destructive drop hints: {}. \
+             Add `confirm` to the drop hint or restore the object.",
+            unconfirmed_drops.join(", ")
+        ));
+    }
+
+    let temporal_diffs = existing_table_temporal_key_diffs(old, new);
+    if !temporal_diffs.is_empty() {
+        return Err(format!(
+            "State-based diff cannot add, drop, or change temporal (WITHOUT OVERLAPS) keys on existing tables: {}. \
+             Use an explicit migration.",
+            temporal_diffs.join(", ")
+        ));
+    }
+
+    let index_diffs = same_name_index_definition_diffs(old, new);
+    if !index_diffs.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely replace existing indexes with changed definitions: {}. \
+             Use an explicit migration for DROP INDEX/CREATE INDEX replacement.",
+            index_diffs.join(", ")
+        ));
+    }
+
+    let check_diffs = existing_column_check_diffs(old, new);
+    if !check_diffs.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely alter CHECK constraints on existing columns: {}. \
+             Use an explicit migration for ADD/DROP/replace CHECK constraints.",
+            check_diffs.join(", ")
+        ));
+    }
+
+    let unique_diffs = existing_column_unique_diffs(old, new);
+    if !unique_diffs.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely alter UNIQUE constraints on existing columns: {}. \
+             Use an explicit migration for ADD/DROP/replace UNIQUE constraints.",
+            unique_diffs.join(", ")
+        ));
+    }
+
+    let pk_diffs = existing_column_primary_key_diffs(old, new);
+    if !pk_diffs.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely alter PRIMARY KEY constraints on existing columns: {}. \
+             Use an explicit migration for ADD/DROP/replace PRIMARY KEY constraints.",
+            pk_diffs.join(", ")
+        ));
+    }
+
+    let set_not_null_diffs = existing_column_set_not_null_diffs(old, new);
+    if !set_not_null_diffs.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely set NOT NULL on existing columns: {}. \
+             Use an explicit migration to backfill/validate data before SET NOT NULL.",
+            set_not_null_diffs.join(", ")
+        ));
+    }
+
+    let type_diffs = unsupported_existing_column_type_diffs(old, new);
+    if !type_diffs.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely alter existing column types without an explicit cast plan: {}. \
+             Use an explicit migration with USING/backfill steps for narrowing casts, pseudo-type changes, or data-validating conversions.",
+            type_diffs.join(", ")
+        ));
+    }
+
+    let new_pk_columns = new_column_primary_key_additions(old, new);
+    if !new_pk_columns.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely add PRIMARY KEY columns to existing tables: {}. \
+             Use an explicit migration to backfill data and add the PRIMARY KEY constraint.",
+            new_pk_columns.join(", ")
+        ));
+    }
+
+    let new_serial_columns = new_serial_pseudo_type_column_additions(old, new);
+    if !new_serial_columns.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely add SERIAL/BIGSERIAL columns to existing tables: {}. \
+             Use an explicit migration to create the sequence/default or use an identity column plan.",
+            new_serial_columns.join(", ")
+        ));
+    }
