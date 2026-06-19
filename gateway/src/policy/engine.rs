@@ -635,3 +635,215 @@ impl PolicyEngine {
         };
 
         let mut columns = Vec::new();
+        for clause in &merge.clauses {
+            match (&clause.action, operation) {
+                (
+                    MergeAction::Insert {
+                        columns: insert_columns,
+                        ..
+                    },
+                    OperationType::Create,
+                ) => {
+                    if insert_columns.is_empty() {
+                        return Err(GatewayError::AccessDenied(
+                            "Policy column restrictions require explicit columns for MERGE INSERT"
+                                .to_string(),
+                        ));
+                    }
+                    for column in insert_columns {
+                        if Self::is_safe_policy_column_name(column) {
+                            columns.push(Self::normalized_policy_column(column));
+                        } else {
+                            return Err(GatewayError::AccessDenied(format!(
+                                "Policy column restrictions rejected unsupported MERGE insert column '{}'",
+                                column
+                            )));
+                        }
+                    }
+                }
+                (MergeAction::Update { assignments }, OperationType::Update) => {
+                    for (column, _) in assignments {
+                        if Self::is_safe_policy_column_name(column) {
+                            columns.push(Self::normalized_policy_column(column));
+                        } else {
+                            return Err(GatewayError::AccessDenied(format!(
+                                "Policy column restrictions rejected unsupported MERGE update column '{}'",
+                                column
+                            )));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        columns.sort();
+        columns.dedup();
+        Ok(columns)
+    }
+
+    fn enforce_merge_policy_filters(
+        &self,
+        auth: &AuthContext,
+        base_table: &str,
+        required_ops: &[OperationType],
+    ) -> Result<(), GatewayError> {
+        for operation in required_ops {
+            let policies = self.applicable_policies(auth, base_table, *operation)?;
+            let (filters, unrestricted) =
+                self.policy_filters_for(auth, &policies, base_table, false)?;
+            if !unrestricted && !filters.is_empty() {
+                return Err(GatewayError::AccessDenied(format!(
+                    "Filtered {:?} policies cannot be safely enforced on MERGE for table '{}'",
+                    operation, base_table
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn enforce_merge_source_table_policies(
+        &self,
+        auth: &AuthContext,
+        cmd: &mut Qail,
+        cte_names: &[String],
+    ) -> Result<(), GatewayError> {
+        if cmd.action != Action::Merge {
+            return Ok(());
+        }
+
+        let Some(merge) = cmd.merge.as_ref() else {
+            return Ok(());
+        };
+        let (source_table, source_qualifier) = match &merge.source {
+            MergeSource::Table { name, alias, .. } => {
+                let table = name.trim_matches('"').to_string();
+                if cte_names.iter().any(|cte_name| cte_name == &table) {
+                    return Ok(());
+                }
+                let qualifier = alias
+                    .as_deref()
+                    .unwrap_or(name)
+                    .trim_matches('"')
+                    .to_string();
+                (table, qualifier)
+            }
+            MergeSource::Query { .. } => return Ok(()),
+        };
+
+        let policies = self.applicable_policies(auth, &source_table, OperationType::Read)?;
+        if policies
+            .iter()
+            .any(|policy| Self::policy_restricts_columns(policy))
+        {
+            return Err(GatewayError::AccessDenied(format!(
+                "MERGE source table '{}' has column policies that cannot be enforced safely; use a policy-checked query source",
+                source_table
+            )));
+        }
+
+        let (mut source_filters, has_unrestricted_policy) =
+            self.policy_filters_for(auth, &policies, &source_qualifier, true)?;
+        if has_unrestricted_policy || source_filters.is_empty() {
+            return Ok(());
+        }
+        if source_filters.len() > 1 {
+            return Err(GatewayError::AccessDenied(format!(
+                "MERGE source table '{}' has multiple filtered read policies that cannot be represented safely",
+                source_table
+            )));
+        }
+
+        if let Some(merge) = cmd.merge.as_mut() {
+            merge.on.append(&mut source_filters);
+        }
+        Ok(())
+    }
+
+    fn enforce_merge_column_policies(
+        cmd: &Qail,
+        policies: &[&PolicyDef],
+        operation: OperationType,
+    ) -> Result<(), GatewayError> {
+        if !policies
+            .iter()
+            .any(|policy| Self::policy_restricts_columns(policy))
+        {
+            return Ok(());
+        }
+
+        let columns = Self::merge_write_columns(cmd, operation)?;
+        Self::enforce_write_columns_for_policies(policies, &columns, operation)
+    }
+
+    fn policy_restricts_columns(policy: &PolicyDef) -> bool {
+        !policy.allowed_columns.is_empty() || !policy.denied_columns.is_empty()
+    }
+
+    fn enforce_write_columns_for_policies(
+        policies: &[&PolicyDef],
+        columns: &[String],
+        operation: OperationType,
+    ) -> Result<(), GatewayError> {
+        for policy in policies {
+            if !Self::policy_restricts_columns(policy) {
+                continue;
+            }
+
+            let allowed: std::collections::HashSet<String> = policy
+                .allowed_columns
+                .iter()
+                .map(|column| Self::normalized_policy_column(column))
+                .collect();
+            let denied: std::collections::HashSet<String> = policy
+                .denied_columns
+                .iter()
+                .map(|column| Self::normalized_policy_column(column))
+                .collect();
+
+            for column in columns {
+                if !allowed.is_empty() && !allowed.contains(column) {
+                    return Err(GatewayError::AccessDenied(format!(
+                        "Policy '{}' does not allow {:?} on column '{}'",
+                        policy.name, operation, column
+                    )));
+                }
+                if denied.contains(column) {
+                    return Err(GatewayError::AccessDenied(format!(
+                        "Policy '{}' denies {:?} on column '{}'",
+                        policy.name, operation, column
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn enforce_write_column_policies(
+        cmd: &Qail,
+        policies: &[&PolicyDef],
+        operation: OperationType,
+    ) -> Result<(), GatewayError> {
+        if !policies
+            .iter()
+            .any(|policy| Self::policy_restricts_columns(policy))
+        {
+            return Ok(());
+        }
+
+        let columns = Self::write_payload_columns(cmd)?;
+        Self::enforce_write_columns_for_policies(policies, &columns, operation)
+    }
+
+    fn enforce_conflict_update_column_policies(
+        cmd: &Qail,
+        policies: &[&PolicyDef],
+    ) -> Result<(), GatewayError> {
+        if !policies
+            .iter()
+            .any(|policy| Self::policy_restricts_columns(policy))
+        {
+            return Ok(());
+        }
