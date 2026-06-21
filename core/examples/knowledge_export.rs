@@ -498,3 +498,103 @@ fn normalize(input: &str) -> String {
         .to_lowercase()
 }
 
+// ---------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------
+
+/// Minimal JSON writer. qail-core does not depend on serde_json's `to_string`
+/// for its own types here, and hand-rolling keeps the example dependency-light.
+trait ToJson {
+    fn to_json(&self) -> String;
+}
+
+fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn arr(items: &[String]) -> String {
+    let inner: Vec<String> = items.iter().map(|s| format!("\"{}\"", esc(s))).collect();
+    format!("[{}]", inner.join(","))
+}
+
+impl ToJson for Production {
+    fn to_json(&self) -> String {
+        let doc = self
+            .doc
+            .as_ref()
+            .map_or("null".to_string(), |d| format!("\"{}\"", esc(d)));
+        let example = self
+            .example
+            .as_ref()
+            .map_or("null".to_string(), |e| format!("\"{}\"", esc(e)));
+        format!(
+            r#"{{"production":"{}","construct":"{}","file":"{}","doc":{},"example":{},"keywords":{},"calls":{}}}"#,
+            esc(&self.name),
+            esc(&self.construct),
+            esc(&self.file),
+            doc,
+            example,
+            arr(&self.keywords),
+            arr(&self.calls)
+        )
+    }
+}
+
+impl ToJson for VerifiedExample {
+    fn to_json(&self) -> String {
+        format!(
+            r#"{{"input":"{}","sql":"{}","action":"{}","table":"{}","source":"{}","verified":true}}"#,
+            esc(&self.input),
+            esc(&self.sql),
+            esc(&self.action),
+            esc(&self.table),
+            esc(&self.source)
+        )
+    }
+}
+
+impl ToJson for InvalidExample {
+    fn to_json(&self) -> String {
+        format!(
+            r#"{{"input":"{}","error":"{}","source":"{}","verified":false}}"#,
+            esc(&self.input),
+            esc(&self.error),
+            esc(&self.source)
+        )
+    }
+}
+
+fn write_json<T: ToJson>(path: &Path, items: &[T]) {
+    let body: Vec<String> = items.iter().map(|i| format!("  {}", i.to_json())).collect();
+    let json = format!("[\n{}\n]\n", body.join(",\n"));
+    fs::write(path, json).unwrap_or_else(|err| panic!("write {}: {err}", path.display()));
+}
+
+// ---------------------------------------------------------------------------
+
+fn repo_root() -> PathBuf {
+    // CARGO_MANIFEST_DIR is core/; the repo root is its parent.
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("core/ has a parent")
+        .to_path_buf()
+}
+
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
