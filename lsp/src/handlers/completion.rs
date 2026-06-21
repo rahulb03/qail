@@ -104,3 +104,110 @@ impl QailLanguageServer {
                 push_qail_operator_items(&mut items);
                 if let Some(validator) = self.schema_validator_for_uri(&uri) {
                     push_schema_items(&mut items, validator.as_ref());
+                }
+            }
+        } else {
+            push_qail_keyword_items(&mut items);
+            push_qail_operator_items(&mut items);
+
+            if let Some(validator) = self.schema_validator_for_uri(&uri) {
+                push_schema_items(&mut items, validator.as_ref());
+            }
+        }
+
+        if items.is_empty() {
+            return Ok(None);
+        }
+
+        let mut seen = HashSet::new();
+        items.retain(|item| seen.insert(item.label.clone()));
+
+        Ok(Some(CompletionResponse::Array(items)))
+    }
+}
+
+fn rust_builder_context(content: &str, position: Position) -> bool {
+    let index = Utf16Index::new(content);
+    let Some(offset) = index.position_to_offset(position) else {
+        return false;
+    };
+
+    let stmt_start = rust_statement_start_before(content, offset);
+
+    content
+        .get(stmt_start..offset)
+        .is_some_and(rust_context_contains_qail_constructor)
+}
+
+fn rust_context_contains_qail_constructor(context: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum LexState {
+        Code,
+        LineComment,
+        BlockComment { depth: usize },
+        String { escaped: bool },
+        Char { escaped: bool },
+        RawString { hashes: usize },
+    }
+
+    let bytes = context.as_bytes();
+    let limit = bytes.len();
+    let mut i = 0usize;
+    let mut state = LexState::Code;
+
+    while i < limit {
+        match state {
+            LexState::Code => {
+                if bytes[i] == b'/' && i + 1 < limit && bytes[i + 1] == b'/' {
+                    state = LexState::LineComment;
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'/' && i + 1 < limit && bytes[i + 1] == b'*' {
+                    state = LexState::BlockComment { depth: 1 };
+                    i += 2;
+                    continue;
+                }
+                if let Some((raw_start, hashes)) = rust_raw_string_start(bytes, i, limit) {
+                    state = LexState::RawString { hashes };
+                    i = raw_start;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    state = LexState::String { escaped: false };
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == b'\'' && rust_char_literal_end(bytes, i, limit).is_some() {
+                    state = LexState::Char { escaped: false };
+                    i += 1;
+                    continue;
+                }
+                if starts_with_bytes(bytes, i, b"Qail::")
+                    && (i == 0 || !is_ident_byte(bytes[i - 1]))
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            LexState::LineComment => {
+                if bytes[i] == b'\n' {
+                    state = LexState::Code;
+                }
+                i += 1;
+            }
+            LexState::BlockComment { depth } => {
+                if bytes[i] == b'/' && i + 1 < limit && bytes[i + 1] == b'*' {
+                    state = LexState::BlockComment { depth: depth + 1 };
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < limit && bytes[i + 1] == b'/' {
+                    if depth == 1 {
+                        state = LexState::Code;
+                    } else {
+                        state = LexState::BlockComment { depth: depth - 1 };
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }

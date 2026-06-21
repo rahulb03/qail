@@ -229,3 +229,118 @@ pub fn encode_uuid(uuid_str: &str) -> Result<[u8; 16], String> {
     // Remove hyphens and parse as hex
     let hex: String = uuid_str.chars().filter(|c| *c != '-').collect();
     if hex.len() != 32 {
+        return Err(format!(
+            "Invalid UUID length: expected 32 hex chars, got {}",
+            hex.len()
+        ));
+    }
+
+    let mut bytes = [0u8; 16];
+    for i in 0..16 {
+        bytes[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .map_err(|e| format!("Invalid hex in UUID: {}", e))?;
+    }
+    Ok(bytes)
+}
+
+/// Decode 16-byte binary UUID from PostgreSQL to string format.
+pub fn decode_uuid(bytes: &[u8]) -> Result<String, String> {
+    if bytes.len() != 16 {
+        return Err(format!(
+            "Invalid UUID bytes length: expected 16, got {}",
+            bytes.len()
+        ));
+    }
+
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    ))
+}
+
+// ==================== JSON Encoding/Decoding ====================
+
+/// Encode JSON value for PostgreSQL JSONB wire format (version byte + JSON text).
+/// # Example
+/// ```
+/// use qail_pg::protocol::types::encode_jsonb;
+/// let bytes = encode_jsonb(r#"{"key": "value"}"#);
+/// assert_eq!(bytes[0], 1); // JSONB version byte
+/// ```
+pub fn encode_jsonb(json_str: &str) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(1 + json_str.len());
+    buf.push(1); // JSONB version byte
+    buf.extend_from_slice(json_str.as_bytes());
+    buf
+}
+
+/// Decode PostgreSQL JSONB wire format to JSON string.
+pub fn decode_jsonb(bytes: &[u8]) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("JSONB payload missing version byte".to_string());
+    }
+    // Skip version byte (first byte is JSONB version, usually 1)
+    if bytes[0] != 1 {
+        return Err(format!("Unsupported JSONB version: {}", bytes[0]));
+    }
+    std::str::from_utf8(&bytes[1..])
+        .map(str::to_owned)
+        .map_err(|e| format!("Invalid UTF-8 in JSONB: {}", e))
+}
+
+/// Encode plain JSON (not JSONB) - just the text.
+pub fn encode_json(json_str: &str) -> Vec<u8> {
+    json_str.as_bytes().to_vec()
+}
+
+/// Decode plain JSON from PostgreSQL.
+pub fn decode_json(bytes: &[u8]) -> Result<String, String> {
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|e| format!("Invalid UTF-8 in JSON: {}", e))
+}
+
+// ==================== Array Encoding/Decoding ====================
+
+/// Decode a PostgreSQL text-format array like `{a,b,c}` to `Vec<String>`.
+/// This handles the common text-format arrays returned by PostgreSQL.
+/// Returns an empty vector for anything [`try_decode_text_array`] rejects,
+/// including NULL elements and multidimensional arrays.
+pub fn decode_text_array(s: &str) -> Vec<String> {
+    try_decode_text_array(s).unwrap_or_default()
+}
+
+/// Strictly decode a one-dimensional PostgreSQL text-format array like `{a,b,c}`.
+///
+/// NULL elements, multidimensional arrays and explicit bounds (`[0:1]={a,b}`)
+/// are errors; [`crate::types::PgArray`] keeps all three.
+pub fn try_decode_text_array(s: &str) -> Result<Vec<String>, String> {
+    if s == "{}" {
+        return Ok(vec![]);
+    }
+    if !(s.starts_with('{') && s.ends_with('}')) {
+        return Err("Array must be enclosed in braces".to_string());
+    }
+
+    let inner = &s[1..s.len() - 1];
+    if inner.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let mut result = Vec::new();
+    let mut current = String::new();
