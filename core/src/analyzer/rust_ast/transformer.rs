@@ -363,3 +363,125 @@ fn extract_where_clause(sql: &str) -> Option<Vec<String>> {
         (Some(a), Some(b)) => a.min(b),
         (Some(a), None) => a,
         (None, Some(b)) => b,
+        (None, None) => sql.len(),
+    };
+
+    let where_raw = sql.get(content_start..end)?.trim();
+    if where_raw.is_empty() {
+        return None;
+    }
+
+    let mut filters = Vec::new();
+    for cond in split_top_level_keyword(where_raw, "AND") {
+        let cond = cond.trim();
+        if cond.is_empty() {
+            continue;
+        }
+        if let Some(filter) = parse_simple_condition(cond) {
+            filters.push(filter);
+        }
+    }
+
+    if filters.is_empty() {
+        Some(vec![format!("// Complex WHERE: {}", where_raw)])
+    } else {
+        Some(filters)
+    }
+}
+
+fn parse_simple_condition(cond: &str) -> Option<String> {
+    let (col_raw, op, rhs_raw) = find_comparison(cond)?;
+
+    let col = normalize_ref_name(col_raw.trim());
+    let op_str = match op {
+        "=" => "Operator::Eq",
+        "!=" | "<>" => "Operator::Ne",
+        "<" => "Operator::Lt",
+        "<=" => "Operator::Lte",
+        ">" => "Operator::Gt",
+        ">=" => "Operator::Gte",
+        _ => "Operator::Eq",
+    };
+
+    Some(format!(
+        ".filter(\"{}\", {}, {})",
+        col,
+        op_str,
+        rewrite_param_literal(rhs_raw.trim())
+    ))
+}
+
+fn find_comparison(cond: &str) -> Option<(&str, &'static str, &str)> {
+    const OPS: [&str; 7] = [">=", "<=", "!=", "<>", "=", ">", "<"];
+
+    for op in OPS {
+        if let Some(idx) = find_token_top_level(cond, op) {
+            let left = cond.get(..idx)?;
+            let right = cond.get(idx + op.len()..)?;
+            return Some((left, op, right));
+        }
+    }
+
+    None
+}
+
+fn extract_order_by(sql: &str) -> Option<(String, bool)> {
+    let order_idx = find_keyword_top_level(sql, "ORDER BY")?;
+    let start = order_idx + "ORDER BY".len();
+    let limit_idx = find_keyword_top_level_from(sql, "LIMIT", start).unwrap_or(sql.len());
+
+    let clause = sql.get(start..limit_idx)?.trim();
+    if clause.is_empty() {
+        return None;
+    }
+
+    let first_expr = split_top_level(clause, ',')
+        .into_iter()
+        .next()
+        .unwrap_or("")
+        .trim();
+    if first_expr.is_empty() {
+        return None;
+    }
+
+    let mut parts = first_expr.split_whitespace().collect::<Vec<_>>();
+    if parts.is_empty() {
+        return None;
+    }
+
+    let desc = parts.last().is_some_and(|p| p.eq_ignore_ascii_case("DESC"));
+    if parts
+        .last()
+        .is_some_and(|p| p.eq_ignore_ascii_case("ASC") || p.eq_ignore_ascii_case("DESC"))
+    {
+        parts.pop();
+    }
+
+    let col = normalize_ref_name(parts.join(" ").trim());
+    if col.is_empty() {
+        None
+    } else {
+        Some((col, desc))
+    }
+}
+
+fn extract_limit(sql: &str) -> Option<u64> {
+    let limit_idx = find_keyword_top_level(sql, "LIMIT")?;
+    let mut cursor = skip_ws(sql, limit_idx + "LIMIT".len());
+    let bytes = sql.as_bytes();
+
+    let start = cursor;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+        cursor += 1;
+    }
+
+    if cursor == start {
+        return None;
+    }
+
+    sql.get(start..cursor)?.parse::<u64>().ok()
+}
+
+fn parse_insert_table_columns(sql: &str) -> Option<(String, Vec<String>)> {
+    if !starts_with_keyword(sql, "INSERT INTO") {
+        return None;

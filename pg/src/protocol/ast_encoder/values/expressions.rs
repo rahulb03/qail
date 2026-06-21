@@ -244,3 +244,126 @@ fn encode_column_expr_inner(
             buf.extend_from_slice(b")");
             if !within_group.is_empty() {
                 buf.extend_from_slice(b" WITHIN GROUP (ORDER BY ");
+                encode_aggregate_sort_keys(within_group, buf, params.as_deref_mut())?;
+                buf.extend_from_slice(b")");
+            }
+
+            // FILTER (WHERE ...) clause for aggregates
+            if let Some(conditions) = filter
+                && !conditions.is_empty()
+            {
+                buf.extend_from_slice(b" FILTER (WHERE ");
+                for (i, cond) in conditions.iter().enumerate() {
+                    if i > 0 {
+                        buf.extend_from_slice(b" AND ");
+                    }
+                    let mode = match params.as_deref_mut() {
+                        Some(params) => OperandMode::Bind(params),
+                        None => OperandMode::Literal(None),
+                    };
+                    encode_condition(cond, buf, mode)?;
+                }
+                buf.extend_from_slice(b")");
+            }
+        }
+        Expr::FunctionCall { name, args, .. } => {
+            buf.extend_from_slice(name.to_uppercase().as_bytes());
+            buf.extend_from_slice(b"(");
+            encode_call_args(args, buf, params.as_deref_mut())?;
+            buf.extend_from_slice(b")");
+        }
+        Expr::Cast {
+            expr, target_type, ..
+        } => {
+            encode_column_expr_inner(expr, buf, params.as_deref_mut())?;
+            buf.extend_from_slice(b"::");
+            buf.extend_from_slice(target_type.as_bytes());
+        }
+        Expr::Binary {
+            left, op, right, ..
+        } => {
+            buf.extend_from_slice(b"(");
+            encode_column_expr_inner(left, buf, params.as_deref_mut())?;
+            buf.extend_from_slice(b" ");
+            buf.extend_from_slice(op.to_string().as_bytes());
+            // IS NULL / IS TRUE / ... carry a placeholder right operand.
+            if !op.is_postfix() {
+                buf.extend_from_slice(b" ");
+                // An untyped `@@` operand would resolve to text search.
+                if op.is_jsonpath() {
+                    buf.extend_from_slice(b"CAST(");
+                }
+                encode_column_expr_inner(right, buf, params.as_deref_mut())?;
+                if op.is_jsonpath() {
+                    buf.extend_from_slice(b" AS jsonpath)");
+                }
+            }
+            buf.extend_from_slice(b")");
+        }
+        Expr::Literal(val) => {
+            encode_literal_operand(val, buf, params.as_deref_mut())?;
+        }
+        Expr::Case {
+            when_clauses,
+            else_value,
+            ..
+        } => {
+            buf.extend_from_slice(b"CASE");
+            for (cond, then_expr) in when_clauses {
+                buf.extend_from_slice(b" WHEN ");
+                encode_condition(cond, buf, OperandMode::Literal(params.as_deref_mut()))?;
+                buf.extend_from_slice(b" THEN ");
+                encode_column_expr_inner(then_expr, buf, params.as_deref_mut())?;
+            }
+            if let Some(else_val) = else_value {
+                buf.extend_from_slice(b" ELSE ");
+                encode_column_expr_inner(else_val, buf, params.as_deref_mut())?;
+            }
+            buf.extend_from_slice(b" END");
+        }
+        Expr::SpecialFunction { name, args, .. } => {
+            if name.eq_ignore_ascii_case("INTERVAL") {
+                buf.extend_from_slice(b"INTERVAL ");
+                for (_kw, expr) in args {
+                    encode_column_expr_inner(expr, buf, params.as_deref_mut())?;
+                }
+            } else {
+                buf.extend_from_slice(name.to_uppercase().as_bytes());
+                buf.extend_from_slice(b"(");
+                for (i, (keyword, expr)) in args.iter().enumerate() {
+                    if i > 0 {
+                        buf.extend_from_slice(b" ");
+                    }
+                    if let Some(kw) = keyword {
+                        buf.extend_from_slice(kw.as_bytes());
+                        buf.extend_from_slice(b" ");
+                    }
+                    encode_column_expr_inner(expr, buf, params.as_deref_mut())?;
+                }
+                buf.extend_from_slice(b")");
+            }
+        }
+        Expr::JsonAccess {
+            column,
+            path_segments,
+            ..
+        } => {
+            // Wrap in parentheses to avoid operator precedence issues with || (concat)
+            buf.extend_from_slice(b"(");
+            push_identifier_ref(buf, column, false);
+            for (segment, as_text) in path_segments {
+                buf.extend_from_slice(if *as_text { b"->>" } else { b"->" });
+                match segment {
+                    JsonPathSegment::Key(key) => {
+                        buf.extend_from_slice(b"'");
+                        encode_json_path_segment(key, buf)?;
+                        buf.extend_from_slice(b"'");
+                    }
+                    JsonPathSegment::Index(index) => {
+                        buf.extend_from_slice(index.to_string().as_bytes());
+                    }
+                }
+            }
+            buf.extend_from_slice(b")");
+        }
+        Expr::Window {

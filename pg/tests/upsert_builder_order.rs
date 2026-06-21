@@ -267,3 +267,138 @@ async fn synthetic_lab_both_scope_orders_and_replacements() -> PgResult<()> {
             .or_filter(format!("{TABLE}.status"), Operator::Eq, "initial")
             .or_filter(format!("{TABLE}.status"), Operator::Eq, "ready");
         composed
+            .on_conflict
+            .as_mut()
+            .unwrap()
+            .where_conditions
+            .push(eq(&format!("{TABLE}.status"), "blocked"));
+        composed = update(composed.on_conflict_nothing(&["id"]));
+        assert_eq!(driver.execute(&composed).await?, 0);
+        assert!(
+            driver
+                .fetch_all(&composed.clone().returning(["status"]))
+                .await?
+                .is_empty()
+        );
+        for condition in &mut composed.on_conflict.as_mut().unwrap().where_conditions {
+            if condition.left == Expr::Named(format!("{TABLE}.status")) {
+                condition.value = Value::String("initial".into());
+            }
+        }
+        let returned = driver.fetch_all(&composed.returning(["status"])).await?;
+        assert_eq!(returned.len(), 1);
+        assert_eq!(returned[0].get_string(0).as_deref(), Some("composed"));
+        driver.rollback().await?;
+        println!(
+            "{mode}: retained explicit predicate + AND/OR filters + scope: false=0/0, true returning=1; rolled back"
+        );
+        driver.begin().await?;
+        let mut restricted = command(mode, 1, "a", "must-not-land");
+        restricted
+            .on_conflict
+            .as_mut()
+            .unwrap()
+            .where_conditions
+            .push(eq(&format!("{TABLE}.tenant_id"), "b"));
+        let restricted = update(restricted.on_conflict_nothing(&["id"]));
+        assert_eq!(driver.execute(&restricted).await?, 0);
+        assert!(
+            driver
+                .fetch_all(&restricted.returning(["status"]))
+                .await?
+                .is_empty()
+        );
+        let rows = driver
+            .simple_query(&format!("SELECT status FROM {TABLE} WHERE id=1"))
+            .await?;
+        assert_eq!(rows[0].get_string(0).as_deref(), Some("initial"));
+        driver.rollback().await?;
+        println!(
+            "{mode}: additional scope-column restriction retained, affected=0/returning=0/status=initial; rolled back"
+        );
+    }
+    driver
+        .execute_simple(&format!("DROP TABLE {TABLE}"))
+        .await?;
+    assert!(
+        failures.is_empty(),
+        "unguarded builder sequences: {failures:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (QAIL_TEST_DB_URL)"]
+async fn synthetic_lab_scope_transport_migration() -> PgResult<()> {
+    use qail_core::wire::*;
+    register();
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    driver.execute_simple(&format!("CREATE TEMP TABLE {TABLE} (id integer PRIMARY KEY, tenant_id text NOT NULL, status text NOT NULL)")).await?;
+    driver
+        .execute_simple(&format!("INSERT INTO {TABLE} VALUES (1, 'a', 'initial')"))
+        .await?;
+    for scope_first in [false, true] {
+        for transport in ["json", "binary", "text", "batch"] {
+            let migrate = |id, tenant, status| {
+                let cmd = Qail::add(TABLE)
+                    .set_value("id", id)
+                    .set_value("status", status);
+                let cmd = if scope_first { cmd } else { update(cmd) };
+                let cmd = cmd.with_rls(&RlsContext::tenant(tenant)).unwrap();
+                let decoded = match transport {
+                    "json" => serde_json::from_str(&serde_json::to_string(&cmd).unwrap()).unwrap(),
+                    "binary" => decode_cmd_binary(&encode_cmd_binary(&cmd).unwrap()).unwrap(),
+                    "text" => decode_cmd_text(&encode_cmd_text(&cmd)).unwrap(),
+                    "batch" => decode_cmds_text(&encode_cmds_text(&[cmd]))
+                        .unwrap()
+                        .remove(0),
+                    _ => unreachable!(),
+                };
+                update(decoded.on_conflict_nothing(&["id"]))
+            };
+            driver.begin().await?;
+            let denied = migrate(1, "b", "must-not-land");
+            assert_eq!(driver.execute(&denied).await?, 0);
+            assert!(
+                driver
+                    .fetch_all_cached(&denied.returning(["status"]))
+                    .await?
+                    .is_empty()
+            );
+            let rows = driver
+                .simple_query(&format!("SELECT status FROM {TABLE} WHERE id=1"))
+                .await?;
+            assert_eq!(rows[0].get_string(0).as_deref(), Some("initial"));
+            let permitted = migrate(1, "a", "permitted");
+            assert_eq!(driver.execute(&permitted).await?, 1);
+            let returned = driver
+                .fetch_all_cached(&permitted.returning(["status"]))
+                .await?;
+            assert_eq!(returned.len(), 1);
+            assert_eq!(returned[0].get_string(0).as_deref(), Some("permitted"));
+            assert_eq!(driver.execute(&migrate(2, "b", "inserted")).await?, 1);
+            let rows = driver
+                .simple_query(&format!("SELECT tenant_id, status FROM {TABLE} WHERE id=2"))
+                .await?;
+            assert_eq!(rows[0].get_string(0).as_deref(), Some("b"));
+            assert_eq!(rows[0].get_string(1).as_deref(), Some("inserted"));
+            driver.rollback().await?;
+            println!(
+                "scope_first={scope_first}, {transport}: denied=0/0/unchanged, permitted=1/1, insert=1; rollback checked"
+            );
+        }
+    }
+    let rows = driver
+        .simple_query(&format!(
+            "SELECT count(*)::text FROM {TABLE} WHERE id<>1 OR status<>'initial'"
+        ))
+        .await?;
+    assert_eq!(rows[0].get_string(0).as_deref(), Some("0"));
+    driver
+        .execute_simple(&format!("DROP TABLE {TABLE}"))
+        .await?;
+    println!(
+        "scope transport migration: 8 native order/format cases passed; changed/extra rows=0; temp fixture dropped"
+    );
+    Ok(())
+}

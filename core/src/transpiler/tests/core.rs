@@ -340,3 +340,117 @@ fn test_or_conditions() {
     let mut cmd = Qail::get("users");
     cmd.cages.push(Cage {
         kind: CageKind::Filter,
+        conditions: vec![
+            Condition {
+                left: Expr::Named("status".to_string()),
+                op: Operator::Eq,
+                value: Value::String("active".to_string()),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("status".to_string()),
+                op: Operator::Eq,
+                value: Value::String("pending".to_string()),
+                is_array_unnest: false,
+            },
+        ],
+        logical_op: LogicalOp::Or,
+    });
+    let sql = cmd.to_sql();
+    assert!(sql.contains("status = 'active' OR status = 'pending'"));
+}
+
+#[test]
+fn test_chained_or_filter_builder_conditions_remain_or() {
+    use crate::ast::{Operator, Qail};
+
+    let sql = Qail::get("kb")
+        .or_filter("topic", Operator::ILike, "%test%")
+        .or_filter("question", Operator::ILike, "%test%")
+        .to_sql();
+
+    assert!(
+        sql.contains("(topic ILIKE '%test%' OR question ILIKE '%test%')"),
+        "Expected grouped OR conditions from chained or_filter(), got: {sql}"
+    );
+    assert!(
+        !sql.contains("topic ILIKE '%test%' AND question ILIKE '%test%'"),
+        "chained or_filter() must not degrade into AND chain: {sql}"
+    );
+}
+
+#[test]
+fn test_or_filter_and_filter_do_not_mix_cages() {
+    use crate::ast::{Operator, Qail};
+
+    let sql = Qail::get("kb")
+        .or_filter("topic", Operator::ILike, "%test%")
+        .filter("is_active", Operator::Eq, true)
+        .or_filter("question", Operator::ILike, "%test%")
+        .to_sql();
+
+    assert!(
+        sql.contains("topic ILIKE '%test%' OR question ILIKE '%test%'"),
+        "OR filters should stay grouped together: {sql}"
+    );
+    assert!(
+        sql.contains("is_active = true"),
+        "AND filter should remain a separate clause: {sql}"
+    );
+    assert!(
+        sql.contains(" AND "),
+        "Expected OR group to combine with AND filter via AND: {sql}"
+    );
+}
+
+#[test]
+fn test_update_with_or_filter_grouping() {
+    use crate::ast::{Operator, Qail};
+
+    let sql = Qail::set("kb")
+        .set_value("archived", true)
+        .or_filter("topic", Operator::ILike, "%test%")
+        .or_filter("question", Operator::ILike, "%test%")
+        .to_sql();
+
+    assert!(
+        sql.contains("WHERE (topic ILIKE '%test%' OR question ILIKE '%test%')"),
+        "Expected grouped OR in UPDATE WHERE: {sql}"
+    );
+    assert!(
+        !sql.contains("topic ILIKE '%test%' AND question ILIKE '%test%'"),
+        "UPDATE OR filters must not degrade into AND chain: {sql}"
+    );
+}
+
+#[test]
+fn test_delete_with_or_filter_grouping() {
+    use crate::ast::{Operator, Qail};
+
+    let sql = Qail::del("kb")
+        .or_filter("topic", Operator::ILike, "%test%")
+        .or_filter("question", Operator::ILike, "%test%")
+        .to_sql();
+
+    assert!(
+        sql.contains("WHERE (topic ILIKE '%test%' OR question ILIKE '%test%')"),
+        "Expected grouped OR in DELETE WHERE: {sql}"
+    );
+    assert!(
+        !sql.contains("topic ILIKE '%test%' AND question ILIKE '%test%'"),
+        "DELETE OR filters must not degrade into AND chain: {sql}"
+    );
+}
+
+#[test]
+fn test_window_with_or_filter_grouping() {
+    use crate::ast::{Action, Expr, Operator, Qail};
+
+    let sql = Qail {
+        action: Action::Over,
+        table: "kb".to_string(),
+        columns: vec![Expr::Named("id".to_string())],
+        ..Default::default()
+    }
+    .or_filter("topic", Operator::ILike, "%test%")
+    .or_filter("question", Operator::ILike, "%test%")
