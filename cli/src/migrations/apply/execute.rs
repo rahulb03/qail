@@ -1715,3 +1715,347 @@ async fn table_has_key_constraint(
         )
         .where_eq("tc.table_schema", schema)
         .where_eq("tc.table_name", table_name)
+        .where_eq("tc.constraint_type", constraint_type)
+        .where_eq("kcu.table_schema", schema)
+        .where_eq("kcu.table_name", table_name);
+
+    let rows = pg.fetch_all(&cmd).await.with_context(|| {
+        format!(
+            "Failed {} table constraint check for '{}'",
+            constraint_type, table
+        )
+    })?;
+
+    let mut by_constraint = HashMap::<String, Vec<(i32, String)>>::new();
+    for row in rows {
+        let Some(name) = row.get_string(0) else {
+            continue;
+        };
+        let Some(column) = row.get_string(1) else {
+            continue;
+        };
+        let ordinal = row
+            .get_string(2)
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or_default();
+        by_constraint
+            .entry(name)
+            .or_default()
+            .push((ordinal, column));
+    }
+
+    Ok(by_constraint.into_values().any(|mut columns| {
+        columns.sort_by_key(|(ordinal, _)| *ordinal);
+        let live_columns = columns.into_iter().map(|(_, col)| col).collect::<Vec<_>>();
+        constraint_columns_match(&live_columns, expected_columns)
+    }))
+}
+
+/// Whether the table has a `pg_constraint.conperiod` (PostgreSQL 18) key or
+/// foreign key of `constraint_type`, by name when one is given.
+async fn table_has_temporal_constraint(
+    pg: &mut qail_pg::PgDriver,
+    table: &str,
+    name: Option<&str>,
+    constraint_type: &str,
+) -> Result<bool> {
+    let contype = match constraint_type {
+        "PRIMARY KEY" => "p",
+        "UNIQUE" => "u",
+        "FOREIGN KEY" => "f",
+        other => bail!("unsupported temporal constraint type {other}"),
+    };
+    let (schema, table_name) = split_schema_ident(table);
+    let cmd = Qail::get("pg_catalog.pg_constraint con")
+        .columns(["con.conname", "con.conperiod"])
+        .join_conds(
+            JoinKind::Inner,
+            "pg_catalog.pg_class rel",
+            vec![join_column_eq("rel.oid", "con.conrelid")],
+        )
+        .join_conds(
+            JoinKind::Inner,
+            "pg_catalog.pg_namespace nsp",
+            vec![join_column_eq("nsp.oid", "rel.relnamespace")],
+        )
+        .where_eq("nsp.nspname", schema)
+        .where_eq("rel.relname", table_name)
+        .where_eq("con.contype", contype)
+        .where_eq("con.conperiod", true);
+    let cmd = match name {
+        Some(name) => cmd.where_eq("con.conname", name),
+        None => cmd,
+    };
+    let rows = pg
+        .fetch_all(&cmd)
+        .await
+        .with_context(|| format!("Failed temporal constraint check for '{}'", table))?;
+    Ok(!rows.is_empty())
+}
+
+#[derive(Debug)]
+struct ExpectedForeignKeyConstraint<'a> {
+    name: Option<&'a str>,
+    columns: &'a [String],
+    ref_table: &'a str,
+    ref_columns: &'a [String],
+    on_delete: Option<&'a str>,
+    on_update: Option<&'a str>,
+    deferrable: Option<&'a str>,
+    options: &'a qail_core::ast::ForeignKeyOptions,
+}
+
+#[derive(Debug, Default)]
+struct LiveForeignKeyConstraint {
+    columns: Vec<(i32, String, String)>,
+    ref_schema: String,
+    ref_table: String,
+    delete_rule: String,
+    update_rule: String,
+    is_deferrable: bool,
+    initially_deferred: bool,
+    options: qail_core::ast::ForeignKeyOptions,
+}
+
+async fn table_has_foreign_key_constraint(
+    pg: &mut qail_pg::PgDriver,
+    table: &str,
+    expected: &ExpectedForeignKeyConstraint<'_>,
+) -> Result<bool> {
+    // pg_constraint, not information_schema: referential_constraints has no
+    // unique_constraint_name when the referenced key is a unique INDEX (what a
+    // pulled composite unique constraint is recreated as), and it carries no
+    // MATCH column subset, validation, or enforcement state.
+    let (schema, table_name) = split_schema_ident(table);
+    let version_num = crate::introspection::server_version_num(pg).await?;
+    let mut columns = vec![
+        "con.conname",
+        "rns.nspname",
+        "ref.relname",
+        "con.confdeltype",
+        "con.confupdtype",
+        "con.condeferrable",
+        "con.condeferred",
+        "con.conkey",
+        "con.confkey",
+        "con.conrelid",
+        "con.confrelid",
+        "con.confmatchtype",
+        "con.convalidated",
+    ];
+    if version_num >= 150_000 {
+        columns.push("con.confdelsetcols");
+    }
+    if version_num >= 180_000 {
+        columns.push("con.conenforced");
+    }
+    let cmd = Qail::get("pg_catalog.pg_constraint con")
+        .columns(columns)
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class src",
+            "src.oid",
+            "con.conrelid",
+        )
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_namespace ns",
+            "ns.oid",
+            "src.relnamespace",
+        )
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class ref",
+            "ref.oid",
+            "con.confrelid",
+        )
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_namespace rns",
+            "rns.oid",
+            "ref.relnamespace",
+        )
+        .where_eq("ns.nspname", schema)
+        .where_eq("src.relname", table_name)
+        .where_eq("con.contype", "f");
+    let cmd = if let Some(name) = expected.name {
+        cmd.where_eq("con.conname", name)
+    } else {
+        cmd
+    };
+
+    let rows = pg
+        .fetch_all(&cmd)
+        .await
+        .with_context(|| format!("Failed foreign key table constraint check for '{}'", table))?;
+
+    let mut attnames = HashMap::<(String, i32), String>::new();
+    let mut by_constraint = Vec::<LiveForeignKeyConstraint>::new();
+    for row in rows {
+        let conrelid = row.text(9);
+        let confrelid = row.text(10);
+        for relid in [&conrelid, &confrelid] {
+            if attnames.keys().any(|(rel, _)| rel == relid) {
+                continue;
+            }
+            let attr_cmd = Qail::get("pg_catalog.pg_attribute")
+                .columns(["attnum", "attname"])
+                .filter("attrelid", Operator::Eq, relid.clone())
+                .filter("attnum", Operator::Gt, 0);
+            let attr_rows = pg
+                .fetch_all(&attr_cmd)
+                .await
+                .with_context(|| format!("Failed foreign key column lookup for '{}'", table))?;
+            for attr in attr_rows {
+                let attnum = attr.text(0).parse::<i32>().with_context(|| {
+                    format!("Invalid pg_attribute.attnum for foreign key on '{}'", table)
+                })?;
+                attnames.insert((relid.clone(), attnum), attr.text(1));
+            }
+        }
+        let names = |relid: &str, raw: &str| -> Result<Vec<String>> {
+            parse_pg_int_array(raw)?
+                .into_iter()
+                .map(|attnum| {
+                    attnames
+                        .get(&(relid.to_string(), attnum))
+                        .cloned()
+                        .ok_or_else(|| anyhow!("Unknown attnum {} on '{}'", attnum, table))
+                })
+                .collect()
+        };
+        let source_columns = names(&conrelid, &row.text(7))?;
+        let ref_columns = names(&confrelid, &row.text(8))?;
+        let mut next = 13;
+        let on_delete_columns = if version_num >= 150_000 {
+            next += 1;
+            match row.get_string(13).filter(|raw| !raw.trim().is_empty()) {
+                Some(raw) => names(&conrelid, &raw)?,
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let enforced = version_num < 180_000 || row.text(next) == "t";
+        let validated = row.text(12) == "t";
+        by_constraint.push(LiveForeignKeyConstraint {
+            columns: source_columns
+                .into_iter()
+                .zip(ref_columns)
+                .enumerate()
+                .map(|(idx, (column, ref_column))| (idx as i32, column, ref_column))
+                .collect(),
+            ref_schema: row.text(1),
+            ref_table: row.text(2),
+            delete_rule: pg_fk_action_rule(&row.text(3)).to_string(),
+            update_rule: pg_fk_action_rule(&row.text(4)).to_string(),
+            is_deferrable: row.text(5) == "t",
+            initially_deferred: row.text(6) == "t",
+            options: qail_core::ast::ForeignKeyOptions {
+                match_full: row.text(11) == "f",
+                on_delete_columns,
+                not_valid: enforced && !validated,
+                not_enforced: !enforced,
+            },
+        });
+    }
+
+    Ok(by_constraint
+        .into_iter()
+        .any(|live| foreign_key_constraint_matches(live, expected)))
+}
+
+fn pg_fk_action_rule(code: &str) -> &'static str {
+    match code {
+        "r" => "RESTRICT",
+        "c" => "CASCADE",
+        "n" => "SET NULL",
+        "d" => "SET DEFAULT",
+        _ => "NO ACTION",
+    }
+}
+
+fn parse_pg_int_array(raw: &str) -> Result<Vec<i32>> {
+    let inner = raw
+        .trim()
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or_else(|| anyhow!("Invalid PostgreSQL int array {:?}", raw))?;
+    if inner.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    inner
+        .split(',')
+        .map(|part| {
+            part.trim()
+                .parse::<i32>()
+                .map_err(|e| anyhow!("Invalid PostgreSQL int array {:?}: {}", raw, e))
+        })
+        .collect()
+}
+
+fn foreign_key_constraint_matches(
+    mut live: LiveForeignKeyConstraint,
+    expected: &ExpectedForeignKeyConstraint<'_>,
+) -> bool {
+    live.columns.sort_by_key(|(ordinal, _, _)| *ordinal);
+    let live_columns = live
+        .columns
+        .iter()
+        .map(|(_, column, _)| column.clone())
+        .collect::<Vec<_>>();
+    let live_ref_columns = live
+        .columns
+        .iter()
+        .map(|(_, _, column)| column.clone())
+        .collect::<Vec<_>>();
+    let (expected_ref_schema, expected_ref_table) = split_schema_ident(expected.ref_table);
+
+    constraint_columns_match(&live_columns, expected.columns)
+        && normalize_constraint_part(&live.ref_schema)
+            == normalize_constraint_part(expected_ref_schema)
+        && normalize_constraint_part(&live.ref_table)
+            == normalize_constraint_part(expected_ref_table)
+        && constraint_columns_match(&live_ref_columns, expected.ref_columns)
+        && fk_rule_matches(&live.delete_rule, expected.on_delete)
+        && fk_rule_matches(&live.update_rule, expected.on_update)
+        && deferrable_matches(
+            live.is_deferrable,
+            live.initially_deferred,
+            expected.deferrable,
+        )
+        && live.options.match_full == expected.options.match_full
+        && constraint_columns_match(
+            &live.options.on_delete_columns,
+            &expected.options.on_delete_columns,
+        )
+        // The server records NOT ENFORCED as not validated, never as NOT VALID.
+        && live.options.not_valid == (expected.options.not_valid && !expected.options.not_enforced)
+        && live.options.not_enforced == expected.options.not_enforced
+}
+
+fn fk_rule_matches(live_rule: &str, expected_rule: Option<&str>) -> bool {
+    normalize_fk_rule(live_rule) == normalize_fk_rule(expected_rule.unwrap_or("NO ACTION"))
+}
+
+fn normalize_fk_rule(rule: &str) -> String {
+    rule.trim()
+        .replace('_', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase()
+}
+
+fn deferrable_matches(
+    live_is_deferrable: bool,
+    live_initially_deferred: bool,
+    expected_deferrable: Option<&str>,
+) -> bool {
+    let Some(expected) = expected_deferrable else {
+        return !live_is_deferrable && !live_initially_deferred;
+    };
+    let normalized = normalize_fk_rule(expected);
+    match normalized.as_str() {
+        "NOT DEFERRABLE" => !live_is_deferrable && !live_initially_deferred,
+        "DEFERRABLE" | "DEFERRABLE INITIALLY IMMEDIATE" => {

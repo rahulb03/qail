@@ -118,3 +118,123 @@ impl PgConnection {
         password: Option<&str>,
         options: ConnectOptions,
     ) -> PgResult<Self> {
+        let ConnectOptions {
+            tls_mode,
+            gss_enc_mode,
+            tls_ca_cert_pem,
+            mtls,
+            gss_token_provider,
+            auth,
+            io_uring,
+            startup_params,
+        } = options;
+
+        if mtls.is_some() && matches!(tls_mode, TlsMode::Disable) {
+            return Err(PgError::Connection(
+                "Invalid connect options: mTLS requires tls_mode=Prefer or Require".to_string(),
+            ));
+        }
+
+        // Enforce gss_enc_mode policy before mTLS early-return.
+        // GSSENC and mTLS are both transport-level encryption; using
+        // both simultaneously is not supported by the PostgreSQL protocol.
+        if gss_enc_mode == GssEncMode::Require && mtls.is_some() {
+            return Err(PgError::Connection(
+                "gssencmode=require is incompatible with mTLS — both provide \
+                 transport encryption; use one or the other"
+                    .to_string(),
+            ));
+        }
+
+        if let Some(mtls_config) = mtls {
+            // gss_enc_mode is Disable or Prefer here (Require rejected above).
+            // mTLS already provides transport encryption; skip GSSENC.
+            return Self::connect_mtls_with_password_and_auth_and_gss(
+                ConnectParams {
+                    host,
+                    port,
+                    user,
+                    database,
+                    password,
+                    auth_settings: auth,
+                    gss_token_provider,
+                    io_uring,
+                    protocol_minor: Self::default_protocol_minor(),
+                    startup_params: startup_params.clone(),
+                },
+                mtls_config,
+            )
+            .await;
+        }
+
+        // ── Phase 1: Try GSSENC if requested ──────────────────────────
+        if gss_enc_mode != GssEncMode::Disable {
+            match Self::try_gssenc_request(host, port).await {
+                Ok(GssEncNegotiationResult::Accepted(tcp_stream)) => {
+                    let connect_started = Instant::now();
+                    record_connect_attempt(CONNECT_TRANSPORT_GSSENC, CONNECT_BACKEND_TOKIO);
+                    #[cfg(all(feature = "enterprise-gssapi", target_os = "linux"))]
+                    {
+                        let default_minor = Self::default_protocol_minor();
+                        let gss_params = ConnectParams {
+                            host,
+                            port,
+                            user,
+                            database,
+                            password,
+                            auth_settings: auth,
+                            gss_token_provider: gss_token_provider.clone(),
+                            io_uring,
+                            protocol_minor: default_minor,
+                            startup_params: startup_params.clone(),
+                        };
+                        let mut result = Self::connect_gssenc_accepted_with_timeout(
+                            tcp_stream,
+                            gss_params.clone(),
+                        )
+                        .await;
+                        if let Err(err) = &result
+                            && default_minor > 0
+                            && is_explicit_protocol_version_rejection(err)
+                        {
+                            let downgrade_minor = (PROTOCOL_VERSION_3_0 & 0xFFFF) as u16;
+                            let retry_stream = match Self::try_gssenc_request(host, port).await {
+                                Ok(GssEncNegotiationResult::Accepted(stream)) => stream,
+                                Ok(GssEncNegotiationResult::Rejected) => {
+                                    return Err(PgError::Connection(
+                                        "Protocol downgrade retry failed: server rejected GSSENCRequest"
+                                            .to_string(),
+                                    ));
+                                }
+                                Ok(GssEncNegotiationResult::ServerError) => {
+                                    return Err(PgError::Connection(
+                                        "Protocol downgrade retry failed: server returned error to GSSENCRequest"
+                                            .to_string(),
+                                    ));
+                                }
+                                Err(e) => {
+                                    return Err(e);
+                                }
+                            };
+                            let mut retry_params = gss_params;
+                            retry_params.protocol_minor = downgrade_minor;
+                            result = Self::connect_gssenc_accepted_with_timeout(
+                                retry_stream,
+                                retry_params,
+                            )
+                            .await;
+                        }
+                        record_connect_result(
+                            CONNECT_TRANSPORT_GSSENC,
+                            CONNECT_BACKEND_TOKIO,
+                            &result,
+                            connect_started.elapsed(),
+                        );
+                        return result;
+                    }
+                    #[cfg(not(all(feature = "enterprise-gssapi", target_os = "linux")))]
+                    {
+                        let _ = tcp_stream;
+                        let err = PgError::Connection(
+                            "Server accepted GSSENCRequest but GSSAPI encryption requires \
+                             feature enterprise-gssapi on Linux"
