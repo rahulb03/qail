@@ -386,3 +386,101 @@ fn null_safe_and_boolean_predicates_in_every_context() {
             Value::String("paid".to_string()),
         ),
         Expr::Literal(Value::Int(1)),
+    )
+    .otherwise(Expr::Literal(Value::Int(2)))
+    .build();
+    let (sql, params) = encode(&Qail::get("orders o").columns_expr([case]));
+    assert_eq!(
+        sql,
+        "SELECT CASE WHEN o.flag IS UNKNOWN THEN 0 \
+         WHEN o.status IS NOT DISTINCT FROM 'paid' THEN 1 ELSE 2 END FROM orders o"
+    );
+    assert!(params.is_empty());
+
+    let join = Qail::get("items i").columns(["i.id"]).left_join_conds(
+        "orders o",
+        vec![
+            Condition {
+                left: col("o.item_id"),
+                op: Operator::IsNotDistinctFrom,
+                value: Value::Column("i.id".to_string()),
+                is_array_unnest: false,
+            },
+            condition("o.archived", Operator::IsFalse, Value::Null),
+            condition(
+                "o.amount",
+                Operator::NotBetweenSymmetric,
+                Value::Array(vec![Value::Int(5), Value::Int(2)]),
+            ),
+        ],
+    );
+    let (sql, _) = encode(&join);
+    assert_eq!(
+        sql,
+        "SELECT i.id FROM items i LEFT JOIN orders o ON o.item_id IS NOT DISTINCT FROM i.id \
+         AND o.archived IS FALSE AND o.amount NOT BETWEEN SYMMETRIC 5 AND 2"
+    );
+
+    let projected = Qail::get("orders").columns_expr([
+        Expr::Binary {
+            left: Box::new(col("status")),
+            op: BinaryOp::IsDistinctFrom,
+            right: Box::new(col("previous_status")),
+            alias: Some("changed".to_string()),
+        },
+        Expr::Binary {
+            left: Box::new(col("flag")),
+            op: BinaryOp::IsTrue,
+            right: Box::new(Expr::Literal(Value::Null)),
+            alias: None,
+        },
+    ]);
+    let (sql, _) = encode(&projected);
+    assert_eq!(
+        sql,
+        "SELECT (status IS DISTINCT FROM previous_status) AS changed, (flag IS TRUE) FROM orders"
+    );
+}
+
+#[test]
+fn join_fuzzy_wraps_like_where() {
+    let join = Qail::get("items i").columns(["i.id"]).left_join_conds(
+        "tags t",
+        vec![condition(
+            "t.name",
+            Operator::Fuzzy,
+            Value::String("red".to_string()),
+        )],
+    );
+    let (sql, params) = encode(&join);
+    assert_eq!(
+        sql,
+        "SELECT i.id FROM items i LEFT JOIN tags t ON t.name ILIKE '%' || $1 || '%'"
+    );
+    assert_eq!(text_params(&params), ["red"]);
+}
+
+#[test]
+fn contains_any_token_without_unnest_fails_closed() {
+    let cmd = Qail::get("faq").filter_cond(condition(
+        "keywords",
+        Operator::ArrayElemContainedInText,
+        Value::String("ferry".to_string()),
+    ));
+    let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("was silently `keywords = $1`");
+    assert!(
+        matches!(err, EncodeError::InvalidAst(ref m) if m.contains("is_array_unnest")),
+        "{err}"
+    );
+}
+
+#[test]
+fn parsed_where_exists_encodes() {
+    let cmd =
+        qail_core::parser::parse("get users where exists (get orders fields id)").expect("parse");
+    let (sql, _) = encode(&cmd);
+    assert_eq!(
+        sql,
+        "SELECT * FROM users WHERE EXISTS (SELECT id FROM orders)"
+    );
+}

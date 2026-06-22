@@ -551,3 +551,280 @@ fn test_column_expression_fragments_reject_invalid_fragments() {
     assert_eq!(
         unsafe_alter_default.to_sql_with_dialect(Dialect::Postgres),
         "/* ERROR: Invalid column default expression */"
+    );
+}
+
+#[test]
+fn test_column_data_type_fragments_are_sanitized() {
+    let unsafe_type = "text); DROP TABLE users; --";
+    let make = Qail {
+        action: Action::Make,
+        table: "events".to_string(),
+        columns: vec![
+            Expr::Def {
+                name: "safe_custom".to_string(),
+                data_type: "public.citext".to_string(),
+                constraints: vec![],
+            },
+            Expr::Def {
+                name: "unsafe_type".to_string(),
+                data_type: unsafe_type.to_string(),
+                constraints: vec![],
+            },
+        ],
+        ..Default::default()
+    };
+    let sql = make.to_sql_with_dialect(Dialect::Postgres);
+    assert!(sql.contains("safe_custom public.citext NOT NULL"));
+    assert!(sql.contains("unsafe_type TEXT NOT NULL"));
+    assert!(!sql.contains("DROP TABLE"));
+
+    let alter_add = Qail {
+        action: Action::Alter,
+        table: "events".to_string(),
+        columns: vec![Expr::Def {
+            name: "unsafe_type".to_string(),
+            data_type: unsafe_type.to_string(),
+            constraints: vec![],
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        alter_add.to_sql_with_dialect(Dialect::Postgres),
+        "ALTER TABLE events ADD COLUMN unsafe_type TEXT NOT NULL"
+    );
+
+    let alter_type = Qail {
+        action: Action::AlterType,
+        table: "events".to_string(),
+        columns: vec![Expr::Def {
+            name: "unsafe_type".to_string(),
+            data_type: unsafe_type.to_string(),
+            constraints: vec![],
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        alter_type.to_sql_with_dialect(Dialect::Postgres),
+        "ALTER TABLE events ALTER COLUMN unsafe_type TYPE TEXT"
+    );
+}
+
+#[test]
+fn test_alter_columns_reject_invalid_shapes() {
+    let invalid_add = Qail {
+        action: Action::Alter,
+        table: "events".to_string(),
+        columns: vec![Expr::Named("not_a_definition".to_string())],
+        ..Default::default()
+    };
+    assert_eq!(
+        invalid_add.to_sql_with_dialect(Dialect::Postgres),
+        "/* ERROR: Invalid ALTER ADD column */"
+    );
+
+    let invalid_drop = Qail {
+        action: Action::AlterDrop,
+        table: "events".to_string(),
+        columns: vec![Expr::Literal(Value::Int(1))],
+        ..Default::default()
+    };
+    assert_eq!(
+        invalid_drop.to_sql_with_dialect(Dialect::Postgres),
+        "/* ERROR: Invalid ALTER DROP column */"
+    );
+
+    let invalid_type = Qail {
+        action: Action::AlterType,
+        table: "events".to_string(),
+        columns: vec![Expr::Named("not_a_definition".to_string())],
+        ..Default::default()
+    };
+    assert_eq!(
+        invalid_type.to_sql_with_dialect(Dialect::Postgres),
+        "/* ERROR: Invalid ALTER TYPE column */"
+    );
+}
+
+#[test]
+fn test_alter_check_constraint_actions() {
+    let safe_add = Qail {
+        action: Action::AlterAddConstraint,
+        table: "events".to_string(),
+        channel: Some("events_kind_check".to_string()),
+        payload: Some("kind <> 'semi;inside'".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        safe_add.to_sql_with_dialect(Dialect::Postgres),
+        "ALTER TABLE events ADD CONSTRAINT events_kind_check CHECK (kind <> 'semi;inside')"
+    );
+
+    let unsafe_add = Qail {
+        action: Action::AlterAddConstraint,
+        table: "events".to_string(),
+        channel: Some("events_kind_check".to_string()),
+        payload: Some("kind <> 'ok'); DROP TABLE events; --".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe_add.to_sql_with_dialect(Dialect::Postgres),
+        "/* ERROR: Invalid check constraint expression */"
+    );
+
+    let drop = Qail {
+        action: Action::AlterDropConstraint,
+        table: "events".to_string(),
+        channel: Some("events_kind_check".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        drop.to_sql_with_dialect(Dialect::Postgres),
+        "ALTER TABLE events DROP CONSTRAINT events_kind_check"
+    );
+}
+
+#[test]
+fn test_alter_set_default_rejects_invalid_fragments() {
+    let safe = Qail {
+        action: Action::AlterSetDefault,
+        table: "events".to_string(),
+        columns: vec![Expr::Named("note".to_string())],
+        payload: Some("'semi;inside'".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        safe.to_sql_with_dialect(Dialect::Postgres),
+        "ALTER TABLE events ALTER COLUMN note SET DEFAULT 'semi;inside'"
+    );
+
+    let unsafe_default = Qail {
+        action: Action::AlterSetDefault,
+        table: "events".to_string(),
+        columns: vec![Expr::Named("score".to_string())],
+        payload: Some("0; DROP TABLE events; --".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe_default.to_sql_with_dialect(Dialect::Postgres),
+        "/* ERROR: Invalid default expression */"
+    );
+
+    let unsafe_nul_default = Qail {
+        action: Action::AlterSetDefault,
+        table: "events".to_string(),
+        columns: vec![Expr::Named("score".to_string())],
+        payload: Some("0\0".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe_nul_default.to_sql_with_dialect(Dialect::Postgres),
+        "/* ERROR: Invalid default expression */"
+    );
+
+    let missing_column = Qail {
+        action: Action::AlterDropDefault,
+        table: "events".to_string(),
+        columns: vec![],
+        ..Default::default()
+    };
+    assert_eq!(
+        missing_column.to_sql_with_dialect(Dialect::Postgres),
+        "/* ERROR: ALTER DROP DEFAULT requires exactly one named column */"
+    );
+}
+
+#[test]
+fn test_view_security_invoker_emits_with_clause() {
+    let plain = Qail {
+        action: Action::CreateView,
+        table: "tenant_rows".to_string(),
+        payload: Some("SELECT * FROM orders".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        plain.to_sql_with_dialect(Dialect::Postgres),
+        "CREATE VIEW tenant_rows AS SELECT * FROM orders",
+        "owner-rights stays the default — matching Postgres"
+    );
+
+    let invoker = Qail {
+        action: Action::CreateView,
+        table: "tenant_rows".to_string(),
+        payload: Some("SELECT * FROM orders".to_string()),
+        view_security_invoker: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        invoker.to_sql_with_dialect(Dialect::Postgres),
+        "CREATE VIEW tenant_rows WITH (security_invoker = true) AS SELECT * FROM orders",
+        "without this clause the view reads its base tables as the OWNER and bypasses their RLS"
+    );
+}
+
+#[test]
+fn test_view_payload_fragments_reject_invalid_fragments() {
+    let safe = Qail {
+        action: Action::CreateView,
+        table: "notes_view".to_string(),
+        payload: Some("SELECT 'semi;inside' AS note".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        safe.to_sql_with_dialect(Dialect::Postgres),
+        "CREATE VIEW notes_view AS SELECT 'semi;inside' AS note"
+    );
+
+    let unsafe_view = Qail {
+        action: Action::CreateView,
+        table: "active_users".to_string(),
+        payload: Some("SELECT id FROM users; DROP TABLE users; --".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe_view.to_sql_with_dialect(Dialect::Postgres),
+        "/* ERROR: Invalid view query */"
+    );
+
+    let unsafe_nul_view = Qail {
+        action: Action::CreateView,
+        table: "active_users".to_string(),
+        payload: Some("SELECT id FROM users\0".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe_nul_view.to_sql_with_dialect(Dialect::Postgres),
+        "/* ERROR: Invalid view query */"
+    );
+
+    let unsafe_materialized = Qail {
+        action: Action::CreateMaterializedView,
+        table: "booking_stats".to_string(),
+        payload: Some("SELECT COUNT(*) FROM bookings; DROP TABLE bookings; --".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe_materialized.to_sql_with_dialect(Dialect::Postgres),
+        "/* ERROR: Invalid materialized view query */"
+    );
+}
+
+#[test]
+fn test_comment_on_targets_are_sanitized() {
+    let safe = Qail {
+        action: Action::CommentOn,
+        table: "FUNCTION public.cleanup(numeric(10,2), text)".to_string(),
+        columns: vec![Expr::Named("cleanup helper".to_string())],
+        ..Default::default()
+    };
+    assert_eq!(
+        safe.to_sql_with_dialect(Dialect::Postgres),
+        "COMMENT ON FUNCTION public.cleanup(numeric(10,2), text) IS 'cleanup helper'"
+    );
+
+    let unsafe_target = Qail {
+        action: Action::CommentOn,
+        table: "TABLE users; DROP TABLE users; --".to_string(),
+        columns: vec![Expr::Named("owner's note\0".to_string())],
+        ..Default::default()
+    };
