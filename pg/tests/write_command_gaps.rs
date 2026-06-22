@@ -496,3 +496,103 @@ fn on_conflict_on_constraint_targets() {
         .set_value("status", "paid")
         .on_conflict_constraint_update(
             "orders_pkey",
+            &[("status", Expr::Named("excluded.status".into()))],
+        );
+    assert_eq!(
+        native(&update).0,
+        "INSERT INTO orders (id, status) VALUES ($1, $2) \
+         ON CONFLICT ON CONSTRAINT orders_pkey DO UPDATE SET status = excluded.status"
+    );
+    assert!(
+        update.to_sql().contains(
+            " ON CONFLICT ON CONSTRAINT orders_pkey DO UPDATE SET status = excluded.status"
+        )
+    );
+}
+
+#[test]
+fn on_conflict_target_shape_errors_are_loud() {
+    let mut both = Qail::add("orders")
+        .set_value("id", 1)
+        .on_conflict_nothing(&["id"]);
+    both.on_conflict.as_mut().unwrap().constraint = Some("orders_pkey".into());
+    assert!(native_err(&both).contains("cannot combine"));
+    assert!(both.to_sql().contains("/* ERROR: conflict target has both"));
+
+    let dotted = Qail::add("orders")
+        .set_value("id", 1)
+        .on_conflict_constraint_nothing("public.orders_pkey");
+    assert!(native_err(&dotted).contains("unsafe identifier"));
+    assert!(
+        dotted
+            .to_sql()
+            .contains("/* ERROR: Invalid conflict constraint")
+    );
+
+    let targetless_update = Qail::add("orders")
+        .set_value("id", 1)
+        .on_conflict_update::<&str>(&[], &[("id", Expr::Named("excluded.id".into()))]);
+    assert!(native_err(&targetless_update).contains("requires at least one conflict target"));
+}
+
+// ── A7 continued ────────────────────────────────────────────────────
+
+#[test]
+fn whole_table_actions_reject_clauses_they_would_drop() {
+    let filtered = Qail::truncate("orders").eq("tenant_id", "t-1");
+    assert!(native_err(&filtered).contains("takes only a table"));
+    assert_eq!(
+        filtered.to_sql(),
+        "/* ERROR: TRUNCATE takes only a table */"
+    );
+
+    let filtered = Qail::lock("orders").eq("id", 1);
+    assert!(native_err(&filtered).contains("takes only a table"));
+    assert_eq!(
+        filtered.to_sql(),
+        "/* ERROR: LOCK TABLE takes only a table */"
+    );
+}
+
+#[test]
+fn whole_table_actions_refuse_rls_scoping_and_explain_is_scoped() {
+    qail_core::rls::init_scope_registries_from_tables(&[("_gap_scoped_ledger", "tenant_id")], &[])
+        .expect("register tenant table");
+    let ctx = qail_core::rls::RlsContext::tenant("t-1");
+    for cmd in [
+        Qail::truncate("_gap_scoped_ledger"),
+        Qail::lock("_gap_scoped_ledger"),
+    ] {
+        let err = cmd
+            .with_rls(&ctx)
+            .expect_err("whole-table action on scoped table");
+        assert!(
+            matches!(
+                err,
+                qail_core::error::QailBuildError::RlsWholeTableActionDenied { .. }
+            ),
+            "{err:?}"
+        );
+    }
+
+    let explain = Qail::explain_analyze("_gap_scoped_ledger")
+        .with_rls(&ctx)
+        .expect("explain is read-scoped");
+    let (sql, params) = native(&explain);
+    assert_eq!(
+        sql,
+        "EXPLAIN ANALYZE SELECT * FROM _gap_scoped_ledger \
+         WHERE _gap_scoped_ledger.tenant_id = $1"
+    );
+    assert_eq!(text_params(&params), ["t-1"]);
+}
+
+// ── D9 continued ────────────────────────────────────────────────────
+
+#[test]
+fn identifier_atoms_still_reject_quotes_spaces_and_punctuation() {
+    for table in ["\"orders\"", "or-ders", "orders;", "ord\u{301}ers"] {
+        let err = native_err(&Qail::get(table));
+        assert!(err.contains("unsafe identifier"), "{table}: {err}");
+    }
+}

@@ -331,3 +331,114 @@ impl QdrantDriver {
     pub async fn connect_url(url: &str) -> QdrantResult<Self> {
         let client = GrpcClient::connect_url(url).await?;
         Ok(Self {
+            client,
+            buffer: BytesMut::with_capacity(8192),
+        })
+    }
+
+    // ========================================================================
+    // Search Operations
+    // ========================================================================
+
+    /// Vector similarity search with zero-copy encoding.
+    ///
+    /// # Performance
+    /// Vector is encoded via memcpy (no per-element serialization).
+    pub async fn search(
+        &mut self,
+        collection: &str,
+        vector: &[f32],
+        limit: u64,
+        score_threshold: Option<f32>,
+    ) -> QdrantResult<Vec<ScoredPoint>> {
+        validate_collection_name(collection)?;
+        validate_vector_finite("search request", vector)?;
+        validate_search_limit(limit)?;
+        validate_score_threshold(score_threshold)?;
+
+        self.buffer.clear();
+        encoder::encode_search_proto(
+            &mut self.buffer,
+            collection,
+            vector,
+            limit,
+            score_threshold,
+            None,
+            false,
+        )?;
+        let request_bytes = self.buffer.split().freeze();
+        let response = self.client.search(request_bytes).await?;
+        decoder::decode_search_response(&response)
+    }
+
+    /// Vector search with named vector field.
+    pub async fn search_named(
+        &mut self,
+        collection: &str,
+        vector_name: &str,
+        vector: &[f32],
+        limit: u64,
+        score_threshold: Option<f32>,
+    ) -> QdrantResult<Vec<ScoredPoint>> {
+        validate_collection_name(collection)?;
+        validate_vector_name(Some(vector_name))?;
+        validate_vector_finite("search request", vector)?;
+        validate_search_limit(limit)?;
+        validate_score_threshold(score_threshold)?;
+
+        self.buffer.clear();
+        encoder::encode_search_proto(
+            &mut self.buffer,
+            collection,
+            vector,
+            limit,
+            score_threshold,
+            Some(vector_name),
+            false,
+        )?;
+        let request_bytes = self.buffer.split().freeze();
+        let response = self.client.search(request_bytes).await?;
+        decoder::decode_search_response(&response)
+    }
+
+    /// Vector similarity search using the shared search request options.
+    pub async fn search_with_request(
+        &mut self,
+        request: encoder::SearchRequest<'_>,
+    ) -> QdrantResult<Vec<ScoredPoint>> {
+        validate_search_request(&request)?;
+
+        self.buffer.clear();
+        encoder::encode_search_proto(
+            &mut self.buffer,
+            request.collection,
+            request.vector,
+            request.limit,
+            request.score_threshold,
+            request.vector_name,
+            request.with_vectors,
+        )?;
+        let request_bytes = self.buffer.split().freeze();
+        let response = self.client.search(request_bytes).await?;
+        decoder::decode_search_response(&response)
+    }
+
+    /// Filtered vector search using QAIL AST conditions.
+    ///
+    /// Translates QAIL conditions into Qdrant's protobuf filter (must/should)
+    /// and includes them in the gRPC search request.
+    pub async fn search_filtered(
+        &mut self,
+        collection: &str,
+        vector: &[f32],
+        limit: u64,
+        score_threshold: Option<f32>,
+        conditions: &[qail_core::ast::Condition],
+        is_or: bool,
+    ) -> QdrantResult<Vec<ScoredPoint>> {
+        validate_collection_name(collection)?;
+        validate_vector_finite("search request", vector)?;
+        validate_search_limit(limit)?;
+        validate_score_threshold(score_threshold)?;
+        validate_conditions_finite(conditions, "filter condition")?;
+

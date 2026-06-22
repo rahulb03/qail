@@ -226,3 +226,117 @@ fn patch_overlay_row(
     }
     Ok(())
 }
+
+fn parse_overlay_row_data(row: &qail_pg::PgRow, row_pk: &str) -> Result<Value, ApiError> {
+    let row_data_str = required_overlay_string(row, "row_data", 2)?;
+    let value = serde_json::from_str::<Value>(&row_data_str).map_err(|e| {
+        ApiError::internal(format!(
+            "Malformed branch overlay row_data for row '{}': {}",
+            row_pk, e
+        ))
+    })?;
+    if !value.is_object() {
+        return Err(ApiError::internal(format!(
+            "Branch overlay row_data for row '{}' must be a JSON object",
+            row_pk
+        )));
+    }
+    Ok(value)
+}
+
+pub(crate) fn apply_branch_overlay_rows(
+    overlay_rows: &[qail_pg::PgRow],
+    data: &mut Vec<Value>,
+    pk_column: &str,
+) -> Result<(), ApiError> {
+    if overlay_rows.is_empty() {
+        return Ok(());
+    }
+
+    // Optimization: Index existing results by PK for O(1) lookup during merge.
+    // This turns an O(N*M) linear scan into O(N+M).
+    let mut data_map: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(data.len());
+    for (idx, row) in data.iter().enumerate() {
+        if let Some(pk) = row.get(pk_column).and_then(json_value_to_pk) {
+            data_map.insert(pk, idx);
+        }
+    }
+
+    let mut to_delete: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+    for row in overlay_rows {
+        let (row_pk, operation) = overlay_row_pk_and_operation_checked(row)?;
+
+        match operation.as_str() {
+            "insert" => {
+                let val = parse_overlay_row_data(row, &row_pk)?;
+                upsert_overlay_row(data, &mut data_map, &mut to_delete, &row_pk, val, pk_column)?;
+            }
+            "update" => {
+                let new_val = parse_overlay_row_data(row, &row_pk)?;
+                patch_overlay_row(
+                    data,
+                    &mut data_map,
+                    &mut to_delete,
+                    &row_pk,
+                    new_val,
+                    pk_column,
+                )?;
+            }
+            "delete" => {
+                if let Some(&idx) = data_map.get(&row_pk) {
+                    to_delete.insert(idx);
+                    data_map.remove(&row_pk);
+                }
+            }
+            _ => {
+                return Err(ApiError::internal(format!(
+                    "Unknown branch overlay operation '{}'",
+                    operation
+                )));
+            }
+        }
+    }
+
+    if !to_delete.is_empty() {
+        let mut i = 0;
+        data.retain(|_| {
+            let keep = !to_delete.contains(&i);
+            i += 1;
+            keep
+        });
+    }
+
+    Ok(())
+}
+
+pub(crate) fn apply_branch_overlay_to_single_row(
+    overlay_rows: &[qail_pg::PgRow],
+    data: Option<Value>,
+    pk_column: &str,
+    row_pk: &str,
+) -> Result<Option<Value>, ApiError> {
+    let mut rows: Vec<Value> = data.into_iter().collect();
+    apply_branch_overlay_rows(overlay_rows, &mut rows, pk_column)?;
+    Ok(rows.into_iter().find(|row| {
+        row.get(pk_column)
+            .and_then(json_value_to_pk)
+            .is_some_and(|pk| pk == row_pk)
+    }))
+}
+
+/// Apply branch overlay to main table data (CoW Read).
+///
+/// When a branch is active, reads from `_qail_branch_rows` and merges:
+/// - `insert` overlays → appended to results
+/// - `update` overlays → patch matching PK rows
+/// - `delete` overlays → remove matching PK rows
+pub(crate) async fn apply_branch_overlay(
+    conn: &mut qail_pg::driver::PooledConnection,
+    branch_name: &str,
+    table_name: &str,
+    data: &mut Vec<Value>,
+    pk_column: &str,
+) -> Result<(), ApiError> {
+    let overlay_rows = read_branch_overlay_rows(conn, branch_name, table_name).await?;

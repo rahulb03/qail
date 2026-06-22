@@ -456,3 +456,118 @@ pub(crate) fn qail_command_takes_row_locks(cmd: &qail_core::ast::Qail) -> bool {
             if qail_command_takes_row_locks(query) {
                 Err(ApiError::internal("row lock in subquery"))
             } else {
+                Ok(())
+            }
+        })
+        .is_err()
+}
+
+pub(crate) fn reject_dangerous_action(cmd: &qail_core::ast::Qail) -> Result<(), ApiError> {
+    if !public_query_action_allowed(cmd.action) {
+        return Err(ApiError::with_code(
+            "ACTION_DENIED",
+            format!(
+                "Action {:?} is not allowed on public query endpoints",
+                cmd.action
+            ),
+        ));
+    }
+
+    for cte in &cmd.ctes {
+        reject_dangerous_action(&cte.base_query)?;
+        if let Some(ref recursive_query) = cte.recursive_query {
+            reject_dangerous_action(recursive_query)?;
+        }
+    }
+    for (_, set_query) in &cmd.set_ops {
+        reject_dangerous_action(set_query)?;
+    }
+    if let Some(ref source_query) = cmd.source_query {
+        reject_dangerous_action(source_query)?;
+    }
+    if let Some(query) = from_source_query(cmd) {
+        reject_dangerous_action(query)?;
+    }
+    validate_embedded_subqueries(cmd, &mut |query| reject_dangerous_action(query))?;
+
+    Ok(())
+}
+
+pub(crate) fn reject_non_read_action(
+    cmd: &qail_core::ast::Qail,
+    surface: &str,
+) -> Result<(), ApiError> {
+    if !read_query_action_allowed(cmd.action) {
+        return Err(ApiError::with_code(
+            "ACTION_DENIED",
+            format!("Action {:?} is not allowed on {}", cmd.action, surface),
+        ));
+    }
+    // A live query re-runs every tick; an accepted FOR UPDATE would re-lock
+    // the rows each time and block writers.
+    if qail_command_takes_row_locks(cmd) {
+        return Err(ApiError::with_code(
+            "ACTION_DENIED",
+            format!(
+                "Row-locking clauses (FOR UPDATE / FOR SHARE) are not allowed on {}",
+                surface
+            ),
+        ));
+    }
+
+    for cte in &cmd.ctes {
+        reject_non_read_action(&cte.base_query, surface)?;
+        if let Some(ref recursive_query) = cte.recursive_query {
+            reject_non_read_action(recursive_query, surface)?;
+        }
+    }
+    for (_, set_query) in &cmd.set_ops {
+        reject_non_read_action(set_query, surface)?;
+    }
+    if let Some(ref source_query) = cmd.source_query {
+        reject_non_read_action(source_query, surface)?;
+    }
+    if let Some(query) = from_source_query(cmd) {
+        reject_non_read_action(query, surface)?;
+    }
+    validate_embedded_subqueries(cmd, &mut |query| reject_non_read_action(query, surface))?;
+
+    Ok(())
+}
+
+fn public_query_action_allowed(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Get
+            | Action::Cnt
+            | Action::Set
+            | Action::Del
+            | Action::Add
+            | Action::Over
+            | Action::Put
+            | Action::JsonTable
+            | Action::Export
+            | Action::With
+            | Action::Search
+            | Action::Scroll
+            | Action::Upsert
+            | Action::Merge
+            | Action::CreateCollection
+            | Action::DeleteCollection
+    )
+}
+
+fn read_query_action_allowed(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Get
+            | Action::Cnt
+            | Action::JsonTable
+            | Action::With
+            | Action::Search
+            | Action::Scroll
+    )
+}
+
+pub(crate) fn query_complexity(cmd: &qail_core::ast::Qail) -> (usize, usize, usize) {
+    use qail_core::ast::CageKind;
