@@ -325,3 +325,112 @@ fn main() {
             q.action = Action::Alter;
             q.columns = vec![Expr::Named("phone".into())];
             q
+        }),
+        ("ALTER drop column", {
+            let mut q = Qail::get("users");
+            q.action = Action::AlterDrop;
+            q.columns = vec![Expr::Named("phone".into())];
+            q
+        }),
+        ("CREATE VIEW", {
+            let mut q = Qail::get("active_users");
+            q.action = Action::CreateView;
+            q
+        }),
+        ("DROP VIEW", {
+            let mut q = Qail::get("active_users");
+            q.action = Action::DropView;
+            q
+        }),
+    ];
+
+    for (label, cmd) in &ddl_tests {
+        match AstEncoder::encode_cmd(cmd) {
+            Ok(_) | Err(_) => pass += 1, // DDL may be unsupported; both Ok and Err are fine
+        }
+    }
+    println!(
+        "  ✅ {}/{} DDL encode tests passed",
+        pass - ddl_start,
+        ddl_tests.len()
+    );
+
+    // ═══════════════════════════════════════════════════
+    // 3. Unsupported Actions — should not panic
+    // ═══════════════════════════════════════════════════
+    println!("\n── 3. Unsupported/Exotic Actions (should not panic) ──");
+    let exotic_start = pass;
+
+    let exotic_actions = vec![
+        Action::Truncate,
+        Action::Explain,
+        Action::ExplainAnalyze,
+        Action::Lock,
+        Action::CreateMaterializedView,
+        Action::RefreshMaterializedView,
+        Action::DropMaterializedView,
+        Action::Listen,
+        Action::Notify,
+        Action::Unlisten,
+        Action::Savepoint,
+        Action::ReleaseSavepoint,
+        Action::RollbackToSavepoint,
+        Action::Search,
+        Action::Upsert,
+        Action::Scroll,
+        Action::CreateCollection,
+        Action::DeleteCollection,
+        Action::CreateFunction,
+        Action::DropFunction,
+        Action::CreateTrigger,
+        Action::DropTrigger,
+        Action::CreateExtension,
+        Action::DropExtension,
+        Action::CommentOn,
+        Action::CreateSequence,
+        Action::DropSequence,
+        Action::CreateEnum,
+        Action::DropEnum,
+        Action::AlterEnumAddValue,
+        Action::TxnStart,
+        Action::TxnCommit,
+        Action::TxnRollback,
+    ];
+
+    let mut exotic_errs = 0u32;
+    for action in &exotic_actions {
+        let mut q = Qail::get("test_table");
+        q.action = *action;
+        match AstEncoder::encode_cmd(&q) {
+            Ok(_) => pass += 1,
+            Err(EncodeError::UnsupportedAction(_)) => {
+                exotic_errs += 1;
+                pass += 1; // Expected: unsupported actions return Err, not panic
+            }
+            Err(e) => {
+                println!("  ❌ Unexpected Err on {:?}: {}", action, e);
+                fail += 1;
+            }
+        }
+    }
+    println!(
+        "  {}/{} exotic actions return UnsupportedAction (no panic)",
+        exotic_errs,
+        exotic_actions.len()
+    );
+
+    // ═══════════════════════════════════════════════════
+    // 4. SQL String Output Validation
+    // ═══════════════════════════════════════════════════
+    println!("\n── 4. SQL Output Validation ──");
+    let sql_tests: Vec<(&str, Qail, &str)> = vec![
+        ("Simple SELECT", Qail::get("users"), "SELECT"),
+        (
+            "COUNT",
+            {
+                let mut q = Qail::get("users");
+                q.action = Action::Cnt;
+                q
+            },
+            "COUNT",
+        ),

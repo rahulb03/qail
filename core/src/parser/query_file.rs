@@ -329,3 +329,114 @@ fn parse_return_type(input: &str) -> IResult<&str, ReturnType> {
     let (input, _) = tag("->").parse(input)?;
     let (input, _) = multispace0(input)?;
 
+    let (input, typ) = rust_type_expr(input)?;
+    if let Some(inner) = strip_outer_generic(typ, "Vec") {
+        return Ok((input, ReturnType::Vec(inner.to_string())));
+    }
+    if let Some(inner) = strip_outer_generic(typ, "Option") {
+        return Ok((input, ReturnType::Option(inner.to_string())));
+    }
+    Ok((input, ReturnType::Single(typ.to_string())))
+}
+
+fn strip_outer_generic<'a>(typ: &'a str, outer: &str) -> Option<&'a str> {
+    let inner = typ
+        .strip_prefix(outer)?
+        .strip_prefix('<')?
+        .strip_suffix('>')?;
+    (!inner.is_empty()).then_some(inner)
+}
+
+/// Parse query body (everything after : until next query/execute or EOF)
+fn parse_body(input: &str) -> IResult<&str, &str> {
+    let (input, _) = multispace0(input)?;
+    let (input, _) = char(':').parse(input)?;
+    let (input, _) = multispace0(input)?;
+
+    // Find end: next "query" or "execute" keyword at line start (after whitespace), or EOF
+    let mut end = input.len();
+
+    for (i, _) in input.char_indices() {
+        if i == 0 || input.as_bytes().get(i.saturating_sub(1)) == Some(&b'\n') {
+            // At start of line, skip whitespace and check for keyword
+            let line_rest = &input[i..];
+            let trimmed = line_rest.trim_start();
+            if trimmed.starts_with("query ") || trimmed.starts_with("execute ") {
+                // Find where the trimmed content starts
+                let ws_len = line_rest.len() - trimmed.len();
+                end = i + ws_len;
+                break;
+            }
+        }
+    }
+
+    let body = input[..end].trim();
+    Ok((&input[end..], body))
+}
+
+/// Parse a single query definition
+fn parse_query_def(input: &str) -> IResult<&str, QueryDef> {
+    let (input, _) = ws_and_comments(input)?;
+
+    let (input, is_execute) = alt((
+        map(tag_no_case("query"), |_| false),
+        map(tag_no_case("execute"), |_| true),
+    ))
+    .parse(input)?;
+
+    let (input, _) = multispace1(input)?;
+    let (input, name) = identifier(input)?;
+    let (input, params) = parse_params(input)?;
+    if !query_params_are_unique(&params) {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Verify,
+        )));
+    }
+
+    // Return type (optional for execute)
+    let (input, return_type) = if is_execute {
+        (input, None)
+    } else {
+        let (input, rt) = parse_return_type(input)?;
+        (input, Some(rt))
+    };
+
+    let (input, body) = parse_body(input)?;
+    if body.is_empty() || super::parse(body).is_err() {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Verify,
+        )));
+    }
+
+    Ok((
+        input,
+        QueryDef {
+            name: name.to_string(),
+            params,
+            return_type,
+            body: body.to_string(),
+            is_execute,
+        },
+    ))
+}
+
+fn query_params_are_unique(params: &[QueryParam]) -> bool {
+    let mut names = HashSet::new();
+    params
+        .iter()
+        .all(|param| names.insert(param.name.to_ascii_lowercase()))
+}
+
+/// Parse complete query file
+fn parse_query_file(input: &str) -> IResult<&str, QueryFile> {
+    let (input, _) = ws_and_comments(input)?;
+    let (input, queries) = many0(parse_query_def).parse(input)?;
+    let (input, _) = ws_and_comments(input)?;
+    if !query_names_are_unique(&queries) {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Verify,
+        )));
+    }
