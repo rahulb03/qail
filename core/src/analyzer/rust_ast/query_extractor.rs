@@ -595,3 +595,123 @@ fn extract_bind_args(chain: &str) -> Vec<String> {
     while i < bytes.len() {
         if starts_with(bytes, i, b"//") {
             i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if starts_with(bytes, i, b"/*") {
+            i = consume_block_comment(bytes, i);
+            continue;
+        }
+
+        if let Some(next) = consume_rust_literal(bytes, i) {
+            i = next;
+            continue;
+        }
+
+        if !starts_with(bytes, i, b".bind") {
+            i += 1;
+            continue;
+        }
+
+        let after_name = i + ".bind".len();
+
+        if bytes.get(after_name).is_some_and(|b| is_ident_byte(*b)) {
+            i = after_name;
+            continue;
+        }
+
+        let open_idx = skip_ws(bytes, after_name);
+        if bytes.get(open_idx).copied() != Some(b'(') {
+            i = after_name;
+            continue;
+        }
+
+        let Some(close_idx) = find_matching_delim(chain, open_idx, b'(', b')') else {
+            i = open_idx + 1;
+            continue;
+        };
+
+        if let Some(arg) = chain.get(open_idx + 1..close_idx) {
+            let arg = arg.trim();
+            if !arg.is_empty() {
+                out.push(arg.to_string());
+            }
+        }
+
+        i = close_idx + 1;
+    }
+
+    out
+}
+
+fn classify_sql_type(sql: &str) -> SqlType {
+    match classify_sql_kind(sql) {
+        Some(SqlStmtKind::Select) => SqlType::Select,
+        Some(SqlStmtKind::Insert) => SqlType::Insert,
+        Some(SqlStmtKind::Update) => SqlType::Update,
+        Some(SqlStmtKind::Delete) => SqlType::Delete,
+        Some(
+            SqlStmtKind::Merge
+            | SqlStmtKind::Truncate
+            | SqlStmtKind::Copy
+            | SqlStmtKind::Lock
+            | SqlStmtKind::Create
+            | SqlStmtKind::Alter
+            | SqlStmtKind::Comment
+            | SqlStmtKind::Grant
+            | SqlStmtKind::Revoke
+            | SqlStmtKind::Analyze
+            | SqlStmtKind::Vacuum
+            | SqlStmtKind::Reindex
+            | SqlStmtKind::Cluster
+            | SqlStmtKind::Refresh
+            | SqlStmtKind::Drop,
+        ) => SqlType::Unknown,
+        None => SqlType::Unknown,
+    }
+}
+
+fn detect_fetch_method(chain: &str) -> FetchMethod {
+    let bytes = chain.as_bytes();
+    let mut i = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut detected = FetchMethod::Unknown;
+
+    while i < bytes.len() {
+        if starts_with(bytes, i, b"//") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if starts_with(bytes, i, b"/*") {
+            i = consume_block_comment(bytes, i);
+            continue;
+        }
+
+        if let Some(next) = consume_rust_literal(bytes, i) {
+            i = next;
+            continue;
+        }
+
+        match bytes[i] {
+            b'(' => {
+                paren += 1;
+                i += 1;
+                continue;
+            }
+            b')' => {
+                paren = paren.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            b'[' => {
+                bracket += 1;
+                i += 1;

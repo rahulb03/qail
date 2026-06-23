@@ -182,3 +182,95 @@ impl ChargeResponse {
             currency: request.currency,
             reference_id: request.reference_id.clone(),
             description: request.description.clone(),
+            payment_method: request.payment_method.clone(),
+            order_origin: request.order_origin,
+            redirect_url: self.redirect_url.clone(),
+            qr_code: self.qr_code.clone(),
+            payment_code: self.payment_code.clone(),
+            expires_at: self.expires_at.clone(),
+        }
+    }
+}
+
+/// Status of a payment charge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChargeStatus {
+    /// Charge created, awaiting payment.
+    Pending,
+    /// Payment confirmed.
+    Paid,
+    /// Payment failed (declined, insufficient funds, etc.).
+    Failed,
+    /// Charge expired before payment.
+    Expired,
+    /// Payment was refunded after completion.
+    Refunded,
+}
+
+impl std::fmt::Display for ChargeStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ChargeStatus::Pending => write!(f, "pending"),
+            ChargeStatus::Paid => write!(f, "paid"),
+            ChargeStatus::Failed => write!(f, "failed"),
+            ChargeStatus::Expired => write!(f, "expired"),
+            ChargeStatus::Refunded => write!(f, "refunded"),
+        }
+    }
+}
+
+// ─── Webhook / Event ────────────────────────────────────────────────
+
+/// Payment event parsed from a webhook callback.
+///
+/// The consumer's webhook handler calls `PaymentProvider::verify_webhook()`
+/// which validates the signature and returns this struct. The workflow
+/// engine then uses `resume_workflow()` to continue the flow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaymentEvent {
+    /// Provider-assigned charge/payment ID.
+    pub charge_id: String,
+    /// Updated status.
+    pub status: ChargeStatus,
+    /// Confirmed amount (may differ for partial payments).
+    pub amount: Option<i64>,
+    /// Reference ID echoed back from create_charge.
+    pub reference_id: Option<String>,
+    /// Payment method used (e.g. "BCA_VA", "QRIS").
+    pub payment_method: Option<String>,
+    /// Source channel that created the order or checkout, if echoed by metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_origin: Option<OrderOrigin>,
+    /// Arbitrary metadata from the provider.
+    pub metadata: Option<serde_json::Value>,
+}
+
+// ─── Error ──────────────────────────────────────────────────────────
+
+/// Errors from payment provider operations.
+#[derive(Debug)]
+pub enum PaymentError {
+    /// Amount is invalid (zero, negative, or exceeds limits).
+    InvalidAmount(String),
+    /// Provider API returned an error.
+    ProviderError(String),
+    /// Webhook signature verification failed.
+    WebhookVerificationFailed(String),
+    /// Rate limited by provider.
+    RateLimited {
+        /// Seconds to wait before retrying.
+        retry_after_secs: u64,
+    },
+    /// Generic error.
+    Other(String),
+}
+
+impl std::fmt::Display for PaymentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PaymentError::InvalidAmount(e) => write!(f, "Invalid amount: {}", e),
+            PaymentError::ProviderError(e) => write!(f, "Provider error: {}", e),
+            PaymentError::WebhookVerificationFailed(e) => {
+                write!(f, "Webhook verification failed: {}", e)
+            }
+            PaymentError::RateLimited { retry_after_secs } => {

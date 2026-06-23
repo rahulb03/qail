@@ -847,3 +847,215 @@ impl PolicyEngine {
         {
             return Ok(());
         }
+
+        let columns = Self::conflict_update_columns(cmd)?;
+        Self::enforce_write_columns_for_policies(policies, &columns, OperationType::Update)
+    }
+
+    fn enforce_named_write_expr_ref_for_policies(
+        policies: &[&PolicyDef],
+        target_refs: &BTreeSet<String>,
+        name: &str,
+        operation: OperationType,
+        context: &'static str,
+    ) -> Result<(), GatewayError> {
+        let Some((qualifier, column)) = Self::parse_column_ref(name) else {
+            return Err(GatewayError::AccessDenied(format!(
+                "Policy column restrictions cannot inspect {} reference '{}'",
+                context, name
+            )));
+        };
+        if !Self::column_ref_matches_target(qualifier.as_deref(), target_refs) {
+            return Ok(());
+        }
+        Self::enforce_write_columns_for_policies(policies, &[column], operation)
+    }
+
+    fn enforce_condition_write_expr_refs_for_policies(
+        condition: &Condition,
+        policies: &[&PolicyDef],
+        target_refs: &BTreeSet<String>,
+        operation: OperationType,
+        context: &'static str,
+    ) -> Result<(), GatewayError> {
+        Self::enforce_expr_write_refs_for_policies(
+            &condition.left,
+            policies,
+            target_refs,
+            operation,
+            context,
+        )?;
+        Self::enforce_value_write_refs_for_policies(
+            &condition.value,
+            policies,
+            target_refs,
+            operation,
+            context,
+        )
+    }
+
+    fn enforce_expr_write_refs_for_policies(
+        expr: &Expr,
+        policies: &[&PolicyDef],
+        target_refs: &BTreeSet<String>,
+        operation: OperationType,
+        context: &'static str,
+    ) -> Result<(), GatewayError> {
+        match expr {
+            Expr::Named(name)
+            | Expr::Aliased { name, .. }
+            | Expr::JsonAccess { column: name, .. } => {
+                Self::enforce_named_write_expr_ref_for_policies(
+                    policies,
+                    target_refs,
+                    name,
+                    operation,
+                    context,
+                )
+            }
+            Expr::Aggregate {
+                col,
+                filter,
+                args,
+                order_by,
+                within_group,
+                ..
+            } => {
+                // `col` is empty when the arguments live in `args`.
+                if col != "*" && !col.is_empty() {
+                    Self::enforce_named_write_expr_ref_for_policies(
+                        policies,
+                        target_refs,
+                        col,
+                        operation,
+                        context,
+                    )?;
+                }
+                for arg in args {
+                    Self::enforce_expr_write_refs_for_policies(
+                        arg,
+                        policies,
+                        target_refs,
+                        operation,
+                        context,
+                    )?;
+                }
+                if let Some(conditions) = filter {
+                    for condition in conditions {
+                        Self::enforce_condition_write_expr_refs_for_policies(
+                            condition,
+                            policies,
+                            target_refs,
+                            operation,
+                            context,
+                        )?;
+                    }
+                }
+                for cage in order_by.iter().chain(within_group) {
+                    for condition in &cage.conditions {
+                        Self::enforce_condition_write_expr_refs_for_policies(
+                            condition,
+                            policies,
+                            target_refs,
+                            operation,
+                            context,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Cast { expr, .. }
+            | Expr::Mod { col: expr, .. }
+            | Expr::FieldAccess { expr, .. }
+            | Expr::Collate { expr, .. }
+            | Expr::FunctionArg { value: expr, .. } => Self::enforce_expr_write_refs_for_policies(
+                expr,
+                policies,
+                target_refs,
+                operation,
+                context,
+            ),
+            Expr::Subscript { expr, index, .. } => {
+                Self::enforce_expr_write_refs_for_policies(
+                    expr,
+                    policies,
+                    target_refs,
+                    operation,
+                    context,
+                )?;
+                Self::enforce_expr_write_refs_for_policies(
+                    index,
+                    policies,
+                    target_refs,
+                    operation,
+                    context,
+                )
+            }
+            Expr::ArraySlice {
+                expr, lower, upper, ..
+            } => {
+                Self::enforce_expr_write_refs_for_policies(
+                    expr,
+                    policies,
+                    target_refs,
+                    operation,
+                    context,
+                )?;
+                for bound in [lower, upper].into_iter().flatten() {
+                    Self::enforce_expr_write_refs_for_policies(
+                        bound,
+                        policies,
+                        target_refs,
+                        operation,
+                        context,
+                    )?;
+                }
+                Ok(())
+            }
+            Expr::FunctionCall { args, .. } => {
+                for arg in args {
+                    Self::enforce_expr_write_refs_for_policies(
+                        arg,
+                        policies,
+                        target_refs,
+                        operation,
+                        context,
+                    )?;
+                }
+                Ok(())
+            }
+            Expr::SpecialFunction { args, .. } => {
+                for (_, arg) in args {
+                    Self::enforce_expr_write_refs_for_policies(
+                        arg,
+                        policies,
+                        target_refs,
+                        operation,
+                        context,
+                    )?;
+                }
+                Ok(())
+            }
+            Expr::Binary { left, right, .. } => {
+                Self::enforce_expr_write_refs_for_policies(
+                    left,
+                    policies,
+                    target_refs,
+                    operation,
+                    context,
+                )?;
+                Self::enforce_expr_write_refs_for_policies(
+                    right,
+                    policies,
+                    target_refs,
+                    operation,
+                    context,
+                )
+            }
+            Expr::Literal(value) => Self::enforce_value_write_refs_for_policies(
+                value,
+                policies,
+                target_refs,
+                operation,
+                context,
+            ),
