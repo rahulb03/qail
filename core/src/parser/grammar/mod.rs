@@ -307,3 +307,106 @@ pub fn parse_root(input: &str) -> IResult<&str, Qail> {
             distinct_on,
             index_def: None,
             table_constraints: vec![],
+            set_ops: vec![],
+            having: having.unwrap_or_default(),
+            group_by_mode: GroupByMode::default(),
+            returning: None,
+            returning_aliases: None,
+            from_source: None,
+            ctes,
+            on_conflict,
+            conflict_update_scope: Vec::new(),
+            merge: None,
+            source_query,
+            channel: None,
+            payload: None,
+            savepoint_name: None,
+            from_tables: vec![],
+            using_tables: vec![],
+            lock_mode: lock.mode,
+            skip_locked: lock.skip_locked,
+            lock_nowait: lock.nowait,
+            lock_of: lock.of,
+            fetch: None,
+            default_values: false,
+            overriding: None,
+            sample: None,
+            only_table: false,
+            vector: None,
+            score_threshold: None,
+            vector_name: None,
+            with_vector: false,
+            vector_size: None,
+            distance: None,
+            on_disk: None,
+            function_def: None,
+            trigger_def: None,
+            policy_def: None,
+            view_security_invoker: false,
+            view_security_barrier: false,
+            view_check_option: None,
+        },
+    ))
+}
+
+/// Strip SQL comments from input (both -- line comments and /* */ block comments)
+fn strip_sql_comments(input: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut raw_delimiter: Option<String> = None;
+
+    while i < input.len() {
+        if let Some(ref delimiter) = raw_delimiter {
+            if input[i..].starts_with(delimiter) {
+                result.push_str(delimiter);
+                i += delimiter.len();
+                raw_delimiter = None;
+            } else {
+                push_char_at(input, &mut result, &mut i);
+            }
+            continue;
+        }
+
+        if in_single_quote {
+            if bytes[i] == b'\'' {
+                result.push('\'');
+                i += 1;
+                if i < input.len() && bytes[i] == b'\'' {
+                    result.push('\'');
+                    i += 1;
+                } else {
+                    in_single_quote = false;
+                }
+            } else {
+                push_char_at(input, &mut result, &mut i);
+            }
+            continue;
+        }
+
+        if in_double_quote {
+            if bytes[i] == b'"' {
+                result.push('"');
+                i += 1;
+                if i < input.len() && bytes[i] == b'"' {
+                    result.push('"');
+                    i += 1;
+                } else {
+                    in_double_quote = false;
+                }
+            } else {
+                push_char_at(input, &mut result, &mut i);
+            }
+            continue;
+        }
+
+        if input[i..].starts_with("'''") || input[i..].starts_with("\"\"\"") {
+            let delimiter = &input[i..i + 3];
+            result.push_str(delimiter);
+            raw_delimiter = Some(delimiter.to_string());
+            i += 3;
+            continue;
+        }
+

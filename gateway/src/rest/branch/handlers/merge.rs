@@ -470,3 +470,121 @@ pub(crate) async fn branch_merge_handler(
                         "overlay_stats": stats,
                     });
                     if !errors.is_empty() {
+                        response["merge_errors"] = json!(errors);
+                    }
+                    Json(response).into_response()
+                }
+            }
+            Err(e) => {
+                rollback_merge = true;
+                tracing::error!("Failed to merge branch '{}': {}", name, e);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "Failed to merge branch"})),
+                )
+                    .into_response()
+            }
+        },
+        Err(e) => {
+            rollback_merge = true;
+            tracing::error!("Branch connection released unexpectedly: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "Database connection unavailable"})),
+            )
+                .into_response()
+        }
+    };
+
+    if rollback_merge {
+        if let Err(e) = conn.rollback_to(BRANCH_MERGE_SAVEPOINT).await {
+            tracing::error!("Branch merge rollback failed for '{}': {}", name, e);
+            let _ = conn.rollback_and_release().await;
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "Merge rollback failed"})),
+            )
+                .into_response();
+        }
+        if let Err(e) = conn.release_savepoint(BRANCH_MERGE_SAVEPOINT).await {
+            tracing::warn!(
+                "Branch merge savepoint release after rollback failed: {}",
+                e
+            );
+        }
+    } else if commit_merge && let Err(e) = conn.release_savepoint(BRANCH_MERGE_SAVEPOINT).await {
+        tracing::error!("Branch merge savepoint commit failed for '{}': {}", name, e);
+        let _ = conn.rollback_and_release().await;
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Merge transaction failed to commit"})),
+        )
+            .into_response();
+    }
+
+    if commit_merge {
+        if let Err(e) = conn.release_checked().await {
+            for table in &mutated_tables {
+                state.cache.invalidate_table(table);
+            }
+            return ApiError::from_pg_driver_error(&e, None).into_response();
+        }
+        for table in mutated_tables {
+            state.cache.invalidate_table(&table);
+        }
+    } else {
+        conn.release().await;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        apply_insert_conflict_target, branch_merge_requires_affected_row,
+        branch_overlay_merge_row_from_pg, build_branch_overlay_merge_cmd,
+    };
+    use qail_core::ast::{Action, ConflictAction, Expr};
+    use serde_json::{Map, json};
+
+    fn overlay_pg_row(
+        table: Option<&str>,
+        row_pk: Option<&str>,
+        operation: Option<&str>,
+        row_data: Option<&str>,
+    ) -> qail_pg::PgRow {
+        qail_pg::PgRow {
+            columns: vec![
+                table.map(|value| value.as_bytes().to_vec()),
+                row_pk.map(|value| value.as_bytes().to_vec()),
+                operation.map(|value| value.as_bytes().to_vec()),
+                row_data.map(|value| value.as_bytes().to_vec()),
+            ],
+            column_info: None,
+        }
+    }
+
+    #[test]
+    fn insert_merge_uses_pk_conflict_update_when_known() {
+        let mut obj = Map::new();
+        obj.insert("id".to_string(), json!("order-1"));
+        obj.insert("status".to_string(), json!("paid"));
+
+        let cmd =
+            apply_insert_conflict_target(qail_core::ast::Qail::add("orders"), &obj, Some("id"));
+
+        let on_conflict = cmd.on_conflict.expect("on conflict");
+        assert_eq!(on_conflict.columns, vec!["id".to_string()]);
+        let ConflictAction::DoUpdate { assignments } = on_conflict.action else {
+            panic!("expected conflict update");
+        };
+        assert_eq!(
+            assignments,
+            vec![(
+                "status".to_string(),
+                Expr::Named("EXCLUDED.status".to_string())
+            )]
+        );
+    }
+
+    #[test]

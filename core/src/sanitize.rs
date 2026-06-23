@@ -227,3 +227,117 @@ fn check_fk_deferrable(field: &str, value: &str) -> Result<(), SanitizeError> {
     if matches!(
         normalized.as_str(),
         "deferrable"
+            | "initially deferred"
+            | "initially immediate"
+            | "deferrable initially deferred"
+            | "deferrable initially immediate"
+    ) {
+        Ok(())
+    } else {
+        Err(SanitizeError {
+            field: field.to_string(),
+            value: value.chars().take(40).collect(),
+            reason: "foreign key deferrable clause must be deferrable, initially_deferred, or initially_immediate".to_string(),
+        })
+    }
+}
+
+/// Function-call arguments, the one place `Expr::FunctionArg` is allowed.
+fn check_function_args(field: &str, args: &[Expr]) -> Result<(), SanitizeError> {
+    if let Err(reason) = crate::ast::validate_function_args(args) {
+        return Err(SanitizeError {
+            field: format!("{field}.arg"),
+            value: String::new(),
+            reason,
+        });
+    }
+    for arg in args {
+        match arg {
+            Expr::FunctionArg { name, value, .. } => {
+                if let Some(name) = name {
+                    check_ident(&format!("{field}.arg_name"), name)?;
+                }
+                check_expr(&format!("{field}.arg"), value)?;
+            }
+            other => check_expr(&format!("{field}.arg"), other)?,
+        }
+    }
+    Ok(())
+}
+
+/// Validate an `Expr` node for unsafe patterns.
+///
+/// - `Expr::Named` must be a safe identifier.
+/// - Recursive variants (Cast, Binary, etc.) are validated recursively.
+fn check_expr(field: &str, expr: &Expr) -> Result<(), SanitizeError> {
+    match expr {
+        Expr::Star | Expr::Default => Ok(()),
+        Expr::Named(name) => check_ident(field, name),
+        Expr::Aliased { name, alias } => {
+            check_ident(field, name)?;
+            check_ident(&format!("{field}.alias"), alias)
+        }
+        Expr::Aggregate {
+            col,
+            alias,
+            filter,
+            args,
+            order_by,
+            within_group,
+            ..
+        } => {
+            // `col` is empty when the arguments live in `args` (or MODE() has none).
+            if col != "*" && !col.is_empty() {
+                check_ident(field, col)?;
+            }
+            if let Some(a) = alias {
+                check_ident(&format!("{field}.alias"), a)?;
+            }
+            for arg in args {
+                check_expr(&format!("{field}.arg"), arg)?;
+            }
+            if let Some(conditions) = filter {
+                for cond in conditions {
+                    check_expr(&format!("{field}.filter"), &cond.left)?;
+                    check_value(&format!("{field}.filter"), &cond.value)?;
+                }
+            }
+            for cage in order_by.iter().chain(within_group) {
+                for cond in &cage.conditions {
+                    check_expr(&format!("{field}.aggregate_order"), &cond.left)?;
+                    check_value(&format!("{field}.aggregate_order"), &cond.value)?;
+                }
+            }
+            Ok(())
+        }
+        Expr::FunctionCall { name, args, alias } => {
+            check_ident(field, name)?;
+            if let Some(a) = alias {
+                check_ident(&format!("{field}.alias"), a)?;
+            }
+            check_function_args(field, args)
+        }
+        Expr::FunctionArg { .. } => Err(SanitizeError {
+            field: field.to_string(),
+            value: expr.to_string(),
+            reason: "named/VARIADIC argument outside a function call".to_string(),
+        }),
+        Expr::Cast {
+            expr,
+            target_type,
+            alias,
+        } => {
+            check_expr(field, expr)?;
+            check_ident(&format!("{field}.cast_type"), target_type)?;
+            if let Some(a) = alias {
+                check_ident(&format!("{field}.alias"), a)?;
+            }
+            Ok(())
+        }
+        Expr::Binary {
+            left, right, alias, ..
+        } => {
+            check_expr(field, left)?;
+            check_expr(field, right)?;
+            if let Some(a) = alias {
+                check_ident(&format!("{field}.alias"), a)?;
