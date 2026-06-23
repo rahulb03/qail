@@ -216,3 +216,113 @@ fn row_to_json_uses_physical_index_for_duplicate_column_names() {
         row_to_json(&row),
         serde_json::json!({"tenant_id": "base-tenant"})
     );
+}
+
+#[test]
+fn guess_integer() {
+    assert_eq!(text_to_json_guess("42"), serde_json::json!(42));
+}
+
+#[test]
+fn guess_float() {
+    assert_eq!(text_to_json_guess("2.72"), serde_json::json!(2.72));
+}
+
+#[test]
+fn guess_bool() {
+    assert_eq!(text_to_json_guess("true"), serde_json::json!(true));
+    assert_eq!(text_to_json_guess("t"), serde_json::json!(true));
+    assert_eq!(text_to_json_guess("false"), serde_json::json!(false));
+    assert_eq!(text_to_json_guess("f"), serde_json::json!(false));
+}
+
+#[test]
+fn guess_json_object() {
+    assert_eq!(
+        text_to_json_guess(r#"{"a":1}"#),
+        serde_json::json!({"a": 1})
+    );
+}
+
+#[test]
+fn guess_json_array() {
+    assert_eq!(text_to_json_guess("[1,2]"), serde_json::json!([1, 2]));
+}
+
+#[test]
+fn guess_string_fallback() {
+    assert_eq!(
+        text_to_json_guess("hello world"),
+        serde_json::json!("hello world")
+    );
+}
+
+#[test]
+fn pg_array_empty() {
+    assert_eq!(pg_array_to_json("{}"), serde_json::json!([]));
+}
+
+#[test]
+fn pg_array_ints() {
+    assert_eq!(pg_array_to_json("{1,2,3}"), serde_json::json!([1, 2, 3]));
+}
+
+#[test]
+fn pg_array_with_null() {
+    assert_eq!(
+        pg_array_to_json("{1,NULL,3}"),
+        serde_json::json!([1, serde_json::Value::Null, 3])
+    );
+}
+
+#[test]
+fn pg_array_quoted_strings() {
+    assert_eq!(
+        pg_array_to_json(r#"{"hello","world"}"#),
+        serde_json::json!(["hello", "world"])
+    );
+}
+
+#[test]
+fn pg_array_quoted_strings_preserve_padding() {
+    assert_eq!(
+        pg_array_to_json(r#"{"  padded  ",""}"#),
+        serde_json::json!(["  padded  ", ""])
+    );
+}
+
+#[test]
+fn pg_array_nested_quoted_strings() {
+    assert_eq!(
+        pg_array_to_json(r#"{{"hello, world","x"},{"y","z"}}"#),
+        serde_json::json!([["hello, world", "x"], ["y", "z"]])
+    );
+}
+
+#[test]
+fn pg_array_malformed_values_fall_back_to_string() {
+    for raw in [
+        r#"{"unterminated}"#,
+        r#"{1,\}"#,
+        "{1,{2,3}",
+        "{1},2}",
+        "{1,}",
+        "{,1}",
+        "{a\"b}",
+    ] {
+        assert_eq!(pg_array_to_json(raw), serde_json::json!(raw));
+    }
+}
+
+#[test]
+fn pg_array_non_array_passthrough() {
+    assert_eq!(
+        pg_array_to_json("not an array"),
+        serde_json::json!("not an array")
+    );
+}
+
+#[test]
+fn pg_array_floats() {
+    assert_eq!(pg_array_to_json("{1.5,2.7}"), serde_json::json!([1.5, 2.7]));
+}
