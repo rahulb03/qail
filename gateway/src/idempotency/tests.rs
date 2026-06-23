@@ -414,3 +414,107 @@ fn fingerprint_changes_with_branch_id_header() {
     let b = request_fingerprint(
         &Method::PATCH,
         &uri,
+        &other,
+        Some("application/json"),
+        b"{}",
+    );
+    assert_ne!(a, b);
+}
+
+#[test]
+fn fingerprint_changes_with_impersonated_tenant_header() {
+    let uri = "/api/orders".parse::<Uri>().expect("valid uri");
+    let mut tenant_a = HeaderMap::new();
+    tenant_a.insert("x-impersonate-tenant", "tenant-a".parse().unwrap());
+    let mut tenant_b = HeaderMap::new();
+    tenant_b.insert("x-impersonate-tenant", "tenant-b".parse().unwrap());
+
+    let a = request_fingerprint(
+        &Method::POST,
+        &uri,
+        &tenant_a,
+        Some("application/json"),
+        b"{}",
+    );
+    let b = request_fingerprint(
+        &Method::POST,
+        &uri,
+        &tenant_b,
+        Some("application/json"),
+        b"{}",
+    );
+    assert_ne!(a, b);
+}
+
+#[test]
+fn fingerprint_changes_with_prefer_header() {
+    let uri = "/api/orders".parse::<Uri>().expect("valid uri");
+    let mut merge = HeaderMap::new();
+    merge.insert("prefer", "resolution=merge-duplicates".parse().unwrap());
+    let mut ignore = HeaderMap::new();
+    ignore.insert("prefer", "resolution=ignore-duplicates".parse().unwrap());
+    let a = request_fingerprint(
+        &Method::POST,
+        &uri,
+        &merge,
+        Some("application/json"),
+        br#"{"id":"1"}"#,
+    );
+    let b = request_fingerprint(
+        &Method::POST,
+        &uri,
+        &ignore,
+        Some("application/json"),
+        br#"{"id":"1"}"#,
+    );
+    assert_ne!(a, b);
+}
+
+#[test]
+fn auth_replay_fingerprint_changes_with_role_and_claims() {
+    let mut claims = std::collections::HashMap::new();
+    claims.insert("tier".to_string(), serde_json::json!("gold"));
+    let mut admin = crate::auth::AuthContext {
+        user_id: "user-1".to_string(),
+        role: "admin".to_string(),
+        tenant_id: Some("tenant-a".to_string()),
+        claims: claims.clone(),
+    };
+    let mut viewer = admin.clone();
+    viewer.role = "viewer".to_string();
+
+    assert_ne!(
+        auth_replay_fingerprint(&admin),
+        auth_replay_fingerprint(&viewer)
+    );
+
+    admin
+        .claims
+        .insert("tier".to_string(), serde_json::json!("platinum"));
+    assert_ne!(
+        auth_replay_fingerprint(&admin),
+        auth_replay_fingerprint(&crate::auth::AuthContext {
+            user_id: "user-1".to_string(),
+            role: "admin".to_string(),
+            tenant_id: Some("tenant-a".to_string()),
+            claims,
+        })
+    );
+}
+
+#[test]
+fn auth_replay_fingerprint_canonicalizes_nested_claim_objects() {
+    let mut left_claims = std::collections::HashMap::new();
+    left_claims.insert(
+        "metadata".to_string(),
+        serde_json::json!({
+            "b": 2,
+            "a": {
+                "z": true,
+                "m": [3, 2, 1]
+            }
+        }),
+    );
+    let mut right_claims = std::collections::HashMap::new();
+    right_claims.insert(
+        "metadata".to_string(),

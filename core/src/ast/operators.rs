@@ -592,3 +592,122 @@ impl std::fmt::Display for AggregateFunc {
 }
 
 /// Join Type
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum JoinKind {
+    /// INNER JOIN.
+    Inner,
+    /// LEFT (OUTER) JOIN.
+    Left,
+    /// RIGHT (OUTER) JOIN.
+    Right,
+    /// LATERAL join.
+    Lateral,
+    /// FULL (OUTER) JOIN.
+    Full,
+    /// CROSS JOIN.
+    Cross,
+}
+
+/// Set operation type for combining queries
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SetOp {
+    /// UNION (de-duplicated).
+    Union,
+    /// UNION ALL.
+    UnionAll,
+    /// INTERSECT.
+    Intersect,
+    /// EXCEPT.
+    Except,
+    /// INTERSECT ALL (keeps duplicates: min of the two counts).
+    IntersectAll,
+    /// EXCEPT ALL (keeps duplicates: left count minus right count).
+    ExceptAll,
+}
+
+impl SetOp {
+    /// SQL keyword(s) for this set operation.
+    pub fn sql_keyword(self) -> &'static str {
+        match self {
+            SetOp::Union => "UNION",
+            SetOp::UnionAll => "UNION ALL",
+            SetOp::Intersect => "INTERSECT",
+            SetOp::Except => "EXCEPT",
+            SetOp::IntersectAll => "INTERSECT ALL",
+            SetOp::ExceptAll => "EXCEPT ALL",
+        }
+    }
+}
+
+/// ALTER TABLE modification kind.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ModKind {
+    /// ADD.
+    Add,
+    /// DROP.
+    Drop,
+}
+
+/// GROUP BY mode for advanced aggregations
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum GroupByMode {
+    #[default]
+    /// Standard GROUP BY.
+    Simple,
+    /// GROUP BY ROLLUP.
+    Rollup,
+    /// GROUP BY CUBE.
+    Cube,
+    /// GROUP BY GROUPING SETS.
+    GroupingSets(Vec<Vec<String>>),
+}
+
+impl GroupByMode {
+    /// Check if this is the default Simple mode (for serde skip)
+    pub fn is_simple(&self) -> bool {
+        matches!(self, GroupByMode::Simple)
+    }
+}
+
+/// Row locking mode for SELECT...FOR UPDATE/SHARE
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LockMode {
+    /// FOR UPDATE.
+    Update,
+    /// FOR NO KEY UPDATE.
+    NoKeyUpdate,
+    /// FOR SHARE.
+    Share,
+    /// FOR KEY SHARE.
+    KeyShare,
+}
+
+/// OVERRIDING clause for INSERT with GENERATED columns
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum OverridingKind {
+    /// OVERRIDING SYSTEM VALUE.
+    SystemValue,
+    /// OVERRIDING USER VALUE.
+    UserValue,
+}
+
+/// TABLESAMPLE sampling method
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SampleMethod {
+    /// Random row sampling (row-level).
+    Bernoulli,
+    /// Block-level sampling.
+    System,
+}
+
+/// Distance metric for vector similarity
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Distance {
+    #[default]
+    /// Cosine similarity.
+    Cosine,
+    /// Euclidean distance.
+    Euclid,
+    /// Dot product.
+    Dot,
+}

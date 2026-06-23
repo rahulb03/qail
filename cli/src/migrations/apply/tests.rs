@@ -134,3 +134,139 @@ index idx_users_name on users (name)
             "should include CREATE INDEX"
         );
         assert!(
+            cmds.iter()
+                .any(|c| matches!(c.action, qail_core::ast::Action::AlterEnableRls)),
+            "should include ENABLE RLS"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c.action, qail_core::ast::Action::AlterForceRls)),
+            "should include FORCE RLS"
+        );
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_preserves_migrate_schema_rls_once() {
+        let input = r#"
+table docs {
+    id uuid primary_key
+    tenant_id uuid not_null
+
+    enable_rls
+    force_rls
+}
+"#;
+
+        let cmds = parse_qail_to_commands_strict(input).expect("strict compile should succeed");
+        let enable_count = cmds
+            .iter()
+            .filter(|c| matches!(c.action, qail_core::ast::Action::AlterEnableRls))
+            .count();
+        let force_count = cmds
+            .iter()
+            .filter(|c| matches!(c.action, qail_core::ast::Action::AlterForceRls))
+            .count();
+
+        assert_eq!(enable_count, 1, "ENABLE RLS should be emitted once");
+        assert_eq!(force_count, 1, "FORCE RLS should be emitted once");
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_supports_explicit_alter_add_column_lines() {
+        let input = r#"
+alter whatsapp_phone_configs add automation_reply_enabled:boolean:default=true
+alter whatsapp_phone_configs add ai_reply_enabled:boolean:default=true
+ALTER whatsapp_phone_configs ADD fallback_reply_enabled:boolean:default=false
+"#;
+
+        let cmds =
+            parse_qail_to_commands_strict(input).expect("explicit alter lines should compile");
+        assert_eq!(cmds.len(), 3);
+        assert!(
+            cmds.iter()
+                .all(|cmd| matches!(cmd.action, qail_core::ast::Action::Alter)),
+            "all commands should compile to ALTER ADD COLUMN"
+        );
+        assert!(
+            cmds.iter().all(|cmd| cmd.table == "whatsapp_phone_configs"),
+            "all alter commands should target whatsapp_phone_configs"
+        );
+
+        let first_constraints = match &cmds[0].columns[0] {
+            qail_core::ast::Expr::Def {
+                name, constraints, ..
+            } => {
+                assert_eq!(name, "automation_reply_enabled");
+                constraints
+            }
+            other => panic!("expected column definition, got {:?}", other),
+        };
+        assert!(
+            first_constraints
+                .iter()
+                .any(|constraint| matches!(constraint, qail_core::ast::Constraint::Default(val) if val == "true")),
+            "first alter command should preserve DEFAULT true"
+        );
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_supports_mixed_explicit_alter_and_table_blocks() {
+        let input = r#"
+-- mixed production-style migration
+alter tenants add public_booking_enabled:BOOLEAN:default=true
+alter tenants add vendor_confirmation_office_hours:JSONB:default='{}'::jsonb
+
+table booking_operator_offers {
+  id UUID primary_key default gen_random_uuid()
+  order_id UUID not_null
+  expires_at TIMESTAMPTZ not_null
+}
+
+index idx_booking_operator_offers_due on booking_operator_offers (expires_at)
+"#;
+
+        let cmds = parse_qail_to_commands_strict(input)
+            .expect("mixed explicit alter and table block should compile");
+
+        assert!(
+            cmds.iter()
+                .any(|cmd| matches!(cmd.action, qail_core::ast::Action::Alter)),
+            "explicit ALTER ADD COLUMN should compile"
+        );
+        assert!(
+            cmds.iter()
+                .any(|cmd| matches!(cmd.action, qail_core::ast::Action::Make)),
+            "table block should compile"
+        );
+        assert!(
+            cmds.iter()
+                .any(|cmd| matches!(cmd.action, qail_core::ast::Action::Index)),
+            "index block should compile"
+        );
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_supports_explicit_check_constraint_replacement() {
+        let input = r#"
+alter transfer_bookings drop constraint chk_booking_status
+alter transfer_bookings add constraint chk_booking_status check(status IN ('requested', 'confirmed', 'acknowledged'))
+"#;
+
+        let cmds =
+            parse_qail_to_commands_strict(input).expect("explicit constraint lines should compile");
+        assert_eq!(cmds.len(), 2);
+        assert!(matches!(
+            cmds[0].action,
+            qail_core::ast::Action::AlterDropConstraint
+        ));
+        assert_eq!(cmds[0].channel.as_deref(), Some("chk_booking_status"));
+        assert!(matches!(
+            cmds[1].action,
+            qail_core::ast::Action::AlterAddConstraint
+        ));
+        assert_eq!(cmds[1].channel.as_deref(), Some("chk_booking_status"));
+        assert_eq!(
+            cmds[1].payload.as_deref(),
+            Some("status IN ('requested', 'confirmed', 'acknowledged')")
+        );
+

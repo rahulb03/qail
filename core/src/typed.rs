@@ -709,3 +709,121 @@ impl<T: Table + RequiresRls> TypedQail<T> {
         ctx: &crate::rls::RlsContext,
     ) -> crate::error::QailBuildResult<RlsQuery<T>> {
         self.inner = self.inner.with_rls(ctx)?;
+        Ok(RlsQuery {
+            inner: self.inner,
+            _proof: RlsProof(()),
+            _table: PhantomData,
+        })
+    }
+}
+
+impl<T: Table> RlsQuery<T> {
+    /// Finish building and return the inner Qail (RLS already applied).
+    pub fn build(self) -> Qail {
+        self.inner
+    }
+
+    /// Get a reference to the inner Qail.
+    pub fn inner(&self) -> &Qail {
+        &self.inner
+    }
+
+    /// Add a column to the query.
+    pub fn column(mut self, name: impl AsRef<str>) -> Self {
+        self.inner = self.inner.column(name);
+        self
+    }
+
+    /// Add a typed column.
+    pub fn typed_column<C>(mut self, col: TypedColumn<C>) -> Self {
+        use crate::ast::Expr;
+        self.inner.columns.push(Expr::Named(col.name().to_string()));
+        self
+    }
+
+    /// Add multiple typed columns.
+    pub fn typed_columns<C>(mut self, cols: impl IntoIterator<Item = TypedColumn<C>>) -> Self {
+        use crate::ast::Expr;
+        for col in cols {
+            self.inner.columns.push(Expr::Named(col.name().to_string()));
+        }
+        self
+    }
+
+    /// Type-safe equality filter.
+    ///
+    /// # Arguments
+    ///
+    /// * `col` — Typed column descriptor.
+    /// * `value` — Value whose type must match the column's type marker.
+    pub fn typed_eq<C, V>(mut self, col: TypedColumn<C>, value: V) -> Self
+    where
+        V: Into<crate::ast::Value> + ColumnValue<C>,
+    {
+        self.inner = self.inner.typed_eq(col, value);
+        self
+    }
+
+    /// Type-safe filter with custom operator.
+    pub fn typed_filter<C, V>(
+        mut self,
+        col: TypedColumn<C>,
+        op: crate::ast::Operator,
+        value: V,
+    ) -> Self
+    where
+        V: Into<crate::ast::Value> + ColumnValue<C>,
+    {
+        self.inner = self.inner.typed_filter(col, op, value);
+        self
+    }
+
+    /// String-based filter (untyped).
+    ///
+    /// # Arguments
+    ///
+    /// * `column` — Column name.
+    /// * `op` — Comparison operator.
+    /// * `value` — Filter value.
+    pub fn filter(
+        mut self,
+        column: impl AsRef<str>,
+        op: crate::ast::Operator,
+        value: impl Into<crate::ast::Value>,
+    ) -> Self {
+        self.inner = self.inner.filter(column, op, value);
+        self
+    }
+
+    /// Set limit.
+    pub fn limit(mut self, n: i64) -> Self {
+        self.inner = self.inner.limit(n);
+        self
+    }
+
+    /// Set offset.
+    pub fn offset(mut self, n: i64) -> Self {
+        self.inner = self.inner.offset(n);
+        self
+    }
+
+    /// Add ordering.
+    pub fn order_by(mut self, column: impl AsRef<str>, order: crate::ast::SortOrder) -> Self {
+        self.inner = self.inner.order_by(column, order);
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestTable;
+    impl Table for TestTable {
+        fn table_name() -> &'static str {
+            "test_table"
+        }
+    }
+    impl From<TestTable> for String {
+        fn from(_: TestTable) -> String {
+            "test_table".to_string()
