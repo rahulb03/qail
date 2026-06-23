@@ -3613,3 +3613,605 @@ mod tests {
         let mut ctx = WorkflowContext::new("wf-complete-failure-release", "active");
         let err = run_workflow_with_options(
             &executor,
+            &wf,
+            &mut ctx,
+            WorkflowRunOptions::default()
+                .with_idempotency_key("complete-fails-1")
+                .with_lease("worker-a", std::time::Duration::from_secs(30)),
+        )
+        .await
+        .expect_err("operation completion failure should be returned");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("forced operation complete failure"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected completion failure, got {other:?}"),
+        }
+        assert_eq!(ctx.current_state, "done");
+        assert_eq!(executor.acquired_leases.lock().unwrap().len(), 1);
+        assert_eq!(executor.released_leases.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn operation_fail_failure_still_releases_lease() {
+        let executor = MockExecutor::new();
+        executor.fail_workflow_operation_fail("fail-fails-1");
+
+        let wf = WorkflowDefinition::new("fail_failure_release")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "missing_recipient", "customer.email"),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-fail-failure-release", "active");
+        let err = run_workflow_with_options(
+            &executor,
+            &wf,
+            &mut ctx,
+            WorkflowRunOptions::default()
+                .with_idempotency_key("fail-fails-1")
+                .with_lease("worker-a", std::time::Duration::from_secs(30)),
+        )
+        .await
+        .expect_err("original workflow error should be returned");
+
+        match err {
+            WorkflowError::MissingContextKey(key) => {
+                assert_eq!(key, "customer.email");
+            }
+            other => panic!("expected original workflow error, got {other:?}"),
+        }
+        assert_eq!(ctx.current_state, "active");
+        assert_eq!(executor.acquired_leases.lock().unwrap().len(), 1);
+        assert_eq!(executor.released_leases.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn completed_notify_side_effect_skips_provider_call() {
+        let executor = MockExecutor::new();
+        executor.skip_notify_side_effects();
+
+        let wf = WorkflowDefinition::new("notify_side_effect_replay")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "booking_confirmed", "customer.email"),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-notify-side-effect", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+
+        assert_eq!(result, "done");
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "completed notify side effect must not call the provider again"
+        );
+    }
+
+    #[tokio::test]
+    async fn transition_limit_counts_only_current_run() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("aged_workflow")
+            .initial_state("active")
+            .transition("active", "done", vec![WorkflowStep::transition("done")]);
+
+        let mut ctx = WorkflowContext::new("wf-aged-history", "active");
+        for idx in 0..51 {
+            ctx.history.push(StateChange {
+                from: format!("past_{idx}"),
+                to: format!("past_{}", idx + 1),
+                at: Utc::now(),
+                reason: None,
+            });
+        }
+
+        let result = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect("old workflow history must not trip per-run loop guard");
+
+        assert_eq!(result, "done");
+        assert_eq!(ctx.transition_count(), 52);
+    }
+
+    #[tokio::test]
+    async fn transition_limit_blocks_next_transition_before_side_effects() {
+        let executor = MockExecutor::new();
+
+        let mut wf = WorkflowDefinition::new("runaway_workflow").initial_state("s0");
+        for idx in 0..50 {
+            wf = wf.transition(
+                format!("s{idx}"),
+                format!("s{}", idx + 1),
+                vec![WorkflowStep::transition(&format!("s{}", idx + 1))],
+            );
+        }
+        wf = wf.transition(
+            "s50",
+            "s51",
+            vec![
+                WorkflowStep::notify(ChannelKind::Email, "runaway_side_effect", "ops.email"),
+                WorkflowStep::transition("s51"),
+            ],
+        );
+
+        let mut ctx = WorkflowContext::new("wf-runaway", "s0");
+        ctx.set("ops", serde_json::json!({"email": "ops@example.com"}));
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("the 51st transition must be blocked before side effects");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("Maximum transition count exceeded"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected transition limit error, got {other:?}"),
+        }
+        assert_eq!(ctx.current_state, "s50");
+        assert_eq!(ctx.transition_count(), 50);
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "blocked transition side effects must not execute"
+        );
+        let saved = executor
+            .saved_state
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("state after the last allowed transition should be saved");
+        assert_eq!(saved.current_state, "s50");
+    }
+
+    #[tokio::test]
+    async fn test_workflow_with_branch() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("branching")
+            .initial_state("pending")
+            .transition(
+                "pending",
+                "resolved",
+                vec![
+                    WorkflowStep::branch(
+                        "reason",
+                        vec![
+                            ("full", vec![WorkflowStep::log("Fully booked")]),
+                            ("maintenance", vec![WorkflowStep::log("Under maintenance")]),
+                        ],
+                        vec![WorkflowStep::log("Unknown reason")],
+                    ),
+                    WorkflowStep::transition("resolved"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-002", "pending");
+        ctx.set("reason", Value::String("maintenance".into()));
+
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "resolved");
+    }
+
+    #[tokio::test]
+    async fn branch_when_routes_by_typed_numeric_condition() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("typed_branching")
+            .initial_state("pending")
+            .transition(
+                "pending",
+                "resolved",
+                vec![WorkflowStep::branch_when(
+                    "payment.attempts",
+                    vec![(
+                        WorkflowBranchCondition::NumberGte(3),
+                        vec![WorkflowStep::transition("manual_review")],
+                    )],
+                    vec![WorkflowStep::transition("retry")],
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-typed-branch", "pending");
+        ctx.set("payment", serde_json::json!({"attempts": 3}));
+
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+
+        assert_eq!(result, "manual_review");
+        assert_eq!(ctx.current_state, "manual_review");
+    }
+
+    #[tokio::test]
+    async fn branch_when_routes_by_decimal_numeric_condition() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("decimal_branching")
+            .initial_state("pending")
+            .transition(
+                "pending",
+                "resolved",
+                vec![WorkflowStep::branch_when(
+                    "payment.risk_score",
+                    vec![(
+                        WorkflowBranchCondition::NumberGt(10),
+                        vec![WorkflowStep::transition("manual_review")],
+                    )],
+                    vec![WorkflowStep::transition("retry")],
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-decimal-branch", "pending");
+        ctx.set("payment", serde_json::json!({"risk_score": 10.5}));
+
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+
+        assert_eq!(result, "manual_review");
+        assert_eq!(ctx.current_state, "manual_review");
+    }
+
+    #[tokio::test]
+    async fn branch_when_resume_rejects_condition_drift_before_side_effects() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("branch_when_drift_source")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![WorkflowStep::branch_when(
+                    "payment.attempts",
+                    vec![(
+                        WorkflowBranchCondition::NumberGte(3),
+                        vec![
+                            WorkflowStep::wait(
+                                "manual.approved",
+                                std::time::Duration::from_secs(3600),
+                            ),
+                            WorkflowStep::notify(
+                                ChannelKind::Email,
+                                "manual_review_approved",
+                                "customer.email",
+                            ),
+                        ],
+                    )],
+                    vec![],
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-branch-when-drift", "active");
+        ctx.set(
+            "payment",
+            serde_json::json!({
+                "attempts": 3
+            }),
+        );
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+
+        {
+            let mut saved = executor.saved_state.lock().unwrap();
+            let saved = saved.as_mut().expect("paused state should be saved");
+            saved.set(
+                "payment",
+                serde_json::json!({
+                    "attempts": 1
+                }),
+            );
+        }
+
+        let err = resume_workflow(
+            &executor,
+            &wf,
+            "wf-branch-when-drift",
+            serde_json::json!({"event": "manual.approved"}),
+        )
+        .await
+        .expect_err("branch predicate drift must reject resume");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("Invalid workflow resume cursor"), "got: {msg}");
+                assert!(msg.contains("no longer matches"), "got: {msg}");
+            }
+            other => panic!("expected invalid cursor error, got {other:?}"),
+        }
+        assert!(executor.notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn branch_missing_context_key_errors_instead_of_taking_default() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("branching_missing_key")
+            .initial_state("pending")
+            .transition(
+                "pending",
+                "resolved",
+                vec![WorkflowStep::branch(
+                    "payment.status",
+                    vec![("paid", vec![WorkflowStep::transition("resolved")])],
+                    vec![WorkflowStep::transition("fallback")],
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-missing-branch-key", "pending");
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("missing branch context must not route to default");
+
+        match err {
+            WorkflowError::MissingContextKey(key) => assert_eq!(key, "payment.status"),
+            other => panic!("expected MissingContextKey, got {other:?}"),
+        }
+        assert_eq!(ctx.current_state, "pending");
+    }
+
+    #[tokio::test]
+    async fn duplicate_transitions_from_same_state_fail_before_side_effects() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("duplicate_transition_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "vendor_a",
+                vec![WorkflowStep::notify(
+                    ChannelKind::WhatsApp,
+                    "vendor_a",
+                    "vendor.phone",
+                )],
+            )
+            .transition(
+                "active",
+                "vendor_b",
+                vec![WorkflowStep::notify(
+                    ChannelKind::WhatsApp,
+                    "vendor_b",
+                    "vendor.phone",
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-duplicate-transition", "active");
+        ctx.set("vendor", serde_json::json!({"phone": "+628111"}));
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("duplicate transitions must fail closed");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("Ambiguous workflow definition"), "got: {msg}");
+                assert!(msg.contains("active"), "got: {msg}");
+                assert!(msg.contains("2 outgoing transitions"), "got: {msg}");
+            }
+            other => panic!("expected ambiguous transition error, got {other:?}"),
+        }
+        assert!(executor.notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn duplicate_future_transitions_fail_before_current_side_effects() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("future_duplicate_transition_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "routing",
+                vec![
+                    WorkflowStep::notify(ChannelKind::WhatsApp, "before_bad_state", "vendor.phone"),
+                    WorkflowStep::transition("routing"),
+                ],
+            )
+            .transition(
+                "routing",
+                "vendor_a",
+                vec![WorkflowStep::notify(
+                    ChannelKind::WhatsApp,
+                    "vendor_a",
+                    "vendor.phone",
+                )],
+            )
+            .transition(
+                "routing",
+                "vendor_b",
+                vec![WorkflowStep::notify(
+                    ChannelKind::WhatsApp,
+                    "vendor_b",
+                    "vendor.phone",
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-future-duplicate-transition", "active");
+        ctx.set("vendor", serde_json::json!({"phone": "+628111"}));
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("future duplicate transitions must fail before current side effects");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("Ambiguous workflow definition"), "got: {msg}");
+                assert!(msg.contains("routing"), "got: {msg}");
+            }
+            other => panic!("expected ambiguous transition error, got {other:?}"),
+        }
+        assert_eq!(ctx.current_state, "active");
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "definition validation must run before the initial notification"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_branch_values_fail_before_side_effects() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("duplicate_branch_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![WorkflowStep::branch(
+                    "decision",
+                    vec![
+                        (
+                            "accepted",
+                            vec![WorkflowStep::notify(
+                                ChannelKind::WhatsApp,
+                                "accepted_a",
+                                "vendor.phone",
+                            )],
+                        ),
+                        (
+                            "accepted",
+                            vec![WorkflowStep::notify(
+                                ChannelKind::WhatsApp,
+                                "accepted_b",
+                                "vendor.phone",
+                            )],
+                        ),
+                    ],
+                    vec![],
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-duplicate-branch", "active");
+        ctx.set("decision", Value::String("accepted".to_string()));
+        ctx.set("vendor", serde_json::json!({"phone": "+628111"}));
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("duplicate branch values must fail closed");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("Ambiguous workflow branch"), "got: {msg}");
+                assert!(msg.contains("accepted"), "got: {msg}");
+            }
+            other => panic!("expected ambiguous branch error, got {other:?}"),
+        }
+        assert!(executor.notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn branch_when_rejects_empty_string_contains_before_side_effects() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("empty_string_contains_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "before_bad_branch", "ops.email"),
+                    WorkflowStep::branch_when(
+                        "decision",
+                        vec![(
+                            WorkflowBranchCondition::StringContains(String::new()),
+                            vec![WorkflowStep::transition("catch_all")],
+                        )],
+                        vec![WorkflowStep::transition("done")],
+                    ),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-empty-string-contains", "active");
+        ctx.set("ops", serde_json::json!({"email": "ops@example.com"}));
+        ctx.set("decision", Value::String("accepted".to_string()));
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("empty StringContains predicate must fail before notification");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("StringContains condition must not be empty"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected branch condition validation error, got {other:?}"),
+        }
+        assert!(executor.notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn branch_when_rejects_empty_one_of_before_side_effects() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("empty_one_of_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "before_bad_branch", "ops.email"),
+                    WorkflowStep::branch_when(
+                        "decision",
+                        vec![(
+                            WorkflowBranchCondition::OneOf(Vec::new()),
+                            vec![WorkflowStep::transition("impossible")],
+                        )],
+                        vec![WorkflowStep::transition("done")],
+                    ),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-empty-one-of", "active");
+        ctx.set("ops", serde_json::json!({"email": "ops@example.com"}));
+        ctx.set("decision", Value::String("accepted".to_string()));
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("empty OneOf predicate must fail before notification");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("OneOf condition must include at least one value"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected branch condition validation error, got {other:?}"),
+        }
+        assert!(executor.notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_transition_target_fails_before_side_effects() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("invalid_transition_target")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "before_bad_transition", "ops.email"),
+                    WorkflowStep::transition(" "),

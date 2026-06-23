@@ -279,3 +279,144 @@ impl PgDriver {
             })?;
             let host = &host_port[..=end];
             if host == "[]" {
+                return Err(PgError::Connection(
+                    "Invalid DATABASE_URL: missing host".to_string(),
+                ));
+            }
+            let suffix = &host_port[end + 1..];
+            let port = if suffix.is_empty() {
+                5432
+            } else if let Some(port_str) = suffix.strip_prefix(':') {
+                Self::parse_database_url_port(port_str)?
+            } else {
+                return Err(PgError::Connection(
+                    "Invalid DATABASE_URL: malformed IPv6 host".to_string(),
+                ));
+            };
+            (host.to_string(), port)
+        } else if let Some(colon_pos) = host_port.rfind(':') {
+            let port_str = &host_port[colon_pos + 1..];
+            let host = &host_port[..colon_pos];
+            if host.is_empty() {
+                return Err(PgError::Connection(
+                    "Invalid DATABASE_URL: missing host".to_string(),
+                ));
+            }
+            let port = Self::parse_database_url_port(port_str)?;
+            (host.to_string(), port)
+        } else {
+            if host_port.is_empty() {
+                return Err(PgError::Connection(
+                    "Invalid DATABASE_URL: missing host".to_string(),
+                ));
+            }
+            (host_port.to_string(), 5432) // Default PostgreSQL port
+        };
+
+        Ok((host, port, user, database, password))
+    }
+
+    fn parse_database_url_port(port_str: &str) -> PgResult<u16> {
+        if port_str.is_empty() {
+            return Err(PgError::Connection(
+                "Invalid DATABASE_URL: missing port after ':'".to_string(),
+            ));
+        }
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| PgError::Connection(format!("Invalid port: {}", port_str)))?;
+        if port == 0 {
+            return Err(PgError::Connection(
+                "Invalid port: 0 (expected 1..=65535)".to_string(),
+            ));
+        }
+        Ok(port)
+    }
+
+    /// Decode URL percent-encoded string.
+    /// Handles common encodings: %20 (space), %2B (+), %3D (=), %40 (@), %2F (/), etc.
+    pub(crate) fn percent_decode(s: &str) -> PgResult<String> {
+        fn hex_value(byte: u8) -> Option<u8> {
+            match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            }
+        }
+
+        let bytes = s.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                if i + 2 >= bytes.len() {
+                    return Err(PgError::Connection(
+                        "Invalid DATABASE_URL percent-encoding: '%' must be followed by two hex digits"
+                            .to_string(),
+                    ));
+                }
+                let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+                else {
+                    return Err(PgError::Connection(
+                        "Invalid DATABASE_URL percent-encoding: '%' must be followed by two hex digits"
+                            .to_string(),
+                    ));
+                };
+                decoded.push((hi << 4) | lo);
+                i += 3;
+            } else {
+                decoded.push(bytes[i]);
+                i += 1;
+            }
+        }
+
+        String::from_utf8(decoded).map_err(|_| {
+            PgError::Connection(
+                "Invalid DATABASE_URL percent-encoding: decoded value is not UTF-8".to_string(),
+            )
+        })
+    }
+
+    /// Connect to PostgreSQL with a connection timeout.
+    /// If the connection cannot be established within the timeout, returns an error.
+    /// # Example
+    /// ```ignore
+    /// use std::time::Duration;
+    /// let driver = PgDriver::connect_with_timeout(
+    ///     "localhost", 5432, "user", "db", "password",
+    ///     Duration::from_secs(5)
+    /// ).await?;
+    /// ```
+    pub async fn connect_with_timeout(
+        host: &str,
+        port: u16,
+        user: &str,
+        database: &str,
+        password: &str,
+        timeout: std::time::Duration,
+    ) -> PgResult<Self> {
+        tokio::time::timeout(
+            timeout,
+            Self::connect_with_password(host, port, user, database, password),
+        )
+        .await
+        .map_err(|_| PgError::Timeout(format!("connection after {:?}", timeout)))?
+    }
+    /// Clear the prepared statement cache.
+    /// Frees memory by removing all cached statements.
+    /// Note: Statements remain on the PostgreSQL server until connection closes.
+    pub fn clear_cache(&mut self) {
+        self.connection.clear_prepared_statement_state();
+    }
+
+    /// Get cache statistics.
+    /// Returns (current_size, max_capacity).
+    pub fn cache_stats(&self) -> (usize, usize) {
+        (
+            self.connection.stmt_cache.len(),
+            self.connection.stmt_cache.cap().get(),
+        )
+    }
+}

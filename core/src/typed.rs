@@ -590,3 +590,122 @@ impl<T: Table> TypedQail<T> {
     pub fn rls(mut self, ctx: &crate::rls::RlsContext) -> crate::error::QailBuildResult<Self> {
         self.inner = self.inner.with_rls(ctx)?;
         Ok(self)
+    }
+
+    /// Get a reference to the inner Qail.
+    pub fn inner(&self) -> &Qail {
+        &self.inner
+    }
+}
+
+// =============================================================================
+// DirectBuild: Non-RLS tables can .build() directly
+// =============================================================================
+
+/// Marker trait for tables that do NOT require RLS.
+///
+/// Tables without `tenant_id` get this trait from codegen,
+/// allowing `TypedQail<T>.build()` directly.
+pub trait DirectBuild: Table {}
+
+impl<T: Table + DirectBuild> TypedQail<T> {
+    /// Finish building and return the inner Qail.
+    ///
+    /// Only available for tables that do NOT require RLS.
+    /// RLS-protected tables must go through `.with_rls(ctx)?.build()` instead.
+    pub fn build(self) -> Qail {
+        self.inner
+    }
+}
+
+// =============================================================================
+// RLS Proof Witness (Compile-Time Tenant Enforcement)
+// =============================================================================
+
+/// Marker trait for tables that require tenant isolation.
+///
+/// Tables with `tenant_id` column get this from codegen.
+/// When a table implements `RequiresRls`, its `TypedQail<T>` can only
+/// produce a `Qail` via `.with_rls(ctx)?` → `RlsQuery<T>` → `.build()`.
+///
+/// This makes data leakage a **compile error**, not a runtime bug.
+///
+/// # Example
+/// ```ignore
+/// // Codegen for a table with tenant_id:
+/// pub struct Orders;
+/// impl Table for Orders { ... }
+/// impl RequiresRls for Orders {}
+///
+/// // ✗ Compile error — Orders does not impl DirectBuild
+/// Qail::typed(Orders).build()
+///
+/// // ✓ Compiles — RLS proof provided
+/// let ctx = RlsContext::tenant("tenant-uuid");
+/// Qail::typed(Orders).with_rls(&ctx)?.build()
+/// ```
+pub trait RequiresRls: Table {}
+
+// =============================================================================
+// Infrastructure Resource Traits (Section 10)
+// =============================================================================
+
+/// Trait for type-safe S3/object storage bucket references.
+///
+/// Generated bucket structs implement this trait.
+pub trait Bucket {
+    /// The bucket name as a static string.
+    fn bucket_name() -> &'static str;
+}
+
+/// Trait for type-safe message queue references (SQS, etc).
+///
+/// Generated queue structs implement this trait.
+pub trait Queue {
+    /// The queue name as a static string.
+    fn queue_name() -> &'static str;
+}
+
+/// Trait for type-safe event topic references (SNS, Kafka, etc).
+///
+/// Generated topic structs implement this trait.
+pub trait Topic {
+    /// The topic name as a static string.
+    fn topic_name() -> &'static str;
+}
+
+/// Proof that RLS context has been applied to a query.
+///
+/// Sealed constructor — only created internally by `TypedQail::with_rls()`.
+#[derive(Debug, Clone)]
+pub struct RlsProof(());
+
+/// A query builder that carries proof of tenant isolation.
+///
+/// This is the ONLY way to `.build()` a query on an RLS-protected table.
+/// Created by `TypedQail<T: RequiresRls>::with_rls(ctx)`.
+#[derive(Debug, Clone)]
+pub struct RlsQuery<T: Table> {
+    inner: Qail,
+    _proof: RlsProof,
+    _table: PhantomData<T>,
+}
+
+impl<T: Table + RequiresRls> TypedQail<T> {
+    /// Apply RLS context and produce a proven query.
+    ///
+    /// This is *required* for tables with `RequiresRls` — without it,
+    /// there's no `.build()` method available.
+    ///
+    /// ```ignore
+    /// let ctx = RlsContext::tenant("tenant-uuid");
+    /// let query = Qail::typed(Orders)
+    ///     .column("id")
+    ///     .with_rls(&ctx)?  // returns RlsQuery<Orders>
+    ///     .build();         // now .build() is available
+    /// ```
+    pub fn with_rls(
+        mut self,
+        ctx: &crate::rls::RlsContext,
+    ) -> crate::error::QailBuildResult<RlsQuery<T>> {
+        self.inner = self.inner.with_rls(ctx)?;

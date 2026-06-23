@@ -828,3 +828,280 @@ fn test_comment_on_targets_are_sanitized() {
         columns: vec![Expr::Named("owner's note\0".to_string())],
         ..Default::default()
     };
+    assert_eq!(
+        unsafe_target.to_sql_with_dialect(Dialect::Postgres),
+        "COMMENT ON TABLE \"TABLE users; DROP TABLE users; --\" IS 'owner''s note'"
+    );
+}
+
+#[test]
+fn test_revoke_sql() {
+    let cmd = Qail {
+        action: Action::Revoke,
+        table: "users".to_string(),
+        columns: vec![Expr::Named("UPDATE".to_string())],
+        payload: Some("app_role".to_string()),
+        ..Default::default()
+    };
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert_eq!(sql, "REVOKE UPDATE ON users FROM app_role");
+}
+
+#[test]
+fn test_create_function_with_args_sql() {
+    let cmd = Qail {
+        action: Action::CreateFunction,
+        function_def: Some(Box::new(FunctionDef {
+            name: "sum_one".to_string(),
+            args: vec!["v int".to_string()],
+            returns: "int".to_string(),
+            body: "BEGIN RETURN v + 1; END;".to_string(),
+            language: Some("plpgsql".to_string()),
+            volatility: None,
+            options: Default::default(),
+        })),
+        ..Default::default()
+    };
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert_eq!(
+        sql,
+        "CREATE OR REPLACE FUNCTION sum_one(v int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN v + 1; END; $$"
+    );
+}
+
+#[test]
+fn test_function_definition_rejects_invalid_fragments() {
+    let invalid_arg = Qail {
+        action: Action::CreateFunction,
+        function_def: Some(Box::new(FunctionDef {
+            name: "notice_boom".to_string(),
+            args: vec!["v int); DROP TABLE users; --".to_string()],
+            returns: "int".to_string(),
+            body: "BEGIN RETURN; END;".to_string(),
+            language: Some("plpgsql".to_string()),
+            volatility: None,
+            options: Default::default(),
+        })),
+        ..Default::default()
+    };
+    assert_eq!(
+        invalid_arg.to_sql_with_dialect(Dialect::Postgres),
+        "/* ERROR: Invalid function arguments */"
+    );
+
+    let invalid_return = Qail {
+        action: Action::CreateFunction,
+        function_def: Some(Box::new(FunctionDef {
+            name: "notice_boom".to_string(),
+            args: vec![
+                "amount numeric(10,2)".to_string(),
+                "OUT result text".to_string(),
+            ],
+            returns: "int; DROP TABLE users".to_string(),
+            body: "BEGIN RETURN; END;".to_string(),
+            language: Some("plpgsql".to_string()),
+            volatility: None,
+            options: Default::default(),
+        })),
+        ..Default::default()
+    };
+    assert_eq!(
+        invalid_return.to_sql_with_dialect(Dialect::Postgres),
+        "/* ERROR: Invalid function return type */"
+    );
+
+    let invalid_volatility = Qail {
+        action: Action::CreateFunction,
+        function_def: Some(Box::new(FunctionDef {
+            name: "notice_boom".to_string(),
+            args: vec![
+                "amount numeric(10,2)".to_string(),
+                "OUT result text".to_string(),
+            ],
+            returns: "int".to_string(),
+            body: "BEGIN RETURN; END;".to_string(),
+            language: Some("plpgsql".to_string()),
+            volatility: Some("stable; DROP TABLE users".to_string()),
+            options: Default::default(),
+        })),
+        ..Default::default()
+    };
+    assert_eq!(
+        invalid_volatility.to_sql_with_dialect(Dialect::Postgres),
+        "/* ERROR: Invalid function volatility */"
+    );
+
+    let valid_drop = Qail {
+        action: Action::DropFunction,
+        payload: Some("public.cleanup(numeric(10,2), text)".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        valid_drop.to_sql_with_dialect(Dialect::Postgres),
+        "DROP FUNCTION IF EXISTS public.cleanup(numeric(10,2), text)"
+    );
+
+    let malicious_drop = Qail {
+        action: Action::DropFunction,
+        payload: Some("public.cleanup(int); DROP TABLE users; --".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        malicious_drop.to_sql_with_dialect(Dialect::Postgres),
+        "DROP FUNCTION IF EXISTS public.\"cleanup(int); DROP TABLE users; --\""
+    );
+}
+
+#[test]
+fn test_create_trigger_renders_update_of_columns() {
+    let cmd = Qail {
+        action: Action::CreateTrigger,
+        trigger_def: Some(Box::new(TriggerDef {
+            name: "trg_touch_email".to_string(),
+            table: "users".to_string(),
+            timing: TriggerTiming::Before,
+            events: vec![TriggerEvent::Update],
+            update_columns: vec!["email".to_string(), "display-name".to_string()],
+            for_each_row: true,
+            execute_function: "touch_updated_at".to_string(),
+            condition: None,
+            old_table: None,
+            new_table: None,
+        })),
+        ..Default::default()
+    };
+    assert_eq!(
+        cmd.to_sql_with_dialect(Dialect::Postgres),
+        "CREATE TRIGGER trg_touch_email BEFORE UPDATE OF email, \"display-name\" ON users FOR EACH ROW EXECUTE FUNCTION touch_updated_at()"
+    );
+}
+
+#[test]
+fn test_procedural_bodies_use_non_colliding_dollar_quotes() {
+    let do_cmd = Qail {
+        action: Action::Do,
+        table: "plpgsql".to_string(),
+        payload: Some("BEGIN RAISE NOTICE $$boom$$; END;".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        do_cmd.to_sql_with_dialect(Dialect::Postgres),
+        "DO $qail_body_1$ BEGIN RAISE NOTICE $$boom$$; END; $qail_body_1$ LANGUAGE plpgsql"
+    );
+
+    let function_cmd = Qail {
+        action: Action::CreateFunction,
+        function_def: Some(Box::new(FunctionDef {
+            name: "notice_boom".to_string(),
+            args: vec![],
+            returns: "void".to_string(),
+            body: "BEGIN RAISE NOTICE $$boom$$; END;".to_string(),
+            language: Some("plpgsql".to_string()),
+            volatility: None,
+            options: Default::default(),
+        })),
+        ..Default::default()
+    };
+    assert_eq!(
+        function_cmd.to_sql_with_dialect(Dialect::Postgres),
+        "CREATE OR REPLACE FUNCTION notice_boom() RETURNS void LANGUAGE plpgsql AS $qail_body_1$ BEGIN RAISE NOTICE $$boom$$; END; $qail_body_1$"
+    );
+
+    let nul_body = Qail {
+        action: Action::Do,
+        table: "plpgsql".to_string(),
+        payload: Some("BEGIN PERFORM '\0'; END;".to_string()),
+        ..Default::default()
+    };
+    let sql = nul_body.to_sql_with_dialect(Dialect::Postgres);
+    assert!(sql.contains('\0'));
+}
+
+#[test]
+fn test_call_target_quotes_malformed_builder_target() {
+    let cmd = Qail {
+        action: Action::Call,
+        table: "refresh(); DROP TABLE users; --".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        cmd.to_sql_with_dialect(Dialect::Postgres),
+        "CALL \"refresh(); DROP TABLE users; --\""
+    );
+
+    let valid = Qail {
+        action: Action::Call,
+        table: "maintenance.refresh()".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        valid.to_sql_with_dialect(Dialect::Postgres),
+        "CALL maintenance.refresh()"
+    );
+}
+
+#[test]
+fn test_create_policy_sql() {
+    let policy = RlsPolicy::create("users_isolation", "users")
+        .for_all()
+        .restrictive()
+        .to_role("app_role")
+        .using(Expr::Named(
+            "tenant_id = current_setting('app.current_tenant_id')::uuid".to_string(),
+        ))
+        .with_check(Expr::Named(
+            "tenant_id = current_setting('app.current_tenant_id')::uuid".to_string(),
+        ));
+    let cmd = Qail {
+        action: Action::CreatePolicy,
+        policy_def: Some(Box::new(policy)),
+        ..Default::default()
+    };
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert!(sql.contains("CREATE POLICY users_isolation ON users"));
+    assert!(sql.contains("AS RESTRICTIVE"));
+    assert!(sql.contains("FOR ALL"));
+    assert!(sql.contains("TO app_role"));
+    assert!(sql.contains("USING (tenant_id = current_setting('app.current_tenant_id')::uuid)"));
+    assert!(
+        sql.contains("WITH CHECK (tenant_id = current_setting('app.current_tenant_id')::uuid)")
+    );
+}
+
+#[test]
+fn test_drop_policy_sql() {
+    let cmd = Qail {
+        action: Action::DropPolicy,
+        table: "users".to_string(),
+        payload: Some("users_isolation".to_string()),
+        ..Default::default()
+    };
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert_eq!(sql, "DROP POLICY IF EXISTS users_isolation ON users");
+}
+
+#[test]
+fn test_drop_index_sql_uses_if_exists() {
+    let cmd = Qail {
+        action: Action::DropIndex,
+        table: "idx_users_email".to_string(),
+        ..Default::default()
+    };
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert_eq!(sql, "DROP INDEX IF EXISTS idx_users_email");
+}
+
+#[test]
+fn test_top_level_ddl_quotes_untrusted_identifiers() {
+    let drop = Qail {
+        action: Action::Drop,
+        table: "orders; DROP TABLE users; --".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        drop.to_sql_with_dialect(Dialect::Postgres),
+        "DROP TABLE \"orders; DROP TABLE users; --\""
+    );
+
+    let lock = Qail {
+        action: Action::Lock,
