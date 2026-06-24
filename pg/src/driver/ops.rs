@@ -463,3 +463,120 @@ impl PgDriver {
         self.connection.copy_out_raw_stream(&sql, on_chunk).await
     }
 
+    /// Stream an AST-native `Qail::Export` command as raw COPY chunks.
+    pub async fn copy_export_cmd_stream<F, Fut>(&mut self, cmd: &Qail, on_chunk: F) -> PgResult<()>
+    where
+        F: FnMut(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = PgResult<()>>,
+    {
+        self.connection.copy_export_stream_raw(cmd, on_chunk).await
+    }
+
+    /// Stream an AST-native `Qail::Export` command as parsed text rows.
+    pub async fn copy_export_cmd_stream_rows<F>(&mut self, cmd: &Qail, on_row: F) -> PgResult<()>
+    where
+        F: FnMut(Vec<String>) -> PgResult<()>,
+    {
+        self.connection.copy_export_stream_rows(cmd, on_row).await
+    }
+
+    /// Stream large result sets using PostgreSQL cursors.
+    /// This method uses DECLARE CURSOR internally to stream rows in batches,
+    /// avoiding loading the entire result set into memory.
+    /// # Example
+    /// ```ignore
+    /// let cmd = Qail::get("large_table");
+    /// let batches = driver.stream_cmd(&cmd, 100).await?;
+    /// for batch in batches {
+    ///     for row in batch {
+    ///         // process row
+    ///     }
+    /// }
+    /// ```
+    pub async fn stream_cmd(&mut self, cmd: &Qail, batch_size: usize) -> PgResult<Vec<Vec<PgRow>>> {
+        validate_stream_batch_size(batch_size)?;
+
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static CURSOR_ID: AtomicU64 = AtomicU64::new(0);
+
+        let cursor_name = format!("qail_cursor_{}", CURSOR_ID.fetch_add(1, Ordering::SeqCst));
+
+        // AST-NATIVE: Generate SQL directly from AST (no to_sql_parameterized!)
+        let mut sql_buf = bytes::BytesMut::with_capacity(256);
+        let mut params: Vec<Option<Vec<u8>>> = Vec::new();
+        AstEncoder::encode_select_sql(cmd, &mut sql_buf, &mut params)
+            .map_err(|e| PgError::Encode(e.to_string()))?;
+        let sql = std::str::from_utf8(&sql_buf)
+            .map_err(|e| PgError::Encode(format!("encoded SQL is not UTF-8: {}", e)))?
+            .to_string();
+
+        // Must be in a transaction for cursors
+        self.connection.begin_transaction().await?;
+
+        let stream_result = async {
+            // Declare cursor with bind params — Extended Query Protocol handles $1, $2 etc.
+            self.connection
+                .declare_cursor(&cursor_name, &sql, &params)
+                .await?;
+
+            // Fetch all batches
+            let mut all_batches = Vec::new();
+            while let Some(rows) = self
+                .connection
+                .fetch_cursor(&cursor_name, batch_size)
+                .await?
+            {
+                let pg_rows: Vec<PgRow> = rows
+                    .into_iter()
+                    .map(|cols| PgRow {
+                        columns: cols,
+                        column_info: None,
+                    })
+                    .collect();
+                all_batches.push(pg_rows);
+            }
+
+            self.connection.close_cursor(&cursor_name).await?;
+            Ok(all_batches)
+        }
+        .await;
+
+        match stream_result {
+            Ok(all_batches) => {
+                self.connection.commit().await?;
+                Ok(all_batches)
+            }
+            Err(err) => {
+                if self.connection.rollback().await.is_err() {
+                    self.connection.mark_io_desynced();
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+fn validate_stream_batch_size(batch_size: usize) -> PgResult<()> {
+    if batch_size == 0 {
+        return Err(PgError::Query(
+            "stream_cmd batch_size must be greater than 0".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_stream_batch_size;
+
+    #[test]
+    fn stream_batch_size_zero_is_rejected() {
+        let err = validate_stream_batch_size(0).expect_err("zero batch size must fail");
+        assert!(err.to_string().contains("batch_size"));
+    }
+
+    #[test]
+    fn stream_batch_size_positive_is_accepted() {
+        validate_stream_batch_size(1).expect("positive batch size should pass");
+    }
+}

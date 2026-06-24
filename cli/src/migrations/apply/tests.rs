@@ -270,3 +270,139 @@ alter transfer_bookings add constraint chk_booking_status check(status IN ('requ
             Some("status IN ('requested', 'confirmed', 'acknowledged')")
         );
 
+        let sql = commands_to_sql(&cmds);
+        assert!(
+            sql.contains("ALTER TABLE transfer_bookings DROP CONSTRAINT chk_booking_status"),
+            "drop constraint SQL should render, got: {sql}"
+        );
+        assert!(
+            sql.contains("ALTER TABLE transfer_bookings ADD CONSTRAINT chk_booking_status CHECK (status IN ('requested', 'confirmed', 'acknowledged'))"),
+            "add check constraint SQL should render, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_allows_quoted_check_delimiters() {
+        let input = r#"
+alter events add constraint events_kind_check check(kind <> 'semi;inside')
+"#;
+
+        let cmds = parse_qail_to_commands_strict(input)
+            .expect("quoted delimiter in check expression should compile");
+
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(
+            cmds[0].action,
+            qail_core::ast::Action::AlterAddConstraint
+        ));
+        assert_eq!(cmds[0].payload.as_deref(), Some("kind <> 'semi;inside'"));
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_supports_constraint_replacement_with_comment() {
+        let input = r#"
+alter transfer_bookings drop constraint chk_booking_status
+alter transfer_bookings add constraint chk_booking_status check(status IN ('requested', 'confirmed', 'acknowledged', 'assigned', 'dispatched', 'en_route', 'completed', 'cancelled', 'no_show'))
+alter transfer_bookings drop constraint chk_booking_type
+alter transfer_bookings add constraint chk_booking_type check(booking_type IN ('port_transfer', 'airport', 'point_to_point', 'charter', 'transfer', 'full_day'))
+
+comment on transfer_bookings.status "Lifecycle: requested -> confirmed -> acknowledged/assigned -> dispatched -> en_route -> completed"
+"#;
+
+        let cmds = parse_qail_to_commands_strict(input)
+            .expect("constraint replacement with trailing comment should compile");
+        assert_eq!(cmds.len(), 5);
+        assert!(matches!(cmds[4].action, qail_core::ast::Action::CommentOn));
+
+        let sql = commands_to_sql(&cmds);
+        assert!(
+            sql.contains("ALTER TABLE transfer_bookings ADD CONSTRAINT chk_booking_type CHECK (booking_type IN ('port_transfer', 'airport', 'point_to_point', 'charter', 'transfer', 'full_day'))"),
+            "booking type check should render, got: {sql}"
+        );
+        assert!(
+            sql.contains("COMMENT ON COLUMN transfer_bookings.status IS 'Lifecycle: requested -> confirmed -> acknowledged/assigned -> dispatched -> en_route -> completed'"),
+            "comment should render, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_rejects_unsafe_check_constraint_expression() {
+        let input = r#"
+alter transfer_bookings add constraint chk_booking_status check(status = 'requested'; DROP TABLE users)
+"#;
+
+        let err = parse_qail_to_commands_strict(input)
+            .expect_err("explicit check constraint must reject statement separators");
+        assert!(
+            err.to_string()
+                .contains("check expression cannot contain NUL, statement separators, or comments"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_supports_mixed_enum_alter_and_partial_index() {
+        let input = r#"
+enum charter_service_type { fishing_charter, boat_charter, yacht_charter }
+alter charters_drasimos add service_type:charter_service_type:nullable
+index idx_charters_drasimos_service_type on charters_drasimos (service_type) where (service_type IS NOT NULL)
+"#;
+
+        let cmds = parse_qail_to_commands_strict(input)
+            .expect("mixed enum/alter/index migration should compile");
+
+        assert_eq!(
+            cmds.len(),
+            3,
+            "expected enum create + alter add column + partial index create"
+        );
+        assert!(
+            matches!(cmds[0].action, qail_core::ast::Action::CreateEnum),
+            "first command should create enum type"
+        );
+        assert!(
+            matches!(cmds[1].action, qail_core::ast::Action::Alter),
+            "second command should alter table add column"
+        );
+        assert!(
+            matches!(cmds[2].action, qail_core::ast::Action::Index),
+            "third command should create index"
+        );
+
+        match &cmds[1].columns[0] {
+            qail_core::ast::Expr::Def {
+                name,
+                data_type,
+                constraints,
+            } => {
+                assert_eq!(name, "service_type");
+                assert_eq!(data_type, "charter_service_type");
+                assert!(
+                    constraints
+                        .iter()
+                        .any(|c| matches!(c, qail_core::ast::Constraint::Nullable)),
+                    "alter column should preserve nullable constraint"
+                );
+            }
+            other => panic!("expected alter column definition, got {:?}", other),
+        }
+
+        let index_def = cmds[2]
+            .index_def
+            .as_ref()
+            .expect("index command should contain index_def");
+        assert_eq!(index_def.name, "idx_charters_drasimos_service_type");
+        assert_eq!(
+            index_def.where_clause.as_deref(),
+            Some("(service_type IS NOT NULL)")
+        );
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_supports_advanced_column_constraints() {
+        let input = r#"
+table users {
+    id uuid primary_key
+    org_id uuid not_null references orgs(id) on_delete cascade on_update restrict
+    age int check(age >= 18)
+}

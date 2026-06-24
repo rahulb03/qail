@@ -224,3 +224,116 @@ pub async fn execute_batch(
                 had_error = true;
                 break;
             }
+            continue;
+        }
+
+        clamp_query_limit(&mut cmd, state.config.max_result_rows);
+        let command_is_read_only = qail_command_is_read_only(&cmd);
+
+        if conn.is_none() {
+            let mut acquired = state.acquire_with_auth_rls_guarded(&auth, None).await?;
+            if request.transaction
+                && let Err(e) = acquired.savepoint(BATCH_SAVEPOINT).await
+            {
+                tracing::error!("Batch transaction savepoint start failed: {}", e);
+                acquired.release().await;
+                return Err(ApiError::with_code("TXN_ERROR", "Transaction start failed"));
+            }
+            conn = Some(acquired);
+        }
+        let Some(conn_ref) = conn.as_mut() else {
+            return Err(ApiError::internal(
+                "Batch connection initialization failed unexpectedly",
+            ));
+        };
+
+        let query_savepoint = if request.transaction {
+            None
+        } else {
+            let savepoint = format!("qail_batch_{}", index);
+            if let Err(e) = conn_ref.savepoint(&savepoint).await {
+                tracing::error!("Batch query savepoint start failed: {}", e);
+                if let Some(conn) = conn.take() {
+                    let _ = conn.rollback_and_release().await;
+                }
+                return Err(ApiError::with_code(
+                    "TXN_ERROR",
+                    "Batch query savepoint start failed",
+                ));
+            }
+            Some(savepoint)
+        };
+
+        let timer = crate::metrics::QueryTimer::new(&cmd.table, &cmd.action.to_string());
+        match conn_ref.fetch_all_uncached(&cmd).await {
+            Ok(rows) => {
+                timer.finish(true);
+                let mut json_rows: Vec<serde_json::Value> = rows.iter().map(row_to_json).collect();
+                let count = json_rows.len();
+
+                if let (Some(tenant_id), Some(plan)) =
+                    (auth.tenant_id.as_deref(), tenant_guard_plan.as_ref())
+                    && plan.verify_rows
+                    && let Err(v) = crate::tenant_guard::verify_tenant_boundary(
+                        &json_rows,
+                        tenant_id,
+                        &plan.column,
+                        &cmd.table,
+                        "batch_query",
+                    )
+                {
+                    tracing::error!("{}", v);
+                    results.push(BatchQueryResult {
+                        index,
+                        success: false,
+                        rows: None,
+                        count: None,
+                        error: Some("Data integrity error".to_string()),
+                    });
+                    if request.transaction {
+                        had_error = true;
+                        break;
+                    }
+                    if let Some(ref savepoint) = query_savepoint {
+                        rollback_query_savepoint(conn_ref, savepoint).await;
+                    }
+                    continue;
+                }
+
+                if let Some(plan) = tenant_guard_plan.as_ref()
+                    && plan.strip_output_column
+                {
+                    crate::tenant_guard::strip_tenant_column_from_json_rows(
+                        &mut json_rows,
+                        &plan.column,
+                    );
+                }
+
+                if let Some(ref savepoint) = query_savepoint
+                    && let Err(e) = conn_ref.release_savepoint(savepoint).await
+                {
+                    tracing::error!("Batch query savepoint release failed: {}", e);
+                    rollback_query_savepoint(conn_ref, savepoint).await;
+                    results.push(BatchQueryResult {
+                        index,
+                        success: false,
+                        rows: None,
+                        count: None,
+                        error: Some("Batch query savepoint release failed".to_string()),
+                    });
+                    if request.transaction {
+                        had_error = true;
+                        break;
+                    }
+                    continue;
+                }
+
+                if !command_is_read_only {
+                    batch_has_write = true;
+                    record_write_cache_invalidations(&cmd, &mut pending_cache_invalidations);
+                }
+
+                results.push(BatchQueryResult {
+                    index,
+                    success: true,
+                    rows: Some(json_rows),

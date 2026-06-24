@@ -274,3 +274,95 @@ impl std::fmt::Display for PaymentError {
                 write!(f, "Webhook verification failed: {}", e)
             }
             PaymentError::RateLimited { retry_after_secs } => {
+                write!(f, "Rate limited, retry after {}s", retry_after_secs)
+            }
+            PaymentError::Other(e) => write!(f, "{}", e),
+        }
+    }
+}
+
+impl std::error::Error for PaymentError {}
+
+// ─── Trait ──────────────────────────────────────────────────────────
+
+/// Trait for payment provider implementations.
+///
+/// Each payment gateway (Xendit, Midtrans, DOKU) implements this trait.
+/// The workflow engine calls `create_charge()` during `WorkflowStep::Charge`
+/// execution, and consumers call `verify_webhook()` in their webhook handlers.
+///
+/// # Example
+///
+/// ```rust,ignore
+/// use qail_workflow::{PaymentProvider, PaymentKind, ChargeRequest, ChargeResponse, PaymentError, PaymentEvent};
+///
+/// struct XenditProvider { secret_key: String }
+///
+/// #[async_trait]
+/// impl PaymentProvider for XenditProvider {
+///     async fn create_charge(&self, req: ChargeRequest) -> Result<ChargeResponse, PaymentError> {
+///         // Call Xendit Payment Request API
+///         todo!()
+///     }
+///
+///     fn verify_webhook(
+///         &self, headers: &[(String, String)], body: &[u8],
+///     ) -> Result<PaymentEvent, PaymentError> {
+///         // Verify x-callback-token header, parse body
+///         todo!()
+///     }
+///
+///     fn kind(&self) -> PaymentKind { PaymentKind::Xendit }
+/// }
+/// ```
+// See NotifyChannel: async_trait's #[must_use] and clippy 1.99.
+#[allow(clippy::double_must_use)]
+#[async_trait]
+pub trait PaymentProvider: Send + Sync {
+    /// Create a payment charge.
+    ///
+    /// Returns a `ChargeResponse` with the charge ID, status, and
+    /// any redirect/QR/VA information the consumer needs to show the payer.
+    async fn create_charge(&self, req: ChargeRequest) -> Result<ChargeResponse, PaymentError>;
+
+    /// Verify a webhook callback and extract the payment event.
+    ///
+    /// # Arguments
+    /// * `headers` — HTTP headers from the webhook request
+    /// * `body` — Raw request body bytes
+    fn verify_webhook(
+        &self,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<PaymentEvent, PaymentError>;
+
+    /// Which payment provider this implementation handles.
+    fn kind(&self) -> PaymentKind;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_charge_request_serialization() {
+        let req = ChargeRequest {
+            amount: 150_000,
+            currency: Currency::IDR,
+            reference_id: "booking-001".into(),
+            description: Some("Ferry ticket Bali-Nusa Penida".into()),
+            payment_method: Some("QRIS".into()),
+            order_origin: Some(OrderOrigin::WhatsApp),
+            idempotency_key: Some("charge:booking-001".into()),
+            return_url: None,
+            metadata: None,
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let restored: ChargeRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.amount, 150_000);
+        assert_eq!(restored.reference_id, "booking-001");
+        assert_eq!(restored.order_origin, Some(OrderOrigin::WhatsApp));
+        assert_eq!(
+            restored.idempotency_key.as_deref(),
+            Some("charge:booking-001")
+        );
