@@ -410,3 +410,106 @@ fn strip_sql_comments(input: &str) -> String {
             continue;
         }
 
+        if bytes[i] == b'\'' {
+            in_single_quote = true;
+            result.push('\'');
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == b'"' {
+            in_double_quote = true;
+            result.push('"');
+            i += 1;
+            continue;
+        }
+
+        if let Some(delimiter_len) = dollar_quote_delimiter_len(bytes, i) {
+            let delimiter = &input[i..i + delimiter_len];
+            result.push_str(delimiter);
+            raw_delimiter = Some(delimiter.to_string());
+            i += delimiter_len;
+            continue;
+        }
+
+        if bytes[i] == b'-' && i + 1 < input.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < input.len() {
+                let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) else {
+                    break;
+                };
+                i += ch.len_utf8();
+                if ch == '\n' {
+                    result.push('\n');
+                    break;
+                }
+            }
+        } else if bytes[i] == b'/' && i + 1 < input.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i < input.len() {
+                if bytes[i] == b'*' && i + 1 < input.len() && bytes[i + 1] == b'/' {
+                    i += 2;
+                    result.push(' '); // replace with space to preserve separation
+                    closed = true;
+                    break;
+                }
+                advance_char(input, &mut i);
+            }
+            if !closed {
+                // Unclosed block comment — preserve raw text so parser reports error
+                result.push_str("/*");
+            }
+        } else {
+            push_char_at(input, &mut result, &mut i);
+        }
+    }
+
+    result
+}
+
+fn push_char_at(input: &str, output: &mut String, index: &mut usize) {
+    if let Some(ch) = input.get(*index..).and_then(|s| s.chars().next()) {
+        output.push(ch);
+        *index += ch.len_utf8();
+    } else {
+        *index = input.len();
+    }
+}
+
+fn advance_char(input: &str, index: &mut usize) {
+    if let Some(ch) = input.get(*index..).and_then(|s| s.chars().next()) {
+        *index += ch.len_utf8();
+    } else {
+        *index = input.len();
+    }
+}
+
+fn dollar_quote_delimiter_len(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+
+    let mut end = start + 1;
+    if bytes.get(end) == Some(&b'$') {
+        return Some(2);
+    }
+
+    let first = *bytes.get(end)?;
+    if !first.is_ascii_alphabetic() && first != b'_' {
+        return None;
+    }
+    end += 1;
+
+    while let Some(&byte) = bytes.get(end) {
+        if byte == b'$' {
+            return Some(end - start + 1);
+        }
+        if !byte.is_ascii_alphanumeric() && byte != b'_' {
+            return None;
+        }
+        end += 1;
+    }
+
+    None
+}

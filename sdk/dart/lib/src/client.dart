@@ -196,3 +196,103 @@ class QailClient {
       );
 
   /// Generate TypeScript interfaces from the gateway schema.
+  Future<String> generateTypes() =>
+      requestText('GET', '/api/_schema/typescript');
+
+  // ── Transactions ────────────────────────────────────────────────
+
+  /// Start a new transaction session.
+  Future<QailTxnSession> beginTxn() async {
+    final res = await requestJson(
+      'POST',
+      '/txn/begin',
+      decode: (json) => TxnBeginResponse.fromJson(json as Map<String, dynamic>),
+    );
+    return QailTxnSession(this, res.txnId);
+  }
+
+  // ── Realtime (WebSocket) ────────────────────────────────────────
+
+  /// Subscribe to a Postgres LISTEN channel via WebSocket.
+  ///
+  /// ```dart
+  /// final sub = qail.subscribe('orders', (payload) {
+  ///   print('Got: $payload');
+  /// });
+  /// // Later...
+  /// sub.unsubscribe();
+  /// ```
+  QailSubscription subscribe(
+    String channel,
+    void Function(String payload) onMessage,
+  ) {
+    final sub = _WebSocketSubscription(channel);
+
+    Future(() async {
+      try {
+        final token = await _resolveToken();
+        if (!sub._alive) return;
+
+        final uri = buildWebSocketUri(token);
+        final headers = _resolveHeaders();
+        if (wsAuthMode == WebSocketAuthMode.header && token != null) {
+          headers['Authorization'] = 'Bearer $token';
+        }
+
+        final connect = config.webSocketConnector ?? ws.connectWebSocket;
+        final wsChannel = connect(uri, headers);
+        if (!sub._alive) {
+          await wsChannel.sink.close();
+          return;
+        }
+        sub._attach(wsChannel);
+
+        wsChannel.sink
+            .add(jsonEncode({'type': 'subscribe', 'channel': channel}));
+
+        await for (final frame in wsChannel.stream) {
+          if (!sub._alive) break;
+          if (frame is! String) continue;
+          try {
+            final msg = jsonDecode(frame);
+            if (msg is! Map<String, dynamic>) continue;
+            if (msg['channel'] != channel) continue;
+            final payload = msg['payload'];
+            if (payload == null) continue;
+            onMessage(payload is String ? payload : jsonEncode(payload));
+          } catch (_) {
+            // Non-JSON message, ignore.
+          }
+        }
+      } catch (_) {
+        // Connection failed or dropped.
+      } finally {
+        sub._markClosed();
+      }
+    });
+
+    return sub;
+  }
+
+  /// Builds the WebSocket URL for [subscribe], honoring
+  /// [QailConfig.wsAuthMode]. Exposed for testing.
+  Uri buildWebSocketUri([String? token]) {
+    var wsBase = _baseUrl;
+    if (wsBase.startsWith('https')) {
+      wsBase = wsBase.replaceFirst('https', 'wss');
+    } else if (wsBase.startsWith('http')) {
+      wsBase = wsBase.replaceFirst('http', 'ws');
+    }
+    final basePath = '$wsBase/ws';
+    if (token == null || wsAuthMode != WebSocketAuthMode.query) {
+      return Uri.parse(basePath);
+    }
+    final sep = basePath.contains('?') ? '&' : '?';
+    final key = Uri.encodeComponent(config.wsTokenQueryParam);
+    final value = Uri.encodeComponent(token);
+    return Uri.parse('$basePath$sep$key=$value');
+  }
+
+  // ── Raw HTTP (for Workers endpoints) ────────────────────────────
+  // Mirrors the Swift/Kotlin SDKs' raw-HTTP surface so app code can reach
+  // arbitrary Worker routes that are not gateway auto-REST tables.

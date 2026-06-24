@@ -225,3 +225,116 @@ pub async fn run_worker(poll_interval_ms: u64, batch_size: u32) -> Result<()> {
                 break;
             }
             Err(e) => {
+                let backoff =
+                    std::cmp::min(INITIAL_BACKOFF_MS * 2u64.pow(attempt - 1), MAX_BACKOFF_MS);
+                if attempt == MAX_RETRIES {
+                    println!(
+                        "{} Qdrant connection failed after {} attempts: {}",
+                        "✗".red(),
+                        MAX_RETRIES,
+                        e
+                    );
+                    anyhow::bail!("Failed to connect to Qdrant: {}", e);
+                }
+                println!(
+                    "{} Qdrant connection failed (attempt {}/{}), retrying in {}ms...",
+                    "!".yellow(),
+                    attempt,
+                    MAX_RETRIES,
+                    backoff
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+            }
+        }
+    }
+    let Some(mut qdrant) = qdrant else {
+        anyhow::bail!("Failed to connect to Qdrant");
+    };
+    println!("{} Connected to Qdrant", "✓".green());
+
+    // Use dummy embedding for now (user would inject their own)
+    let embedding_model = DummyEmbedding::new(1536);
+
+    println!();
+    println!(
+        "{}",
+        "Starting poll loop... (Ctrl+C to stop)".white().bold()
+    );
+    println!();
+
+    let poll_interval = Duration::from_millis(poll_interval_ms);
+    let mut total_processed = 0u64;
+    let start_time = Instant::now();
+    let mut consecutive_errors = 0u32;
+    let mut last_janitor_run = Instant::now();
+    const JANITOR_INTERVAL_SECS: u64 = 60;
+
+    // Run initial janitor sweep on startup (recover any zombie jobs from previous crash)
+    println!("{} Running startup zombie job recovery...", "→".cyan());
+    match recover_stale_jobs(&mut pg).await {
+        Ok(recovered) if recovered > 0 => {
+            println!(
+                "{} Recovered {} zombie jobs from previous worker crash",
+                "✓".green(),
+                recovered
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
+            println!("{} Janitor sweep failed: {}", "!".yellow(), e);
+        }
+    }
+
+    // Graceful shutdown: spawn signal handler
+    let running = Arc::new(AtomicBool::new(true));
+    let running_clone = Arc::clone(&running);
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            println!("\n🛑 Shutdown signal received. Finishing current batch...");
+            running_clone.store(false, Ordering::SeqCst);
+        }
+    });
+
+    while running.load(Ordering::SeqCst) {
+        // Check for too many consecutive errors (circuit breaker)
+        if consecutive_errors >= 5 {
+            println!(
+                "{} Too many consecutive errors, reconnecting...",
+                "!".yellow()
+            );
+
+            // Reconnect to Qdrant
+            for attempt in 1..=MAX_RETRIES {
+                match qail_qdrant::QdrantDriver::connect(&qdrant_host, qdrant_port).await {
+                    Ok(driver) => {
+                        qdrant = driver;
+                        println!("{} Reconnected to Qdrant", "✓".green());
+                        consecutive_errors = 0;
+                        break;
+                    }
+                    Err(e) => {
+                        let backoff = std::cmp::min(
+                            INITIAL_BACKOFF_MS * 2u64.pow(attempt - 1),
+                            MAX_BACKOFF_MS,
+                        );
+                        if attempt == MAX_RETRIES {
+                            println!(
+                                "{} Qdrant reconnection failed after {} attempts",
+                                "✗".red(),
+                                MAX_RETRIES
+                            );
+                            // Wait before trying the whole loop again
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            consecutive_errors = 0; // Reset to try again
+                            break;
+                        }
+                        println!(
+                            "{} Reconnect failed (attempt {}/{}): {}, retrying in {}ms...",
+                            "!".yellow(),
+                            attempt,
+                            MAX_RETRIES,
+                            e,
+                            backoff
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+                    }
