@@ -112,3 +112,118 @@ async fn live_postgres_storage_runtime_guarantees() {
     let store = PgWorkflowStore::connect_url(&database_url)
         .await
         .unwrap()
+        .with_tables(tables.clone());
+    store.install_schema().await.unwrap();
+    let executor = PgWorkflowExecutor::new(NoopExecutor, store);
+
+    let mut ctx = WorkflowContext::new("wf-live", "awaiting_vendor");
+    ctx.definition_name = Some("booking_recovery".to_string());
+    ctx.set("booking_id", serde_json::json!("booking-1"));
+    WorkflowExecutor::save_state(&executor, &ctx).await.unwrap();
+
+    let loaded = WorkflowExecutor::load_state(&executor, "wf-live")
+        .await
+        .unwrap()
+        .expect("saved state should load");
+    assert_eq!(loaded.workflow_id, "wf-live");
+    assert_eq!(loaded.get_str("booking_id"), Some("booking-1"));
+
+    let lease = WorkflowLease {
+        workflow_id: "wf-live".to_string(),
+        owner: "worker-a".to_string(),
+        ttl: std::time::Duration::from_secs(30),
+    };
+    assert!(
+        WorkflowExecutor::acquire_workflow_lease(&executor, &lease)
+            .await
+            .unwrap()
+    );
+
+    let competing_lease = WorkflowLease {
+        workflow_id: "wf-live".to_string(),
+        owner: "worker-b".to_string(),
+        ttl: std::time::Duration::from_secs(30),
+    };
+    assert!(
+        !WorkflowExecutor::acquire_workflow_lease(&executor, &competing_lease)
+            .await
+            .unwrap(),
+        "unexpired lease must block another owner"
+    );
+    WorkflowExecutor::release_workflow_lease(&executor, &lease)
+        .await
+        .unwrap();
+
+    let operation = WorkflowOperation {
+        workflow_name: "booking_recovery".to_string(),
+        workflow_id: "wf-live".to_string(),
+        idempotency_key: "event-1".to_string(),
+        kind: WorkflowOperationKind::Resume {
+            event: "vendor.accepted".to_string(),
+        },
+    };
+    assert_eq!(
+        WorkflowExecutor::begin_workflow_operation(&executor, &operation)
+            .await
+            .unwrap(),
+        WorkflowOperationStatus::Started
+    );
+    assert_eq!(
+        WorkflowExecutor::begin_workflow_operation(&executor, &operation)
+            .await
+            .unwrap(),
+        WorkflowOperationStatus::InProgress
+    );
+    let stale_started_at = live_timestamp(Utc::now() - chrono::Duration::hours(2));
+    set_operation_updated_at(
+        &database_url,
+        &tables,
+        "wf-live",
+        "event-1",
+        &stale_started_at,
+    )
+    .await;
+    assert_eq!(
+        WorkflowExecutor::begin_workflow_operation(&executor, &operation)
+            .await
+            .unwrap(),
+        WorkflowOperationStatus::Started,
+        "stale started operations must be retryable after a worker crash"
+    );
+    assert_eq!(
+        WorkflowExecutor::begin_workflow_operation(&executor, &operation)
+            .await
+            .unwrap(),
+        WorkflowOperationStatus::InProgress,
+        "retry refresh must restore the in-progress guard"
+    );
+    WorkflowExecutor::complete_workflow_operation(&executor, &operation, "confirmed")
+        .await
+        .unwrap();
+    assert_eq!(
+        WorkflowExecutor::begin_workflow_operation(&executor, &operation)
+            .await
+            .unwrap(),
+        WorkflowOperationStatus::Completed {
+            state: "confirmed".to_string()
+        }
+    );
+    assert_error_contains(
+        WorkflowExecutor::fail_workflow_operation(&executor, &operation, "late failure").await,
+        "was not found in started state",
+    );
+    assert_eq!(
+        WorkflowExecutor::begin_workflow_operation(&executor, &operation)
+            .await
+            .unwrap(),
+        WorkflowOperationStatus::Completed {
+            state: "confirmed".to_string()
+        },
+        "late failure must not overwrite a completed operation"
+    );
+
+    let mismatched_operation = WorkflowOperation {
+        kind: WorkflowOperationKind::Timeout,
+        ..operation.clone()
+    };
+    assert_error_contains(

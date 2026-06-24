@@ -340,3 +340,117 @@ fn default_bind() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_max_expand_depth() -> usize {
+    4
+}
+
+/// `[gateway.cache]` — query cache settings.
+#[derive(Debug, Clone)]
+pub struct CacheConfig {
+    /// Whether caching is enabled.
+    pub enabled: bool,
+
+    /// Maximum cache entries.
+    pub max_entries: usize,
+
+    /// Default TTL in seconds.
+    pub ttl_secs: u64,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_true(),
+            max_entries: default_cache_max(),
+            ttl_secs: default_cache_ttl(),
+        }
+    }
+}
+
+fn default_cache_max() -> usize {
+    1000
+}
+
+fn default_cache_ttl() -> u64 {
+    60
+}
+
+/// `[[sync]]` — Qdrant sync rule (unchanged from existing CLI).
+#[derive(Debug, Clone)]
+pub struct SyncRule {
+    /// PostgreSQL source table.
+    pub source_table: String,
+    /// Qdrant target collection.
+    pub target_collection: String,
+
+    /// Column that triggers re-sync.
+    pub trigger_column: Option<String>,
+
+    /// Embedding model for sync.
+    pub embedding_model: Option<String>,
+}
+
+// ────────────────────────────────────────────────────────────
+// Config loading
+// ────────────────────────────────────────────────────────────
+
+impl QailConfig {
+    /// Load config from `./qail.toml` in the current directory.
+    pub fn load() -> ConfigResult<Self> {
+        Self::load_from("qail.toml")
+    }
+
+    /// Load config from a specific file path.
+    pub fn load_from(path: impl AsRef<Path>) -> ConfigResult<Self> {
+        let path = path.as_ref();
+
+        if !path.exists() {
+            return Err(ConfigError::NotFound(path.display().to_string()));
+        }
+
+        let raw = std::fs::read_to_string(path)?;
+
+        // Phase 1: Expand ${VAR} and ${VAR:-default} in raw TOML text
+        let expanded = expand_env(&raw)?;
+
+        // Phase 2: Parse TOML table manually (serde-free)
+        let mut config = Self::from_toml_str(&expanded)?;
+
+        // Phase 3: Apply env var overrides (highest priority)
+        config.apply_env_overrides();
+
+        Ok(config)
+    }
+
+    /// Convenience: get the resolved PostgreSQL URL.
+    pub fn postgres_url(&self) -> &str {
+        &self.postgres.url
+    }
+
+    /// Apply env var overrides (env > TOML > defaults).
+    fn apply_env_overrides(&mut self) {
+        // DATABASE_URL overrides postgres.url
+        if let Ok(url) = std::env::var("DATABASE_URL") {
+            self.postgres.url = url;
+        }
+
+        // QDRANT_URL overrides qdrant.url
+        if let (Ok(url), Some(ref mut q)) = (std::env::var("QDRANT_URL"), self.qdrant.as_mut()) {
+            q.url = url;
+        }
+
+        // QAIL_BIND overrides gateway.bind
+        if let (Ok(bind), Some(ref mut gw)) = (std::env::var("QAIL_BIND"), self.gateway.as_mut()) {
+            gw.bind = bind;
+        }
+    }
+
+    fn from_toml_str(input: &str) -> ConfigResult<Self> {
+        let value: toml::Value = toml::from_str(input)?;
+        let root = value
+            .as_table()
+            .ok_or_else(|| ConfigError::Invalid("root must be a TOML table".to_string()))?;
+
+        Ok(Self {
