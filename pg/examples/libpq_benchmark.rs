@@ -353,3 +353,121 @@ fn run_libpq_dsl_template_cached_benchmark(cmds: &[Qail]) -> Result<f64, String>
                         })?;
                         param_storage.push(Some(c));
                     }
+                    None => param_storage.push(None),
+                }
+            }
+
+            let mut param_values: Vec<*const c_char> = Vec::with_capacity(param_storage.len());
+            for p in &param_storage {
+                param_values.push(match p {
+                    Some(c) => c.as_ptr(),
+                    None => ptr::null(),
+                });
+            }
+            let param_lengths = vec![0i32; param_storage.len()];
+            let param_formats = vec![0i32; param_storage.len()];
+
+            calls.push(LibpqPreparedCall {
+                stmt_idx: idx,
+                _param_storage: param_storage,
+                param_values,
+                param_lengths,
+                param_formats,
+            });
+        }
+
+        let send_pipeline = |conn: *mut c_void| -> Result<(), String> {
+            if PQenterPipelineMode(conn) != 1 {
+                return Err("Failed to enter pipeline mode".to_string());
+            }
+
+            for call in &calls {
+                let stmt = &stmt_names[call.stmt_idx];
+                let n_params = call.param_values.len() as c_int;
+                let (values_ptr, lengths_ptr, formats_ptr) = if call.param_values.is_empty() {
+                    (ptr::null(), ptr::null(), ptr::null())
+                } else {
+                    (
+                        call.param_values.as_ptr(),
+                        call.param_lengths.as_ptr(),
+                        call.param_formats.as_ptr(),
+                    )
+                };
+
+                if PQsendQueryPrepared(
+                    conn,
+                    stmt.as_ptr(),
+                    n_params,
+                    values_ptr,
+                    lengths_ptr,
+                    formats_ptr,
+                    0,
+                ) != 1
+                {
+                    let err = CStr::from_ptr(PQerrorMessage(conn))
+                        .to_string_lossy()
+                        .into_owned();
+                    PQexitPipelineMode(conn);
+                    return Err(format!("PQsendQueryPrepared failed: {err}"));
+                }
+            }
+
+            PQpipelineSync(conn);
+            while PQflush(conn) > 0 {}
+
+            loop {
+                while PQisBusy(conn) != 0 {
+                    PQconsumeInput(conn);
+                }
+                let res = PQgetResult(conn);
+                if res.is_null() {
+                    continue;
+                }
+                let status = PQresultStatus(res);
+                PQclear(res);
+                if status == PGRES_PIPELINE_SYNC {
+                    break;
+                }
+            }
+
+            PQexitPipelineMode(conn);
+            Ok(())
+        };
+
+        // Untimed warmup to mirror QAIL strict benchmark behavior.
+        send_pipeline(conn)?;
+
+        let expected_completed = cmds.len();
+        if expected_completed != calls.len() {
+            PQfinish(conn);
+            return Err(format!(
+                "libpq strict expected {} calls but built {}",
+                expected_completed,
+                calls.len()
+            ));
+        }
+
+        let mut total_time = std::time::Duration::ZERO;
+        for _ in 0..ITERATIONS {
+            let start = Instant::now();
+            if let Err(e) = send_pipeline(conn) {
+                PQfinish(conn);
+                return Err(e);
+            }
+            total_time += start.elapsed();
+        }
+
+        PQfinish(conn);
+
+        let qps = (cmds.len() * ITERATIONS) as f64 / total_time.as_secs_f64();
+        Ok(qps)
+    }
+}
+
+async fn run_qail_dsl_template_cached_benchmark(cmds: &[Qail]) -> Result<f64, String> {
+    let mut conn = PgConnection::connect("127.0.0.1", 5432, "orion", "example_staging")
+        .await
+        .map_err(|e| format!("qail connect failed: {e}"))?;
+
+    let warm = conn
+        .pipeline_execute_count_ast_cached(cmds)

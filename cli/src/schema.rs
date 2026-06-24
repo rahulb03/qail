@@ -346,3 +346,119 @@ pub fn check_schema(
                         return Err(anyhow::anyhow!(
                             "N+1 detection: {} diagnostic(s) found (--nplus1-deny is set)",
                             diagnostics.len()
+                        ));
+                    }
+                }
+
+                if source_schema_error_count > 0 {
+                    return Err(anyhow::anyhow!(
+                        "Source validation: {} schema error(s) found",
+                        source_schema_error_count
+                    ));
+                }
+            }
+
+            Ok(())
+        }
+        Err(e) => {
+            println!("{} {}", "✗ Schema validation failed:".red().bold(), e);
+            Err(anyhow::anyhow!("Schema is invalid"))
+        }
+    }
+}
+
+/// Validate a migration between two schemas.
+pub fn check_migration(old_path: &str, new_path: &str) -> Result<()> {
+    // Load old schema
+    let old_schema = parse_qail_file(old_path)
+        .map_err(|e| anyhow::anyhow!("Failed to parse old schema: {}", e))?;
+
+    // Load new schema
+    let new_schema = parse_qail_file(new_path)
+        .map_err(|e| anyhow::anyhow!("Failed to parse new schema: {}", e))?;
+
+    println!("{}", "✓ Both schemas are valid".green().bold());
+
+    // Compute diff
+    let cmds = diff_schemas_checked(&old_schema, &new_schema)
+        .map_err(|e| anyhow::anyhow!("State-based diff unsupported for this schema pair: {}", e))?;
+
+    if cmds.is_empty() {
+        println!(
+            "{}",
+            "✓ No migration needed - schemas are identical".green()
+        );
+        return Ok(());
+    }
+
+    println!(
+        "{} {} operation(s)",
+        "Migration preview:".cyan().bold(),
+        cmds.len()
+    );
+
+    // Classify operations by safety
+    let mut safe_ops = 0;
+    let mut reversible_ops = 0;
+    let mut destructive_ops = 0;
+
+    for cmd in &cmds {
+        match cmd.action {
+            Action::Make | Action::Alter | Action::AlterAddConstraint | Action::Index => {
+                safe_ops += 1
+            }
+            Action::Set | Action::Mod => reversible_ops += 1,
+            Action::Drop | Action::AlterDrop | Action::AlterDropConstraint | Action::DropIndex => {
+                destructive_ops += 1
+            }
+            _ => {}
+        }
+    }
+
+    if safe_ops > 0 {
+        println!(
+            "  {} {} safe operation(s) (CREATE TABLE, ADD COLUMN, CREATE INDEX)",
+            "✓".green(),
+            safe_ops
+        );
+    }
+    if reversible_ops > 0 {
+        println!(
+            "  {} {} reversible operation(s) (UPDATE, RENAME)",
+            "⚠️ ".yellow(),
+            reversible_ops
+        );
+    }
+    if destructive_ops > 0 {
+        println!(
+            "  {} {} destructive operation(s) (DROP)",
+            "⚠️ ".red(),
+            destructive_ops
+        );
+        println!(
+            "    {} Review carefully before applying!",
+            "⚠ WARNING:".red().bold()
+        );
+    }
+
+    Ok(())
+}
+
+/// Compare two schema .qail files and output migration commands.
+pub fn diff_schemas_cmd(
+    old_path: &str,
+    new_path: &str,
+    format: OutputFormat,
+    dialect: Dialect,
+) -> Result<()> {
+    println!(
+        "{} {} → {}",
+        "Diffing:".cyan(),
+        old_path.yellow(),
+        new_path.yellow()
+    );
+
+    // Load old schema
+    let old_schema = parse_qail_file(old_path)
+        .map_err(|e| anyhow::anyhow!("Failed to parse old schema: {}", e))?;
+
