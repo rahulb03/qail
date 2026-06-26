@@ -230,3 +230,120 @@ impl TableDef {
     /// Builder: add a primary key column.
     pub fn pk(mut self, name: &str, typ: &str) -> Self {
         self.columns.push(ColumnDef {
+            name: name.to_string(),
+            typ: typ.to_string(),
+            nullable: false,
+            primary_key: true,
+        });
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static RELATION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn test_schema_from_qail_schema() {
+        let qail = r#"
+table users (
+    id uuid not null,
+    email varchar not null
+)
+"#;
+
+        let schema = Schema::from_qail_schema(qail).unwrap();
+        assert_eq!(schema.tables.len(), 1);
+        assert_eq!(schema.tables[0].name, "users");
+        assert_eq!(schema.tables[0].columns.len(), 2);
+    }
+
+    #[test]
+    fn test_schema_to_validator() {
+        let schema = Schema {
+            tables: vec![
+                TableDef::new("users")
+                    .pk("id", "uuid")
+                    .column("email", "varchar"),
+            ],
+        };
+
+        let validator = schema.to_validator();
+        assert!(validator.validate_table("users").is_ok());
+        assert!(validator.validate_column("users", "id").is_ok());
+        assert!(validator.validate_column("users", "email").is_ok());
+    }
+
+    #[test]
+    fn test_table_builder() {
+        let table = TableDef::new("orders")
+            .pk("id", "uuid")
+            .column("total", "decimal")
+            .column("status", "varchar");
+
+        assert_eq!(table.columns.len(), 3);
+        assert!(table.columns[0].primary_key);
+    }
+
+    // =========================================================================
+    // First-Class Relations Tests
+    // =========================================================================
+
+    #[test]
+    fn test_build_schema_parses_ref_syntax() {
+        let schema_content = r#"
+table users {
+    id UUID primary_key
+    email TEXT
+}
+
+table posts {
+    id UUID primary_key
+    user_id UUID ref:users.id
+    title TEXT
+}
+"#;
+
+        let schema = crate::build::Schema::parse(schema_content).unwrap();
+
+        // Check tables exist
+        assert!(schema.has_table("users"));
+        assert!(schema.has_table("posts"));
+
+        // Check foreign key was parsed
+        let posts = schema.table("posts").unwrap();
+        assert_eq!(posts.foreign_keys.len(), 1);
+
+        let fk = &posts.foreign_keys[0];
+        assert_eq!(fk.column, "user_id");
+        assert_eq!(fk.ref_table, "users");
+        assert_eq!(fk.ref_column, "id");
+    }
+
+    #[test]
+    fn test_relation_registry_forward_lookup() {
+        let mut registry = RelationRegistry::new();
+        registry.register("posts", "user_id", "users", "id");
+
+        // Forward lookup: posts -> users
+        let result = registry.get("posts", "users");
+        assert!(result.is_some());
+        let (from_col, to_col) = result.unwrap();
+        assert_eq!(from_col, "user_id");
+        assert_eq!(to_col, "id");
+    }
+
+    #[test]
+    fn test_relation_registry_from_build_schema() {
+        let schema_content = r#"
+table users {
+    id UUID
+}
+
+table posts {
+    user_id UUID ref:users.id
+}
+

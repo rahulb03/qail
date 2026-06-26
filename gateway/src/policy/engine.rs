@@ -1059,3 +1059,216 @@ impl PolicyEngine {
                 operation,
                 context,
             ),
+            Expr::ArrayConstructor { elements, .. } | Expr::RowConstructor { elements, .. } => {
+                for element in elements {
+                    Self::enforce_expr_write_refs_for_policies(
+                        element,
+                        policies,
+                        target_refs,
+                        operation,
+                        context,
+                    )?;
+                }
+                Ok(())
+            }
+            Expr::Case {
+                when_clauses,
+                else_value,
+                ..
+            } => {
+                for (condition, value) in when_clauses {
+                    Self::enforce_condition_write_expr_refs_for_policies(
+                        condition,
+                        policies,
+                        target_refs,
+                        operation,
+                        context,
+                    )?;
+                    Self::enforce_expr_write_refs_for_policies(
+                        value,
+                        policies,
+                        target_refs,
+                        operation,
+                        context,
+                    )?;
+                }
+                if let Some(value) = else_value {
+                    Self::enforce_expr_write_refs_for_policies(
+                        value,
+                        policies,
+                        target_refs,
+                        operation,
+                        context,
+                    )?;
+                }
+                Ok(())
+            }
+            Expr::Window {
+                params,
+                filter,
+                partition,
+                order,
+                ..
+            } => {
+                for param in params {
+                    Self::enforce_expr_write_refs_for_policies(
+                        param,
+                        policies,
+                        target_refs,
+                        operation,
+                        context,
+                    )?;
+                }
+                for condition in filter.iter().flatten() {
+                    Self::enforce_condition_write_expr_refs_for_policies(
+                        condition,
+                        policies,
+                        target_refs,
+                        operation,
+                        context,
+                    )?;
+                }
+                for column in partition {
+                    Self::enforce_named_write_expr_ref_for_policies(
+                        policies,
+                        target_refs,
+                        column,
+                        operation,
+                        context,
+                    )?;
+                }
+                for cage in order {
+                    for condition in &cage.conditions {
+                        Self::enforce_condition_write_expr_refs_for_policies(
+                            condition,
+                            policies,
+                            target_refs,
+                            operation,
+                            context,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Subquery { .. }
+            | Expr::Exists { .. }
+            | Expr::Star
+            | Expr::Def { .. }
+            | Expr::Default => Ok(()),
+        }
+    }
+
+    fn enforce_value_write_refs_for_policies(
+        value: &Value,
+        policies: &[&PolicyDef],
+        target_refs: &BTreeSet<String>,
+        operation: OperationType,
+        context: &'static str,
+    ) -> Result<(), GatewayError> {
+        match value {
+            Value::Column(name) => Self::enforce_named_write_expr_ref_for_policies(
+                policies,
+                target_refs,
+                name,
+                operation,
+                context,
+            ),
+            Value::Expr(expr) => Self::enforce_expr_write_refs_for_policies(
+                expr,
+                policies,
+                target_refs,
+                operation,
+                context,
+            ),
+            Value::Array(values) => {
+                for value in values {
+                    Self::enforce_value_write_refs_for_policies(
+                        value,
+                        policies,
+                        target_refs,
+                        operation,
+                        context,
+                    )?;
+                }
+                Ok(())
+            }
+            Value::Function(_) => Err(GatewayError::AccessDenied(format!(
+                "Policy column restrictions cannot inspect {} raw function value",
+                context
+            ))),
+            Value::Subquery(_) => Ok(()),
+            _ => Ok(()),
+        }
+    }
+
+    fn enforce_payload_value_write_expr_policies(
+        cmd: &Qail,
+        policies: &[&PolicyDef],
+        target_refs: &BTreeSet<String>,
+        operation: OperationType,
+    ) -> Result<(), GatewayError> {
+        for cage in &cmd.cages {
+            if !matches!(cage.kind, CageKind::Payload) {
+                continue;
+            }
+            for condition in &cage.conditions {
+                Self::enforce_value_write_refs_for_policies(
+                    &condition.value,
+                    policies,
+                    target_refs,
+                    operation,
+                    "write payload value",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn enforce_conflict_update_expr_policies(
+        cmd: &Qail,
+        policies: &[&PolicyDef],
+        target_refs: &BTreeSet<String>,
+    ) -> Result<(), GatewayError> {
+        let Some(on_conflict) = cmd.on_conflict.as_ref() else {
+            return Ok(());
+        };
+        let ConflictAction::DoUpdate { assignments } = &on_conflict.action else {
+            return Ok(());
+        };
+        for (_, expr) in assignments {
+            Self::enforce_expr_write_refs_for_policies(
+                expr,
+                policies,
+                target_refs,
+                OperationType::Update,
+                "conflict update expression",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn enforce_merge_expr_policies(
+        cmd: &Qail,
+        policies: &[&PolicyDef],
+        target_refs: &BTreeSet<String>,
+        operation: OperationType,
+    ) -> Result<(), GatewayError> {
+        let Some(merge) = cmd.merge.as_ref() else {
+            return Ok(());
+        };
+        for clause in &merge.clauses {
+            match (&clause.action, operation) {
+                (MergeAction::Update { assignments }, OperationType::Update) => {
+                    for (_, expr) in assignments {
+                        Self::enforce_expr_write_refs_for_policies(
+                            expr,
+                            policies,
+                            target_refs,
+                            operation,
+                            "merge update expression",
+                        )?;
+                    }
+                }
+                (MergeAction::Insert { values, .. }, OperationType::Create) => {
+                    for expr in values {
+                        Self::enforce_expr_write_refs_for_policies(
