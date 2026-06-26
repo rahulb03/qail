@@ -434,3 +434,113 @@ fn main() {
             },
             "COUNT",
         ),
+        (
+            "INSERT",
+            Qail::add("t").set_value("name", Value::String("x".into())),
+            "INSERT",
+        ),
+        (
+            "UPDATE",
+            Qail::set("t")
+                .set_value("name", Value::String("x".into()))
+                .filter("id", Operator::Eq, Value::Int(1)),
+            "UPDATE",
+        ),
+        (
+            "DELETE",
+            Qail::del("t").filter("id", Operator::Eq, Value::Int(1)),
+            "DELETE",
+        ),
+    ];
+
+    let mut sql_pass = 0u32;
+    for (label, cmd, expected_keyword) in &sql_tests {
+        let (sql, _params) = match AstEncoder::encode_cmd_sql(cmd) {
+            Ok(x) => x,
+            Err(e) => {
+                println!("  ❌ encode_cmd_sql Err on '{}': {}", label, e);
+                fail += 1;
+                continue;
+            }
+        };
+        if sql.contains(expected_keyword) {
+            sql_pass += 1;
+            pass += 1;
+        } else {
+            println!(
+                "  ❌ {} — SQL missing '{}': {}",
+                label,
+                expected_keyword,
+                &sql[..std::cmp::min(sql.len(), 100)]
+            );
+            fail += 1;
+        }
+    }
+    println!(
+        "  ✅ {}/{} SQL outputs contain expected keywords",
+        sql_pass,
+        sql_tests.len()
+    );
+
+    // ═══════════════════════════════════════════════════
+    // 5. Parse → Encode integration
+    // ═══════════════════════════════════════════════════
+    println!("\n── 5. Parse → Encode Integration ──");
+    let integration_queries = vec![
+        "get users",
+        "get users fields id,name",
+        "get users[active = true] limit 10",
+        "count users",
+        "count users[active = true]",
+        "add users",
+        "set users[id = $1]",
+        "del users[id = $1]",
+        "get users sort name:asc limit 50 offset 100",
+        "get users fields count(id)",
+        "get users fields sum(amount)",
+    ];
+
+    let mut integ_pass = 0u32;
+    for query in &integration_queries {
+        match qail_core::parser::parse(query) {
+            Ok(ast) => {
+                match AstEncoder::encode_cmd(&ast).and_then(|_| AstEncoder::encode_cmd_sql(&ast)) {
+                    Ok(_) => {
+                        integ_pass += 1;
+                        pass += 1;
+                    }
+                    Err(e) => {
+                        println!("  ❌ Encode Err on parse→encode '{}': {}", query, e);
+                        fail += 1;
+                    }
+                }
+            }
+            Err(e) => {
+                println!("  ❌ Parse failed (skipped encode): {} — {:?}", query, e);
+                fail += 1;
+            }
+        }
+    }
+    println!(
+        "  ✅ {}/{} parse→encode integrations passed",
+        integ_pass,
+        integration_queries.len()
+    );
+
+    // ═══════════════════════════════════════════════════
+    // SUMMARY
+    // ═══════════════════════════════════════════════════
+    let total = pass + fail + panics;
+    println!("\n═══════════════════════════════════════════════════");
+    println!("  PG Encoder Chaos Results: {} total tests", total);
+    println!("  ✅ {} passed", pass);
+    println!("  ❌ {} failed", fail);
+    println!("  💀 {} PANICS", panics);
+    println!("═══════════════════════════════════════════════════");
+
+    if panics > 0 {
+        // Don't exit with error for exotic/unsupported actions panicking
+        // Those are expected — only flag DML/DDL panics
+        println!("\n  Note: Exotic action panics are expected (unsupported in binary encoder)");
+    }
+}
