@@ -338,3 +338,117 @@ pub async fn run_worker(poll_interval_ms: u64, batch_size: u32) -> Result<()> {
                         );
                         tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
                     }
+                }
+            }
+            continue;
+        }
+
+        // Periodic janitor: recover zombie jobs every 60 seconds
+        if last_janitor_run.elapsed().as_secs() >= JANITOR_INTERVAL_SECS {
+            if let Ok(recovered) = recover_stale_jobs(&mut pg).await
+                && recovered > 0
+            {
+                println!("🧹 Janitor: Recovered {} zombie jobs", recovered);
+            }
+            last_janitor_run = Instant::now();
+        }
+
+        // Poll for pending items
+        let items = match fetch_pending_items(&mut pg, batch_size).await {
+            Ok(items) => {
+                consecutive_errors = 0;
+                items
+            }
+            Err(e) => {
+                consecutive_errors += 1;
+                println!(
+                    "{} PostgreSQL poll failed: {} (consecutive: {})",
+                    "!".yellow(),
+                    e,
+                    consecutive_errors
+                );
+                tokio::time::sleep(poll_interval).await;
+                continue;
+            }
+        };
+
+        if items.is_empty() {
+            tokio::time::sleep(poll_interval).await;
+            continue;
+        }
+
+        println!("{} Processing {} items...", "→".cyan(), items.len());
+
+        for item in items {
+            let result =
+                process_item(&item, &sync_rules, &mut pg, &mut qdrant, &embedding_model).await;
+
+            match result {
+                Ok(_) => {
+                    if let Err(e) = mark_processed(&mut pg, item.id).await {
+                        println!(
+                            "{} Failed to mark item {} as processed: {}",
+                            "!".yellow(),
+                            item.id,
+                            e
+                        );
+                    } else {
+                        total_processed += 1;
+                    }
+                    consecutive_errors = 0;
+                }
+                Err(e) => {
+                    let error_str = e.to_string();
+                    // Check if this is a connection error
+                    if error_str.contains("Connection")
+                        || error_str.contains("refused")
+                        || error_str.contains("broken pipe")
+                    {
+                        consecutive_errors += 1;
+                        println!(
+                            "{} Connection error on item {}: {} (consecutive: {})",
+                            "!".yellow(),
+                            item.id,
+                            e,
+                            consecutive_errors
+                        );
+                    }
+                    if let Err(mark_err) = mark_failed(&mut pg, item.id, &error_str).await {
+                        println!(
+                            "{} Failed to mark item {} as failed: {}",
+                            "!".yellow(),
+                            item.id,
+                            mark_err
+                        );
+                    } else {
+                        println!("{} Failed item {}: {}", "✗".red(), item.id, e);
+                    }
+                }
+            }
+        }
+
+        let elapsed = start_time.elapsed().as_secs();
+        let rate = total_processed
+            .checked_div(elapsed)
+            .unwrap_or(total_processed);
+        println!(
+            "{} Processed {} total ({}/sec)",
+            "✓".green(),
+            total_processed,
+            rate
+        );
+    }
+
+    // Graceful shutdown complete
+    println!(
+        "✅ Graceful shutdown complete. Processed {} total items.",
+        total_processed
+    );
+    Ok(())
+}
+
+fn load_config() -> Result<WorkerConfig> {
+    let config_path = Path::new("qail.toml");
+    if !config_path.exists() {
+        anyhow::bail!("qail.toml not found. Run 'qail init' first.");
+    }
