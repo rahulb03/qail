@@ -465,3 +465,119 @@ impl PgConnection {
             output_plugin,
             temporary,
             two_phase,
+        )?;
+        let rows = self.simple_query(&sql).await?;
+        let row = rows.first().ok_or_else(|| {
+            PgError::Protocol("CREATE_REPLICATION_SLOT returned no rows".to_string())
+        })?;
+        parse_create_slot_row(row)
+    }
+
+    /// Drop a replication slot.
+    ///
+    /// `wait=true` uses `DROP_REPLICATION_SLOT <slot> WAIT`.
+    pub async fn drop_replication_slot(&mut self, slot_name: &str, wait: bool) -> PgResult<()> {
+        self.ensure_replication_mode("DROP_REPLICATION_SLOT")?;
+        self.ensure_replication_control_idle("DROP_REPLICATION_SLOT")?;
+        let sql = build_drop_replication_slot_sql(slot_name, wait)?;
+        self.execute_simple(&sql).await
+    }
+
+    /// Start logical replication in CopyBoth mode.
+    ///
+    /// Requires a connection started with `replication=database`.
+    pub async fn start_logical_replication(
+        &mut self,
+        slot_name: &str,
+        start_lsn: &str,
+        options: &[ReplicationOption],
+    ) -> PgResult<ReplicationStreamStart> {
+        self.ensure_replication_mode("START_REPLICATION")?;
+        if self.replication_stream_active {
+            return Err(PgError::Protocol(
+                "logical replication stream already active".to_string(),
+            ));
+        }
+        let sql = build_start_logical_replication_sql(slot_name, start_lsn, options)?;
+        let bytes = PgEncoder::try_encode_query_string(&sql)?;
+        self.send_bytes(&bytes).await?;
+
+        let mut startup_error: Option<PgError> = None;
+        loop {
+            let msg = self.recv().await?;
+            match msg {
+                BackendMessage::CopyBothResponse {
+                    format,
+                    column_formats,
+                } => {
+                    if let Some(err) = startup_error {
+                        return return_with_desync(self, err);
+                    }
+                    if format != 0 {
+                        return return_with_desync(
+                            self,
+                            PgError::Protocol(format!(
+                                "START_REPLICATION returned unsupported CopyBothResponse format {} (expected 0/text)",
+                                format
+                            )),
+                        );
+                    }
+                    if !column_formats.is_empty() {
+                        return return_with_desync(
+                            self,
+                            PgError::Protocol(format!(
+                                "START_REPLICATION returned unexpected CopyBothResponse column formats (expected none, got {})",
+                                column_formats.len()
+                            )),
+                        );
+                    }
+                    self.replication_stream_active = true;
+                    self.last_replication_wal_end = None;
+                    return Ok(ReplicationStreamStart {
+                        format,
+                        column_formats,
+                    });
+                }
+                BackendMessage::ReadyForQuery(_) => {
+                    return return_with_desync(
+                        self,
+                        startup_error.unwrap_or_else(|| {
+                            PgError::Protocol(
+                                "START_REPLICATION ended before CopyBothResponse".to_string(),
+                            )
+                        }),
+                    );
+                }
+                BackendMessage::ErrorResponse(err) => {
+                    if startup_error.is_none() {
+                        startup_error = Some(PgError::QueryServer(err.into()));
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("start replication", &other),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Receive the next logical replication stream message.
+    ///
+    /// Uses a no-timeout read path so idle periods do not fail the stream.
+    pub async fn recv_replication_message(&mut self) -> PgResult<ReplicationStreamMessage> {
+        self.ensure_replication_mode("recv_replication_message")?;
+        if !self.replication_stream_active {
+            return Err(PgError::Protocol(
+                "replication stream is not active; call START_REPLICATION first".to_string(),
+            ));
+        }
+        loop {
+            let msg = self.recv_without_timeout().await?;
+            match msg {
+                BackendMessage::CopyData(payload) => match parse_copy_data_message(&payload) {
+                    Ok(ReplicationStreamMessage::XLogData(x)) => {
+                        self.advance_replication_wal_end("XLogData", x.wal_end)?;
+                        return Ok(ReplicationStreamMessage::XLogData(x));
