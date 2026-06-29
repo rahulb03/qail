@@ -175,3 +175,181 @@ impl Schema {
             std::fs::read_to_string(path).map_err(|e| format!("Failed to read file: {}", e))?;
         Self::parse(&content)
     }
+}
+
+impl TableDef {
+    /// Find a column by name
+    pub fn find_column(&self, name: &str) -> Option<&ColumnDef> {
+        self.columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Generate CREATE TABLE IF NOT EXISTS SQL (AST-native DDL).
+    pub fn to_ddl(&self) -> String {
+        let mut sql = format!("CREATE TABLE IF NOT EXISTS {} (\n", self.name);
+
+        let mut col_defs = Vec::new();
+        for col in &self.columns {
+            let mut line = format!("    {}", col.name);
+
+            // Type with params
+            let mut typ = col.typ.to_uppercase();
+            if let Some(params) = &col.type_params {
+                typ = format!("{}({})", typ, params.join(", "));
+            }
+            if col.is_array {
+                typ.push_str("[]");
+            }
+            line.push_str(&format!(" {}", typ));
+
+            // Constraints
+            if col.primary_key {
+                line.push_str(" PRIMARY KEY");
+            }
+            if !col.nullable && !col.primary_key && !col.is_serial {
+                line.push_str(" NOT NULL");
+            }
+            if col.unique && !col.primary_key {
+                line.push_str(" UNIQUE");
+            }
+            if let Some(ref default) = col.default_value {
+                line.push_str(&format!(" DEFAULT {}", default));
+            }
+            if let Some(ref refs) = col.references {
+                line.push_str(&format!(" REFERENCES {}", refs));
+            }
+            if let Some(ref check) = col.check {
+                line.push_str(&format!(" CHECK({})", check));
+            }
+
+            col_defs.push(line);
+        }
+
+        sql.push_str(&col_defs.join(",\n"));
+        sql.push_str("\n)");
+        sql
+    }
+}
+
+// =============================================================================
+// Parsing Combinators
+// =============================================================================
+
+/// Parse identifier (table/column name)
+fn identifier(input: &str) -> IResult<&str, &str> {
+    let (remaining, ident) =
+        take_while1(|c: char| c.is_ascii_alphanumeric() || c == '_').parse(input)?;
+    if ident
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        Ok((remaining, ident))
+    } else {
+        Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Alpha,
+        )))
+    }
+}
+
+/// Skip whitespace and comments (both `--` and `#` styles)
+fn ws_and_comments(input: &str) -> IResult<&str, ()> {
+    let (input, _) = many0(alt((
+        map(multispace1, |_| ()),
+        map((tag("--"), not_line_ending), |_| ()),
+        map((tag("#"), not_line_ending), |_| ()),
+    )))
+    .parse(input)?;
+    Ok((input, ()))
+}
+
+struct TypeInfo {
+    name: String,
+    params: Option<Vec<String>>,
+    is_array: bool,
+    is_serial: bool,
+}
+
+/// Parse column type with optional params and array suffix
+/// Handles: varchar(255), decimal(10,2), text[], serial, bigserial
+fn parse_type_info(input: &str) -> IResult<&str, TypeInfo> {
+    let (input, type_name) =
+        take_while1(|c: char| c.is_alphanumeric() || c == '_' || c == '.').parse(input)?;
+    if !is_identifier_path(type_name) {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Alpha,
+        )));
+    }
+
+    let (input, params) = if let Some(after_open) = input.strip_prefix('(') {
+        let Some(paren_end) = after_open.find(')') else {
+            return Err(nom::Err::Error(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::Char,
+            )));
+        };
+        let param_str = &after_open[..paren_end];
+        let Ok(params) = split_top_level_csv(param_str) else {
+            return Err(nom::Err::Error(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::SeparatedList,
+            )));
+        };
+        if params.is_empty() {
+            return Err(nom::Err::Error(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::SeparatedList,
+            )));
+        }
+        (&after_open[paren_end + 1..], Some(params))
+    } else {
+        (input, None)
+    };
+
+    let (input, is_array) = if let Some(stripped) = input.strip_prefix("[]") {
+        (stripped, true)
+    } else {
+        (input, false)
+    };
+
+    let lower = type_name.to_lowercase();
+    let is_serial = lower == "serial" || lower == "bigserial" || lower == "smallserial";
+
+    Ok((
+        input,
+        TypeInfo {
+            name: lower,
+            params,
+            is_array,
+            is_serial,
+        },
+    ))
+}
+
+fn is_identifier_path(path: &str) -> bool {
+    let mut seen = false;
+    for part in path.split('.') {
+        seen = true;
+        let mut chars = part.chars();
+        match chars.next() {
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+            _ => return false,
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return false;
+        }
+    }
+    seen
+}
+
+/// Parse constraint text until comma or closing paren (handling nested parens)
+fn constraint_text(input: &str) -> IResult<&str, &str> {
+    let mut paren_depth = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut end = 0;
+    let mut iter = input.char_indices().peekable();
+
