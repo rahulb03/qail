@@ -467,3 +467,121 @@ pub(crate) fn validate_read_only_subquery(query: &Qail) -> Option<String> {
         }
         if let Some(recursive_query) = &cte.recursive_query
             && let Some(error) = validate_read_only_subquery(recursive_query)
+        {
+            return Some(error);
+        }
+    }
+    for (_, set_query) in &query.set_ops {
+        if let Some(error) = validate_read_only_subquery(set_query) {
+            return Some(error);
+        }
+    }
+    if let Some(source_query) = &query.source_query
+        && let Some(error) = validate_read_only_subquery(source_query)
+    {
+        return Some(error);
+    }
+    if let Some(returning) = &query.returning {
+        for expr in returning {
+            if let Some(error) = validate_read_only_expr(expr) {
+                return Some(error);
+            }
+        }
+    }
+
+    None
+}
+
+fn validate_read_only_condition(condition: &Condition) -> Option<String> {
+    validate_read_only_expr(&condition.left).or_else(|| validate_read_only_value(&condition.value))
+}
+
+fn validate_read_only_value(value: &Value) -> Option<String> {
+    match value {
+        Value::Subquery(query) => validate_read_only_subquery(query),
+        Value::Expr(expr) => validate_read_only_expr(expr),
+        Value::Array(values) => values.iter().find_map(validate_read_only_value),
+        _ => None,
+    }
+}
+
+fn validate_read_only_expr(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Case {
+            when_clauses,
+            else_value,
+            ..
+        } => {
+            for (condition, value) in when_clauses {
+                if let Some(error) = validate_read_only_condition(condition)
+                    .or_else(|| validate_read_only_expr(value))
+                {
+                    return Some(error);
+                }
+            }
+            else_value
+                .as_ref()
+                .and_then(|expr| validate_read_only_expr(expr))
+        }
+        Expr::Binary { left, right, .. } => {
+            validate_read_only_expr(left).or_else(|| validate_read_only_expr(right))
+        }
+        Expr::FunctionCall { args, .. } => args.iter().find_map(validate_read_only_expr),
+        Expr::SpecialFunction { args, .. } => args
+            .iter()
+            .find_map(|(_, expr)| validate_read_only_expr(expr)),
+        Expr::Cast { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::FunctionArg { value: expr, .. } => validate_read_only_expr(expr),
+        Expr::ArrayConstructor { elements, .. } | Expr::RowConstructor { elements, .. } => {
+            elements.iter().find_map(validate_read_only_expr)
+        }
+        Expr::Subscript { expr, index, .. } => {
+            validate_read_only_expr(expr).or_else(|| validate_read_only_expr(index))
+        }
+        Expr::ArraySlice {
+            expr, lower, upper, ..
+        } => validate_read_only_expr(expr).or_else(|| {
+            [lower, upper]
+                .into_iter()
+                .flatten()
+                .find_map(|bound| validate_read_only_expr(bound))
+        }),
+        Expr::Subquery { query, .. } | Expr::Exists { query, .. } => {
+            validate_read_only_subquery(query)
+        }
+        _ => None,
+    }
+}
+
+fn render_function_name(name: &str) -> Option<String> {
+    if name.is_empty()
+        || name.contains('\0')
+        || name.split('.').any(str::is_empty)
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+    {
+        None
+    } else {
+        Some(name.to_uppercase())
+    }
+}
+
+fn render_sql_keyword(keyword: &str) -> Option<String> {
+    if keyword.is_empty()
+        || keyword.contains('\0')
+        || !keyword
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'_')
+    {
+        None
+    } else {
+        Some(keyword.to_uppercase())
+    }
+}
+
+fn checked_sql_type_fragment(fragment: &str) -> Option<String> {
+    let fragment = fragment.trim();
+    if fragment.is_empty()
