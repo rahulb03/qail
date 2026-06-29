@@ -138,3 +138,144 @@ Snapshot runs: **March 25, 2026** (`--release`, `BATTLE_ITERATIONS=200`, warmup 
 - **Schema used:** current `swb_staging_local` schema (`odyssey_connections` + `harbors`) with a 2×LEFT JOIN shape.
 - **Equivalence gate:** benchmark aborts if any approach does not produce the same canonical payload.
 - **Cache equalization:** global warmup before timed runs.
+- **Config emitted:** `iterations`, per-approach warmup, and run order are printed in output.
+- **RTT simulation knob:** `BATTLE_SIMULATED_RTT_US` injects per-query transport delay in the harness.
+- **Measured stats:** median + p95 (and avg in raw output), query count per request, JSON bytes for REST variants.
+
+</details>
+
+---
+
+## Quick Start
+
+```rust
+use qail_core::prelude::*;
+use qail_pg::PgDriver;
+
+// Connect
+let mut driver = PgDriver::connect("localhost", 5432, "user", "mydb").await?;
+
+// Multi-tenant: scope every query to this tenant
+qail_core::rls::init_scope_registries_from_tables(
+    &[("orders", "tenant_id"), ("users", "tenant_id")],
+    &[],
+)?;
+let ctx = RlsContext::tenant(tenant_id);
+
+// Build & execute
+let orders = Qail::get("orders")
+    .columns(["id", "total", "status"])
+    .join(JoinKind::Left, "users", "orders.user_id", "users.id")
+    .column("users.email AS customer_email")
+    .eq("orders.status", "paid")
+    .order_by("orders.created_at", Desc)
+    .limit(25)
+    .with_rls(&ctx)?;  // ← tenant-scoped automatically
+
+let rows = driver.fetch_all(&orders).await?;
+```
+
+### CLI
+
+```bash
+cargo install qail
+
+qail init --name myapp --mode postgres --url postgres://localhost/mydb
+qail exec "get users'id'email[active=true]" --url postgres://localhost/mydb
+qail pull postgres://localhost/mydb              # Introspect → schema.qail
+qail diff _ schema.qail --live --url postgres://...    # Drift detection
+qail migrate apply --phase expand                # Add compatible schema
+qail migrate apply --phase backfill              # Move data in chunks
+qail migrate apply --phase contract --codebase ./src # Remove old shape safely
+qail types schema.qail > src/generated/schema.rs # Typed codegen
+```
+
+---
+
+## Why Qail > String SQL
+
+### 🔐 Security Is Compiled In
+
+| Threat | String SQL | Qail |
+|--------|-----------|------|
+| SQL injection | Possible (one mistake) | **Prevented on AST path** (no app-side SQL interpolation) |
+| Tenant data leak | Missing WHERE clause | **RLS injected automatically** |
+| Query abuse | Unbounded depth/joins | **AST validates at compile time** |
+| IDOR | Must check per endpoint | **Tenant isolation built into protocol** |
+
+```rust
+// RLS: tenant-first constructors
+// Declare the complete registry once at application startup.
+qail_core::rls::init_scope_registries_from_tables(&[("bookings", "tenant_id")], &[])?;
+let ctx = RlsContext::tenant(tenant_id);            // Single tenant (preferred)
+let ctx = RlsContext::global();                     // Shared data (tenant_id IS NULL)
+let token = SuperAdminToken::for_system_process("admin");
+let ctx = RlsContext::super_admin(token);           // Full bypass (internal only)
+
+// Every query can be automatically scoped
+let bookings = Qail::get("bookings").with_rls(&ctx)?;  // ← no manual WHERE needed
+```
+
+### 🔗 Compile-Time Relation Safety
+
+Invalid joins fail at compile time, not at 3am in production:
+
+```rust
+use schema::{users, posts};
+
+// ✅ Compiles — tables are related via ref:users.id
+Qail::typed(users::table)
+    .join_related(posts::table)
+    .typed_column(users::email())
+    .typed_eq(users::active(), true)
+
+// ❌ Compile Error — no RelatedTo<Products> impl
+Qail::typed(users::table).join_related(products::table)
+```
+
+### 🛡️ Protected Columns
+
+Compile-time data governance — sensitive columns require capability proof:
+
+```rust
+let admin_cap = CapabilityProvider::mint_admin();  // After JWT verification
+
+Qail::get(users::table)
+    .with_cap(&admin_cap)
+    .column(users::email)                    // Public — always allowed
+    .column_protected(users::password_hash)  // Protected — requires cap
+```
+
+---
+
+## Qail Gateway
+
+Auto-REST API server with zero backend code. Point it at a Postgres database, get a full API:
+
+```
+GET    /api/{table}?expand=users&sort=-created_at&limit=10
+GET    /api/{table}/:id
+POST   /api/{table}
+PATCH  /api/{table}/:id
+DELETE /api/{table}/:id
+GET    /api/{table}/_explain    # EXPLAIN ANALYZE
+GET    /api/{table}/aggregate   # count, sum, avg, min, max
+```
+
+**A complete REST API layer for PostgreSQL:**
+
+- ✅ Auto-REST CRUD for all tables
+- ✅ FK-based JOIN expansion (`?expand=`) + nested expansion
+- ✅ Full-text search (`?search=`)
+- ✅ WebSocket subscriptions + live queries
+- ✅ Event triggers (mutation → webhook with retry)
+- ✅ JWT auth (HS256/RS256) + API key auth
+- ✅ Native access policy + column permissions
+- ✅ Query allow-listing + complexity limits
+- ✅ Prometheus metrics + request tracing
+- ✅ NDJSON streaming + cursor pagination
+- ✅ OpenAPI spec generation
+
+---
+
+## Architecture
