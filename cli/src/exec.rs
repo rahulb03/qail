@@ -329,3 +329,114 @@ pub async fn run_exec(config: ExecConfig) -> Result<()> {
         if matches!(ast.action, Action::Get) {
             // SELECT query — use query_ast to get rows back
             match driver.query_ast(ast).await {
+                Ok(result) => {
+                    if config.json {
+                        // JSON output mode — clean, pipe-friendly
+                        let mut json_rows: Vec<String> = Vec::new();
+                        for row in &result.rows {
+                            let fields: Vec<String> = result
+                                .columns
+                                .iter()
+                                .enumerate()
+                                .map(|(j, col)| {
+                                    let val = row
+                                        .get(j)
+                                        .and_then(|v| v.as_ref())
+                                        .map(|s| {
+                                            format!(
+                                                "\"{}\"",
+                                                s.replace('\\', "\\\\").replace('"', "\\\"")
+                                            )
+                                        })
+                                        .unwrap_or_else(|| "null".to_string());
+                                    format!("\"{}\":{}", col, val)
+                                })
+                                .collect();
+                            json_rows.push(format!("{{{}}}", fields.join(",")));
+                        }
+                        println!("[{}]", json_rows.join(","));
+                        success_count += 1;
+                    } else {
+                        println!("{}", "✓".green());
+                        success_count += 1;
+
+                        if result.columns.is_empty() {
+                            println!("  {}", "(no columns)".dimmed());
+                        } else {
+                            // Calculate column widths
+                            let mut widths: Vec<usize> =
+                                result.columns.iter().map(|c| c.len()).collect();
+                            for row in &result.rows {
+                                for (j, col) in row.iter().enumerate() {
+                                    if j < widths.len() {
+                                        let len = col.as_ref().map(|s| s.len()).unwrap_or(1); // "∅"
+                                        if len > widths[j] {
+                                            widths[j] = len;
+                                        }
+                                    }
+                                }
+                            }
+                            // Cap column widths at 40 chars for readability
+                            for w in widths.iter_mut() {
+                                if *w > 40 {
+                                    *w = 40;
+                                }
+                            }
+
+                            // Print header
+                            println!();
+                            let header: Vec<String> = result
+                                .columns
+                                .iter()
+                                .enumerate()
+                                .map(|(j, c)| format!("{:<width$}", c, width = widths[j]))
+                                .collect();
+                            println!("  {}", header.join(" │ ").cyan().bold());
+
+                            // Print separator
+                            let sep: Vec<String> = widths.iter().map(|w| "─".repeat(*w)).collect();
+                            println!("  {}", sep.join("─┼─").dimmed());
+
+                            // Print rows
+                            for row in &result.rows {
+                                let cells: Vec<String> = row
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(j, col)| {
+                                        let val = col
+                                            .as_ref()
+                                            .map(|s| {
+                                                if s.len() > 40 {
+                                                    format!("{}…", &s[..39])
+                                                } else {
+                                                    s.clone()
+                                                }
+                                            })
+                                            .unwrap_or_else(|| "∅".to_string());
+                                        let w = if j < widths.len() {
+                                            widths[j]
+                                        } else {
+                                            val.len()
+                                        };
+                                        format!("{:<width$}", val, width = w)
+                                    })
+                                    .collect();
+                                println!("  {}", cells.join(" │ "));
+                            }
+
+                            // Row count
+                            println!(
+                                "\n  {} {} row(s)",
+                                "→".dimmed(),
+                                result.rows.len().to_string().green()
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!("{} {}", "✗".red(), e.to_string().red());
+                    error_count += 1;
+
+                    if config.tx {
+                        println!("{} Rolling back transaction...", "⚠️".yellow());
+                        let _ = driver.rollback().await;

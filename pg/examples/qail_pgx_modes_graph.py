@@ -252,3 +252,131 @@ def build_rounds_svg(rows: List[RoundSample], out_path: Path) -> None:
     panel_h = 240
     panel_gap = 35
     max_round = max(row.round_index for row in rows)
+    parts = svg_header(width, height)
+    parts.append(f'<rect width="{width}" height="{height}" fill="#f8fafc"/>')
+    parts.append('<text x="40" y="38" class="title">Per-Round Throughput</text>')
+    parts.append('<text x="40" y="58" class="subtitle">Each panel uses its own y-scale; dots show individual rounds</text>')
+
+    for panel_idx, mode in enumerate(("single", "pipeline", "pool10")):
+        panel_top = top + panel_idx * (panel_h + panel_gap)
+        panel_bottom = panel_top + panel_h
+        panel_rows = [row for row in rows if row.mode == mode]
+        max_qps = max(row.qps for row in panel_rows) * 1.08
+        min_qps = min(row.qps for row in panel_rows) * 0.96
+        x0 = left
+        x1 = width - right
+        parts.append(f'<text x="{left}" y="{panel_top - 14}" class="label">{MODE_TITLES[mode]}</text>')
+        for i in range(5):
+            frac = i / 4
+            y = panel_bottom - panel_h * frac
+            value = min_qps + (max_qps - min_qps) * frac
+            parts.append(f'<line x1="{x0}" y1="{y:.1f}" x2="{x1}" y2="{y:.1f}" class="grid"/>')
+            parts.append(f'<text x="{left - 12}" y="{y + 4:.1f}" text-anchor="end" class="small">{fmt_qps(value)}</text>')
+        parts.append(f'<line x1="{x0}" y1="{panel_bottom}" x2="{x1}" y2="{panel_bottom}" class="axis"/>')
+        parts.append(f'<line x1="{x0}" y1="{panel_top}" x2="{x0}" y2="{panel_bottom}" class="axis"/>')
+
+        for r in range(1, max_round + 1):
+            x = x0 + (x1 - x0) * (r - 1) / max(1, max_round - 1)
+            parts.append(f'<text x="{x:.1f}" y="{panel_bottom + 18}" text-anchor="middle" class="small">{r}</text>')
+
+        for runner in RUNNERS:
+            pts = []
+            runner_rows = sorted((row for row in panel_rows if row.runner == runner), key=lambda row: row.round_index)
+            for row in runner_rows:
+                x = x0 + (x1 - x0) * (row.round_index - 1) / max(1, max_round - 1)
+                y = panel_bottom - panel_h * ((row.qps - min_qps) / (max_qps - min_qps))
+                pts.append((x, y, row.qps))
+            parts.append(
+                '<polyline fill="none" stroke="{color}" stroke-width="2.5" points="{pts}"/>'.format(
+                    color=COLORS[runner],
+                    pts=" ".join(f"{x:.1f},{y:.1f}" for x, y, _ in pts),
+                )
+            )
+            for x, y, qps in pts:
+                parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3.5" fill="{COLORS[runner]}"/>')
+
+    legend_x = width - 280
+    legend_y = 34
+    for idx, runner in enumerate(RUNNERS):
+        y = legend_y + idx * 18
+        parts.append(f'<rect x="{legend_x}" y="{y - 10}" width="12" height="12" fill="{COLORS[runner]}" rx="2"/>')
+        parts.append(f'<text x="{legend_x + 20}" y="{y}" class="label">{runner}</text>')
+
+    parts.append("</svg>")
+    out_path.write_text("\n".join(parts))
+
+
+def write_index(summary: List[dict], output_dir: Path, log_path: Path) -> None:
+    table_rows = []
+    for item in summary:
+        table_rows.append(
+            "<tr>"
+            f"<td>{item['mode']}</td>"
+            f"<td>{item['runner']}</td>"
+            f"<td>{fmt_qps(item['median_qps'])}</td>"
+            f"<td>{fmt_qps(item['p95_qps'])}</td>"
+            f"<td>{item['cv_percent']:.2f}%</td>"
+            "</tr>"
+        )
+
+    html = f"""<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>qail/pgx benchmark graphs</title>
+<style>
+body {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin: 24px; background: #f8fafc; color: #111827; }}
+h1, h2 {{ margin: 0 0 12px 0; }}
+img {{ max-width: 100%; border: 1px solid #d1d5db; background: white; }}
+table {{ border-collapse: collapse; margin: 18px 0; background: white; }}
+th, td {{ border: 1px solid #d1d5db; padding: 8px 10px; text-align: right; }}
+th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) {{ text-align: left; }}
+a {{ color: #0f766e; }}
+</style>
+<h1>qail / pgx benchmark graphs</h1>
+<p>Source log: <a href="{log_path.name}">{log_path.name}</a></p>
+<h2>Summary</h2>
+<table>
+<tr><th>mode</th><th>runner</th><th>median q/s</th><th>p95 q/s</th><th>cv</th></tr>
+{''.join(table_rows)}
+</table>
+<h2>Medians</h2>
+<img src="medians.svg" alt="Median throughput graph">
+<h2>Rounds</h2>
+<img src="rounds.svg" alt="Per-round throughput graph">
+</html>
+"""
+    (output_dir / "index.html").write_text(html)
+
+
+def print_summary(summary: List[dict], output_dir: Path) -> None:
+    print("mode      runner     median_qps   p95_qps   cv")
+    for item in summary:
+        print(
+            f"{item['mode']:<9} {item['runner']:<9} {item['median_qps']:>10.0f} {item['p95_qps']:>9.0f} {item['cv_percent']:>6.2f}%"
+        )
+    print(f"\nArtifacts: {output_dir}")
+
+
+def main() -> None:
+    args = parse_args()
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    log_path = args.input if args.input else run_benchmark(args.rounds, args.output_dir)
+    if args.input:
+        copied = args.output_dir / log_path.name
+        copied.write_text(log_path.read_text())
+        log_path = copied
+
+    rows = parse_log(log_path)
+    summary = summarize(rows)
+
+    write_rounds_csv(rows, args.output_dir / "rounds.csv")
+    write_summary_csv(summary, args.output_dir / "summary.csv")
+    build_medians_svg(summary, args.output_dir / "medians.svg")
+    build_rounds_svg(rows, args.output_dir / "rounds.svg")
+    write_index(summary, args.output_dir, log_path)
+    print_summary(summary, args.output_dir)
+
+
+if __name__ == "__main__":
+    main()
