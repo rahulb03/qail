@@ -454,3 +454,118 @@ impl QailConfig {
             .ok_or_else(|| ConfigError::Invalid("root must be a TOML table".to_string()))?;
 
         Ok(Self {
+            project: parse_project(root)?,
+            postgres: parse_postgres(root)?,
+            qdrant: parse_qdrant(root)?,
+            gateway: parse_gateway(root)?,
+            access: parse_access(root)?,
+            sync: parse_sync(root)?,
+        })
+    }
+}
+
+fn parse_project(root: &toml::Table) -> ConfigResult<ProjectConfig> {
+    let mut cfg = ProjectConfig::default();
+    let Some(tbl) = subtable(root, "project")? else {
+        return Ok(cfg);
+    };
+
+    if let Some(v) = opt_string(tbl, "project", "name")? {
+        cfg.name = v;
+    }
+    if let Some(v) = opt_string(tbl, "project", "mode")? {
+        cfg.mode = v;
+    }
+    cfg.schema = opt_string(tbl, "project", "schema")?;
+    cfg.migrations_dir = opt_string(tbl, "project", "migrations_dir")?;
+    cfg.schema_strict_manifest = opt_bool(tbl, "project", "schema_strict_manifest")?;
+
+    Ok(cfg)
+}
+
+fn parse_postgres(root: &toml::Table) -> ConfigResult<PostgresConfig> {
+    let mut cfg = PostgresConfig::default();
+    let Some(tbl) = subtable(root, "postgres")? else {
+        return Ok(cfg);
+    };
+
+    if let Some(v) = opt_string(tbl, "postgres", "url")? {
+        cfg.url = v;
+    }
+    if let Some(v) = opt_usize(tbl, "postgres", "max_connections")? {
+        cfg.max_connections = v;
+    }
+    if let Some(v) = opt_usize(tbl, "postgres", "min_connections")? {
+        cfg.min_connections = v;
+    }
+    if let Some(v) = opt_u64(tbl, "postgres", "idle_timeout_secs")? {
+        cfg.idle_timeout_secs = v;
+    }
+    if let Some(v) = opt_u64(tbl, "postgres", "acquire_timeout_secs")? {
+        cfg.acquire_timeout_secs = v;
+    }
+    if let Some(v) = opt_u64(tbl, "postgres", "connect_timeout_secs")? {
+        cfg.connect_timeout_secs = v;
+    }
+    if let Some(v) = opt_bool(tbl, "postgres", "test_on_acquire")? {
+        cfg.test_on_acquire = v;
+    }
+    if let Some(v) = opt_bool(tbl, "postgres", "io_uring")? {
+        cfg.io_uring = v;
+    }
+    cfg.ssh = opt_string(tbl, "postgres", "ssh")?;
+
+    cfg.rls = if let Some(rls_tbl) = nested_table(tbl, "postgres", "rls")? {
+        Some(RlsConfig {
+            default_role: opt_string(rls_tbl, "postgres.rls", "default_role")?,
+            super_admin_role: opt_string(rls_tbl, "postgres.rls", "super_admin_role")?,
+        })
+    } else {
+        None
+    };
+
+    Ok(cfg)
+}
+
+fn parse_qdrant(root: &toml::Table) -> ConfigResult<Option<QdrantConfig>> {
+    let Some(tbl) = subtable(root, "qdrant")? else {
+        return Ok(None);
+    };
+
+    let mut cfg = QdrantConfig::default();
+
+    if let Some(v) = opt_string(tbl, "qdrant", "url")? {
+        cfg.url = v;
+    }
+    cfg.grpc = opt_string(tbl, "qdrant", "grpc")?;
+    if let Some(v) = opt_usize(tbl, "qdrant", "max_connections")? {
+        cfg.max_connections = v;
+    }
+    cfg.tls = opt_bool(tbl, "qdrant", "tls")?;
+
+    Ok(Some(cfg))
+}
+
+fn parse_gateway(root: &toml::Table) -> ConfigResult<Option<GatewayConfig>> {
+    let Some(tbl) = subtable(root, "gateway")? else {
+        return Ok(None);
+    };
+
+    let mut cfg = GatewayConfig::default();
+
+    if let Some(v) = opt_string(tbl, "gateway", "bind")? {
+        cfg.bind = v;
+    }
+    if let Some(v) = opt_bool(tbl, "gateway", "cors")? {
+        cfg.cors = v;
+    }
+    cfg.cors_allowed_origins = opt_string_vec(tbl, "gateway", "cors_allowed_origins")?;
+    cfg.policy = opt_string(tbl, "gateway", "policy")?;
+    if let Some(v) = opt_usize(tbl, "gateway", "max_expand_depth")? {
+        cfg.max_expand_depth = v;
+    }
+    cfg.blocked_tables = opt_string_vec(tbl, "gateway", "blocked_tables")?;
+    cfg.allowed_tables = opt_string_vec(tbl, "gateway", "allowed_tables")?;
+
+    cfg.cache = if let Some(cache_tbl) = nested_table(tbl, "gateway", "cache")? {
+        let mut cache = CacheConfig::default();

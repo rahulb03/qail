@@ -572,3 +572,118 @@ impl PgWorkflowStore {
         }
         if self.timeout_claim_ttl.is_zero() {
             return Err(WorkflowError::Other(
+                "Workflow timeout claim TTL must be greater than zero".to_string(),
+            ));
+        }
+
+        match &self.backend {
+            PgWorkflowBackend::Driver(driver) => {
+                let mut driver = driver.lock().await;
+                driver.begin().await.map_err(pg_error)?;
+
+                let result = self
+                    .load_due_workflow_timeouts_tx(&mut *driver, workflow_name, now, limit)
+                    .await;
+                finish_tx(&mut driver, result).await
+            }
+            PgWorkflowBackend::Pool(pool) => {
+                let mut conn = Self::begin_pool_transaction(pool).await?;
+                let result = self
+                    .load_due_workflow_timeouts_tx(&mut conn, workflow_name, now, limit)
+                    .await;
+                finish_pool_tx(conn, result).await
+            }
+        }
+    }
+
+    async fn load_due_workflow_timeouts_tx<C>(
+        &self,
+        conn: &mut C,
+        workflow_name: &str,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<String>, WorkflowError>
+    where
+        C: PgWorkflowConnection,
+    {
+        let claim_until = timestamp(deadline_after(now, self.timeout_claim_ttl)?);
+        let now = timestamp(now);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let due = timeout_due_query(&self.tables, workflow_name, now.as_str(), limit);
+
+        let rows = conn.fetch_all_ast(&due).await.map_err(pg_error)?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            let workflow_id = required_string(&row, 0, "workflow_id")?;
+            let claim = Qail::set(&self.tables.states)
+                .set_value("timeout_claimed_until", claim_until.clone())
+                .set_value("updated_at", timestamp(Utc::now()))
+                .eq("workflow_id", workflow_id.as_str());
+            conn.execute_ast(&claim).await.map_err(pg_error)?;
+            ids.push(workflow_id);
+        }
+        Ok(ids)
+    }
+
+    pub(crate) async fn begin_workflow_side_effect(
+        &self,
+        operation: &WorkflowSideEffect,
+    ) -> Result<WorkflowSideEffectStatus, WorkflowError> {
+        self.ensure_in_progress_ttl()?;
+        match &self.backend {
+            PgWorkflowBackend::Driver(driver) => {
+                let mut driver = driver.lock().await;
+                driver.begin().await.map_err(pg_error)?;
+
+                let result = self
+                    .begin_workflow_side_effect_tx(&mut *driver, operation)
+                    .await;
+                finish_tx(&mut driver, result).await
+            }
+            PgWorkflowBackend::Pool(pool) => {
+                let mut conn = Self::begin_pool_transaction(pool).await?;
+                let result = self
+                    .begin_workflow_side_effect_tx(&mut conn, operation)
+                    .await;
+                finish_pool_tx(conn, result).await
+            }
+        }
+    }
+
+    async fn begin_workflow_side_effect_tx<C>(
+        &self,
+        conn: &mut C,
+        operation: &WorkflowSideEffect,
+    ) -> Result<WorkflowSideEffectStatus, WorkflowError>
+    where
+        C: PgWorkflowConnection,
+    {
+        let existing = Qail::get(&self.tables.side_effects)
+            .columns([
+                "status",
+                "result",
+                "workflow_id",
+                "state",
+                "step_path",
+                "kind",
+                "updated_at",
+            ])
+            .eq("operation_id", operation.operation_id.as_str())
+            .for_update()
+            .limit(1);
+        let rows = conn.fetch_all_ast(&existing).await.map_err(pg_error)?;
+
+        if let Some(row) = rows.first() {
+            let status = required_string(row, 0, "status")?;
+            self.ensure_side_effect_identity(row, operation)?;
+            return match status.as_str() {
+                STATUS_STARTED => {
+                    let updated_at = required_string(row, 6, "updated_at")?;
+                    if is_stale_timestamp(
+                        &updated_at,
+                        Utc::now(),
+                        self.in_progress_ttl,
+                        "workflow side effect updated_at",
+                    )? {
+                        self.mark_started_workflow_side_effect_started_tx(conn, operation)
+                            .await?;
