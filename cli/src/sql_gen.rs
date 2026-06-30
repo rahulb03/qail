@@ -450,3 +450,116 @@ mod tests {
     #[test]
     fn alter_add_column_sql_renders_check_constraint() {
         let cmd = Qail {
+            action: Action::Alter,
+            table: "players".to_string(),
+            columns: vec![Expr::Def {
+                name: "score".to_string(),
+                data_type: "INT".to_string(),
+                constraints: vec![Constraint::Check(vec!["score >= 0".to_string()])],
+            }],
+            ..Default::default()
+        };
+
+        let sql = cmd_to_sql(&cmd);
+
+        assert!(
+            sql.contains("CHECK (score >= 0)"),
+            "add-column SQL should render CHECK constraint, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn alter_add_column_sql_renders_references_constraint() {
+        let cmd = Qail {
+            action: Action::Alter,
+            table: "orders".to_string(),
+            columns: vec![Expr::Def {
+                name: "tenant_id".to_string(),
+                data_type: "INT".to_string(),
+                constraints: vec![Constraint::References("tenants(id)".to_string())],
+            }],
+            ..Default::default()
+        };
+
+        let sql = cmd_to_sql(&cmd);
+
+        assert!(
+            sql.contains("REFERENCES tenants(id)"),
+            "add-column SQL should render REFERENCES constraint, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn index_sql_uses_index_def_table_when_command_table_is_empty() {
+        let cmd = Qail {
+            action: Action::Index,
+            table: String::new(),
+            index_def: Some(Box::new(IndexDef {
+                name: "idx_users_email".to_string(),
+                table: "users".to_string(),
+                columns: vec!["email".to_string()],
+                unique: false,
+                index_type: None,
+                include: vec![],
+                concurrently: false,
+                where_clause: None,
+                nulls_not_distinct: false,
+                storage_params: vec![],
+            })),
+            ..Default::default()
+        };
+
+        let sql = cmd_to_sql(&cmd);
+
+        assert!(
+            sql.contains("ON users (email)"),
+            "index SQL should use IndexDef table, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn index_sql_renders_method_and_where_clause() {
+        let cmd = Qail {
+            action: Action::Index,
+            table: String::new(),
+            index_def: Some(Box::new(IndexDef {
+                name: "idx_users_active_email".to_string(),
+                table: "users".to_string(),
+                columns: vec!["email".to_string()],
+                unique: true,
+                index_type: Some("gin".to_string()),
+                include: vec!["name".to_string(), "created_at".to_string()],
+                concurrently: true,
+                where_clause: Some("deleted_at IS NULL".to_string()),
+                nulls_not_distinct: false,
+                storage_params: vec![],
+            })),
+            ..Default::default()
+        };
+
+        let sql = cmd_to_sql(&cmd);
+
+        assert_eq!(
+            sql,
+            "CREATE UNIQUE INDEX CONCURRENTLY idx_users_active_email ON users USING gin (email) INCLUDE (name, created_at) WHERE deleted_at IS NULL"
+        );
+    }
+
+    #[test]
+    fn drop_index_sql_uses_command_table_when_index_def_is_absent() {
+        let cmd = Qail {
+            action: Action::DropIndex,
+            table: "idx_users_email".to_string(),
+            index_def: None,
+            ..Default::default()
+        };
+
+        let sql = cmd_to_sql(&cmd);
+
+        assert_eq!(sql, "DROP INDEX IF EXISTS idx_users_email");
+        assert!(
+            !sql.contains("..."),
+            "drop-index SQL should not contain placeholder, got: {sql}"
+        );
+    }
+}

@@ -471,3 +471,122 @@ async fn run_qail_dsl_template_cached_benchmark(cmds: &[Qail]) -> Result<f64, St
 
     let warm = conn
         .pipeline_execute_count_ast_cached(cmds)
+        .await
+        .map_err(|e| format!("qail strict warmup failed: {e}"))?;
+    if warm != cmds.len() {
+        return Err(format!(
+            "QAIL strict warmup completed {} queries, expected {}",
+            warm,
+            cmds.len()
+        ));
+    }
+
+    let mut total_time = std::time::Duration::ZERO;
+    for _ in 0..ITERATIONS {
+        let start = Instant::now();
+        let completed = conn
+            .pipeline_execute_count_ast_cached(cmds)
+            .await
+            .map_err(|e| format!("qail strict cached failed: {e}"))?;
+        let elapsed = start.elapsed();
+        total_time += elapsed;
+        if completed != cmds.len() {
+            return Err(format!(
+                "QAIL strict cached completed {} queries, expected {}",
+                completed,
+                cmds.len()
+            ));
+        }
+    }
+
+    Ok((cmds.len() * ITERATIONS) as f64 / total_time.as_secs_f64())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("🏁 FAIR BENCHMARK: QAIL-pg vs libpq Pipeline");
+    println!("=============================================");
+    println!("Query: SELECT id, name FROM harbors LIMIT $1");
+    println!("Same query as fifty_million.rs test\n");
+
+    // ============================================
+    // libpq: Pipeline Mode
+    // ============================================
+    println!("=== libpq (C driver, PIPELINE MODE) ===");
+
+    match run_libpq_pipeline_benchmark() {
+        Ok(qps) => println!("  libpq Pipeline: {:>8.0} q/s\n", qps),
+        Err(e) => println!("  libpq error: {}\n", e),
+    }
+
+    // ============================================
+    // QAIL-pg: prepared SQL pipeline (baseline)
+    // ============================================
+    let mut conn = PgConnection::connect("127.0.0.1", 5432, "orion", "example_staging").await?;
+
+    let stmt = conn
+        .prepare("SELECT id, name FROM harbors LIMIT $1")
+        .await?;
+    let params_batch: Vec<Vec<Option<Vec<u8>>>> = (1..=BATCH_SIZE)
+        .map(|i| {
+            let limit = ((i % 10) + 1).to_string();
+            vec![Some(limit.into_bytes())]
+        })
+        .collect();
+
+    println!("=== QAIL-pg (pipeline_execute_prepared_count, SQL prepare) ===");
+
+    let mut total_time_prepared = std::time::Duration::ZERO;
+
+    for iter in 0..ITERATIONS {
+        let start = Instant::now();
+        let completed = conn
+            .pipeline_execute_prepared_count(&stmt, &params_batch)
+            .await?;
+        let elapsed = start.elapsed();
+        total_time_prepared += elapsed;
+        if completed != BATCH_SIZE {
+            return Err(format!(
+                "QAIL prepared pipeline completed {} queries, expected {}",
+                completed, BATCH_SIZE
+            )
+            .into());
+        }
+
+        let qps = BATCH_SIZE as f64 / elapsed.as_secs_f64();
+        println!(
+            "  Iteration {}: {:>8.0} q/s | {:>6.2}ms",
+            iter + 1,
+            qps,
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+
+    let qail_prepared_qps = (BATCH_SIZE * ITERATIONS) as f64 / total_time_prepared.as_secs_f64();
+    println!("\n  📈 QAIL-pg Prepared: {:>8.0} q/s\n", qail_prepared_qps);
+
+    // ============================================
+    // QAIL-pg: Native DSL (AST) pipeline
+    // ============================================
+    // Equivalent logical query pattern via native QAIL DSL.
+    let cmds_batch: Vec<Qail> = (1..=BATCH_SIZE)
+        .map(|i| {
+            let limit = ((i % 10) + 1) as i64;
+            Qail::get("harbors").columns(["id", "name"]).limit(limit)
+        })
+        .collect();
+
+    println!("=== QAIL-pg (pipeline_execute_count_ast_oneshot, native DSL; encodes each run) ===");
+
+    let mut total_time_dsl = std::time::Duration::ZERO;
+
+    for iter in 0..ITERATIONS {
+        let start = Instant::now();
+        let completed = conn.pipeline_execute_count_ast_oneshot(&cmds_batch).await?;
+        let elapsed = start.elapsed();
+        total_time_dsl += elapsed;
+        if completed != BATCH_SIZE {
+            return Err(format!(
+                "QAIL DSL pipeline completed {} queries, expected {}",
+                completed, BATCH_SIZE
+            )

@@ -344,3 +344,119 @@ pub fn try_decode_text_array(s: &str) -> Result<Vec<String>, String> {
 
     let mut result = Vec::new();
     let mut current = String::new();
+    let mut in_quotes = false;
+    let mut escape_next = false;
+    let mut element_started = false;
+    let mut element_quoted = false;
+
+    for c in inner.chars() {
+        if escape_next {
+            current.push(c);
+            escape_next = false;
+            element_started = true;
+            continue;
+        }
+
+        if in_quotes {
+            match c {
+                '\\' => escape_next = true,
+                '"' => in_quotes = false,
+                _ => current.push(c),
+            }
+            continue;
+        }
+
+        match c {
+            '"' if !element_started => {
+                in_quotes = true;
+                element_started = true;
+                element_quoted = true;
+            }
+            '"' => return Err("Unexpected quote in unquoted array element".to_string()),
+            // array_out quotes elements containing braces, so an unquoted
+            // brace is a nested dimension that a flat list would split apart.
+            '{' | '}' => {
+                return Err(
+                    "Multidimensional array cannot be decoded as a flat list; use PgArray"
+                        .to_string(),
+                );
+            }
+            '\\' => {
+                escape_next = true;
+                element_started = true;
+            }
+            ',' => {
+                if !element_started {
+                    return Err("Empty unquoted array element".to_string());
+                }
+                push_text_array_element(&mut result, &mut current, element_quoted)?;
+                element_started = false;
+                element_quoted = false;
+            }
+            _ => {
+                current.push(c);
+                element_started = true;
+            }
+        }
+    }
+
+    if escape_next {
+        return Err("Array element ends with dangling escape".to_string());
+    }
+    if in_quotes {
+        return Err("Array element has unterminated quote".to_string());
+    }
+    if !element_started {
+        return Err("Array ends with empty unquoted element".to_string());
+    }
+
+    push_text_array_element(&mut result, &mut current, element_quoted)?;
+    Ok(result)
+}
+
+fn push_text_array_element(
+    result: &mut Vec<String>,
+    current: &mut String,
+    quoted: bool,
+) -> Result<(), String> {
+    if !quoted && current.eq_ignore_ascii_case("NULL") {
+        return Err("Array contains NULL element that cannot be represented as String".to_string());
+    }
+    result.push(std::mem::take(current));
+    Ok(())
+}
+
+/// Encode a `Vec<String>` to PostgreSQL text-format array `{a,b,c}`.
+pub fn encode_text_array(items: &[String]) -> String {
+    if items.is_empty() {
+        return "{}".to_string();
+    }
+
+    let escaped: Vec<String> = items
+        .iter()
+        .map(|s| {
+            if s.is_empty()
+                || s.eq_ignore_ascii_case("NULL")
+                || s.chars().any(char::is_whitespace)
+                || s.contains(',')
+                || s.contains('"')
+                || s.contains('\\')
+                || s.contains('{')
+                || s.contains('}')
+            {
+                format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+            } else {
+                s.clone()
+            }
+        })
+        .collect();
+
+    format!("{{{}}}", escaped.join(","))
+}
+
+/// Decode a PostgreSQL text-format integer array to `Vec<i64>`.
+pub fn decode_int_array(s: &str) -> Result<Vec<i64>, String> {
+    try_decode_text_array(s)?
+        .into_iter()
+        .map(|s| {
+            s.parse::<i64>()

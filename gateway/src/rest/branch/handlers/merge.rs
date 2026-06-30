@@ -588,3 +588,121 @@ mod tests {
     }
 
     #[test]
+    fn insert_merge_with_only_pk_uses_do_nothing() {
+        let mut obj = Map::new();
+        obj.insert("id".to_string(), json!("order-1"));
+
+        let cmd =
+            apply_insert_conflict_target(qail_core::ast::Qail::add("orders"), &obj, Some("id"));
+
+        let on_conflict = cmd.on_conflict.expect("on conflict");
+        assert_eq!(on_conflict.columns, vec!["id".to_string()]);
+        assert!(matches!(on_conflict.action, ConflictAction::DoNothing));
+    }
+
+    #[test]
+    fn insert_merge_omits_on_conflict_when_pk_unknown() {
+        let obj = Map::new();
+        let cmd = apply_insert_conflict_target(qail_core::ast::Qail::add("orders"), &obj, None);
+
+        assert!(cmd.on_conflict.is_none());
+    }
+
+    #[test]
+    fn overlay_merge_cmd_rejects_unknown_operation() {
+        let err = build_branch_overlay_merge_cmd("orders", "order-1", "patch", "{}", Some("id"))
+            .expect_err("unknown overlay operation must fail closed");
+        assert!(err.contains("Unsupported branch overlay operation"));
+    }
+
+    #[test]
+    fn overlay_merge_cmd_rejects_malformed_json() {
+        let err = build_branch_overlay_merge_cmd("orders", "order-1", "insert", "{bad", Some("id"))
+            .expect_err("malformed insert overlay JSON must fail closed");
+        assert!(err.contains("Invalid insert overlay JSON"));
+    }
+
+    #[test]
+    fn overlay_merge_cmd_rejects_insert_pk_drift() {
+        let err = build_branch_overlay_merge_cmd(
+            "orders",
+            "order-1",
+            "insert",
+            r#"{"status":"paid"}"#,
+            Some("id"),
+        )
+        .expect_err("insert overlay missing pk must fail closed");
+        assert!(err.contains("missing primary key"));
+
+        let err = build_branch_overlay_merge_cmd(
+            "orders",
+            "order-1",
+            "insert",
+            r#"{"id":"order-2","status":"paid"}"#,
+            Some("id"),
+        )
+        .expect_err("insert overlay mismatched pk must fail closed");
+        assert!(err.contains("does not match"));
+    }
+
+    #[test]
+    fn overlay_merge_cmd_rejects_non_object_update_payload() {
+        let err = build_branch_overlay_merge_cmd("orders", "order-1", "update", "[]", Some("id"))
+            .expect_err("non-object update overlay must fail closed");
+        assert!(err.contains("expected object"));
+    }
+
+    #[test]
+    fn overlay_merge_cmd_rejects_unsafe_payload_keys() {
+        let err = build_branch_overlay_merge_cmd(
+            "orders",
+            "order-1",
+            "insert",
+            r#"{"id":"order-1","bad-key":"paid"}"#,
+            Some("id"),
+        )
+        .expect_err("unsafe insert overlay keys must fail closed");
+        assert!(err.contains("Invalid insert overlay row_data key"));
+
+        let err = build_branch_overlay_merge_cmd(
+            "orders",
+            "order-1",
+            "update",
+            r#"{"bad-key":"paid"}"#,
+            Some("id"),
+        )
+        .expect_err("unsafe update overlay keys must fail closed");
+        assert!(err.contains("Invalid update overlay row_data key"));
+    }
+
+    #[test]
+    fn overlay_merge_cmd_rejects_qualified_payload_keys() {
+        let err = build_branch_overlay_merge_cmd(
+            "orders",
+            "order-1",
+            "insert",
+            r#"{"id":"order-1","orders.status":"paid"}"#,
+            Some("id"),
+        )
+        .expect_err("qualified insert overlay keys must fail closed");
+        assert!(err.contains("Qualified insert overlay row_data key"));
+    }
+
+    #[test]
+    fn overlay_merge_cmd_rejects_case_folded_duplicate_payload_keys() {
+        let err = build_branch_overlay_merge_cmd(
+            "orders",
+            "order-1",
+            "insert",
+            r#"{"id":"order-1","ID":"order-1"}"#,
+            Some("id"),
+        )
+        .expect_err("case-folded duplicate overlay keys must fail closed");
+        assert!(err.contains("Duplicate insert overlay row_data key"));
+    }
+
+    #[test]
+    fn overlay_merge_cmd_rejects_update_pk_drift() {
+        let err = build_branch_overlay_merge_cmd(
+            "orders",
+            "order-1",
