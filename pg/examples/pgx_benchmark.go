@@ -456,3 +456,118 @@ func ensureBenchManyParams(ctx context.Context, conn *pgx.Conn) error {
 	if currentRows < benchManyParamsTargetRows {
 		if _, err := conn.Exec(ctx, buildManyParamsInsertSQL(currentRows+1, benchManyParamsTargetRows)); err != nil {
 			return err
+		}
+		_, _ = conn.Exec(ctx, "ANALYZE qail_bench_many_params")
+	}
+	return nil
+}
+
+func buildModeCalls(spec modeWorkload) ([]preparedCall, map[string]string, []string, [][][]byte) {
+	params := buildModeParamBatch(spec)
+	calls := make([]preparedCall, 0, len(params))
+	for _, paramSet := range params {
+		calls = append(calls, preparedCall{
+			stmt:   "mode_stmt",
+			params: paramSet,
+		})
+	}
+
+	return calls, map[string]string{"mode_stmt": spec.sql}, []string{"mode_stmt"}, params
+}
+
+func prepareTemplates(p *pgconn.Pipeline, templates map[string]string, orderedNames []string) error {
+	for _, name := range orderedNames {
+		p.SendPrepare(name, templates[name], nil)
+	}
+	if err := p.Sync(); err != nil {
+		return err
+	}
+	expected := len(orderedNames)
+	seen := 0
+	for {
+		results, err := p.GetResults()
+		if err != nil {
+			return err
+		}
+		switch r := results.(type) {
+		case *pgconn.StatementDescription:
+			_ = r
+			seen++
+		case *pgconn.PipelineSync:
+			if seen != expected {
+				return fmt.Errorf("prepare count mismatch: got %d want %d", seen, expected)
+			}
+			return nil
+		case nil:
+			continue
+		default:
+			return fmt.Errorf("unexpected prepare result type %T", r)
+		}
+	}
+}
+
+func consumeValues(mode resultMode, values [][]byte, stats *batchStats) {
+	switch mode {
+	case resultModePointRows:
+		stats.rows++
+		rowHash := fnvOffset
+		for idx, value := range values {
+			if value == nil {
+				rowHash = mixHash(rowHash, []byte("NULL"))
+				rowHash += uint64(idx)
+				continue
+			}
+
+			stats.bytes += len(value)
+			switch idx {
+			case 0:
+				parsed, err := strconv.ParseInt(string(value), 10, 64)
+				if err != nil {
+					parsed = int64(len(value))
+				}
+				rowHash += uint64(parsed)
+			default:
+				rowHash = mixHash(rowHash, value)
+			}
+		}
+		stats.checksum += rowHash
+	case resultModeScalarInt:
+		stats.rows++
+		if len(values) == 0 || values[0] == nil {
+			stats.checksum++
+			return
+		}
+
+		value := values[0]
+		stats.bytes += len(value)
+		parsed, err := strconv.ParseInt(string(value), 10, 64)
+		if err != nil {
+			parsed = int64(len(value))
+		}
+		stats.checksum += uint64(parsed)
+	case resultModeWideRows:
+		rowHash := fnvOffset
+		for idx, value := range values {
+			if value == nil {
+				rowHash = mixHash(rowHash, []byte("NULL"))
+				rowHash += uint64(idx)
+				continue
+			}
+
+			stats.bytes += len(value)
+			switch idx {
+			case 0, 4:
+				parsed, err := strconv.ParseInt(string(value), 10, 64)
+				if err != nil {
+					parsed = int64(len(value))
+				}
+				rowHash += uint64(parsed)
+			case 5:
+				if len(value) > 0 && (value[0] == 't' || value[0] == 'T') {
+					rowHash++
+				}
+			case 6:
+				parsed, err := strconv.ParseFloat(string(value), 64)
+				if err == nil {
+					rowHash += uint64(parsed * 1000.0)
+				}

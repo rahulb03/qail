@@ -119,3 +119,124 @@ qail pull postgres://user:pass@localhost/db > schema.qail
 Compare two schemas or detect drift against a live database:
 
 ```bash
+# Compare two schema files
+qail diff old.qail new.qail
+qail diff old.qail new.qail --format json
+
+# Live drift detection (introspects running database)
+qail diff _ schema.qail --live --url postgres://localhost/mydb
+# Drift detection: [live DB] → schema.qail
+#   → Introspecting live database...
+#     80 tables, 287 indexes introspected
+#   ✅ No drift detected — live DB matches schema file.
+```
+
+**Options:**
+- `--format <FMT>`: Output format (`sql`, `json`, `pretty`)
+- `--live`: Use live database introspection as "old" schema
+- `--url <URL>`: Database URL (required with `--live`)
+
+---
+
+### `qail check`
+
+Validate a schema file or preview migration safety:
+
+```bash
+# Validate schema
+qail check schema.qail
+# ✓ Schema is valid
+#   Tables: 80 | Columns: 1110 | Indexes: 287
+#   ✓ 82 primary key(s)
+
+# Validate modular schema directory
+qail check schema/
+
+# Fallback mode: if schema.qail is missing, sibling schema/ is used
+qail check schema.qail
+
+# Check migration safety
+qail check old.qail:new.qail
+# ✓ Both schemas are valid
+# Migration preview: 4 operation(s)
+#   ✓ 3 safe operation(s)
+#   ⚠️  1 reversible operation(s)
+```
+
+---
+
+## Migrate Commands
+
+### `qail migrate status`
+
+View migration history with rich tabular output:
+
+```bash
+qail migrate status postgres://...
+# 📋 Migration Status — mydb
+# ┌──────────┬────────────────────┬─────────────────────┬──────────────┐
+# │ Version  │ Name               │ Applied At          │ Checksum     │
+# ├──────────┼────────────────────┼─────────────────────┼──────────────┤
+# │ 001      │ qail_queue         │ 2026-02-01 10:00:00 │ a3b8d1...    │
+# │ 002      │ add_users          │ 2026-02-05 14:32:00 │ f81d4f...    │
+# └──────────┴────────────────────┴─────────────────────┴──────────────┘
+```
+
+### `qail migrate apply`
+
+Apply file-based migrations from `deltas/` with the expand/backfill/contract model:
+
+```bash
+# Add compatible schema first
+qail migrate apply --phase expand
+
+# Move existing data in resumable chunks
+qail migrate apply --phase backfill --backfill-chunk-size 10000
+
+# Remove old schema only after code references are gone
+qail migrate apply --phase contract --codebase ./src
+```
+
+Phased migrations may be stored as:
+
+```text
+deltas/
+  20260527090000_add_user_name/
+    expand.qail
+    backfill.qail
+    contract.qail
+```
+
+Use `--phase all` only when a release is safe to run through all phases in order. For rollback, use `qail migrate rollback --to <version>` or apply explicit down files with `qail migrate apply --direction down`.
+
+### `qail migrate plan`
+
+Preview migration SQL without executing (dry-run):
+
+```bash
+qail migrate plan old.qail:new.qail
+# 📋 Migration Plan (dry-run)
+# ┌─ UP (2 operations) ─────────────────────────────────┐
+# │ 1. ALTER TABLE users ADD COLUMN verified BOOLEAN
+# │ 2. CREATE INDEX idx_users_email ON users (email)
+# └─────────────────────────────────────────────────────┘
+
+# Save to file
+qail migrate plan old.qail:new.qail --output migration.sql
+```
+
+### `qail migrate analyze`
+
+Analyze codebase for breaking changes before migrating:
+
+```bash
+qail migrate analyze old.qail:new.qail --codebase ./src
+# 🔍 Migration Impact Analyzer
+# Scanning codebase... Found 395 query references
+#
+# ⚠️  BREAKING CHANGES DETECTED
+# ┌─ DROP TABLE promotions (6 references) ─────────────┐
+# │ ❌ src/repository/promotion.rs:89 → INSERT INTO...
+# │ ❌ src/repository/promotion.rs:264 → SELECT...
+# └────────────────────────────────────────────────────┘
+```

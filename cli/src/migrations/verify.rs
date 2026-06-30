@@ -197,3 +197,102 @@ fn schema_fingerprint_lines(schema: &Schema) -> Vec<String> {
 fn verify_foreign_keys(expected: &Schema, live: &Schema) -> Result<()> {
     let mut errors = Vec::<String>::new();
     for (table_name, expected_table) in &expected.tables {
+        let Some(live_table) = live.tables.get(table_name) else {
+            errors.push(format!("table '{}' missing in live schema", table_name));
+            continue;
+        };
+
+        for expected_col in &expected_table.columns {
+            let Some(expected_fk) = &expected_col.foreign_key else {
+                continue;
+            };
+            let live_col = live_table
+                .columns
+                .iter()
+                .find(|c| c.name == expected_col.name);
+            let Some(live_col) = live_col else {
+                errors.push(format!(
+                    "column '{}.{}' missing in live schema",
+                    table_name, expected_col.name
+                ));
+                continue;
+            };
+
+            match &live_col.foreign_key {
+                Some(live_fk)
+                    if live_fk.table == expected_fk.table
+                        && live_fk.column == expected_fk.column
+                        && live_fk.on_delete == expected_fk.on_delete
+                        && live_fk.on_update == expected_fk.on_update => {}
+                Some(live_fk) => {
+                    errors.push(format!(
+                        "FK mismatch for '{}.{}': expected {}.{} ({:?}/{:?}), got {}.{} ({:?}/{:?})",
+                        table_name,
+                        expected_col.name,
+                        expected_fk.table,
+                        expected_fk.column,
+                        expected_fk.on_delete,
+                        expected_fk.on_update,
+                        live_fk.table,
+                        live_fk.column,
+                        live_fk.on_delete,
+                        live_fk.on_update
+                    ));
+                }
+                None => errors.push(format!(
+                    "FK missing for '{}.{}' (expected {}.{})",
+                    table_name, expected_col.name, expected_fk.table, expected_fk.column
+                )),
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "Foreign key verification failed:\n{}",
+            errors.join("\n")
+        ))
+    }
+}
+
+fn verify_indexes(expected: &Schema, live: &Schema) -> Result<()> {
+    let mut live_index_keys = HashSet::<String>::new();
+    for idx in &live.indexes {
+        if !is_simple_index(idx) {
+            continue;
+        }
+        let key = index_key(
+            idx.table.as_str(),
+            idx.name.as_str(),
+            idx.unique,
+            &idx.columns,
+            &idx.storage_params,
+        );
+        live_index_keys.insert(key);
+    }
+
+    let mut missing = Vec::<String>::new();
+    let mut skipped = 0usize;
+    for idx in &expected.indexes {
+        if !is_simple_index(idx) {
+            skipped += 1;
+            continue;
+        }
+        let key = index_key(
+            idx.table.as_str(),
+            idx.name.as_str(),
+            idx.unique,
+            &idx.columns,
+            &idx.storage_params,
+        );
+        if !live_index_keys.contains(&key) {
+            missing.push(format!(
+                "{} on {} ({})",
+                idx.name,
+                idx.table,
+                idx.columns.join(", ")
+            ));
+        }
+    }

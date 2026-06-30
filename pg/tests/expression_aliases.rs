@@ -108,3 +108,113 @@ fn scalar_subquery_keeps_its_own_projection_alias() {
 }
 
 #[test]
+fn compound_projection_aliases_are_preserved_but_nested_aliases_are_not() {
+    use qail_core::ast::BinaryOp;
+
+    let alias = Some("result".to_string());
+    let cases = [
+        (
+            Expr::Cast {
+                expr: Box::new(lower_name()),
+                target_type: "text".into(),
+                alias: alias.clone(),
+            },
+            "LOWER(name)::text",
+        ),
+        (
+            Expr::Binary {
+                left: Box::new(lower_name()),
+                op: BinaryOp::Concat,
+                right: Box::new(Expr::Literal(Value::String("!".into()))),
+                alias: alias.clone(),
+            },
+            "(LOWER(name) || '!')",
+        ),
+        (
+            Expr::Case {
+                when_clauses: vec![(
+                    condition(lower_name(), Value::String("a".into())),
+                    Box::new(lower_name()),
+                )],
+                else_value: None,
+                alias: alias.clone(),
+            },
+            "CASE WHEN LOWER(name) > 'a' THEN LOWER(name) END",
+        ),
+        (
+            Expr::ArrayConstructor {
+                elements: vec![lower_name()],
+                alias: alias.clone(),
+            },
+            "ARRAY[LOWER(name)]",
+        ),
+        (
+            Expr::RowConstructor {
+                elements: vec![lower_name()],
+                alias: alias.clone(),
+            },
+            "ROW(LOWER(name))",
+        ),
+        (
+            Expr::Collate {
+                expr: Box::new(lower_name()),
+                collation: "default".into(),
+                alias: alias.clone(),
+            },
+            "LOWER(name) COLLATE \"default\"",
+        ),
+        (
+            Expr::SpecialFunction {
+                name: "TRIM".into(),
+                args: vec![(None, Box::new(lower_name()))],
+                alias,
+            },
+            "TRIM(LOWER(name))",
+        ),
+    ];
+    for (expr, operand) in cases {
+        let cmd = Qail::get("items")
+            .column_expr(expr.clone())
+            .group_by_expr([expr]);
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert_eq!(
+            sql,
+            format!("SELECT {operand} AS result FROM items GROUP BY {operand}")
+        );
+        assert!(params.is_empty());
+        assert_eq!(cmd.to_sql(), sql);
+    }
+}
+
+#[test]
+fn projection_aliases_remain_in_returning() {
+    let mut cmd = Qail::set("items").set_value("name", "A");
+    cmd.returning = Some(vec![lower_name()]);
+    let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+    assert_eq!(
+        sql,
+        "UPDATE items SET name = $1 RETURNING LOWER(name) AS folded_name"
+    );
+    assert_eq!(params, vec![Some(b"A".to_vec())]);
+}
+
+#[test]
+fn inline_expression_values_omit_output_aliases() {
+    let cmd = Qail::get("items")
+        .column_expr(lower_name())
+        .group_by_expr([Expr::Literal(Value::Expr(Box::new(lower_name())))])
+        .having_cond(condition(
+            Expr::Literal(Value::Expr(Box::new(count_star()))),
+            Value::Int(1),
+        ));
+    let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+    assert_eq!(
+        sql,
+        "SELECT LOWER(name) AS folded_name FROM items GROUP BY LOWER(name) HAVING COUNT(*) > $1"
+    );
+    assert_eq!(params, vec![Some(b"1".to_vec())]);
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT LOWER(name) AS folded_name FROM items GROUP BY LOWER(name) HAVING COUNT(*) > 1"
+    );
+}

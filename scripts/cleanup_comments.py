@@ -107,3 +107,112 @@ def should_skip_line(line: str) -> bool:
     stripped = line.strip()
     # Empty comment lines in doc blocks
     if stripped == '///':
+        return True
+    # Lines that match full-line removal patterns
+    for pattern in REMOVE_LINE_PATTERNS:
+        if re.match(pattern, stripped):
+            return True
+    # Lines that match verbose doc comment patterns
+    for pattern in VERBOSE_DOC_PATTERNS:
+        if re.match(pattern, stripped):
+            return True
+    return False
+
+def clean_line(line: str) -> str:
+    """Remove redundant inline comments from a line."""
+    for pattern in REMOVE_PATTERNS:
+        # Remove trailing inline comments matching patterns
+        line = re.sub(pattern, '', line)
+    return line
+
+def clean_file(filepath: Path, dry_run: bool = False) -> tuple[int, int]:
+    """Clean a single Rust file. Returns (lines_removed, lines_modified)."""
+    try:
+        with open(filepath, 'r', encoding='utf-8') as f:
+            original_lines = f.readlines()
+    except Exception as e:
+        print(f"  Error reading {filepath}: {e}")
+        return 0, 0
+    
+    new_lines = []
+    lines_removed = 0
+    lines_modified = 0
+    
+    for line in original_lines:
+        # Check if entire line should be removed
+        if should_skip_line(line):
+            lines_removed += 1
+            continue
+        
+        # Clean inline comments
+        cleaned = clean_line(line)
+        if cleaned != line:
+            lines_modified += 1
+            line = cleaned
+        
+        new_lines.append(line)
+    
+    # Write if changes were made
+    if lines_removed > 0 or lines_modified > 0:
+        if dry_run:
+            print(f"  Would modify: {filepath}")
+            print(f"    - Remove {lines_removed} lines")
+            print(f"    - Modify {lines_modified} lines")
+        else:
+            with open(filepath, 'w', encoding='utf-8') as f:
+                f.writelines(new_lines)
+            print(f"  Modified: {filepath} (-{lines_removed} lines, ~{lines_modified} lines)")
+    
+    return lines_removed, lines_modified
+
+def find_rust_files(path: Path) -> list[Path]:
+    """Find all Rust files in a directory or return single file."""
+    if path.is_file():
+        if path.suffix == '.rs':
+            return [path]
+        return []
+    
+    return list(path.rglob('*.rs'))
+
+def main():
+    args = sys.argv[1:]
+    dry_run = '--dry-run' in args
+    args = [a for a in args if a != '--dry-run']
+    
+    if not args:
+        args = ['.']
+    
+    print("🧹 Rust Comment Cleanup Script")
+    print(f"   Mode: {'DRY RUN' if dry_run else 'LIVE'}")
+    print()
+    
+    total_removed = 0
+    total_modified = 0
+    files_processed = 0
+    
+    for arg in args:
+        path = Path(arg)
+        if not path.exists():
+            print(f"  Warning: {path} does not exist")
+            continue
+        
+        files = find_rust_files(path)
+        for filepath in files:
+            removed, modified = clean_file(filepath, dry_run)
+            if removed > 0 or modified > 0:
+                total_removed += removed
+                total_modified += modified
+                files_processed += 1
+    
+    print()
+    print(f"Summary:")
+    print(f"  Files processed: {files_processed}")
+    print(f"  Lines removed: {total_removed}")
+    print(f"  Lines modified: {total_modified}")
+    
+    if dry_run and (total_removed > 0 or total_modified > 0):
+        print()
+        print("Run without --dry-run to apply changes.")
+
+if __name__ == '__main__':
+    main()
