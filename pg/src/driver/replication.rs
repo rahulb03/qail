@@ -581,3 +581,120 @@ impl PgConnection {
                     Ok(ReplicationStreamMessage::XLogData(x)) => {
                         self.advance_replication_wal_end("XLogData", x.wal_end)?;
                         return Ok(ReplicationStreamMessage::XLogData(x));
+                    }
+                    Ok(ReplicationStreamMessage::Keepalive(k)) => {
+                        self.advance_replication_wal_end("keepalive", k.wal_end)?;
+                        return Ok(ReplicationStreamMessage::Keepalive(k));
+                    }
+                    Ok(parsed) => return Ok(parsed),
+                    Err(err) => {
+                        self.replication_stream_active = false;
+                        self.last_replication_wal_end = None;
+                        return return_with_desync(self, err);
+                    }
+                },
+                BackendMessage::ErrorResponse(err) => {
+                    self.replication_stream_active = false;
+                    self.last_replication_wal_end = None;
+                    self.mark_io_desynced();
+                    return Err(PgError::QueryServer(err.into()));
+                }
+                BackendMessage::CopyDone => {
+                    self.replication_stream_active = false;
+                    self.last_replication_wal_end = None;
+                    return return_with_desync(
+                        self,
+                        PgError::Protocol("Replication stream ended with CopyDone".to_string()),
+                    );
+                }
+                BackendMessage::ReadyForQuery(_) => {
+                    self.replication_stream_active = false;
+                    self.last_replication_wal_end = None;
+                    return return_with_desync(
+                        self,
+                        PgError::Protocol(
+                            "Replication stream ended with ReadyForQuery".to_string(),
+                        ),
+                    );
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    self.replication_stream_active = false;
+                    self.last_replication_wal_end = None;
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("replication stream", &other),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Send a standby status update (`CopyData('r' ...)`) to the server.
+    pub async fn send_standby_status_update(
+        &mut self,
+        write_lsn: u64,
+        flush_lsn: u64,
+        apply_lsn: u64,
+        reply_requested: bool,
+    ) -> PgResult<()> {
+        self.ensure_replication_mode("send_standby_status_update")?;
+        if !self.replication_stream_active {
+            return Err(PgError::Protocol(
+                "replication stream is not active; call START_REPLICATION first".to_string(),
+            ));
+        }
+        if flush_lsn > write_lsn {
+            return Err(PgError::Protocol(format!(
+                "Invalid standby status update: flush_lsn {} exceeds write_lsn {}",
+                flush_lsn, write_lsn
+            )));
+        }
+        if apply_lsn > flush_lsn {
+            return Err(PgError::Protocol(format!(
+                "Invalid standby status update: apply_lsn {} exceeds flush_lsn {}",
+                apply_lsn, flush_lsn
+            )));
+        }
+        if let Some(last_wal_end) = self.last_replication_wal_end
+            && write_lsn > last_wal_end
+        {
+            return Err(PgError::Protocol(format!(
+                "Invalid standby status update: write_lsn {} exceeds last seen server wal_end {}",
+                write_lsn, last_wal_end
+            )));
+        }
+        let payload =
+            build_standby_status_update_payload(write_lsn, flush_lsn, apply_lsn, reply_requested);
+        self.send_copy_data(&payload).await
+    }
+}
+
+impl PgDriver {
+    /// Driver wrapper for [`PgConnection::identify_system`].
+    pub async fn identify_system(&mut self) -> PgResult<IdentifySystem> {
+        self.connection.identify_system().await
+    }
+
+    /// Driver wrapper for [`PgConnection::create_logical_replication_slot`].
+    pub async fn create_logical_replication_slot(
+        &mut self,
+        slot_name: &str,
+        output_plugin: &str,
+        temporary: bool,
+        two_phase: bool,
+    ) -> PgResult<ReplicationSlotInfo> {
+        self.connection
+            .create_logical_replication_slot(slot_name, output_plugin, temporary, two_phase)
+            .await
+    }
+
+    /// Driver wrapper for [`PgConnection::drop_replication_slot`].
+    pub async fn drop_replication_slot(&mut self, slot_name: &str, wait: bool) -> PgResult<()> {
+        self.connection.drop_replication_slot(slot_name, wait).await
+    }
+
+    /// Driver wrapper for [`PgConnection::start_logical_replication`].
+    pub async fn start_logical_replication(
+        &mut self,
+        slot_name: &str,

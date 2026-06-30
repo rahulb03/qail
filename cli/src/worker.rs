@@ -452,3 +452,117 @@ fn load_config() -> Result<WorkerConfig> {
     if !config_path.exists() {
         anyhow::bail!("qail.toml not found. Run 'qail init' first.");
     }
+    let content = fs::read_to_string(config_path)?;
+    let config: WorkerConfig = toml::from_str(&content)?;
+    Ok(config)
+}
+
+fn parse_grpc_url(url: &str) -> Result<(String, u16)> {
+    let raw = url.trim();
+    if raw.is_empty() {
+        anyhow::bail!("Qdrant gRPC endpoint is empty");
+    }
+
+    let without_scheme = raw
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+    if authority.is_empty() {
+        anyhow::bail!("Invalid Qdrant gRPC endpoint: '{url}'");
+    }
+    if authority.contains('@') {
+        anyhow::bail!("Qdrant gRPC endpoint must not include credentials: '{url}'");
+    }
+
+    if authority.starts_with('[')
+        && let Some(end) = authority.find(']')
+    {
+        let host = &authority[1..end];
+        if host.is_empty() {
+            anyhow::bail!("Invalid Qdrant gRPC endpoint: '{url}'");
+        }
+        let suffix = &authority[end + 1..];
+        let port = if suffix.is_empty() {
+            6334
+        } else if let Some(port_str) = suffix.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .map_err(|_| anyhow::anyhow!("Invalid Qdrant gRPC port: {port_str}"))?
+        } else {
+            anyhow::bail!("Invalid Qdrant gRPC endpoint: '{url}'");
+        };
+        return Ok((host.to_string(), port));
+    }
+
+    if authority.starts_with(':') {
+        anyhow::bail!("Invalid Qdrant gRPC endpoint: '{url}'");
+    }
+
+    if let Some((host, port_str)) = authority.rsplit_once(':')
+        && !host.is_empty()
+        && !host.contains(':')
+    {
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| anyhow::anyhow!("Invalid Qdrant gRPC port: {port_str}"))?;
+        return Ok((host.to_string(), port));
+    }
+
+    if authority.contains(':') {
+        anyhow::bail!("IPv6 Qdrant gRPC endpoints must use brackets: '[::1]:6334'");
+    }
+
+    Ok((authority.to_string(), 6334))
+}
+
+/// Parse PostgreSQL URL: postgres://user:password@host:port/database
+fn parse_postgres_url(url: &str) -> Result<(String, u16, String, String, Option<String>)> {
+    let (host, port, user, password, database) = crate::util::parse_pg_url(url)?;
+    Ok((host, port, user, database, password))
+}
+
+fn parse_queue_ref_point_id(ref_id: &str) -> Result<qail_qdrant::PointId> {
+    let trimmed = ref_id.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Invalid Qdrant queue ref_id: empty");
+    }
+
+    if let Ok(id) = trimmed.parse::<u64>() {
+        return Ok(qail_qdrant::PointId::Num(id));
+    }
+
+    if is_canonical_uuid(trimmed) {
+        return Ok(qail_qdrant::PointId::Uuid(trimmed.to_ascii_lowercase()));
+    }
+
+    anyhow::bail!("Invalid Qdrant queue ref_id: '{ref_id}'");
+}
+
+fn is_canonical_uuid(value: &str) -> bool {
+    if value.len() != 36 {
+        return false;
+    }
+
+    value.chars().enumerate().all(|(idx, ch)| match idx {
+        8 | 13 | 18 | 23 => ch == '-',
+        _ => ch.is_ascii_hexdigit(),
+    })
+}
+
+fn queue_item_from_row(row: &qail_pg::PgRow) -> Result<QueueItem> {
+    let id = row
+        .get_i64_by_name("id")
+        .ok_or_else(|| anyhow::anyhow!("Queue row is missing id"))?;
+    if id <= 0 {
+        anyhow::bail!("Queue row has invalid id: {id}");
+    }
+
+    let ref_table = required_queue_text(row, "ref_table")?;
+    let ref_id = required_queue_text(row, "ref_id")?;
+    let operation = required_queue_text(row, "operation")?;
+    let payload = match row.get_json_by_name("payload") {
+        Some(raw) => Some(
+            serde_json::from_str(&raw)
+                .map_err(|e| anyhow::anyhow!("Queue row {id} has invalid payload JSON: {e}"))?,
+        ),
+        None => None,
