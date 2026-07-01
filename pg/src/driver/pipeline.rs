@@ -392,3 +392,200 @@ impl FastSimpleFlowTracker {
                 )));
             }
             return Ok(FastPipelineEvent::ReadyForQuery);
+        }
+
+        if self.completed_queries >= self.expected_queries {
+            return Err(PgError::Protocol(format!(
+                "{}: unexpected message '{}' after all queries completed",
+                context, msg_type as char
+            )));
+        }
+
+        match msg_type {
+            b'T' => {
+                if self.current_row_description_seen {
+                    return Err(PgError::Protocol(format!(
+                        "{}: duplicate RowDescription",
+                        context
+                    )));
+                }
+                self.current_row_description_seen = true;
+            }
+            b'D' => {
+                if !self.current_row_description_seen {
+                    return Err(PgError::Protocol(format!(
+                        "{}: DataRow before RowDescription",
+                        context
+                    )));
+                }
+            }
+            b'C' | b'I' => {
+                self.completed_queries += 1;
+                self.current_row_description_seen = false;
+            }
+            b'1' | b'2' | b'n' | b't' | b's' => {
+                return Err(PgError::Protocol(format!(
+                    "{}: unexpected '{}' in simple pipeline",
+                    context, msg_type as char
+                )));
+            }
+            other => return Err(unexpected_backend_msg_type(context, other)),
+        }
+
+        Ok(FastPipelineEvent::Continue)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastPipelineEvent {
+    Continue,
+    ReadyForQuery,
+}
+
+#[inline]
+fn backend_msg_type_for_flow(msg: &BackendMessage) -> Option<u8> {
+    match msg {
+        BackendMessage::ParseComplete => Some(b'1'),
+        BackendMessage::BindComplete => Some(b'2'),
+        BackendMessage::ParameterDescription(_) => Some(b't'),
+        BackendMessage::RowDescription(_) => Some(b'T'),
+        BackendMessage::NoData => Some(b'n'),
+        BackendMessage::PortalSuspended => Some(b's'),
+        BackendMessage::DataRow(_) => Some(b'D'),
+        BackendMessage::CommandComplete(_) => Some(b'C'),
+        BackendMessage::EmptyQueryResponse => Some(b'I'),
+        BackendMessage::ReadyForQuery(_) => Some(b'Z'),
+        _ => None,
+    }
+}
+
+impl PgConnection {
+    /// Execute multiple SQL queries in a single network round-trip (PIPELINING).
+    pub async fn query_pipeline(
+        &mut self,
+        queries: &[(&str, &[Option<Vec<u8>>])],
+    ) -> PgResult<Vec<Vec<Vec<Option<Vec<u8>>>>>> {
+        // Encode all queries into a single buffer
+        let mut buf = BytesMut::new();
+        for (sql, params) in queries {
+            buf.extend_from_slice(
+                &PgEncoder::try_encode_parse("", sql, &[])
+                    .map_err(|e| PgError::Encode(e.to_string()))?,
+            );
+            buf.extend_from_slice(
+                &PgEncoder::encode_bind("", "", params)
+                    .map_err(|e| PgError::Encode(e.to_string()))?,
+            );
+            buf.extend_from_slice(
+                &PgEncoder::try_encode_execute("", 0)
+                    .map_err(|e| PgError::Encode(e.to_string()))?,
+            );
+        }
+        buf.extend_from_slice(&PgEncoder::encode_sync());
+
+        // Send all queries in ONE write
+        self.send_bytes(&buf).await?;
+
+        // Collect all results
+        let mut all_results: Vec<Vec<Vec<Option<Vec<u8>>>>> = Vec::with_capacity(queries.len());
+        let mut current_rows: Vec<Vec<Option<Vec<u8>>>> = Vec::new();
+        let mut error: Option<PgError> = None;
+        let mut flow = FastExtendedFlowTracker::new(FastExtendedFlowConfig {
+            expected_queries: queries.len(),
+            allow_parse_complete: true,
+            require_parse_before_bind: true,
+            no_data_counts_as_completion: true,
+            allow_no_data_nonterminal: false,
+            expected_parse_completes: Some(queries.len()),
+        });
+
+        loop {
+            let msg = self.recv().await?;
+            if is_ignorable_session_message(&msg) {
+                continue;
+            }
+            if let BackendMessage::ErrorResponse(err) = msg {
+                if error.is_none() {
+                    error = Some(PgError::QueryServer(err.into()));
+                }
+                continue;
+            }
+            let msg_type = backend_msg_type_for_flow(&msg)
+                .ok_or_else(|| unexpected_backend_message("pipeline query", &msg));
+            let msg_type = match msg_type {
+                Ok(msg_type) => msg_type,
+                Err(err) => return return_with_desync(self, err),
+            };
+            if let Err(err) = flow.validate_msg_type(msg_type, "pipeline query", error.is_some()) {
+                return return_with_desync(self, err);
+            }
+            match msg {
+                BackendMessage::ParseComplete | BackendMessage::BindComplete => {}
+                BackendMessage::RowDescription(_) => {}
+                BackendMessage::DataRow(data) => {
+                    if error.is_none() {
+                        current_rows.push(data);
+                    }
+                }
+                BackendMessage::CommandComplete(_) => {
+                    all_results.push(std::mem::take(&mut current_rows));
+                }
+                BackendMessage::NoData => {
+                    all_results.push(Vec::new());
+                }
+                BackendMessage::ReadyForQuery(_) => {
+                    if all_results.len() != queries.len() {
+                        return Err(error.unwrap_or_else(|| {
+                            PgError::Protocol(format!(
+                                "Pipeline completion mismatch: expected {}, got {}",
+                                queries.len(),
+                                all_results.len()
+                            ))
+                        }));
+                    }
+                    if let Some(err) = error {
+                        return Err(err);
+                    }
+                    return Ok(all_results);
+                }
+                other => {
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("pipeline query", &other),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Execute multiple uncached SQL queries in one round-trip and drain
+    /// completion without materializing rows.
+    pub async fn query_pipeline_count(
+        &mut self,
+        queries: &[(&str, &[Option<Vec<u8>>])],
+    ) -> PgResult<usize> {
+        if queries.is_empty() {
+            return Ok(0);
+        }
+
+        self.write_buf.clear();
+        for (sql, params) in queries {
+            PgEncoder::try_encode_parse_to(&mut self.write_buf, "", sql, &[])
+                .map_err(|e| PgError::Encode(e.to_string()))?;
+            PgEncoder::encode_bind_to(&mut self.write_buf, "", params)
+                .map_err(|e| PgError::Encode(e.to_string()))?;
+            PgEncoder::encode_execute_to(&mut self.write_buf);
+        }
+        PgEncoder::encode_sync_to(&mut self.write_buf);
+
+        self.flush_write_buf().await?;
+
+        let mut error: Option<PgError> = None;
+        let mut flow = FastExtendedFlowTracker::new(FastExtendedFlowConfig {
+            expected_queries: queries.len(),
+            allow_parse_complete: true,
+            require_parse_before_bind: true,
+            no_data_counts_as_completion: true,
+            allow_no_data_nonterminal: false,
+            expected_parse_completes: Some(queries.len()),
+        });

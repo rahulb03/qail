@@ -561,3 +561,116 @@ pub(crate) fn apply_url_query_params(
                 "Both sslcert and sslkey must be provided together".to_string(),
             ));
         }
+        (None, None) => {}
+    }
+
+    if let Some(provider) = gss_provider {
+        if provider.eq_ignore_ascii_case("linux_krb5") || provider.eq_ignore_ascii_case("builtin") {
+            #[cfg(all(feature = "enterprise-gssapi", target_os = "linux"))]
+            {
+                let provider = crate::driver::gss::linux_krb5_token_provider(
+                    crate::driver::gss::LinuxKrb5ProviderConfig {
+                        host: host.to_string(),
+                        service: gss_service,
+                        target_name: gss_target,
+                    },
+                )
+                .map_err(PgError::Auth)?;
+                config.gss_token_provider = Some(provider);
+            }
+            #[cfg(not(all(feature = "enterprise-gssapi", target_os = "linux")))]
+            {
+                let _ = gss_service;
+                let _ = gss_target;
+                return Err(PgError::Connection(
+                    "gss_provider=linux_krb5 requires qail-pg feature enterprise-gssapi on Linux"
+                        .to_string(),
+                ));
+            }
+        } else if provider.eq_ignore_ascii_case("callback")
+            || provider.eq_ignore_ascii_case("custom")
+        {
+            // External callback wiring is handled by application code.
+        } else {
+            return Err(PgError::Connection(format!(
+                "Invalid gss_provider value: {}",
+                provider
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Parse a postgres URL into (host, port, user, database, password).
+pub(super) fn parse_pg_url(url: &str) -> PgResult<(String, u16, String, String, Option<String>)> {
+    let url = url.split('?').next().unwrap_or(url);
+    let url = if let Some(rest) = url.strip_prefix("postgres://") {
+        rest
+    } else if let Some(rest) = url.strip_prefix("postgresql://") {
+        rest
+    } else {
+        return Err(PgError::Connection(
+            "PostgreSQL URL must start with postgres:// or postgresql://".to_string(),
+        ));
+    };
+
+    let (credentials, host_part) = if let Some(at_pos) = url.rfind('@') {
+        let creds = &url[..at_pos];
+        let host = &url[at_pos + 1..];
+        (Some(creds), host)
+    } else {
+        (None, url)
+    };
+
+    let (host_port, database) = if host_part.contains('/') {
+        let mut parts = host_part.splitn(2, '/');
+        let host_port = parts.next().unwrap_or("localhost");
+        let database = percent_decode(parts.next().unwrap_or("postgres"))?;
+        if database.is_empty() {
+            return Err(PgError::Connection(
+                "Invalid PostgreSQL URL database: missing database name".to_string(),
+            ));
+        }
+        (host_port, database)
+    } else {
+        (host_part, "postgres".to_string())
+    };
+
+    let (host, port) = if host_port.starts_with('[') {
+        let end = host_port.find(']').ok_or_else(|| {
+            PgError::Connection("Invalid PostgreSQL URL IPv6 host: missing ']'".to_string())
+        })?;
+        let host = &host_port[..=end];
+        if host == "[]" {
+            return Err(PgError::Connection(
+                "Invalid PostgreSQL URL host: missing host".to_string(),
+            ));
+        }
+        let suffix = &host_port[end + 1..];
+        let port = if suffix.is_empty() {
+            5432u16
+        } else if let Some(port_str) = suffix.strip_prefix(':') {
+            if port_str.is_empty() {
+                return Err(PgError::Connection(
+                    "Invalid PostgreSQL URL port: missing port after ':'".to_string(),
+                ));
+            }
+            let p = port_str.parse::<u16>().map_err(|_| {
+                PgError::Connection(format!(
+                    "Invalid PostgreSQL URL port '{}': expected a number from 1 to 65535",
+                    port_str
+                ))
+            })?;
+            if p == 0 {
+                return Err(PgError::Connection(
+                    "Invalid PostgreSQL URL port '0': expected a number from 1 to 65535"
+                        .to_string(),
+                ));
+            }
+            p
+        } else {
+            return Err(PgError::Connection(
+                "Invalid PostgreSQL URL IPv6 host: unexpected characters after ']'".to_string(),
+            ));
+        };
