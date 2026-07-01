@@ -230,3 +230,119 @@ fn parse_recursive_cte_strict<'a>(
             columns,
             base_query: Box::new(base_query),
             recursive_query: Some(Box::new(recursive_query)),
+            source_table: None,
+            materialization: None,
+            search: None,
+            cycle: None,
+        },
+    ))
+}
+
+/// Split a CTE body on exactly one top-level `UNION ALL`.
+///
+/// Uses the same quote/comment/paren-aware state machine as `take_until_matching_paren`.
+/// Only detects `UNION ALL` at paren depth 0 and outside all quoted/comment contexts.
+///
+/// Returns `Err` if:
+/// - No top-level `UNION ALL` found
+/// - More than one top-level `UNION ALL` found
+/// - A bare `UNION` (without ALL) is found at top level (rejected)
+pub fn split_top_level_union_all(body: &str) -> Result<(&str, &str), &'static str> {
+    let bytes = body.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut depth: usize = 0;
+    let mut union_pos: Option<usize> = None; // byte offset of 'U' in matched UNION ALL
+    let mut union_end: Option<usize> = None; // byte offset after "UNION ALL"
+
+    while i < len {
+        match bytes[i] {
+            // Skip quoted strings/identifiers/comments (same as take_until_matching_paren)
+            b'\'' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        if i < len && bytes[i] == b'\'' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        if i < len && bytes[i] == b'"' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'$' if i + 1 < len && bytes[i + 1] == b'$' => {
+                i += 2;
+                while i + 1 < len {
+                    if bytes[i] == b'$' && bytes[i + 1] == b'$' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < len {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            // At depth 0, check for UNION ALL / UNION (case-insensitive)
+            b'U' | b'u' if depth == 0 => {
+                // Check identifier boundary before: must be start of string or non-ident char
+                if i > 0 && is_ident_char(bytes[i - 1]) {
+                    i += 1;
+                    continue;
+                }
+
+                // Try to match "UNION ALL" (9 chars + boundaries)
+                if i + 9 <= len
+                    && body[i..i + 5].eq_ignore_ascii_case("UNION")
+                    && !is_ident_char(bytes[i + 5])
+                {
+                    // Skip whitespace between UNION and ALL
+                    let mut j = i + 5;
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+
+                    if j + 3 <= len && body[j..j + 3].eq_ignore_ascii_case("ALL") {
+                        // Check boundary after ALL
+                        let after_all = j + 3;
+                        if after_all >= len || !is_ident_char(bytes[after_all]) {

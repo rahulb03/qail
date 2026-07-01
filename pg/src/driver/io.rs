@@ -693,3 +693,177 @@ impl PgConnection {
                     }
                     Err(_) => {
                         mark_desync = true;
+                        Err(PgError::Timeout(format!(
+                            "{} timeout after {:?}",
+                            operation, DEFAULT_WRITE_TIMEOUT
+                        )))
+                    }
+                }
+            }
+            PgStream::Tls(stream) => {
+                match tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, stream.flush()).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!("Flush error: {}", e)))
+                    }
+                    Err(_) => {
+                        mark_desync = true;
+                        Err(PgError::Timeout(format!(
+                            "{} timeout after {:?}",
+                            operation, DEFAULT_WRITE_TIMEOUT
+                        )))
+                    }
+                }
+            }
+            #[cfg(all(target_os = "linux", feature = "native-io-uring"))]
+            PgStream::Uring(stream) => {
+                match tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, stream.flush()).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!("Flush error: {}", e)))
+                    }
+                    Err(_) => {
+                        mark_desync = true;
+                        let _ = stream.abort_inflight();
+                        Err(PgError::Timeout(format!(
+                            "{} timeout after {:?}",
+                            operation, DEFAULT_WRITE_TIMEOUT
+                        )))
+                    }
+                }
+            }
+            #[cfg(unix)]
+            PgStream::Unix(stream) => {
+                match tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, stream.flush()).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!("Flush error: {}", e)))
+                    }
+                    Err(_) => {
+                        mark_desync = true;
+                        Err(PgError::Timeout(format!(
+                            "{} timeout after {:?}",
+                            operation, DEFAULT_WRITE_TIMEOUT
+                        )))
+                    }
+                }
+            }
+            #[cfg(all(feature = "enterprise-gssapi", target_os = "linux"))]
+            PgStream::GssEnc(stream) => {
+                match tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, stream.flush()).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!("Flush error: {}", e)))
+                    }
+                    Err(_) => {
+                        mark_desync = true;
+                        Err(PgError::Timeout(format!(
+                            "{} timeout after {:?}",
+                            operation, DEFAULT_WRITE_TIMEOUT
+                        )))
+                    }
+                }
+            }
+        };
+        if mark_desync {
+            self.mark_io_desynced();
+        }
+        result
+    }
+
+    /// Send a frontend message.
+    pub async fn send(&mut self, msg: FrontendMessage) -> PgResult<()> {
+        let bytes = msg
+            .encode_checked()
+            .map_err(|e| PgError::Encode(e.to_string()))?;
+        self.send_bytes(&bytes).await?;
+        Ok(())
+    }
+
+    /// Buffer an async notification, failing closed once the undrained queue
+    /// reaches [`MAX_BUFFERED_NOTIFICATIONS`] or a single notification
+    /// exceeds [`MAX_NOTIFICATION_BYTES`].
+    pub(crate) fn buffer_notification(
+        &mut self,
+        notification: super::notification::Notification,
+    ) -> PgResult<()> {
+        let size = notification.channel.len() + notification.payload.len();
+        if size > MAX_NOTIFICATION_BYTES {
+            return self.protocol_desync(format!(
+                "notification exceeds {} bytes ({} received)",
+                MAX_NOTIFICATION_BYTES, size
+            ));
+        }
+        if self.notifications.len() >= MAX_BUFFERED_NOTIFICATIONS {
+            tracing::warn!(
+                channel = %notification.channel,
+                buffered = self.notifications.len(),
+                "notification_buffer_overflow: undrained queue at cap, desyncing connection"
+            );
+            return self.protocol_desync(format!(
+                "notification buffer overflow: {} undrained notifications (max {})",
+                self.notifications.len(),
+                MAX_BUFFERED_NOTIFICATIONS
+            ));
+        }
+        self.notifications.push_back(notification);
+        Ok(())
+    }
+
+    /// Loops until a complete message is available.
+    /// Automatically buffers NotificationResponse messages for LISTEN/NOTIFY.
+    pub async fn recv(&mut self) -> PgResult<BackendMessage> {
+        loop {
+            // Try to decode from buffer first
+            if self.buffer.len() >= 5 {
+                let msg_len = u32::from_be_bytes([
+                    self.buffer[1],
+                    self.buffer[2],
+                    self.buffer[3],
+                    self.buffer[4],
+                ]) as usize;
+
+                if msg_len < 4 {
+                    return self.protocol_desync(format!(
+                        "Invalid message length: {} (minimum 4)",
+                        msg_len
+                    ));
+                }
+
+                if msg_len > MAX_MESSAGE_SIZE {
+                    return self.protocol_desync(format!(
+                        "Message too large: {} bytes (max {})",
+                        msg_len, MAX_MESSAGE_SIZE
+                    ));
+                }
+
+                if self.buffer.len() > msg_len {
+                    // We have a complete message - zero-copy split
+                    let msg_bytes = self.buffer.split_to(msg_len + 1);
+                    let (msg, _) = match BackendMessage::decode(&msg_bytes) {
+                        Ok(decoded) => decoded,
+                        Err(e) => return self.protocol_desync(e),
+                    };
+
+                    // Intercept async notifications — buffer them instead of returning
+                    if let BackendMessage::NotificationResponse {
+                        process_id,
+                        channel,
+                        payload,
+                    } = msg
+                    {
+                        self.buffer_notification(super::notification::Notification {
+                            process_id,
+                            channel,
+                            payload,
+                        })?;
+                        continue; // Keep reading for the actual response
+                    }
+
+                    return Ok(msg);
+                }
+            }

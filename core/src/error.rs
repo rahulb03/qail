@@ -253,3 +253,131 @@ pub enum QailBuildError {
         /// Related table.
         to_table: String,
         /// Number of registered foreign-key candidates.
+        foreign_key_count: usize,
+    },
+
+    /// No schema relation could be found for an implicit join.
+    RelationNotFound {
+        /// Current table.
+        from_table: String,
+        /// Requested related table.
+        to_table: String,
+    },
+}
+
+impl std::fmt::Display for QailBuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RlsAppliedInsertScopeInvalid { table, reason } => write!(
+                f,
+                "applied INSERT scope is invalid on table '{table}': {reason}"
+            ),
+            Self::RlsInsertSelectUnsupported {
+                table,
+                column,
+                reason,
+            } => write!(
+                f,
+                "with_rls cannot stamp INSERT SELECT on table '{table}' (scope column '{column}'): {reason}"
+            ),
+            Self::RlsInsertRequiresExplicitColumns {
+                table,
+                tenant_column,
+            } => write!(
+                f,
+                "with_rls requires explicit columns for positional INSERT payloads on table '{table}' (tenant column '{tenant_column}')"
+            ),
+            Self::RlsInsertOverridingUserValueDenied { table, column } => write!(
+                f,
+                "with_rls rejects INSERT OVERRIDING USER VALUE on table '{table}' (scope column '{column}')"
+            ),
+            Self::RlsTenantColumnMutationDenied {
+                table,
+                tenant_column,
+            } => write!(
+                f,
+                "with_rls rejects tenant column mutation on table '{table}' (tenant column '{tenant_column}')"
+            ),
+            Self::RlsRegistryUninitialized { table } => write!(
+                f,
+                "with_rls on table '{table}' before scope registries were declared — call qail_core::rls::init_scope_registries(&schema) or declare_policy_only_isolation(reason) at startup"
+            ),
+            Self::RlsRegistryUnavailable { table, reason } => write!(
+                f,
+                "with_rls on table '{table}' cannot read the scope registry ({reason}) — refusing to run unscoped"
+            ),
+            Self::RlsScopeMissing {
+                table,
+                scope,
+                column,
+            } => write!(
+                f,
+                "with_rls on table '{table}' requires a {scope} scope (column '{column}') but the context carries none — refusing to run unscoped"
+            ),
+            Self::RlsJoinKindUnsupported { table, join_kind } => write!(
+                f,
+                "with_rls cannot isolate RLS table '{table}' joined via {join_kind}; use INNER/LEFT/LATERAL or a CTE"
+            ),
+            Self::RlsOwnerMergeUnsupported {
+                table,
+                owner_column,
+            } => write!(
+                f,
+                "with_rls cannot owner-scope MERGE on table '{table}' (owner column '{owner_column}'); use with_rls_policy and a DB policy"
+            ),
+            Self::RlsWholeTableActionDenied { table, action } => write!(
+                f,
+                "with_rls cannot scope {action} on scoped table '{table}': it acts on every row"
+            ),
+            Self::RlsMergeOverridingUserValueDenied {
+                table,
+                tenant_column,
+            } => write!(
+                f,
+                "with_rls rejects MERGE INSERT OVERRIDING USER VALUE on table '{table}' (tenant column '{tenant_column}')"
+            ),
+            Self::RlsMergeSourceTenantProjectionRequired {
+                table,
+                tenant_column,
+            } => write!(
+                f,
+                "with_rls requires MERGE query sources for table '{table}' to project tenant column '{tenant_column}'"
+            ),
+            Self::RelationRegistryLock(msg) => write!(f, "Relation registry lock error: {msg}"),
+            Self::AmbiguousRelation {
+                from_table,
+                to_table,
+                foreign_key_count,
+            } => write!(
+                f,
+                "Ambiguous relation between '{from_table}' and '{to_table}': {foreign_key_count} foreign keys registered. Use an explicit join condition."
+            ),
+            Self::RelationNotFound {
+                from_table,
+                to_table,
+            } => write!(
+                f,
+                "No relation found between '{from_table}' and '{to_table}'. Define a ref: in schema.qail or use load_schema_relations() first."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for QailBuildError {}
+
+/// Result type alias for query-builder operations.
+pub type QailBuildResult<T> = Result<T, QailBuildError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_error_display() {
+        let err = QailError::parse(5, "unexpected character");
+        assert_eq!(
+            err.to_string(),
+            "Parse error at position 5: unexpected character"
+        );
+    }
+}
