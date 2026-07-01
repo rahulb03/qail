@@ -438,3 +438,113 @@ fn print_impact_warnings(impact: &qail_core::analyzer::MigrationImpact) {
 
     println!();
     println!("{}", "⚠️  Manual review warnings".yellow().bold());
+    for warning in &impact.warnings {
+        match warning {
+            qail_core::analyzer::Warning::OrphanedReference { table, references } => {
+                println!(
+                    "   {} {} ({} refs)",
+                    "ORPHANED REFERENCE".yellow(),
+                    table.yellow(),
+                    references.len()
+                );
+                for r in references.iter().take(3) {
+                    println!(
+                        "     ⚠️  {}:{} → {}",
+                        r.file.display(),
+                        r.line,
+                        r.snippet.cyan()
+                    );
+                }
+            }
+            qail_core::analyzer::Warning::RawSqlUnverified { references } => {
+                println!(
+                    "   {} ({} refs): Qail cannot prove migration safety for raw SQL",
+                    "RAW SQL".yellow(),
+                    references.len()
+                );
+                for r in references.iter().take(3) {
+                    println!(
+                        "     ⚠️  {}:{} → {}",
+                        r.file.display(),
+                        r.line,
+                        r.snippet.cyan()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MigrateUpOptions, migrate_up};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), nanos))
+    }
+
+    #[tokio::test]
+    async fn blocked_breaking_changes_returns_error() {
+        let root = unique_temp_dir("qail_migrate_up_blocked");
+        fs::create_dir_all(&root).expect("create temp root");
+
+        let old_schema = root.join("old.qail");
+        let new_schema = root.join("new.qail");
+        let codebase = root.join("src");
+        fs::create_dir_all(&codebase).expect("create codebase");
+
+        fs::write(
+            &old_schema,
+            r#"
+table users {
+  id uuid primary_key
+  email text nullable
+}
+"#,
+        )
+        .expect("write old schema");
+        fs::write(
+            &new_schema,
+            r#"
+table users {
+  id uuid primary_key
+}
+"#,
+        )
+        .expect("write new schema");
+        fs::write(
+            codebase.join("queries.ts"),
+            r#"const q = "get users fields id, email where id = $1";"#,
+        )
+        .expect("write code reference");
+
+        let schema_diff = format!("{}:{}", old_schema.display(), new_schema.display());
+        let result = migrate_up(
+            &schema_diff,
+            "postgres://localhost/testdb",
+            MigrateUpOptions {
+                codebase: Some(codebase.to_str().expect("utf-8 codebase path")),
+                force: false,
+                allow_destructive: false,
+                allow_no_shadow_receipt: true,
+                allow_lock_risk: true,
+                wait_for_lock: false,
+                lock_timeout_secs: None,
+            },
+        )
+        .await;
+
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(
+            result.is_err(),
+            "blocked migration should return error (non-zero exit path)"
+        );
+    }
+}

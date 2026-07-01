@@ -265,3 +265,137 @@ pub fn encode_upsert_multi_vector_request(points: &[crate::point::MultiVectorPoi
                 "id": id,
                 "vector": JsonValue::Object(vectors?),
                 "payload": JsonValue::Object(payload),
+            }))
+        })
+        .collect();
+
+    let points_json = match points_json {
+        Ok(points_json) => points_json,
+        Err(err) => return encode_error_request(&err),
+    };
+    let request = json!({ "points": points_json });
+    serialize_json_request(&request)
+}
+
+/// Encode a delete request to JSON.
+///
+/// Generates JSON for POST /collections/{collection}/points/delete
+///
+/// Example output:
+/// ```json
+/// { "points": ["id1", "id2"] }
+/// ```
+pub fn encode_delete_request(ids: &[PointId]) -> Vec<u8> {
+    if ids.is_empty() {
+        return encode_error_request("Qdrant delete point id list must not be empty");
+    }
+    let ids_json: Result<Vec<JsonValue>, String> = ids
+        .iter()
+        .map(|id| match id {
+            PointId::Uuid(s) => {
+                ensure_point_id(id, "delete")?;
+                Ok(json!(s))
+            }
+            PointId::Num(n) => Ok(json!(n)),
+        })
+        .collect();
+    let ids_json = match ids_json {
+        Ok(ids_json) => ids_json,
+        Err(err) => return encode_error_request(&err),
+    };
+
+    let request = json!({ "points": ids_json });
+    serialize_json_request(&request)
+}
+
+/// Encode create collection request.
+///
+/// Generates JSON for PUT /collections/{collection}
+pub fn encode_create_collection_request(
+    vector_size: u64,
+    distance: &str, // "Cosine", "Euclidean", "Dot"
+) -> Vec<u8> {
+    if vector_size == 0 {
+        return encode_error_request("Qdrant collection vector_size must be greater than zero");
+    }
+    let distance = match canonical_distance(distance) {
+        Ok(distance) => distance,
+        Err(err) => return encode_error_request(&err),
+    };
+    let request = json!({
+        "vectors": {
+            "size": vector_size,
+            "distance": distance,
+        }
+    });
+    serialize_json_request(&request)
+}
+
+/// Convert QAIL conditions to Qdrant filter format.
+///
+/// Qdrant uses `must`, `should`, `must_not` arrays for filtering.
+/// Each condition becomes a clause in `must` (AND logic).
+///
+/// # Example
+/// ```ignore
+/// use qail_core::ast::{Condition, Operator, Expr, Value};
+///
+/// let conditions = vec![
+///     Condition { left: Expr::Named("category".into()), op: Operator::Eq, value: Value::String("electronics".into()), is_array_unnest: false },
+///     Condition { left: Expr::Named("price".into()), op: Operator::Lt, value: Value::Int(1000), is_array_unnest: false },
+/// ];
+///
+/// let filter = encode_conditions_to_filter(&conditions, false);
+/// // Returns: {"must": [{"key": "category", "match": {"value": "electronics"}}, {"key": "price", "range": {"lt": 1000}}]}
+/// ```
+pub fn encode_conditions_to_filter(
+    conditions: &[qail_core::ast::Condition],
+    is_or: bool,
+) -> JsonValue {
+    use qail_core::ast::{Expr, Operator, Value};
+
+    let mut clauses = Vec::with_capacity(conditions.len());
+    let mut must_not_clauses = Vec::new();
+    for cond in conditions {
+        // Extract field name from left expression
+        let key = match &cond.left {
+            Expr::Named(name) => name.clone(),
+            Expr::Aliased { name, .. } => name.clone(),
+            _ => return impossible_filter(),
+        };
+        let key = normalize_filter_key(&key);
+        if key.is_empty() {
+            return impossible_filter();
+        }
+
+        if key.eq_ignore_ascii_case("id") {
+            let ids = match cond.op {
+                Operator::Eq => match point_id_value_to_json(&cond.value) {
+                    Some(id) => vec![id],
+                    None => return impossible_filter(),
+                },
+                Operator::In => match point_id_values_to_json(&cond.value) {
+                    Some(ids) => ids,
+                    None => return impossible_filter(),
+                },
+                Operator::Ne => match point_id_value_to_json(&cond.value) {
+                    Some(id) => {
+                        must_not_clauses.push(json!({ "has_id": [id] }));
+                        continue;
+                    }
+                    None => return impossible_filter(),
+                },
+                Operator::NotIn => match point_id_values_to_json(&cond.value) {
+                    Some(ids) => {
+                        must_not_clauses.push(json!({ "has_id": ids }));
+                        continue;
+                    }
+                    None => return impossible_filter(),
+                },
+                _ => return impossible_filter(),
+            };
+            clauses.push(json!({ "has_id": ids }));
+            continue;
+        }
+
+        // Convert operator and value to Qdrant filter clause
