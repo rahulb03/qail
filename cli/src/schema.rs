@@ -462,3 +462,119 @@ pub fn diff_schemas_cmd(
     let old_schema = parse_qail_file(old_path)
         .map_err(|e| anyhow::anyhow!("Failed to parse old schema: {}", e))?;
 
+    // Load new schema
+    let new_schema = parse_qail_file(new_path)
+        .map_err(|e| anyhow::anyhow!("Failed to parse new schema: {}", e))?;
+
+    // Compute diff
+    let cmds = diff_schemas_checked(&old_schema, &new_schema)
+        .map_err(|e| anyhow::anyhow!("State-based diff unsupported for this schema pair: {}", e))?;
+
+    if cmds.is_empty() {
+        println!("{}", "No changes detected.".green());
+        return Ok(());
+    }
+
+    println!("{} {} migration command(s):", "Found:".green(), cmds.len());
+    println!();
+
+    match format {
+        OutputFormat::Sql => {
+            for cmd in &cmds {
+                println!("{};", cmd.to_sql_with_dialect(dialect));
+            }
+        }
+        OutputFormat::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&cmds_wire_json(&cmds, dialect))?
+            );
+        }
+        OutputFormat::Pretty => {
+            for (i, cmd) in cmds.iter().enumerate() {
+                let class = classify_migration(cmd);
+                let class_str = match class {
+                    MigrationClass::Reversible => "reversible".green(),
+                    MigrationClass::DataLosing => "data-losing".red(),
+                    MigrationClass::Irreversible => "irreversible".red().bold(),
+                };
+                println!(
+                    "{} {} {}",
+                    format!("{}.", i + 1).cyan(),
+                    format!("{}", cmd.action).yellow(),
+                    cmd.table.white()
+                );
+                println!("   {}", cmd.to_sql_with_dialect(dialect).dimmed());
+                println!("   Class: {}", class_str);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Live drift detection: introspect live DB as "old", diff against .qail file as "new".
+/// Usage: `qail diff _ new.qail --live --url postgresql://...`
+pub async fn diff_live(
+    db_url: &str,
+    new_path: &str,
+    format: OutputFormat,
+    dialect: Dialect,
+) -> Result<()> {
+    use qail_pg::driver::PgDriver;
+
+    println!(
+        "{} {} → {}",
+        "Drift detection:".cyan().bold(),
+        "[live DB]".yellow(),
+        new_path.yellow()
+    );
+
+    // Step 1: Connect and introspect live schema
+    println!("  {} Introspecting live database...", "→".dimmed());
+    let mut driver = PgDriver::connect_url(db_url)
+        .await
+        .map_err(|e| anyhow::anyhow!("Connection failed: {}", e))?;
+    let live_schema = crate::shadow::introspect_schema(&mut driver).await?;
+    println!(
+        "    {} tables, {} indexes introspected",
+        live_schema.tables.len().to_string().green(),
+        live_schema.indexes.len().to_string().green()
+    );
+
+    // Step 2: Parse target schema file
+    let new_schema =
+        parse_qail_file(new_path).map_err(|e| anyhow::anyhow!("Failed to parse schema: {}", e))?;
+
+    // Step 3: Diff live → target. Live state diff is intentionally scoped to
+    // tables/indexes/hints; richer object families are handled by strict migrations.
+    let mut skipped_families = BTreeSet::new();
+    let live_schema = schema_for_live_table_index_diff(live_schema, &mut skipped_families);
+    let new_schema = schema_for_live_table_index_diff(new_schema, &mut skipped_families);
+    if !skipped_families.is_empty() {
+        println!(
+            "    {} live diff scoped to tables/indexes; strict migrations cover other object families",
+            "↷".yellow()
+        );
+    }
+
+    let cmds = diff_schemas_checked(&live_schema, &new_schema)
+        .map_err(|e| anyhow::anyhow!("State-based diff unsupported for this schema pair: {}", e))?;
+
+    if cmds.is_empty() {
+        if skipped_families.is_empty() {
+            println!(
+                "\n{}",
+                "✅ No drift detected — live DB matches schema file."
+                    .green()
+                    .bold()
+            );
+        } else {
+            println!(
+                "\n{}",
+                "✅ No table/index drift detected — non-table families skipped."
+                    .green()
+                    .bold()
+            );
+        }
+        return Ok(());

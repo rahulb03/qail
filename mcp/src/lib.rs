@@ -263,3 +263,136 @@ fn tools() -> Vec<Value> {
             "title": "Transpile QAIL Query",
             "description": "Transpile QAIL v2 query syntax to SQL without executing it.",
             "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "QAIL v2 query to transpile."
+                    },
+                    "dialect": {
+                        "type": "string",
+                        "enum": ["postgres"],
+                        "default": "postgres"
+                    },
+                    "parameterized": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Return parameterized SQL with extracted bind values."
+                    }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true
+            }
+        }),
+        json!({
+            "name": "qail_explain_query",
+            "title": "Explain QAIL Query",
+            "description": "Summarize the parsed QAIL AST in terms of action, table, columns, filters, joins, ordering, and limits.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "QAIL v2 query to explain."
+                    }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true
+            }
+        }),
+        json!({
+            "name": "qail_schema_summary",
+            "title": "Summarize QAIL Schema",
+            "description": "Parse a schema.qail document and summarize tables, columns, constraints, RLS flags, indexes, and policies.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "schema": {
+                        "type": "string",
+                        "description": "Contents of a schema.qail document."
+                    }
+                },
+                "required": ["schema"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true
+            }
+        }),
+        json!({
+            "name": "qail_builder_cookbook",
+            "title": "QAIL Builder Cookbook",
+            "description": "Return focused Rust AST builder examples for the QAIL kernel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "topic": {
+                        "type": "string",
+                        "enum": ["all", "select", "insert", "update", "delete", "joins", "rls", "expressions", "schema"],
+                        "default": "all",
+                        "description": "Cookbook topic to return."
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true
+            }
+        }),
+    ]
+}
+
+fn resources() -> Vec<Value> {
+    vec![
+        resource_meta(
+            "qail://guide/ast-kernel",
+            "ast-kernel",
+            "QAIL AST Kernel",
+            "Core concepts, crate boundaries, and how the AST path should be used.",
+        ),
+        resource_meta(
+            "qail://guide/query-syntax",
+            "query-syntax",
+            "QAIL Query Syntax",
+            "QAIL v2 query examples that parse through qail-core.",
+        ),
+        resource_meta(
+            "qail://guide/schema",
+            "schema",
+            "schema.qail Guide",
+            "Schema source examples, RLS flags, indexes, and policy notes.",
+        ),
+        resource_meta(
+            "qail://guide/llm-usage",
+            "llm-usage",
+            "LLM Usage Guide",
+            "How agents should call this MCP server when learning or writing QAIL.",
+        ),
+    ]
+}
+
+fn resource_meta(uri: &str, name: &str, title: &str, description: &str) -> Value {
+    json!({
+        "uri": uri,
+        "name": name,
+        "title": title,
+        "description": description,
+        "mimeType": "text/markdown",
+        "annotations": {
+            "audience": ["assistant"],
+            "priority": 0.8
+        }

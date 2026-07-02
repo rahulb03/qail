@@ -590,3 +590,121 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "QAIL DSL pipeline completed {} queries, expected {}",
                 completed, BATCH_SIZE
             )
+            .into());
+        }
+
+        let qps = BATCH_SIZE as f64 / elapsed.as_secs_f64();
+        println!(
+            "  Iteration {}: {:>8.0} q/s | {:>6.2}ms",
+            iter + 1,
+            qps,
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+
+    let qail_dsl_qps = (BATCH_SIZE * ITERATIONS) as f64 / total_time_dsl.as_secs_f64();
+    println!("\n  📈 QAIL-pg DSL: {:>8.0} q/s\n", qail_dsl_qps);
+
+    // ============================================
+    // QAIL-pg: Native DSL cached prepared path
+    // ============================================
+    println!("=== QAIL-pg (pipeline_execute_count_ast_cached, native DSL cached) ===");
+
+    let mut total_time_dsl_cached = std::time::Duration::ZERO;
+
+    for iter in 0..ITERATIONS {
+        let start = Instant::now();
+        let completed = conn.pipeline_execute_count_ast_cached(&cmds_batch).await?;
+        let elapsed = start.elapsed();
+        total_time_dsl_cached += elapsed;
+        if completed != BATCH_SIZE {
+            return Err(format!(
+                "QAIL DSL cached pipeline completed {} queries, expected {}",
+                completed, BATCH_SIZE
+            )
+            .into());
+        }
+
+        let qps = BATCH_SIZE as f64 / elapsed.as_secs_f64();
+        println!(
+            "  Iteration {}: {:>8.0} q/s | {:>6.2}ms",
+            iter + 1,
+            qps,
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+
+    let qail_dsl_cached_qps =
+        (BATCH_SIZE * ITERATIONS) as f64 / total_time_dsl_cached.as_secs_f64();
+    println!(
+        "\n  📈 QAIL-pg DSL cached: {:>8.0} q/s\n",
+        qail_dsl_cached_qps
+    );
+
+    // ============================================
+    // QAIL-pg: Native DSL pre-encoded bytes
+    // ============================================
+    let dsl_wire = AstEncoder::encode_batch(&cmds_batch)
+        .map_err(|e| std::io::Error::other(format!("encode dsl batch failed: {e}")))?;
+
+    println!("=== QAIL-pg (pipeline_execute_count_wire, DSL pre-encoded) ===");
+
+    let mut total_time_dsl_pre = std::time::Duration::ZERO;
+
+    for iter in 0..ITERATIONS {
+        let start = Instant::now();
+        let completed = conn
+            .pipeline_execute_count_wire(&dsl_wire, BATCH_SIZE)
+            .await?;
+        let elapsed = start.elapsed();
+        total_time_dsl_pre += elapsed;
+        if completed != BATCH_SIZE {
+            return Err(format!(
+                "QAIL DSL pre-encoded pipeline completed {} queries, expected {}",
+                completed, BATCH_SIZE
+            )
+            .into());
+        }
+
+        let qps = BATCH_SIZE as f64 / elapsed.as_secs_f64();
+        println!(
+            "  Iteration {}: {:>8.0} q/s | {:>6.2}ms",
+            iter + 1,
+            qps,
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+
+    let qail_dsl_pre_qps = (BATCH_SIZE * ITERATIONS) as f64 / total_time_dsl_pre.as_secs_f64();
+    println!(
+        "\n  📈 QAIL-pg DSL pre-encoded: {:>8.0} q/s\n",
+        qail_dsl_pre_qps
+    );
+
+    // ============================================
+    // STRICT FAIR: ABBA order + warmup parity (literal + parameterized)
+    // ============================================
+    println!("=== STRICT FAIR (ABBA order, warmup parity) ===");
+
+    let cmds_batch_param: Vec<Qail> = (1..=BATCH_SIZE)
+        .map(|i| {
+            let id = ((i % 10_000) + 1) as i64;
+            Qail::get("harbors").columns(["id", "name"]).eq("id", id)
+        })
+        .collect();
+    let strict_orders = [true, false, false, true]; // ABBA: libpq->qail, qail->libpq, ...
+
+    println!("  Workload A: template-cached literal LIMIT (0 bind params)");
+    let mut literal_libpq_runs = Vec::with_capacity(strict_orders.len());
+    let mut literal_qail_runs = Vec::with_capacity(strict_orders.len());
+    for (round, libpq_first) in strict_orders.iter().enumerate() {
+        let order = if *libpq_first {
+            "libpq -> QAIL"
+        } else {
+            "QAIL -> libpq"
+        };
+        println!("    Round {} ({})", round + 1, order);
+        if *libpq_first {
+            let libpq_qps = run_libpq_dsl_template_cached_benchmark(&cmds_batch)?;
+            let qail_qps = run_qail_dsl_template_cached_benchmark(&cmds_batch).await?;
+            println!("      libpq: {:>8.0} q/s", libpq_qps);

@@ -330,3 +330,114 @@ fn parse_text_array(
             .map(|&len| ArrayDimension {
                 len,
                 lower_bound: 1,
+            })
+            .collect(),
+        Some(bounds) => {
+            if bounds.len() != lens.len() {
+                return Err(invalid(format!(
+                    "array bounds declare {} dimensions but the value has {}",
+                    bounds.len(),
+                    lens.len()
+                )));
+            }
+            for (dim, len) in bounds.iter().zip(&lens) {
+                if dim.len != *len {
+                    return Err(invalid(format!(
+                        "array bounds declare {} elements but the dimension has {}",
+                        dim.len, len
+                    )));
+                }
+            }
+            bounds
+        }
+    };
+    Ok((dimensions, parser.elements))
+}
+
+fn parse_text_bounds(s: &str) -> Result<Vec<ArrayDimension>, TypeError> {
+    let mut dimensions = Vec::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        let inner_end = rest
+            .find(']')
+            .filter(|_| rest.starts_with('['))
+            .ok_or_else(|| invalid(format!("invalid array bounds: {s}")))?;
+        let inner = &rest[1..inner_end];
+        let (lower, upper) = match inner.split_once(':') {
+            Some((lower, upper)) => (lower, upper),
+            None => ("1", inner),
+        };
+        let lower: i32 = lower
+            .parse()
+            .map_err(|_| invalid(format!("invalid array lower bound: {s}")))?;
+        let upper: i32 = upper
+            .parse()
+            .map_err(|_| invalid(format!("invalid array upper bound: {s}")))?;
+        let len = i64::from(upper) - i64::from(lower) + 1;
+        let len = usize::try_from(len)
+            .ok()
+            .filter(|len| *len > 0)
+            .ok_or_else(|| invalid(format!("array upper bound below lower bound: {s}")))?;
+        dimensions.push(ArrayDimension {
+            len,
+            lower_bound: lower,
+        });
+        rest = &rest[inner_end + 1..];
+    }
+    if dimensions.len() > MAX_DIMENSIONS {
+        return Err(invalid("array has more than 6 dimensions"));
+    }
+    Ok(dimensions)
+}
+
+impl TextArrayParser<'_> {
+    /// Parse one `{...}` level starting at its opening brace.
+    fn parse_level(&mut self, depth: usize) -> Result<(), TypeError> {
+        if depth >= MAX_DIMENSIONS {
+            return Err(invalid("array has more than 6 dimensions"));
+        }
+        self.chars.next(); // '{'
+        if self.lens.len() <= depth {
+            self.lens.push(None);
+        }
+
+        if self.chars.peek() == Some(&'}') {
+            self.chars.next();
+            // `{}` is only valid as the whole (empty) array.
+            return if depth == 0 {
+                Ok(())
+            } else {
+                Err(invalid("array has an empty sub-array"))
+            };
+        }
+
+        let nested = self.chars.peek() == Some(&'{');
+        match (nested, self.leaf_depth) {
+            (false, None) => self.leaf_depth = Some(depth),
+            (false, Some(leaf)) if leaf == depth => {}
+            (true, None) => {}
+            (true, Some(leaf)) if leaf > depth => {}
+            _ => return Err(invalid("array nesting depth differs between elements")),
+        }
+        let mut count = 0usize;
+        loop {
+            match (nested, self.chars.peek()) {
+                (true, Some('{')) => self.parse_level(depth + 1)?,
+                (false, Some(c)) if *c != '{' => {
+                    let element = self.parse_element()?;
+                    self.elements.push(element);
+                }
+                _ => return Err(invalid("array mixes sub-arrays and elements")),
+            }
+            count += 1;
+            match self.chars.next() {
+                Some(c) if c == self.delimiter => continue,
+                Some('}') => break,
+                _ => {
+                    return Err(invalid(
+                        "array element is not followed by a delimiter or '}'",
+                    ));
+                }
+            }
+        }
+
