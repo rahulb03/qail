@@ -323,3 +323,111 @@ impl PgDriver {
     ///
     /// All commands are checked before `BEGIN`, so a denied later command cannot
     /// partially execute earlier commands.
+    pub async fn execute_batch_checked(
+        &mut self,
+        cmds: &[Qail],
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Vec<u64>> {
+        check_all_access(access_policy, access_ctx, cmds)?;
+        self.execute_batch(cmds).await
+    }
+
+    /// Execute checked commands with runtime auto strategy and return both count and plan.
+    pub async fn execute_count_auto_with_plan_checked(
+        &mut self,
+        cmds: &[Qail],
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<(usize, AutoCountPlan)> {
+        check_all_access(access_policy, access_ctx, cmds)?;
+        self.execute_count_auto_with_plan(cmds).await
+    }
+
+    /// Execute checked commands with runtime auto strategy.
+    pub async fn execute_count_auto_checked(
+        &mut self,
+        cmds: &[Qail],
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<usize> {
+        check_all_access(access_policy, access_ctx, cmds)?;
+        self.execute_count_auto(cmds).await
+    }
+
+    /// Execute checked commands with an explicit pipeline strategy.
+    pub async fn pipeline_execute_count_with_mode_checked(
+        &mut self,
+        cmds: &[Qail],
+        mode: AstPipelineMode,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<usize> {
+        check_all_access(access_policy, access_ctx, cmds)?;
+        self.pipeline_execute_count_with_mode(cmds, mode).await
+    }
+
+    /// Execute checked commands with the default pipeline strategy.
+    pub async fn pipeline_execute_count_checked(
+        &mut self,
+        cmds: &[Qail],
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<usize> {
+        check_all_access(access_policy, access_ctx, cmds)?;
+        self.pipeline_execute_count(cmds).await
+    }
+
+    /// Execute checked commands and return full row data.
+    pub async fn pipeline_execute_rows_checked(
+        &mut self,
+        cmds: &[Qail],
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Vec<Vec<PgRow>>> {
+        check_all_access(access_policy, access_ctx, cmds)?;
+        self.pipeline_execute_rows(cmds).await
+    }
+}
+
+impl PooledConnection {
+    /// Check a command against an access policy without executing it.
+    pub fn check_access(
+        &self,
+        cmd: &Qail,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<()> {
+        check_access(access_policy, access_ctx, cmd)
+    }
+
+    /// Execute a checked QAIL mutation command and return the affected row count.
+    pub async fn execute_checked(
+        &mut self,
+        cmd: &Qail,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<u64> {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.execute(cmd).await
+    }
+
+    /// Execute a checked QAIL command using the default cached pooled path.
+    pub async fn fetch_all_cached_checked(
+        &mut self,
+        cmd: &Qail,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Vec<PgRow>> {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.fetch_all_cached(cmd).await
+    }
+
+    /// Execute a checked QAIL command using the cached pooled path with explicit format.
+    pub async fn fetch_all_cached_with_format_checked(
+        &mut self,
+        cmd: &Qail,
+        result_format: ResultFormat,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Vec<PgRow>> {

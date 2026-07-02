@@ -296,3 +296,102 @@ class QailClient {
   // ── Raw HTTP (for Workers endpoints) ────────────────────────────
   // Mirrors the Swift/Kotlin SDKs' raw-HTTP surface so app code can reach
   // arbitrary Worker routes that are not gateway auto-REST tables.
+
+  /// GET an arbitrary path, decoding the JSON response with [decoder].
+  Future<T> get<T>(String path, {PayloadDecoder<T>? decoder}) =>
+      requestJson('GET', path, decode: decoder ?? _defaultPayloadDecoder<T>);
+
+  /// POST an arbitrary path with an optional JSON body.
+  Future<T> post<T>(String path, {Object? body, PayloadDecoder<T>? decoder}) =>
+      requestJson('POST', path,
+          body: body, decode: decoder ?? _defaultPayloadDecoder<T>);
+
+  /// PATCH an arbitrary path with an optional JSON body.
+  Future<T> patch<T>(String path, {Object? body, PayloadDecoder<T>? decoder}) =>
+      requestJson('PATCH', path,
+          body: body, decode: decoder ?? _defaultPayloadDecoder<T>);
+
+  /// PUT an arbitrary path with an optional JSON body.
+  Future<T> put<T>(String path, {Object? body, PayloadDecoder<T>? decoder}) =>
+      requestJson('PUT', path,
+          body: body, decode: decoder ?? _defaultPayloadDecoder<T>);
+
+  /// DELETE an arbitrary path with an optional JSON body.
+  /// Named `deleteRaw` to avoid colliding with [delete] (the table
+  /// CRUD builder).
+  Future<T> deleteRaw<T>(
+    String path, {
+    Object? body,
+    PayloadDecoder<T>? decoder,
+  }) =>
+      requestJson('DELETE', path,
+          body: body, decode: decoder ?? _defaultPayloadDecoder<T>);
+
+  static T _defaultPayloadDecoder<T>(Object? json) => json as T;
+
+  // ── Internal HTTP ───────────────────────────────────────────────
+
+  /// Internal typed JSON request. Public for use by the builders;
+  /// not intended for application code.
+  Future<T> requestJson<T>(
+    String method,
+    String path, {
+    Object? body,
+    String contentType = 'application/json',
+    Map<String, String>? extraHeaders,
+    required PayloadDecoder<T> decode,
+  }) async {
+    final response = await _send(
+      method,
+      path,
+      body: body,
+      contentType: contentType,
+      extraHeaders: extraHeaders,
+    );
+    return decode(jsonDecode(utf8.decode(response.bodyBytes)));
+  }
+
+  /// Internal text request.
+  Future<String> requestText(String method, String path) async {
+    final response = await _send(method, path);
+    return utf8.decode(response.bodyBytes);
+  }
+
+  Future<http.Response> _send(
+    String method,
+    String path, {
+    Object? body,
+    String contentType = 'application/json',
+    Map<String, String>? extraHeaders,
+  }) async {
+    final request = http.Request(method, Uri.parse('$_baseUrl$path'));
+
+    request.headers['Content-Type'] = contentType;
+    _resolveHeaders().forEach((k, v) => request.headers[k] = v);
+
+    final token = await _resolveToken();
+    if (token != null) {
+      request.headers['Authorization'] = 'Bearer $token';
+    }
+
+    extraHeaders?.forEach((k, v) => request.headers[k] = v);
+
+    if (body != null && method != 'GET') {
+      request.body = body is String ? body : jsonEncode(body);
+    }
+
+    final streamed = await _http.send(request).timeout(config.timeout);
+    final response = await http.Response.fromStream(streamed);
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw _parseError(response);
+    }
+    return response;
+  }
+
+  QailError _parseError(http.Response response) {
+    final text = utf8.decode(response.bodyBytes);
+    QailErrorBody body;
+    try {
+      body = QailErrorBody.fromJson(jsonDecode(text) as Map<String, dynamic>);
+    } catch (_) {

@@ -1286,3 +1286,325 @@ pub fn validate_state_diff_support(old: &Schema, new: &Schema) -> Result<(), Str
             new_serial_columns.join(", ")
         ));
     }
+
+    let new_required_columns = new_required_column_additions_without_value(old, new);
+    if !new_required_columns.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely add required columns without a default/generated value to existing tables: {}. \
+             Use an explicit migration to add the column nullable, backfill, then set NOT NULL.",
+            new_required_columns.join(", ")
+        ));
+    }
+
+    let new_unique_value_columns = new_unique_column_additions_with_value(old, new);
+    if !new_unique_value_columns.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely add UNIQUE columns with default/generated values to existing tables: {}. \
+             Use an explicit migration to backfill distinct values before adding the UNIQUE constraint.",
+            new_unique_value_columns.join(", ")
+        ));
+    }
+
+    let new_fk_value_columns = new_foreign_key_column_additions_with_value(old, new);
+    if !new_fk_value_columns.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely add FOREIGN KEY columns with default/generated values to existing tables: {}. \
+             Use an explicit migration to backfill valid references before adding the FOREIGN KEY constraint.",
+            new_fk_value_columns.join(", ")
+        ));
+    }
+
+    let new_check_validation_columns = new_check_column_additions_requiring_validation(old, new);
+    if !new_check_validation_columns.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely add CHECK constraints that may validate existing rows on new columns: {}. \
+             Use an explicit migration to add/backfill/validate the CHECK constraint.",
+            new_check_validation_columns.join(", ")
+        ));
+    }
+
+    let fk_diffs = existing_column_foreign_key_diffs(old, new);
+    if !fk_diffs.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely alter single-column foreign keys on existing columns: {}. \
+             Use an explicit migration for ADD/DROP/replace FOREIGN KEY constraints.",
+            fk_diffs.join(", ")
+        ));
+    }
+
+    let multi_fk_diffs = removed_or_changed_multi_column_foreign_keys(old, new);
+    if !multi_fk_diffs.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely drop or replace multi-column foreign keys on existing tables: {}. \
+             Use an explicit migration for DROP CONSTRAINT/ADD CONSTRAINT replacement.",
+            multi_fk_diffs.join(", ")
+        ));
+    }
+
+    let added_multi_fks = added_multi_column_foreign_keys_on_existing_tables(old, new);
+    if !added_multi_fks.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely add multi-column foreign keys to existing tables: {}. \
+             Use an explicit migration to validate/backfill references before ADD CONSTRAINT.",
+            added_multi_fks.join(", ")
+        ));
+    }
+
+    let generated_diffs = existing_column_generated_diffs(old, new);
+    if !generated_diffs.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely alter GENERATED/IDENTITY clauses on existing columns: {}. \
+             Use an explicit migration for GENERATED/IDENTITY changes.",
+            generated_diffs.join(", ")
+        ));
+    }
+
+    let collation_diffs = existing_column_collation_diffs(old, new);
+    if !collation_diffs.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely alter column collations on existing columns: {}. \
+             Use an explicit migration for ALTER COLUMN ... TYPE ... COLLATE (it rewrites dependent indexes).",
+            collation_diffs.join(", ")
+        ));
+    }
+
+    let rls_downgrades = existing_table_rls_downgrades(old, new);
+    if !rls_downgrades.is_empty() {
+        return Err(format!(
+            "State-based diff cannot safely downgrade RLS on existing tables: {}. \
+             Use an explicit migration for DISABLE ROW LEVEL SECURITY or NO FORCE ROW LEVEL SECURITY.",
+            rls_downgrades.join(", ")
+        ));
+    }
+
+    Ok(())
+}
+
+/// Checked variant of [`diff_schemas`] that rejects unsupported object families.
+pub fn diff_schemas_checked(old: &Schema, new: &Schema) -> Result<Vec<Qail>, String> {
+    validate_state_diff_support(old, new)?;
+    Ok(diff_schemas(old, new))
+}
+
+/// Compute the difference between two schemas.
+/// Returns a `Vec<Qail>` representing the operations needed to migrate
+/// from `old` to `new`. Respects MigrationHint for intent-aware diffing.
+pub fn diff_schemas(old: &Schema, new: &Schema) -> Vec<Qail> {
+    let mut cmds = Vec::new();
+
+    // Process migration hints first (intent-aware)
+    for hint in &new.migrations {
+        match hint {
+            MigrationHint::Rename { from, to } => {
+                if let (Some((from_table, from_col)), Some((to_table, to_col))) =
+                    (parse_table_col(from), parse_table_col(to))
+                    && from_table == to_table
+                {
+                    // Same table rename - use ALTER TABLE RENAME COLUMN
+                    cmds.push(Qail {
+                        action: Action::Mod,
+                        table: from_table.to_string(),
+                        columns: vec![Expr::Named(format!("{} -> {}", from_col, to_col))],
+                        ..Default::default()
+                    });
+                }
+            }
+            MigrationHint::Transform { expression, target } => {
+                if let Some((table, _col)) = parse_table_col(target) {
+                    cmds.push(Qail {
+                        action: Action::Set,
+                        table: table.to_string(),
+                        columns: vec![Expr::Named(format!("/* TRANSFORM: {} */", expression))],
+                        ..Default::default()
+                    });
+                }
+            }
+            MigrationHint::Drop {
+                target,
+                confirmed: true,
+            } => {
+                if target.contains('.') {
+                    // Drop column
+                    if let Some((table, col)) = parse_table_col(target) {
+                        cmds.push(Qail {
+                            action: Action::AlterDrop,
+                            table: table.to_string(),
+                            columns: vec![Expr::Named(col.to_string())],
+                            ..Default::default()
+                        });
+                    }
+                } else {
+                    // Drop table
+                    cmds.push(Qail {
+                        action: Action::Drop,
+                        table: target.clone(),
+                        ..Default::default()
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Collect new tables (not in old schema), sorted by FK dependencies
+    let new_table_names: Vec<&String> = new
+        .tables
+        .keys()
+        .filter(|name| !old.tables.contains_key(*name))
+        .collect();
+
+    // Simple FK-aware sort: tables with no FK deps first, then others
+    // This handles the common case of parent -> child relationships
+    // Use iterative topological sort: in each round, emit tables whose FK targets
+    // are either already emitted or not in this batch (pre-existing tables).
+    let new_set: std::collections::HashSet<&str> =
+        new_table_names.iter().map(|n| n.as_str()).collect();
+    let mut emitted: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut sorted: Vec<&String> = Vec::with_capacity(new_table_names.len());
+    let mut remaining = new_table_names;
+
+    loop {
+        let before = sorted.len();
+        remaining.retain(|name| {
+            let deps_satisfied = new.tables.get(*name).is_none_or(|t| {
+                t.columns.iter().all(|c| {
+                    c.foreign_key.as_ref().is_none_or(|fk| {
+                        !new_set.contains(fk.table.as_str()) || emitted.contains(fk.table.as_str())
+                    })
+                }) && t.multi_column_fks.iter().all(|fk| {
+                    !new_set.contains(fk.ref_table.as_str())
+                        || emitted.contains(fk.ref_table.as_str())
+                })
+            });
+            if deps_satisfied {
+                emitted.insert(name.as_str());
+                sorted.push(name);
+                false // remove from remaining
+            } else {
+                true // keep in remaining
+            }
+        });
+        if remaining.is_empty() || sorted.len() == before {
+            // Either done or circular deps — append remaining as-is
+            sorted.extend(remaining);
+            break;
+        }
+    }
+
+    let new_table_names = sorted;
+
+    // Generate CREATE TABLE commands in dependency order
+    for name in new_table_names {
+        let table = &new.tables[name];
+        let columns: Vec<Expr> = table
+            .columns
+            .iter()
+            .map(|col| {
+                let mut constraints = Vec::new();
+                if col.primary_key {
+                    constraints.push(Constraint::PrimaryKey);
+                }
+                if col.nullable {
+                    constraints.push(Constraint::Nullable);
+                }
+                if col.unique {
+                    constraints.push(Constraint::Unique);
+                }
+                if let Some(def) = &col.default {
+                    constraints.push(Constraint::Default(def.clone()));
+                }
+                if let Some(ref fk) = col.foreign_key {
+                    constraints.push(Constraint::References(foreign_key_to_sql(fk)));
+                }
+                for check in col.checks() {
+                    let check_sql = check_expr_to_sql(&check.expr);
+                    if let Some(name) = &check.name {
+                        constraints.push(Constraint::Check(vec![format!(
+                            "CONSTRAINT {} CHECK ({})",
+                            name, check_sql
+                        )]));
+                    } else {
+                        constraints.push(Constraint::Check(vec![check_sql]));
+                    }
+                }
+                constraints.extend(column_constraints_for_create(col));
+
+                Expr::Def {
+                    name: col.name.clone(),
+                    data_type: col.data_type.to_pg_type(),
+                    constraints,
+                }
+            })
+            .collect();
+
+        cmds.push(Qail {
+            action: Action::Make,
+            table: name.clone(),
+            columns,
+            table_constraints: table
+                .temporal_keys
+                .iter()
+                .map(super::schema::TemporalKey::to_table_constraint)
+                .collect(),
+            ..Default::default()
+        });
+
+        if table.enable_rls {
+            cmds.push(Qail {
+                action: Action::AlterEnableRls,
+                table: name.clone(),
+                ..Default::default()
+            });
+        }
+        if table.force_rls {
+            cmds.push(Qail {
+                action: Action::AlterForceRls,
+                table: name.clone(),
+                ..Default::default()
+            });
+        }
+    }
+
+    // Detect dropped tables (only if not already handled by hints)
+    let mut dropped_tables: Vec<&String> = old
+        .tables
+        .keys()
+        .filter(|name| {
+            !new.tables.contains_key(*name) && !new.migrations.iter().any(
+                |h| matches!(h, MigrationHint::Drop { target, confirmed: true } if target == *name),
+            )
+        })
+        .collect();
+
+    dropped_tables.sort();
+    let mut remaining = dropped_tables;
+    let mut dropped_tables = Vec::with_capacity(remaining.len());
+    while !remaining.is_empty() {
+        let before = dropped_tables.len();
+        let remaining_names: Vec<String> = remaining.iter().map(|name| (*name).clone()).collect();
+        let mut next_remaining = Vec::new();
+
+        for name in remaining {
+            let has_dropped_dependent = remaining_names.iter().any(|other| {
+                other.as_str() != name.as_str()
+                    && old
+                        .tables
+                        .get(other)
+                        .is_some_and(|table| table_references_table(table, name))
+            });
+
+            if has_dropped_dependent {
+                next_remaining.push(name);
+            } else {
+                dropped_tables.push(name);
+            }
+        }
+
+        if dropped_tables.len() == before {
+            next_remaining.sort();
+            dropped_tables.extend(next_remaining);
+            break;
+        }
+
+        remaining = next_remaining;
+    }

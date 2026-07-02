@@ -144,3 +144,150 @@ pub fn sanitize_guc_value(val: &str) -> String {
 /// temp tables, session GUCs) across an RLS context switch.
 pub(crate) fn reset_sql() -> &'static str {
     "COMMIT"
+}
+
+/// Session-state scrub appended to every pool release reset.
+///
+/// Mirrors the documented `DISCARD ALL` equivalent minus `DEALLOCATE ALL`
+/// and `DISCARD PLANS`, so prepared-statement caches survive while
+/// session-scoped state (`SET`/`SET ROLE`, listens, session advisory locks,
+/// held cursors, temp tables, sequence state) cannot leak into the next
+/// caller's checkout. Transaction-local `SET LOCAL`/`set_config(..., true)`
+/// values already auto-reset when the transaction ends; this closes the
+/// session-level vectors the transaction end does not touch.
+macro_rules! session_scrub_sql {
+    () => {
+        "CLOSE ALL; \
+         SET SESSION AUTHORIZATION DEFAULT; \
+         RESET ALL; \
+         UNLISTEN *; \
+         SELECT pg_advisory_unlock_all(); \
+         DISCARD TEMP; \
+         DISCARD SEQUENCES"
+    };
+}
+
+/// SQL to commit the pool-managed RLS transaction and scrub session state
+/// before the connection is reused by another caller. Pool release paths
+/// only — see [`reset_sql`] for the standalone-driver reset.
+pub(crate) fn pool_release_commit_sql() -> &'static str {
+    concat!("COMMIT; ", session_scrub_sql!())
+}
+
+/// SQL to roll back any open transaction and scrub session state before the
+/// connection is reused by another caller. Pool release paths only.
+pub(crate) fn pool_release_rollback_sql() -> &'static str {
+    concat!("ROLLBACK; ", session_scrub_sql!())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qail_core::rls::SuperAdminToken;
+
+    #[test]
+    fn test_context_to_sql_tenant() {
+        let ctx = RlsContext::tenant("abc-123");
+        let sql = context_to_sql(&ctx);
+        assert!(sql.contains("$qail_guc$abc-123$qail_guc$"));
+        assert!(sql.contains("app.current_tenant_id"));
+        assert!(sql.contains("SET LOCAL app.is_global = $qail_guc$false$qail_guc$"));
+        assert!(sql.contains("set_config('app.is_super_admin', $qail_guc$false$qail_guc$, true)"));
+    }
+
+    #[test]
+    fn test_context_to_sql_super_admin() {
+        let token = SuperAdminToken::for_system_process("test_super_admin_sql");
+        let ctx = RlsContext::super_admin(token);
+        let sql = context_to_sql(&ctx);
+        assert!(sql.contains("SET LOCAL app.is_global = $qail_guc$false$qail_guc$"));
+        assert!(sql.contains("set_config('app.is_super_admin', $qail_guc$true$qail_guc$, true)"));
+    }
+
+    #[test]
+    fn test_context_to_sql_global_context() {
+        let ctx = RlsContext::global();
+        let sql = context_to_sql(&ctx);
+        assert!(sql.contains("SET LOCAL app.is_global = $qail_guc$true$qail_guc$"));
+        assert!(sql.contains("00000000-0000-0000-0000-000000000000"));
+        assert!(sql.contains("set_config('app.is_super_admin', $qail_guc$false$qail_guc$, true)"));
+    }
+
+    #[test]
+    fn test_context_to_sql_user_context() {
+        let ctx = RlsContext::user("550e8400-e29b-41d4-a716-446655440000");
+        let sql = context_to_sql(&ctx);
+        assert!(sql.contains("set_config('app.current_user_id'"));
+        assert!(sql.contains("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(sql.contains("set_config('app.is_super_admin', $qail_guc$false$qail_guc$, true)"));
+        assert!(sql.contains("SET LOCAL app.is_global = $qail_guc$false$qail_guc$"));
+    }
+
+    #[test]
+    fn test_context_to_sql_user_empty() {
+        // Empty user_id → nil UUID in session var (safe for ::uuid policy casts)
+        let ctx = RlsContext::empty();
+        let sql = context_to_sql(&ctx);
+        assert!(
+            sql.contains(
+                "set_config('app.current_user_id', $qail_guc$00000000-0000-0000-0000-000000000000$qail_guc$"
+            ),
+            "empty user_id emits nil UUID to avoid ::uuid cast failures"
+        );
+    }
+
+    #[test]
+    fn test_context_to_sql_user_only_nils_tenant() {
+        // A user-only context (consumer marketplace shape) must never reach a
+        // `tenant_id = current_setting(...)::uuid` policy as '' — that throws.
+        let ctx = RlsContext::user("550e8400-e29b-41d4-a716-446655440000");
+        let sql = context_to_sql(&ctx);
+        assert!(sql.contains(
+            "set_config('app.current_tenant_id', $qail_guc$00000000-0000-0000-0000-000000000000$qail_guc$"
+        ));
+        assert!(
+            !sql.contains("$qail_guc$$qail_guc$"),
+            "no empty GUC literal may be emitted"
+        );
+    }
+
+    #[test]
+    fn generated_rls_setup_sql_never_sets_agent_guc() {
+        // 2.0: the agent identity plane is gone. NO context shape may emit
+        // `app.current_agent_id` — policies that still reference it must read
+        // NULL, never a stale or attacker-influenced value.
+        let contexts = [
+            RlsContext::tenant("abc-123"),
+            RlsContext::user("550e8400-e29b-41d4-a716-446655440000"),
+            RlsContext::tenant("abc-123").with_user("u-1"),
+            RlsContext::global(),
+            RlsContext::empty(),
+            RlsContext::super_admin(SuperAdminToken::for_system_process("agent_guc_test")),
+        ];
+        for ctx in contexts {
+            for sql in [
+                context_to_sql(&ctx),
+                context_to_sql_with_timeouts(&ctx, 1000, 0),
+            ] {
+                assert!(
+                    !sql.contains("current_agent_id") && !sql.to_lowercase().contains("agent"),
+                    "RLS setup SQL must not reference the agent GUC: {sql}"
+                );
+                assert!(!sql.contains("$qail_guc$$qail_guc$"));
+            }
+        }
+    }
+
+    #[test]
+    fn redteam_user_id_sanitized() {
+        let ctx = RlsContext::user("'; DROP TABLE users; --");
+        let sql = context_to_sql(&ctx);
+        assert!(
+            sql.contains("$qail_guc$'; DROP TABLE users; --$qail_guc$"),
+            "dangerous characters must remain isolated inside a quoted literal"
+        );
+        assert!(sql.contains("app.current_user_id"));
+    }
+
+    #[test]
+    fn test_reset_sql() {

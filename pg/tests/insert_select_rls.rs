@@ -102,3 +102,107 @@ fn insert_select_scope_handles_owner_and_global() {
     setup();
     let owned = insert(OWNED, &["id"], &["id"])
         .with_rls(&RlsContext::tenant("tenant-a").with_user("user-a"))
+        .unwrap();
+    assert_eq!(owned.source_query.as_ref().unwrap().columns.len(), 3);
+    assert!(AstEncoder::encode_cmd_sql(&owned).is_ok());
+    let global = insert(TARGET, &["id", "tenant_id"], &["id", "tenant_id"])
+        .with_rls(&RlsContext::global())
+        .unwrap();
+    assert_eq!(
+        global.source_query.as_ref().unwrap().columns[1],
+        Expr::Literal(Value::Null)
+    );
+    assert!(AstEncoder::encode_cmd_sql(&global).is_ok());
+}
+
+#[test]
+fn insert_select_scope_rejects_ambiguous_shapes() {
+    setup();
+    let mut cases = vec![
+        insert(TARGET, &[], &["id"]),
+        insert(TARGET, &["id"], &["*"]),
+        insert(TARGET, &["id", "tenant_id"], &["id"]),
+        insert(TARGET, &["id", "id"], &["id", "id"]),
+        insert(TARGET, &["id", "Tenant_ID"], &["id", "tenant_id"]),
+        insert(TARGET, &["id"], &["id"]).set_value("tenant_id", "forged"),
+        insert(TARGET, &["id"], &["id"]).overriding_user_value(),
+    ];
+    let mut distinct = insert(TARGET, &["id"], &["id"]);
+    distinct.source_query.as_mut().unwrap().distinct = true;
+    cases.push(distinct);
+    let mut sets = insert(TARGET, &["id"], &["id"]);
+    sets.source_query.as_mut().unwrap().set_ops.push((
+        qail_core::ast::SetOp::Union,
+        Box::new(Qail::get(SOURCE).columns(["id"])),
+    ));
+    cases.push(sets);
+    let mut default = insert(TARGET, &["id"], &["id"]);
+    default.default_values = true;
+    cases.push(default);
+    let mut ordinal = insert(TARGET, &["id", "tenant_id"], &["id", "tenant_id"]);
+    ordinal.source_query = Some(Box::new(
+        Qail::get(SOURCE)
+            .columns(["id", "tenant_id"])
+            .order_by("2", qail_core::ast::SortOrder::Asc),
+    ));
+    cases.push(ordinal);
+    let mut aggregate = insert(TARGET, &["id"], &["id"]);
+    aggregate.source_query.as_mut().unwrap().columns = vec![Expr::Named("count(*)".into())];
+    cases.push(aggregate);
+    let mut failed = Vec::new();
+    for (index, cmd) in cases.into_iter().enumerate() {
+        if cmd.with_rls(&RlsContext::tenant("tenant-a")).is_ok() {
+            failed.push(index);
+        }
+    }
+    assert!(failed.is_empty(), "ambiguous cases accepted: {failed:?}");
+    assert!(
+        insert(TARGET, &["id"], &["id"])
+            .with_rls(&RlsContext::tenant("tenant-a\0"))
+            .is_err()
+    );
+    assert!(
+        insert(OWNED, &["id"], &["id"])
+            .with_rls(&RlsContext::tenant("tenant-a"))
+            .is_err()
+    );
+}
+
+#[test]
+fn insert_select_scope_retains_conflict_guards_in_both_builder_orders() {
+    setup();
+    let ctx = RlsContext::tenant("tenant-a");
+    for before in [false, true] {
+        let mut cmd = insert(TARGET, &["id"], &["id"]);
+        if before {
+            cmd = cmd.with_rls(&ctx).unwrap();
+        }
+        cmd = cmd.on_conflict_update(&["id"], &[("id", Expr::Named("EXCLUDED.id".into()))]);
+        if !before {
+            cmd = cmd.with_rls(&ctx).unwrap();
+        }
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert!(
+            sql.contains(&format!(
+                "DO UPDATE SET id = EXCLUDED.id WHERE {TARGET}.tenant_id = $3"
+            )),
+            "{sql}"
+        );
+        assert_eq!(
+            params,
+            vec![
+                Some(b"t".to_vec()),
+                Some(b"tenant-a".to_vec()),
+                Some(b"tenant-a".to_vec())
+            ]
+        );
+        let decoded: Qail = serde_json::from_str(&serde_json::to_string(&cmd).unwrap()).unwrap();
+        assert_eq!(AstEncoder::encode_cmd_sql(&decoded).unwrap(), (sql, params));
+    }
+}
+
+#[test]
+fn scoped_values_inserts_keep_rendering() {
+    setup();
+    let tenant = RlsContext::tenant("tenant-a");
+    let update = [("status", Expr::Named("EXCLUDED.status".into()))];
