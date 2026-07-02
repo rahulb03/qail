@@ -704,3 +704,180 @@ impl PgConnection {
                         unexpected_backend_message("extended-query probe", &other),
                     );
                 }
+            }
+        }
+    }
+
+    /// Execute a query with cached prepared statement.
+    /// Like `query()`, but reuses prepared statements across calls.
+    /// The statement name is derived from a hash of the SQL text.
+    /// OPTIMIZED: Pre-allocated buffer + ultra-fast encoders.
+    pub async fn query_cached(
+        &mut self,
+        sql: &str,
+        params: &[Option<Vec<u8>>],
+    ) -> PgResult<Vec<Vec<Option<Vec<u8>>>>> {
+        self.query_cached_with_result_format(sql, params, PgEncoder::FORMAT_TEXT)
+            .await
+    }
+
+    /// Execute a query with cached prepared statement and explicit result-column format.
+    pub async fn query_cached_with_result_format(
+        &mut self,
+        sql: &str,
+        params: &[Option<Vec<u8>>],
+        result_format: i16,
+    ) -> PgResult<Vec<Vec<Option<Vec<u8>>>>> {
+        let mut retried = false;
+        loop {
+            match self
+                .query_cached_with_result_format_once(sql, params, result_format)
+                .await
+            {
+                Ok(rows) => return Ok(rows),
+                Err(err)
+                    if !retried
+                        && (err.is_prepared_statement_retryable()
+                            || err.is_prepared_statement_already_exists()) =>
+                {
+                    retried = true;
+                    if err.is_prepared_statement_retryable() {
+                        self.clear_prepared_statement_state();
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn query_cached_with_result_format_once(
+        &mut self,
+        sql: &str,
+        params: &[Option<Vec<u8>>],
+        result_format: i16,
+    ) -> PgResult<Vec<Vec<Option<Vec<u8>>>>> {
+        let derived_name = Self::sql_to_stmt_name(sql);
+        // The name is a 64-bit hash of the SQL: reuse it only for the SQL
+        // recorded under it. Other SQL holding it parses unnamed and
+        // registers nothing.
+        let (stmt_name, is_new, registers) = match self.prepared_statements.get(&derived_name) {
+            Some(record) if record == sql => (derived_name, false, false),
+            Some(_) => (String::new(), true, false),
+            None => (derived_name, true, true),
+        };
+
+        let needed = prepared_bind_execute_sync_wire_len(&stmt_name, params, result_format)?;
+        let mut buf = BytesMut::with_capacity(needed);
+
+        if is_new {
+            if registers {
+                // Evict LRU prepared statement if at capacity. This prevents
+                // unbounded memory growth from dynamic batch filters while
+                // preserving hot statements (a full `.clear()` would drop them).
+                self.evict_prepared_if_full();
+            }
+            if let Err(e) = PgEncoder::try_encode_parse_to(&mut buf, &stmt_name, sql, &[]) {
+                return Err(PgError::Encode(e.to_string()));
+            }
+            if registers {
+                self.prepared_statements
+                    .insert(stmt_name.clone(), sql.to_string());
+            }
+        }
+
+        // Use ULTRA-OPTIMIZED encoders - write directly to buffer
+        if let Err(e) = PgEncoder::encode_bind_to_with_result_format(
+            &mut buf,
+            &stmt_name,
+            params,
+            result_format,
+        ) {
+            if registers {
+                self.prepared_statements.remove(&stmt_name);
+            }
+            return Err(PgError::Encode(e.to_string()));
+        }
+        PgEncoder::encode_execute_to(&mut buf);
+        PgEncoder::encode_sync_to(&mut buf);
+
+        if let Err(err) = self.send_bytes(&buf).await {
+            if registers {
+                self.prepared_statements.remove(&stmt_name);
+            }
+            return Err(err);
+        }
+
+        let mut rows = Vec::new();
+
+        let mut error: Option<PgError> = None;
+        let mut flow = ExtendedFlowTracker::new(ExtendedFlowConfig::parse_bind_execute(is_new));
+
+        loop {
+            let msg = match self.recv().await {
+                Ok(msg) => msg,
+                Err(err) => {
+                    if registers && !flow.saw_parse_complete() {
+                        self.prepared_statements.remove(&stmt_name);
+                    }
+                    return Err(err);
+                }
+            };
+            if let Err(err) = flow.validate(&msg, "extended-query cached execute", error.is_some())
+            {
+                if registers && !flow.saw_parse_complete() {
+                    self.prepared_statements.remove(&stmt_name);
+                }
+                return return_with_desync(self, err);
+            }
+            match msg {
+                BackendMessage::ParseComplete => {
+                    // Already cached in is_new block above.
+                }
+                BackendMessage::BindComplete => {}
+                BackendMessage::RowDescription(_) => {}
+                BackendMessage::DataRow(data) => {
+                    if error.is_none() {
+                        rows.push(data);
+                    }
+                }
+                BackendMessage::CommandComplete(_) => {}
+                BackendMessage::NoData => {}
+                BackendMessage::ReadyForQuery(_) => {
+                    if let Some(err) = error {
+                        if registers && !flow.saw_parse_complete() {
+                            if err.is_prepared_statement_already_exists() {
+                                self.release_unrecorded_statement(None, &stmt_name);
+                            } else {
+                                self.prepared_statements.remove(&stmt_name);
+                            }
+                        }
+                        return Err(err);
+                    }
+                    if is_new && !flow.saw_parse_complete() {
+                        if registers {
+                            self.prepared_statements.remove(&stmt_name);
+                        }
+                        return return_with_desync(
+                            self,
+                            PgError::Protocol(
+                                "Cache miss query reached ReadyForQuery without ParseComplete"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                    return Ok(rows);
+                }
+                BackendMessage::ErrorResponse(err) => {
+                    if error.is_none() {
+                        let query_err = PgError::QueryServer(err.into());
+                        if query_err.is_prepared_statement_retryable()
+                            || (registers
+                                && !flow.saw_parse_complete()
+                                && !query_err.is_prepared_statement_already_exists())
+                        {
+                            // Invalidate cache only when the server-side prepared
+                            // statement is known absent or the Parse step failed.
+                            // Execution-stage errors after ParseComplete leave the
+                            // statement usable on the backend.
+                            self.prepared_statements.remove(&stmt_name);
+                        }

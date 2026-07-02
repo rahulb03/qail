@@ -280,3 +280,97 @@ describe('QailClient', () => {
             });
         });
 
+        it('parses enriched error fields (hint, table, column)', async () => {
+            const errorBody = {
+                code: 'VALIDATION_ERROR',
+                message: 'Unique constraint violated',
+                details: 'duplicate key value violates unique constraint "users_email_key"',
+                hint: 'A row with this email already exists',
+                table: 'users',
+                column: 'email',
+            };
+            const fetch = mockFetch(errorBody, 409);
+            const client = createClient(fetch);
+
+            try {
+                await client.into('users').values({ email: 'dup@test.com' }).exec();
+                expect.unreachable('Should have thrown');
+            } catch (e) {
+                const err = e as QailError;
+                expect(err.code).toBe('VALIDATION_ERROR');
+                expect(err.message).toBe('Unique constraint violated');
+                expect(err.hint).toBe('A row with this email already exists');
+                expect(err.table).toBe('users');
+                expect(err.column).toBe('email');
+            }
+        });
+    });
+
+    describe('batch & fast', () => {
+        it('POSTs {queries} envelope and returns BatchResponse', async () => {
+            const fetch = mockFetch({
+                results: [{ index: 0, success: true, rows: [{ id: 1, name: 'Alice' }], count: 1 }],
+                total: 1,
+                success: 1,
+                metadata: { request_id: 'batch-1' },
+            });
+            const client = createClient(fetch);
+
+            const res = await client.batch(['get users']);
+            expect(res.total).toBe(1);
+            expect(res.results).toHaveLength(1);
+            expect(res.metadata?.request_id).toBe('batch-1');
+            expect(fetch.mock.calls[0][0]).toBe('http://localhost:8080/qail/batch');
+            expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ queries: ['get users'] });
+        });
+
+        it('queryFast returns array-of-arrays rows', async () => {
+            const fetch = mockFetch({
+                rows: [[1, 'Alice']],
+                count: 1,
+                metadata: { request_id: 'fast-1' },
+            });
+            const client = createClient(fetch);
+
+            const res = await client.queryFast('get users');
+            expect(res.rows).toEqual([[1, 'Alice']]);
+            expect(fetch.mock.calls[0][0]).toBe('http://localhost:8080/qail/fast');
+            expect(fetch.mock.calls[0][1].headers['Content-Type']).toBe('text/plain');
+        });
+    });
+
+    describe('transactions', () => {
+        it('runs query and commit with X-Transaction-Id', async () => {
+            const responses = [
+                { txn_id: 'txn-123' },
+                { rows: [{ id: 1, name: 'Alice' }], count: 1 },
+                { status: 'committed' },
+            ];
+            let step = 0;
+            const fetch = vi.fn().mockImplementation(async () => ({
+                ok: true,
+                status: 200,
+                json: async () => responses[step++],
+                text: async () => JSON.stringify(responses[step]),
+            }));
+            const client = createClient(fetch);
+
+            const txn = await client.beginTxn();
+            expect(txn.txnId).toBe('txn-123');
+            expect(fetch.mock.calls[0][0]).toBe('http://localhost:8080/txn/begin');
+
+            const res = await txn.query('get users');
+            expect(res.rows).toHaveLength(1);
+            expect(fetch.mock.calls[1][0]).toBe('http://localhost:8080/txn/query');
+            expect(fetch.mock.calls[1][1].headers['X-Transaction-Id']).toBe('txn-123');
+
+            const end = await txn.commit();
+            expect(end.status).toBe('committed');
+            expect(fetch.mock.calls[2][0]).toBe('http://localhost:8080/txn/commit');
+            expect(fetch.mock.calls[2][1].headers['X-Transaction-Id']).toBe('txn-123');
+        });
+    });
+
+    describe('generateTypes', () => {
+        it('fetches TypeScript interfaces as text', async () => {
+            const tsSource = `// Auto-generated\nexport interface Users {\n  id: string;\n}\n`;

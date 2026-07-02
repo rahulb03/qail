@@ -295,3 +295,102 @@ Do you need return values from each query?
 | `pipeline_prepared_zerocopy()` | ❌ | Named + zero-copy | ★★★★★ |
 | `pipeline_prepared_ultra()` | ❌ | Named + ultra | ★★★★★+ |
 
+### Example: Pipelined Inserts
+
+```rust
+let commands: Vec<Qail> = users.iter().map(|u| {
+    Qail::add("users")
+        .set_value("name", u.name.as_str())
+        .set_value("email", u.email.as_str())
+}).collect();
+
+// Fire-and-forget — fastest for bulk mutations
+let affected = driver.pipeline_ast_fast(&commands).await?;
+
+// With results — slower but returns inserted rows
+let rows = driver.pipeline_ast(&commands).await?;
+```
+
+---
+
+## Connection Pooling
+
+```rust
+use qail_pg::{PgPool, PoolConfig};
+use qail_core::Qail;
+
+let config = PoolConfig::new("localhost", 5432, "user", "db")
+    .password("secret")
+    .tls_mode(qail_pg::TlsMode::Require)
+    .auth_settings(qail_pg::AuthSettings::scram_only())
+    .max_connections(20)
+    .min_connections(5);
+
+let pool = PgPool::connect(config).await?;
+
+// Acquire connection (return deterministically with release())
+let mut conn = pool.acquire().await?;
+let probe = Qail::get("users").columns(["id"]).limit(1);
+let _ = conn.fetch_all(&probe).await?;
+conn.release().await;
+
+// Check idle count
+let idle = pool.idle_count().await;
+```
+
+### Pool with RLS (Multi-Tenant)
+
+```rust
+use qail_core::RlsContext;
+
+let ctx = RlsContext::tenant("tenant-123");
+
+// Acquire + set RLS context in one call
+// Call release() after query work to reset context and return to pool
+let mut conn = pool.acquire_with_rls(ctx).await?;
+conn.release().await;
+```
+
+> **Important:** When using `acquire_with_rls()`, the RLS context is automatically cleared when the connection is returned to the pool. This prevents cross-tenant data leakage — a connection used by Tenant A will never carry Tenant A's context when checked out by Tenant B.
+
+### Pool Configuration
+
+```rust
+use std::time::Duration;
+
+let config = PoolConfig::new("localhost", 5432, "user", "db")
+    .idle_timeout(Duration::from_secs(600))    // 10 min
+    .acquire_timeout(Duration::from_secs(30))  // 30 sec
+    .connect_timeout(Duration::from_secs(10)); // 10 sec
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `max_connections` | 10 | Maximum pool size |
+| `min_connections` | 1 | Minimum idle connections |
+| `idle_timeout` | 10 min | Stale connections auto-discarded |
+| `acquire_timeout` | 30 sec | Max wait for connection |
+| `connect_timeout` | 10 sec | Max time to establish new connection |
+| `max_lifetime` | 30 min | Max age of any connection |
+| `test_on_acquire` | true | Ping connection before returning |
+
+---
+
+## Bulk Insert (COPY Protocol)
+
+High-performance bulk insert using PostgreSQL's COPY protocol. Benchmarked at **1.63M rows/sec** for 100M rows.
+
+```rust
+use qail_core::ast::Value;
+
+let cmd = Qail::add("users").columns(&["name", "email"]);
+
+let rows = vec![
+    vec![Value::Text("Alice".into()), Value::Text("a@x.com".into())],
+    vec![Value::Text("Bob".into()), Value::Text("b@x.com".into())],
+];
+
+let count = driver.copy_bulk(&cmd, &rows).await?;
+// count = 2
+```
+
