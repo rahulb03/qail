@@ -689,3 +689,119 @@ mod tests {
     #[test]
     fn test_default_timeout() {
         assert_eq!(DEFAULT_TIMEOUT, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn test_parse_connect_url_requires_http_scheme_and_host() {
+        assert_eq!(
+            parse_connect_url("http://localhost:6334").unwrap(),
+            ConnectEndpoint {
+                host: "localhost".to_string(),
+                port: 6334,
+                tls: false,
+            }
+        );
+        assert_eq!(
+            parse_connect_url("https://cloud.qdrant.io").unwrap(),
+            ConnectEndpoint {
+                host: "cloud.qdrant.io".to_string(),
+                port: 6334,
+                tls: true,
+            }
+        );
+
+        assert!(parse_connect_url("ftp://localhost:6334").is_err());
+        assert!(parse_connect_url("localhost:6334").is_err());
+        assert!(parse_connect_url("https:///collections").is_err());
+        assert!(parse_connect_url("https://cloud.qdrant.io/collections").is_err());
+        assert!(parse_connect_url("https://cloud.qdrant.io?api-key=x").is_err());
+        assert!(parse_connect_url("https://cloud.qdrant.io#frag").is_err());
+    }
+
+    #[test]
+    fn test_socket_addr_brackets_ipv6_hosts() {
+        assert_eq!(socket_addr("127.0.0.1", 6334), "127.0.0.1:6334");
+        assert_eq!(socket_addr("::1", 6334), "[::1]:6334");
+        assert_eq!(socket_addr("[::1]", 6334), "[::1]:6334");
+    }
+
+    #[test]
+    fn test_build_tls_config() {
+        // Verify TLS config builds successfully with Mozilla roots
+        let config = build_tls_config().unwrap();
+        assert!(
+            config
+                .alpn_protocols
+                .iter()
+                .any(|protocol| protocol == b"h2"),
+            "gRPC over TLS must advertise h2 via ALPN"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_reconnection_under_storm() {
+        // Start a mock H2 server
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+
+        let connection_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conn_count = Arc::clone(&connection_count);
+
+        let _server_handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                conn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if let Ok(mut handshake) = h2::server::handshake(stream).await {
+                        while let Some(Ok((_req, mut respond))) = handshake.accept().await {
+                            let response = http::Response::builder().status(200).body(()).unwrap();
+                            let _: Result<h2::SendStream<bytes::Bytes>, _> =
+                                respond.send_response(response, true);
+                        }
+                    }
+                });
+            }
+        });
+
+        // 1. Establish initial connection
+        let client = GrpcClient::connect("127.0.0.1", port).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert_eq!(
+            connection_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // 2. Corrupt the sender to trigger a reconnection slow path in all tasks.
+        // We'll set the sender to None, simulating a disconnected state.
+        {
+            let mut guard = client.state.lock().await;
+            guard.sender = None;
+        }
+
+        // 3. Fire 30 concurrent tasks calling get_sender()
+        let client = Arc::new(client);
+        let mut handles = Vec::new();
+        for _ in 0..30 {
+            let client_clone = Arc::clone(&client);
+            handles.push(tokio::spawn(async move {
+                let sender = client_clone.get_sender().await;
+                assert!(sender.is_ok());
+            }));
+        }
+
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        // 4. Verify that exactly ONE reconnection occurred!
+        // (Initial connection = 1, reconnection = 1, total = 2)
+        let total_connections = connection_count.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            total_connections, 2,
+            "Expected exactly 2 connections (1 initial + 1 reconnect), got {}",
+            total_connections
+        );
+    }
+}

@@ -586,3 +586,121 @@ impl PgDriver {
                     if registers && !flow.saw_parse_complete() {
                         self.connection.stmt_cache.remove(&sql_hash);
                         self.connection.prepared_statements.remove(&stmt_name);
+                        self.connection.column_info_cache.remove(&sql_hash);
+                    }
+                    return Err(err);
+                }
+            };
+            if let Err(err) =
+                flow.validate(&msg, "driver fetch_all_cached execute", error.is_some())
+            {
+                if registers && !flow.saw_parse_complete() {
+                    self.connection.stmt_cache.remove(&sql_hash);
+                    self.connection.prepared_statements.remove(&stmt_name);
+                    self.connection.column_info_cache.remove(&sql_hash);
+                }
+                return return_with_desync(self, err);
+            }
+            match msg {
+                crate::protocol::BackendMessage::ParseComplete => {}
+                crate::protocol::BackendMessage::BindComplete => {}
+                crate::protocol::BackendMessage::ParameterDescription(_) => {
+                    // Sent after Describe(Statement) — ignore
+                }
+                crate::protocol::BackendMessage::RowDescription(fields) => {
+                    // Received after Describe(Statement) on cache miss
+                    let info = Arc::new(ColumnInfo::from_fields(&fields));
+                    if registers {
+                        self.connection
+                            .column_info_cache
+                            .insert(sql_hash, Arc::clone(&info));
+                    }
+                    column_info = Some(info);
+                }
+                crate::protocol::BackendMessage::DataRow(data) => {
+                    if error.is_none() {
+                        rows.push(PgRow {
+                            columns: data,
+                            column_info: column_info.clone(),
+                        });
+                    }
+                }
+                crate::protocol::BackendMessage::CommandComplete(_) => {}
+                crate::protocol::BackendMessage::NoData => {
+                    // Sent by Describe for statements that return no data (e.g. pure UPDATE without RETURNING)
+                }
+                crate::protocol::BackendMessage::ReadyForQuery(_) => {
+                    if let Some(err) = error {
+                        if registers && !flow.saw_parse_complete() {
+                            if err.is_prepared_statement_already_exists() {
+                                self.connection
+                                    .release_unrecorded_statement(Some(sql_hash), &stmt_name);
+                            } else {
+                                self.connection.stmt_cache.remove(&sql_hash);
+                                self.connection.prepared_statements.remove(&stmt_name);
+                                self.connection.column_info_cache.remove(&sql_hash);
+                            }
+                        }
+                        return Err(err);
+                    }
+                    if is_cache_miss && !flow.saw_parse_complete() {
+                        if registers {
+                            self.connection.stmt_cache.remove(&sql_hash);
+                            self.connection.prepared_statements.remove(&stmt_name);
+                            self.connection.column_info_cache.remove(&sql_hash);
+                        }
+                        return return_with_desync(
+                            self,
+                            PgError::Protocol(
+                                "Cache miss query reached ReadyForQuery without ParseComplete"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                    return Ok(rows);
+                }
+                crate::protocol::BackendMessage::ErrorResponse(err) => {
+                    if error.is_none() {
+                        let query_err = PgError::QueryServer(err.into());
+                        if query_err.is_prepared_statement_retryable() {
+                            self.connection.clear_prepared_statement_state();
+                        }
+                        error = Some(query_err);
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    if registers && !flow.saw_parse_complete() {
+                        self.connection.stmt_cache.remove(&sql_hash);
+                        self.connection.prepared_statements.remove(&stmt_name);
+                        self.connection.column_info_cache.remove(&sql_hash);
+                    }
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("driver fetch_all_cached execute", &other),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Execute a QAIL command (for mutations) - ZERO-ALLOC.
+    pub async fn execute(&mut self, cmd: &Qail) -> PgResult<u64> {
+        use crate::protocol::AstEncoder;
+
+        let wire_bytes = AstEncoder::encode_cmd_reuse(
+            cmd,
+            &mut self.connection.sql_buf,
+            &mut self.connection.params_buf,
+        )
+        .map_err(|e| PgError::Encode(e.to_string()))?;
+
+        self.connection.send_bytes(&wire_bytes).await?;
+
+        let mut affected = 0u64;
+        let mut error: Option<PgError> = None;
+        let mut flow = super::extended_flow::ExtendedFlowTracker::new(
+            super::extended_flow::ExtendedFlowConfig::parse_bind_describe_portal_execute(),
+        );
+
+        loop {

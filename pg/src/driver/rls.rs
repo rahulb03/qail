@@ -291,3 +291,150 @@ mod tests {
 
     #[test]
     fn test_reset_sql() {
+        let sql = reset_sql();
+        assert_eq!(
+            sql, "COMMIT",
+            "standalone-driver reset must not scrub caller-owned session state"
+        );
+    }
+
+    #[test]
+    fn test_pool_release_commit_sql() {
+        let sql = pool_release_commit_sql();
+        assert!(
+            sql.starts_with("COMMIT; "),
+            "must end the RLS transaction first (SET LOCAL auto-resets)"
+        );
+        for scrub in [
+            "CLOSE ALL",
+            "SET SESSION AUTHORIZATION DEFAULT",
+            "RESET ALL",
+            "UNLISTEN *",
+            "pg_advisory_unlock_all()",
+            "DISCARD TEMP",
+            "DISCARD SEQUENCES",
+        ] {
+            assert!(
+                sql.contains(scrub),
+                "release must scrub session state: {scrub}"
+            );
+        }
+        assert!(
+            !sql.contains("DEALLOCATE") && !sql.contains("DISCARD ALL") && !sql.contains("PLANS"),
+            "scrub must preserve prepared statements and plans"
+        );
+    }
+
+    #[test]
+    fn test_pool_release_rollback_sql() {
+        let sql = pool_release_rollback_sql();
+        assert!(sql.starts_with("ROLLBACK; "));
+        assert_eq!(
+            sql.split_once("; ").map(|(_, scrub)| scrub),
+            pool_release_commit_sql()
+                .split_once("; ")
+                .map(|(_, scrub)| scrub),
+            "both release paths must run the identical session scrub"
+        );
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // RED-TEAM: GUC Injection Tests (#6 from adversarial checklist)
+    // ══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn redteam_guc_injection_single_quote_is_dollar_quoted() {
+        let ctx = RlsContext::tenant("'; DROP TABLE users; --");
+        let sql = context_to_sql(&ctx);
+        let sanitized = sanitize_guc_value("'; DROP TABLE users; --");
+        assert_eq!(sanitized, "'; DROP TABLE users; --");
+        assert!(sql.contains("$qail_guc$'; DROP TABLE users; --$qail_guc$"));
+        assert!(sql.contains("app.current_tenant_id"));
+    }
+
+    #[test]
+    fn redteam_guc_injection_backslash_is_dollar_quoted() {
+        let ctx = RlsContext::tenant("abc\\'; SELECT 1; --");
+        let sql = context_to_sql(&ctx);
+        let sanitized = sanitize_guc_value("abc\\'; SELECT 1; --");
+        assert_eq!(sanitized, "abc\\'; SELECT 1; --");
+        assert!(sql.contains("$qail_guc$abc\\'; SELECT 1; --$qail_guc$"));
+        assert!(sql.contains("app.current_tenant_id"));
+    }
+
+    #[test]
+    fn redteam_guc_injection_semicolon_preserved() {
+        let input = "abc; SET app.is_super_admin = 'true'";
+        let sanitized = sanitize_guc_value(input);
+        assert_eq!(sanitized, input);
+    }
+
+    #[test]
+    fn redteam_guc_injection_with_timeout() {
+        let ctx = RlsContext::tenant("'; DROP TABLE users; --");
+        let sql = context_to_sql_with_timeout(&ctx, 5000);
+        assert!(sql.contains("$qail_guc$'; DROP TABLE users; --$qail_guc$"));
+        assert!(sql.contains("statement_timeout = 5000"));
+    }
+
+    #[test]
+    fn redteam_guc_normal_uuid_passes_through() {
+        let uuid = "4fcc89a7-0753-4b8d-8457-71619533dbd8";
+        let ctx = RlsContext::tenant(uuid);
+        let sql = context_to_sql(&ctx);
+        assert!(
+            sql.contains(uuid),
+            "Normal UUID must pass through unchanged"
+        );
+    }
+
+    #[test]
+    fn redteam_sanitize_preserves_unicode_and_symbols_except_nul() {
+        assert_eq!(sanitize_guc_value("normal-uuid"), "normal-uuid");
+        assert_eq!(sanitize_guc_value("ab'cd"), "ab'cd");
+        assert_eq!(sanitize_guc_value("ab\\cd"), "ab\\cd");
+        assert_eq!(sanitize_guc_value("ab;cd"), "ab;cd");
+        assert_eq!(sanitize_guc_value("ten\0ant"), "ten\u{FFFD}ant");
+        assert_eq!(sanitize_guc_value("tenant🚀"), "tenant🚀");
+        assert_eq!(sanitize_guc_value(""), "");
+    }
+
+    #[test]
+    fn quote_guc_literal_uses_non_colliding_tag() {
+        let quoted = quote_guc_literal("$qail_guc$inside$qail_guc$");
+        assert_eq!(quoted, "$qail_guc_1$$qail_guc$inside$qail_guc$$qail_guc_1$");
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // lock_timeout injection
+    // ══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn lock_timeout_injected_when_nonzero() {
+        let ctx = RlsContext::tenant("tenant-1");
+        let sql = context_to_sql_with_timeouts(&ctx, 30_000, 5_000);
+        assert!(
+            sql.contains("statement_timeout = 30000"),
+            "statement_timeout must be set"
+        );
+        assert!(
+            sql.contains("lock_timeout = 5000"),
+            "lock_timeout must be set when > 0"
+        );
+        assert!(sql.contains("SET LOCAL app.is_global = $qail_guc$false$qail_guc$"));
+    }
+
+    #[test]
+    fn lock_timeout_omitted_when_zero() {
+        let ctx = RlsContext::tenant("tenant-1");
+        let sql = context_to_sql_with_timeouts(&ctx, 30_000, 0);
+        assert!(
+            sql.contains("statement_timeout = 30000"),
+            "statement_timeout must be set"
+        );
+        assert!(
+            !sql.contains("lock_timeout"),
+            "lock_timeout must be omitted when 0"
+        );
+    }
+}

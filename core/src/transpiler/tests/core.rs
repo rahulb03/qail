@@ -454,3 +454,117 @@ fn test_window_with_or_filter_grouping() {
     }
     .or_filter("topic", Operator::ILike, "%test%")
     .or_filter("question", Operator::ILike, "%test%")
+    .to_sql();
+
+    assert!(
+        sql.contains("WHERE (topic ILIKE '%test%' OR question ILIKE '%test%')"),
+        "Expected grouped OR in WINDOW WHERE: {sql}"
+    );
+}
+
+#[test]
+fn test_window_target_alias_renders_as_table_reference() {
+    use crate::ast::{Action, Expr, Operator, Qail};
+
+    let sql = Qail {
+        action: Action::Over,
+        table: "events e".to_string(),
+        columns: vec![Expr::Named("e.id".to_string())],
+        ..Default::default()
+    }
+    .filter("e.kind", Operator::Eq, "click")
+    .to_sql();
+
+    assert_eq!(sql, "SELECT e.id FROM events e WHERE e.kind = 'click'");
+}
+
+#[test]
+fn test_array_unnest() {
+    use crate::ast::*;
+    let mut cmd = Qail::get("users");
+    cmd.cages.push(Cage {
+        kind: CageKind::Filter,
+        conditions: vec![Condition {
+            left: Expr::Named("tags".to_string()),
+            op: Operator::Eq,
+            value: Value::Param(1),
+            is_array_unnest: true,
+        }],
+        logical_op: LogicalOp::And,
+    });
+    let sql = cmd.to_sql();
+    assert!(sql.contains("EXISTS (SELECT 1 FROM unnest(tags)"));
+}
+
+#[test]
+fn test_array_elem_contained_in_text() {
+    use crate::ast::*;
+    let cmd = Qail::get("ai_knowledge_base").array_elem_contained_in_text("keywords", "Komodo");
+    let sql = cmd.to_sql();
+    assert!(sql.contains("EXISTS (SELECT 1 FROM unnest(keywords) _el"));
+    assert!(sql.contains("LOWER('Komodo') LIKE '%' || LOWER(_el) || '%'"));
+}
+
+#[test]
+fn test_array_elem_contained_in_text_parameterized() {
+    use crate::ast::{Qail, Value};
+    use crate::transpiler::ToSqlParameterized;
+
+    let cmd = Qail::get("ai_knowledge_base")
+        .array_elem_contained_in_text("keywords", Value::NamedParam("query".to_string()));
+    let result = cmd.to_sql_parameterized();
+    assert!(
+        result
+            .sql
+            .contains("LOWER($1) LIKE '%' || LOWER(_el) || '%'"),
+        "sql={}",
+        result.sql
+    );
+    assert_eq!(result.named_params, vec!["query"]);
+}
+
+#[test]
+fn test_json_exists_parameterized_path_is_not_quoted() {
+    use crate::ast::*;
+    use crate::transpiler::ToSqlParameterized;
+
+    let mut cmd = Qail::get("events");
+    cmd.cages.push(Cage {
+        kind: CageKind::Filter,
+        conditions: vec![Condition {
+            left: Expr::Named("payload".to_string()),
+            op: Operator::JsonExists,
+            value: Value::NamedParam("json_path".to_string()),
+            is_array_unnest: false,
+        }],
+        logical_op: LogicalOp::And,
+    });
+
+    let result = cmd.to_sql_parameterized();
+    assert_eq!(
+        result.sql,
+        "SELECT * FROM events WHERE JSON_EXISTS(payload, $1)"
+    );
+    assert_eq!(result.named_params, vec!["json_path"]);
+}
+
+#[test]
+fn test_left_join() {
+    use crate::ast::*;
+    let mut cmd = Qail::get("users");
+    cmd.joins.push(Join {
+        table: "posts".to_string(),
+        kind: JoinKind::Left,
+        on: None,
+        on_true: false,
+    });
+    let sql = cmd.to_sql();
+    assert!(sql.contains("LEFT JOIN"));
+    assert!(sql.contains("posts"));
+}
+
+#[test]
+fn test_right_join() {
+    use crate::ast::*;
+    let mut cmd = Qail::get("users");
+    cmd.joins.push(Join {
