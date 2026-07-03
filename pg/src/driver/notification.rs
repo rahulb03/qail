@@ -242,3 +242,125 @@ mod tests {
                 replication_mode_enabled: false,
                 last_replication_wal_end: None,
                 io_desynced: false,
+                pending_statement_closes: Vec::new(),
+                draining_statement_closes: false,
+            },
+            peer,
+        )
+    }
+
+    #[cfg(unix)]
+    fn test_conn() -> PgConnection {
+        test_conn_with_peer().0
+    }
+
+    #[cfg(unix)]
+    fn push_backend_frame(conn: &mut PgConnection, msg_type: u8, payload: &[u8]) {
+        conn.buffer.extend_from_slice(&[msg_type]);
+        conn.buffer
+            .extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+        conn.buffer.extend_from_slice(payload);
+    }
+
+    #[cfg(unix)]
+    fn notification_payload(process_id: i32, channel: &str, payload: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&process_id.to_be_bytes());
+        bytes.extend_from_slice(channel.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(payload.as_bytes());
+        bytes.push(0);
+        bytes
+    }
+
+    fn error_response_payload(code: &str, message: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.push(b'S');
+        payload.extend_from_slice(b"ERROR\0");
+        payload.push(b'C');
+        payload.extend_from_slice(code.as_bytes());
+        payload.push(0);
+        payload.push(b'M');
+        payload.extend_from_slice(message.as_bytes());
+        payload.push(0);
+        payload.push(0);
+        payload
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notification_return_with_desync_marks_protocol_error() {
+        let mut conn = test_conn();
+
+        let err =
+            return_with_desync::<()>(&mut conn, PgError::Protocol("bad notify frame".to_string()))
+                .expect_err("protocol error must be returned");
+
+        assert!(err.to_string().contains("bad notify frame"));
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_notification_drains_empty_query_before_returning_pre_ready_notify() {
+        let (mut conn, _peer) = test_conn_with_peer();
+        let payload = notification_payload(42, "jobs", "ready");
+
+        push_backend_frame(&mut conn, b'A', &payload);
+        push_backend_frame(&mut conn, b'I', &[]);
+        push_backend_frame(&mut conn, b'Z', b"I");
+
+        let notification = conn
+            .recv_notification()
+            .await
+            .expect("pre-ready notification should be returned after flush drain");
+
+        assert_eq!(notification.process_id, 42);
+        assert_eq!(notification.channel, "jobs");
+        assert_eq!(notification.payload, "ready");
+        assert!(
+            conn.buffer.is_empty(),
+            "empty-query flush frames must not remain buffered"
+        );
+        assert!(!conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_notification_error_response_marks_connection_desynced() {
+        let (mut conn, _peer) = test_conn_with_peer();
+        let payload = error_response_payload("XX000", "notify wait failed");
+        push_backend_frame(&mut conn, b'E', &payload);
+
+        let err = conn
+            .recv_notification()
+            .await
+            .expect_err("server error must fail");
+
+        assert!(matches!(err, PgError::QueryServer(_)));
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_notification_desyncs_on_notification_flood() {
+        use crate::driver::io::MAX_BUFFERED_NOTIFICATIONS;
+
+        let (mut conn, _peer) = test_conn_with_peer();
+        // process_id + channel "c" + empty payload, no ReadyForQuery ever.
+        let mut body = Vec::new();
+        body.extend_from_slice(&7i32.to_be_bytes());
+        body.extend_from_slice(b"c\0\0");
+        for _ in 0..=MAX_BUFFERED_NOTIFICATIONS {
+            push_backend_frame(&mut conn, b'A', &body);
+        }
+
+        let err = conn
+            .recv_notification()
+            .await
+            .expect_err("pre-ready notification flood must fail closed");
+
+        assert!(err.to_string().contains("notification buffer overflow"));
+        assert!(conn.is_io_desynced());
+    }
+}

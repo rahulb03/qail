@@ -121,3 +121,126 @@ async fn bench_pg_vs_qdrant() {
     .ok();
 
     // Create Qdrant collection
+    qd.create_collection(COLLECTION, DIM, QdrantDistance::Cosine, false)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Insert data
+    let categories = ["ferry", "speedboat", "yacht", "cargo", "cruise"];
+    let origins = [
+        "Jakarta", "Surabaya", "Bali", "Lombok", "Makassar", "Semarang", "Medan",
+    ];
+    let dests = [
+        "Nusa Penida",
+        "Gili Trawangan",
+        "Karimunjawa",
+        "Flores",
+        "Komodo",
+        "Madura",
+        "Bangka",
+    ];
+
+    // PG: batch insert
+    let t0 = Instant::now();
+    let mut values = Vec::with_capacity(NUM_ROUTES);
+    for i in 1..=NUM_ROUTES {
+        let cat = categories[i % categories.len()];
+        let origin = origins[i % origins.len()];
+        let dest = dests[i % dests.len()];
+        let price = 25_000 + (i * 1_337) as i64;
+        values.push(format!(
+            "({}, 'Route {} {} to {}', '{}', '{}', {}, '{}')",
+            i, i, origin, dest, origin, dest, price, cat
+        ));
+    }
+    // Insert in chunks of 100
+    for chunk in values.chunks(100) {
+        pg.execute_simple(&format!(
+            "INSERT INTO {} (id, title, origin, destination, price_idr, category) VALUES {}",
+            TABLE,
+            chunk.join(",")
+        ))
+        .await
+        .unwrap();
+    }
+    let pg_insert_time = t0.elapsed();
+
+    // Qdrant: batch upsert
+    let t1 = Instant::now();
+    let points: Vec<Point> = (1..=NUM_ROUTES)
+        .map(|i| {
+            let cat = categories[i % categories.len()];
+            Point::new(i as u64, fake_embed(i))
+                .with_payload("category", cat)
+                .with_payload("route_id", i as i64)
+        })
+        .collect();
+    // Upsert in chunks of 100
+    for chunk in points.chunks(100) {
+        qd.upsert(COLLECTION, chunk, false).await.unwrap();
+    }
+    let qd_insert_time = t1.elapsed();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    println!(
+        "  PG: {} rows inserted in {:.1}ms",
+        NUM_ROUTES,
+        pg_insert_time.as_secs_f64() * 1000.0
+    );
+    println!(
+        "  QD: {} vectors upserted in {:.1}ms",
+        NUM_ROUTES,
+        qd_insert_time.as_secs_f64() * 1000.0
+    );
+    println!("  ✓ Setup complete\n");
+
+    // ── Benchmark 1: PG SELECT by category ──────────────────────────
+    println!("▸ Benchmark 1: PG SELECT (filter by category, LIMIT 10)...");
+    let mut pg_times = Vec::with_capacity(ITERATIONS);
+    for i in 0..WARMUP + ITERATIONS {
+        let cat = categories[i % categories.len()];
+        let t = Instant::now();
+        let rows = pg.simple_query(&format!(
+            "SELECT id, title, origin, destination, price_idr FROM {} WHERE category = '{}' LIMIT 10",
+            TABLE, cat
+        )).await.unwrap();
+        let elapsed = t.elapsed();
+        assert!(!rows.is_empty());
+        if i >= WARMUP {
+            pg_times.push(elapsed);
+        }
+    }
+    let pg_stats = compute_stats(&mut pg_times);
+
+    // ── Benchmark 2: Qdrant vector search ───────────────────────────
+    println!("▸ Benchmark 2: Qdrant vector search (top 10)...");
+    let mut qd_times = Vec::with_capacity(ITERATIONS);
+    for i in 0..WARMUP + ITERATIONS {
+        let query = fake_embed(i * 7 + 42);
+        let t = Instant::now();
+        let results = qd.search(COLLECTION, &query, 10, None).await.unwrap();
+        let elapsed = t.elapsed();
+        assert!(!results.is_empty());
+        if i >= WARMUP {
+            qd_times.push(elapsed);
+        }
+    }
+    let qd_stats = compute_stats(&mut qd_times);
+
+    // ── Benchmark 3: Hybrid (Qdrant search → PG fetch by IDs) ──────
+    println!("▸ Benchmark 3: Hybrid Qdrant→PG (vector search + row fetch)...");
+    let mut hybrid_times = Vec::with_capacity(ITERATIONS);
+    for i in 0..WARMUP + ITERATIONS {
+        let query = fake_embed(i * 13 + 7);
+        let t = Instant::now();
+
+        // Step A: vector search
+        let results = qd.search(COLLECTION, &query, 5, None).await.unwrap();
+        let ids: Vec<String> = results
+            .iter()
+            .map(|r| match &r.id {
+                PointId::Num(n) => n.to_string(),
+                PointId::Uuid(s) => s.clone(),
+            })
+            .collect();

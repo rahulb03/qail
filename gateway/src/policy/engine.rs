@@ -1272,3 +1272,215 @@ impl PolicyEngine {
                 (MergeAction::Insert { values, .. }, OperationType::Create) => {
                     for expr in values {
                         Self::enforce_expr_write_refs_for_policies(
+                            expr,
+                            policies,
+                            target_refs,
+                            operation,
+                            "merge insert expression",
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn enforce_write_expression_column_policies(
+        cmd: &Qail,
+        policies: &[&PolicyDef],
+        operation: OperationType,
+        base_table: &str,
+        base_qualifier: &str,
+    ) -> Result<(), GatewayError> {
+        if !policies
+            .iter()
+            .any(|policy| Self::policy_restricts_columns(policy))
+        {
+            return Ok(());
+        }
+
+        let target_refs = Self::target_column_refs_for_cmd(cmd, base_table, base_qualifier);
+        match cmd.action {
+            Action::Add if operation == OperationType::Create && cmd.source_query.is_none() => {
+                Self::enforce_payload_value_write_expr_policies(
+                    cmd,
+                    policies,
+                    &target_refs,
+                    operation,
+                )
+            }
+            Action::Add if operation == OperationType::Update => {
+                Self::enforce_conflict_update_expr_policies(cmd, policies, &target_refs)
+            }
+            Action::Upsert
+                if matches!(operation, OperationType::Create | OperationType::Update) =>
+            {
+                Self::enforce_payload_value_write_expr_policies(
+                    cmd,
+                    policies,
+                    &target_refs,
+                    operation,
+                )
+            }
+            Action::Set | Action::Put | Action::Over if operation == OperationType::Update => {
+                Self::enforce_payload_value_write_expr_policies(
+                    cmd,
+                    policies,
+                    &target_refs,
+                    operation,
+                )
+            }
+            Action::Merge => {
+                Self::enforce_merge_expr_policies(cmd, policies, &target_refs, operation)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn enforce_read_expression_column_policies(
+        cmd: &Qail,
+        policies: &[&PolicyDef],
+        base_table: &str,
+        base_qualifier: &str,
+    ) -> Result<(), GatewayError> {
+        if !policies
+            .iter()
+            .any(|policy| Self::policy_restricts_columns(policy))
+        {
+            return Ok(());
+        }
+
+        let target_refs = Self::target_column_refs_for_cmd(cmd, base_table, base_qualifier);
+        for expr in &cmd.distinct_on {
+            if Self::projects_all_columns(expr) {
+                return Err(GatewayError::AccessDenied(
+                    "Policy column restrictions cannot inspect DISTINCT ON wildcard".to_string(),
+                ));
+            }
+            Self::enforce_expr_write_refs_for_policies(
+                expr,
+                policies,
+                &target_refs,
+                OperationType::Read,
+                "read distinct expression",
+            )?;
+        }
+
+        if let GroupByMode::GroupingSets(sets) = &cmd.group_by_mode {
+            for group in sets {
+                for column in group {
+                    Self::enforce_named_write_expr_ref_for_policies(
+                        policies,
+                        &target_refs,
+                        column,
+                        OperationType::Read,
+                        "read grouping set",
+                    )?;
+                }
+            }
+        }
+
+        for cage in &cmd.cages {
+            if matches!(
+                cage.kind,
+                CageKind::Payload | CageKind::Limit(_) | CageKind::Offset(_) | CageKind::Sample(_)
+            ) {
+                continue;
+            }
+            for condition in &cage.conditions {
+                Self::enforce_condition_write_expr_refs_for_policies(
+                    condition,
+                    policies,
+                    &target_refs,
+                    OperationType::Read,
+                    "read condition",
+                )?;
+            }
+        }
+
+        for condition in &cmd.having {
+            Self::enforce_condition_write_expr_refs_for_policies(
+                condition,
+                policies,
+                &target_refs,
+                OperationType::Read,
+                "read having condition",
+            )?;
+        }
+
+        for join in &cmd.joins {
+            if let Some(conditions) = &join.on {
+                for condition in conditions {
+                    Self::enforce_condition_write_expr_refs_for_policies(
+                        condition,
+                        policies,
+                        &target_refs,
+                        OperationType::Read,
+                        "read join condition",
+                    )?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn create_policy_column(condition: &Condition) -> Result<String, GatewayError> {
+        match &condition.left {
+            Expr::Named(name) if !name.contains('.') => Ok(name.trim_matches('"').to_string()),
+            Expr::Named(name) => Ok(name
+                .rsplit('.')
+                .next()
+                .unwrap_or(name)
+                .trim_matches('"')
+                .to_string()),
+            other => Err(GatewayError::AccessDenied(format!(
+                "Create policy filter left expression {:?} cannot be enforced for INSERT payloads",
+                other
+            ))),
+        }
+    }
+
+    fn ensure_explicit_insert_select_target_columns(
+        cmd: &Qail,
+        column: &str,
+    ) -> Result<(), GatewayError> {
+        if cmd.columns.is_empty() {
+            return Err(GatewayError::AccessDenied(format!(
+                "Create policy filter on '{}' requires explicit target columns for INSERT ... SELECT",
+                column
+            )));
+        }
+
+        if cmd.columns.iter().any(|expr| {
+            !matches!(expr, Expr::Named(name) if !Self::projects_all_columns(expr) && !name.trim().is_empty() && !name.contains('.'))
+        }) {
+            return Err(GatewayError::AccessDenied(format!(
+                "Create policy filter on '{}' requires simple named target columns for INSERT ... SELECT",
+                column
+            )));
+        }
+
+        Ok(())
+    }
+
+    fn ensure_source_projection_can_be_rewritten(
+        source_query: &Qail,
+        expected_len: usize,
+        column: &str,
+    ) -> Result<(), GatewayError> {
+        if source_query.columns.is_empty()
+            || source_query.columns.iter().any(Self::projects_all_columns)
+        {
+            return Err(GatewayError::AccessDenied(format!(
+                "Create policy filter on '{}' requires an explicit non-star source projection for INSERT ... SELECT",
+                column
+            )));
+        }
+
+        if source_query.columns.len() != expected_len {
+            return Err(GatewayError::AccessDenied(format!(
+                "Create policy filter on '{}' cannot be enforced for INSERT ... SELECT target/source column count mismatch: target has {}, source has {}",
+                column,
+                expected_len,

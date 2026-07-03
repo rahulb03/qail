@@ -115,3 +115,120 @@ async fn rows_for(
         .fetch_all(
             &Qail::get(table)
                 .columns(["id", "name", "status", "tenant_id"])
+                .order_asc("id"),
+        )
+        .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.get_i32(0).expect("id"),
+                row.get_string(1).expect("name"),
+                row.get_string(2).expect("status"),
+                row.get_string(3).expect("tenant_id"),
+            )
+        })
+        .collect())
+}
+
+async fn expression_rows_for(
+    driver: &mut PgDriver,
+    table: &str,
+) -> PgResult<Vec<(i32, String, i32, String, String, String)>> {
+    let rows = driver
+        .fetch_all(
+            &Qail::get(table)
+                .columns(["id", "name", "score", "tier", "status", "tenant_id"])
+                .order_asc("id"),
+        )
+        .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.get_i32(0).expect("id"),
+                row.get_string(1).expect("name"),
+                row.get_i32(2).expect("score"),
+                row.get_string(3).expect("tier"),
+                row.get_string(4).expect("status"),
+                row.get_string(5).expect("tenant_id"),
+            )
+        })
+        .collect())
+}
+
+async fn assert_merge_encode_error(driver: &mut PgDriver, cmd: &Qail, expected: &str) {
+    let err = driver
+        .execute(cmd)
+        .await
+        .expect_err("invalid MERGE AST should fail before server execution");
+    match err {
+        PgError::Encode(message) => assert!(
+            message.contains(expected),
+            "expected encode error containing {expected:?}, got {message:?}"
+        ),
+        other => panic!("expected client-side encode error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "Requires PostgreSQL 17+; run explicitly with QAIL_MERGE_DATABASE_URL"]
+async fn test_merge_parser_ast_encoder_update_insert_delete_against_postgres() -> PgResult<()> {
+    let mut driver = connect().await?;
+    let target = test_table("qail_merge_target");
+    let source = test_table("qail_merge_source");
+    create_merge_tables(&mut driver, &target, &source).await?;
+
+    driver
+        .execute_simple(&format!(
+            "INSERT INTO {target} (id, name, status, tenant_id) VALUES
+                (1, 'old-a', 'old', '{TENANT_A}'),
+                (2, 'keep-a', 'keep', '{TENANT_A}'),
+                (5, 'stale-a', 'stale', '{TENANT_A}')"
+        ))
+        .await?;
+    driver
+        .execute_simple(&format!(
+            "INSERT INTO {source} (id, name, status, tenant_id) VALUES
+                (1, 'new-a', 'active', '{TENANT_A}'),
+                (2, 'keep-a', 'keep', '{TENANT_A}'),
+                (3, 'insert-a', 'active', '{TENANT_A}')"
+        ))
+        .await?;
+
+    let cmd = parse(&format!(
+        "merge {target} as t using {source} as s on t.id = s.id \
+         when matched and t.name != s.name then update set name = s.name, status = s.status, tenant_id = s.tenant_id \
+         when not matched by target then insert (id, name, status, tenant_id) values (s.id, s.name, s.status, s.tenant_id) \
+         when not matched by source then delete"
+    ))
+    .expect("parser should accept MERGE");
+
+    let affected = driver.execute(&cmd).await?;
+    assert_eq!(affected, 3, "expected update + insert + delete");
+
+    assert_eq!(
+        rows_for(&mut driver, &target).await?,
+        vec![
+            (
+                1,
+                "new-a".to_string(),
+                "active".to_string(),
+                TENANT_A.to_string()
+            ),
+            (
+                2,
+                "keep-a".to_string(),
+                "keep".to_string(),
+                TENANT_A.to_string()
+            ),
+            (
+                3,
+                "insert-a".to_string(),
+                "active".to_string(),
+                TENANT_A.to_string()
+            ),
+        ]
+    );
