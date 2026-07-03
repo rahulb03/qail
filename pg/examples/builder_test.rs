@@ -548,3 +548,113 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             failed += 1;
             println!("❌ avg(): {}", e);
         }
+    }
+
+    // Test 28: min()
+    let q = Qail::get("harbors").column_expr(min("id").alias("minimum"));
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ min() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ min(): {}", e);
+        }
+    }
+
+    // Test 29: max()
+    let q = Qail::get("harbors").column_expr(max("id").alias("maximum"));
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ max() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ max(): {}", e);
+        }
+    }
+
+    // Test 30: count_distinct()
+    let q = Qail::get("harbors").column_expr(count_distinct("name").alias("distinct_names"));
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ count_distinct() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ count_distinct(): {}", e);
+        }
+    }
+
+    // Test 31: array_agg()
+    let q = Qail::get("harbors")
+        .column_expr(array_agg("name").alias("names"))
+        .limit(1);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ array_agg() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ array_agg(): {}", e);
+        }
+    }
+
+    // Test 32: string_agg()
+    let q = Qail::get("harbors")
+        .column_expr(string_agg(col("name"), ", ").alias("all_names"))
+        .limit(1);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ string_agg() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ string_agg(): {}", e);
+        }
+    }
+
+    // Test 33: json_agg()
+    let q = Qail::get("harbors")
+        .column_expr(json_agg("name").alias("json_names"))
+        .limit(1);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ json_agg() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ json_agg(): {}", e);
+        }
+    }
+
+    // ========================================================================
+    // FUNCTION BUILDERS
+    // ========================================================================
+    println!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    println!("FUNCTION BUILDERS");
+    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+    // Test 31: coalesce()
+    let q = Qail::get("harbors")
+        .column_expr(coalesce([col("name"), text("N/A")]).alias("coalesced"))
+        .limit(1);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ coalesce() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ coalesce(): {}", e);
+        }
+    }
+
+    // Test 32: concat()
+    let q = Qail::get("harbors")
