@@ -440,3 +440,114 @@ pub async fn run_exec(config: ExecConfig) -> Result<()> {
                     if config.tx {
                         println!("{} Rolling back transaction...", "⚠️".yellow());
                         let _ = driver.rollback().await;
+                        anyhow::bail!("Execution failed at statement {}: {}", stmt_num, e);
+                    }
+                }
+            }
+        } else {
+            // Mutation query — use execute
+            match driver.execute(ast).await {
+                Ok(_) => {
+                    println!("{}", "✓".green());
+                    success_count += 1;
+                }
+                Err(e) => {
+                    println!("{} {}", "✗".red(), e.to_string().red());
+                    error_count += 1;
+
+                    if config.tx {
+                        println!("{} Rolling back transaction...", "⚠️".yellow());
+                        let _ = driver.rollback().await;
+                        anyhow::bail!("Execution failed at statement {}: {}", stmt_num, e);
+                    }
+                }
+            }
+        }
+    }
+
+    if config.tx {
+        println!("{} Committing transaction...", "🔓".cyan());
+        driver
+            .commit()
+            .await
+            .map_err(|e| anyhow::anyhow!("COMMIT failed: {}", e))?;
+    }
+
+    if !config.json {
+        println!();
+        if error_count == 0 {
+            println!(
+                "{} All {} statement(s) executed successfully!",
+                "✅".green(),
+                success_count.to_string().green()
+            );
+        } else {
+            println!(
+                "{} {} succeeded, {} failed",
+                "⚠️".yellow(),
+                success_count.to_string().green(),
+                error_count.to_string().red()
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_tunnel_args_reject_option_like_destination() {
+        let err = build_ssh_tunnel_args(
+            15432,
+            "db.example.com",
+            5432,
+            "-oProxyCommand=touch /tmp/pwn",
+        )
+        .expect_err("ssh option injection must be rejected");
+
+        assert!(err.to_string().contains("cannot start with '-'"));
+    }
+
+    #[test]
+    fn ssh_tunnel_args_reject_whitespace_destination() {
+        let err = build_ssh_tunnel_args(15432, "db.example.com", 5432, "bastion -v")
+            .expect_err("destination must be one ssh argv item");
+
+        assert!(err.to_string().contains("whitespace"));
+    }
+
+    #[test]
+    fn ssh_tunnel_args_accept_common_destination_forms() {
+        let args = build_ssh_tunnel_args(15432, "db.example.com", 5432, "deploy@bastion-prod_1")
+            .expect("common ssh destination should be accepted");
+
+        assert_eq!(
+            args,
+            vec![
+                "-N".to_string(),
+                "-L".to_string(),
+                "15432:db.example.com:5432".to_string(),
+                "deploy@bastion-prod_1".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn ssh_tunnel_args_bracket_ipv6_remote_host() {
+        let args = build_ssh_tunnel_args(15432, "2001:db8::10", 5432, "bastion")
+            .expect("IPv6 remote host should be representable in -L");
+
+        assert_eq!(args[2], "15432:[2001:db8::10]:5432");
+    }
+
+    #[test]
+    fn ssh_tunnel_args_reject_remote_host_userinfo() {
+        let err = build_ssh_tunnel_args(15432, "alice@db.example.com", 5432, "bastion")
+            .expect_err("database URL host must not carry userinfo into -L");
+
+        assert!(err.to_string().contains("userinfo"));
+    }
+}

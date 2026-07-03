@@ -364,3 +364,369 @@ impl AstEncoder {
             _ => return Err(EncodeError::UnsupportedAction(cmd.action)),
         }
 
+        Self::reject_sql_nul(&sql_buf)?;
+        let sql = std::str::from_utf8(&sql_buf)
+            .map_err(|e| EncodeError::InvalidAst(format!("encoded SQL is not UTF-8: {}", e)))?
+            .to_string();
+        Ok((sql, params))
+    }
+
+    /// Encode DML shapes supported by the prepared-statement cache fast path.
+    ///
+    /// Returns `Ok(false)` when callers should use their existing fallback for
+    /// non-cacheable actions such as COPY/DDL/session commands.
+    #[inline]
+    pub(crate) fn encode_cacheable_cmd_sql_to(
+        cmd: &Qail,
+        sql_buf: &mut BytesMut,
+        params: &mut Vec<Option<Vec<u8>>>,
+    ) -> Result<bool, EncodeError> {
+        sql_buf.clear();
+        params.clear();
+
+        match cmd.action {
+            Action::Get | Action::With => {
+                dml::encode_select_statement(cmd, sql_buf, params)?;
+            }
+            Action::Cnt => {
+                dml::encode_count(cmd, sql_buf, params)?;
+            }
+            Action::Add => {
+                dml::encode_insert(cmd, sql_buf, params)?;
+            }
+            Action::Set => {
+                dml::encode_update(cmd, sql_buf, params)?;
+            }
+            Action::Del => {
+                dml::encode_delete(cmd, sql_buf, params)?;
+            }
+            Action::Merge => {
+                dml::encode_merge(cmd, sql_buf, params)?;
+            }
+            _ => return Ok(false),
+        }
+
+        Self::reject_sql_nul(sql_buf)?;
+        Ok(true)
+    }
+
+    /// Encode AST into caller-provided SQL/params buffers (no SQL `String` allocation).
+    ///
+    /// This is useful for hot paths that need SQL bytes + params, but can defer
+    /// `String` creation to cache-miss branches only.
+    #[inline]
+    pub fn encode_cmd_sql_reuse(
+        cmd: &Qail,
+        sql_buf: &mut BytesMut,
+        params: &mut Vec<Option<Vec<u8>>>,
+    ) -> Result<(), EncodeError> {
+        Self::encode_cmd_sql_to(cmd, sql_buf, params)
+    }
+
+    /// Extract ONLY params from a Qail (for reusing cached SQL template).
+    #[inline]
+    pub fn encode_cmd_params_only(cmd: &Qail) -> Result<Vec<Option<Vec<u8>>>, EncodeError> {
+        let mut sql_buf = BytesMut::with_capacity(256);
+        let mut params: Vec<Option<Vec<u8>>> = Vec::new();
+
+        match cmd.action {
+            Action::Get => {
+                dml::encode_select_statement(cmd, &mut sql_buf, &mut params)?;
+            }
+            Action::Add => {
+                dml::encode_insert(cmd, &mut sql_buf, &mut params)?;
+            }
+            Action::Set => {
+                dml::encode_update(cmd, &mut sql_buf, &mut params)?;
+            }
+            Action::Del => {
+                dml::encode_delete(cmd, &mut sql_buf, &mut params)?;
+            }
+            Action::Merge => {
+                dml::encode_merge(cmd, &mut sql_buf, &mut params)?;
+            }
+            _ => {}
+        }
+
+        Ok(params)
+    }
+
+    /// Generate just SQL bytes for a SELECT statement.
+    pub fn encode_select_sql(
+        cmd: &Qail,
+        buf: &mut BytesMut,
+        params: &mut Vec<Option<Vec<u8>>>,
+    ) -> Result<(), EncodeError> {
+        dml::encode_select(cmd, buf, params)
+    }
+
+    /// Encode multiple Qails as a pipeline batch.
+    pub fn encode_batch(cmds: &[Qail]) -> Result<BytesMut, EncodeError> {
+        batch::encode_batch(cmds)
+    }
+
+    /// Encode multiple Qails as a pipeline batch with explicit result format.
+    /// `result_format`: 0 = text, 1 = binary.
+    pub fn encode_batch_with_result_format(
+        cmds: &[Qail],
+        result_format: i16,
+    ) -> Result<BytesMut, EncodeError> {
+        batch::encode_batch_with_result_format(cmds, result_format)
+    }
+
+    /// Encode multiple Qails using Simple Query Protocol.
+    #[inline]
+    pub fn encode_batch_simple(cmds: &[Qail]) -> Result<BytesMut, EncodeError> {
+        batch::encode_batch_simple(cmds)
+    }
+}
+
+#[cfg(test)]
+mod predicate_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_on_array_unnest_expands_to_exists() {
+        use qail_core::ast::{Condition, Operator, Value, builders::col};
+
+        // Membership join: legs whose id appears in the connection's uuid[]
+        // column. Rendering `left = value` verbatim here produced
+        // `uuid[] = uuid` (42883 at runtime) — the join ON must expand to
+        // the same EXISTS/unnest form WHERE conditions get.
+        let cmd = Qail::get("odyssey_connections")
+            .columns(["odyssey_connections.id", "ol.id"])
+            .inner_join_conds(
+                "odyssey_legs ol",
+                vec![Condition {
+                    left: col("odyssey_connections.leg_ids"),
+                    op: Operator::Eq,
+                    value: Value::Column("ol.id".to_string()),
+                    is_array_unnest: true,
+                }],
+            );
+
+        let mut sql_buf = BytesMut::new();
+        let mut params = Vec::new();
+        assert!(AstEncoder::encode_cacheable_cmd_sql_to(&cmd, &mut sql_buf, &mut params).unwrap());
+        let sql = String::from_utf8_lossy(&sql_buf);
+        assert!(
+            sql.contains(
+                "INNER JOIN odyssey_legs ol ON EXISTS (SELECT 1 FROM unnest(odyssey_connections.leg_ids) _el WHERE _el = ol.id)"
+            ),
+            "{sql}"
+        );
+
+        // Operators the element form does not implement must be rejected,
+        // never silently rendered as `_el = value`.
+        let bad = Qail::get("odyssey_connections")
+            .columns(["odyssey_connections.id"])
+            .inner_join_conds(
+                "odyssey_legs ol",
+                vec![Condition {
+                    left: col("odyssey_connections.leg_ids"),
+                    op: Operator::Like,
+                    value: Value::Column("ol.id".to_string()),
+                    is_array_unnest: true,
+                }],
+            );
+        let mut bad_buf = BytesMut::new();
+        let mut bad_params = Vec::new();
+        assert!(
+            AstEncoder::encode_cacheable_cmd_sql_to(&bad, &mut bad_buf, &mut bad_params).is_err()
+        );
+    }
+
+    #[test]
+    fn test_encode_cacheable_cmd_sql_to_supports_count_and_merge() {
+        use qail_core::ast::{Expr, Operator};
+
+        let mut sql_buf = BytesMut::new();
+        let mut params = Vec::new();
+        let count_cmd = Qail {
+            action: Action::Cnt,
+            table: "orders".to_string(),
+            ..Default::default()
+        }
+        .filter("status", Operator::Eq, "paid");
+
+        assert!(
+            AstEncoder::encode_cacheable_cmd_sql_to(&count_cmd, &mut sql_buf, &mut params).unwrap()
+        );
+        let sql = String::from_utf8_lossy(&sql_buf);
+        assert!(sql.contains("SELECT COUNT(*) FROM orders"), "{sql}");
+        assert!(sql.contains("WHERE status = $1"), "{sql}");
+        assert_eq!(params, vec![Some(b"paid".to_vec())]);
+
+        let merge_cmd = Qail::merge_into("users")
+            .target_alias("u")
+            .using_table_as("staging_users", "s")
+            .merge_on_column("u.id", Operator::Eq, "s.id")
+            .when_matched_update(&[("name", Expr::Named("s.name".to_string()))]);
+
+        assert!(
+            AstEncoder::encode_cacheable_cmd_sql_to(&merge_cmd, &mut sql_buf, &mut params).unwrap()
+        );
+        let sql = String::from_utf8_lossy(&sql_buf);
+        assert!(sql.contains("MERGE INTO users AS u"), "{sql}");
+        assert!(
+            sql.contains("WHEN MATCHED THEN UPDATE SET name = s.name"),
+            "{sql}"
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_cacheable_cmd_sql_to_rejects_non_dml_fast_path() {
+        let mut sql_buf = BytesMut::from("stale");
+        let mut params = vec![Some(b"stale".to_vec())];
+        let cmd = Qail::make("users");
+
+        assert!(!AstEncoder::encode_cacheable_cmd_sql_to(&cmd, &mut sql_buf, &mut params).unwrap());
+        assert!(sql_buf.is_empty());
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_select() {
+        let cmd = Qail::get("users").columns(["id", "name"]);
+
+        let (wire, params) = AstEncoder::encode_cmd(&cmd).unwrap();
+
+        let wire_str = String::from_utf8_lossy(&wire);
+        assert!(wire_str.contains("SELECT"));
+        assert!(wire_str.contains("users"));
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn parsed_expression_literals_encode_as_literals() {
+        let cmd = qail_core::parser::parse(
+            "get users fields COALESCE(name, 'fallback'), CASE WHEN active = true THEN 1 ELSE 0 END",
+        )
+        .unwrap();
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert_eq!(
+            sql,
+            "SELECT COALESCE(name, 'fallback'), CASE WHEN active = TRUE THEN 1 ELSE 0 END FROM users"
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn parsed_expression_string_literals_reject_null_bytes() {
+        let cmd =
+            qail_core::parser::parse("get users fields COALESCE(name, 'bad\0value')").unwrap();
+
+        let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("null byte literal must fail closed");
+
+        assert_eq!(err, EncodeError::NullByte);
+    }
+
+    #[test]
+    fn parsed_expression_placeholders_fail_closed() {
+        let positional = qail_core::parser::parse("get users fields COALESCE(name, $1)").unwrap();
+        let err = AstEncoder::encode_cmd_sql(&positional)
+            .expect_err("expression placeholder must not be emitted without a bind value");
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("unresolved positional parameter $1")),
+            "{err}"
+        );
+
+        let named = qail_core::parser::parse("get users fields COALESCE(name, :fallback)").unwrap();
+        let err = AstEncoder::encode_cmd_sql(&named)
+            .expect_err("named expression placeholder must not be emitted without a bind value");
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("unresolved named parameter :fallback")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn inline_literal_function_fragments_fail_closed() {
+        let cmd = Qail::get("users").column_expr(qail_core::ast::Expr::Literal(
+            qail_core::ast::Value::Function("now(); DROP TABLE users; --".to_string()),
+        ));
+
+        let err = AstEncoder::encode_cmd_sql(&cmd)
+            .expect_err("unsafe inline function literal must fail closed");
+
+        assert!(
+            matches!(err, EncodeError::UnsafeExpression(message) if message.contains("Value::Function rejected"))
+        );
+    }
+
+    #[test]
+    fn join_condition_placeholders_fail_closed() {
+        use qail_core::ast::{Condition, Expr, JoinKind, Operator, Value};
+
+        let cmd = Qail::get("users u").left_join_conds(
+            "profiles p",
+            vec![Condition {
+                left: Expr::Named("p.user_id".to_string()),
+                op: Operator::Eq,
+                value: Value::Param(1),
+                is_array_unnest: false,
+            }],
+        );
+
+        let err = AstEncoder::encode_cmd_sql(&cmd)
+            .expect_err("JOIN placeholders must not be emitted without a bind value");
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("unresolved positional parameter $1")),
+            "{err}"
+        );
+
+        let cmd = Qail::get("users u").join_conds(
+            JoinKind::Left,
+            "profiles p",
+            vec![Condition {
+                left: Expr::Named("p.user_id".to_string()),
+                op: Operator::Eq,
+                value: Value::NamedParam("uid".to_string()),
+                is_array_unnest: false,
+            }],
+        );
+
+        let err = AstEncoder::encode_cmd_sql(&cmd)
+            .expect_err("JOIN named placeholders must not be emitted without a bind value");
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("unresolved named parameter :uid")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn join_condition_string_literals_reject_null_bytes() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let cmd = Qail::get("users u").left_join_conds(
+            "profiles p",
+            vec![Condition {
+                left: Expr::Named("p.nickname".to_string()),
+                op: Operator::Eq,
+                value: Value::String("bad\0value".to_string()),
+                is_array_unnest: false,
+            }],
+        );
+
+        let err = AstEncoder::encode_cmd_sql(&cmd)
+            .expect_err("JOIN string literal with null byte must fail closed");
+        assert_eq!(err, EncodeError::NullByte);
+    }
+
+    #[test]
+    fn case_condition_placeholders_fail_closed() {
+        let positional =
+            qail_core::parser::parse("get users fields CASE WHEN name = $1 THEN 1 ELSE 0 END")
+                .unwrap();
+        let err = AstEncoder::encode_cmd_sql(&positional)
+            .expect_err("CASE placeholder must not be emitted without a bind value");
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("unresolved positional parameter $1")),
+            "{err}"
+        );

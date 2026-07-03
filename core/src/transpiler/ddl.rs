@@ -601,3 +601,154 @@ fn table_constraint_to_sql(
                 let Some(action) = fk_action_option_to_sql(action) else {
                     return Err("/* ERROR: Invalid foreign key ON UPDATE action */".to_string());
                 };
+                sql.push_str(" ON UPDATE ");
+                sql.push_str(action);
+            }
+            if let Some(deferrable) = deferrable {
+                let Some(deferrable) = fk_deferrable_option_to_sql(deferrable) else {
+                    return Err("/* ERROR: Invalid foreign key DEFERRABLE clause */".to_string());
+                };
+                sql.push(' ');
+                sql.push_str(deferrable);
+            }
+            if options.not_enforced {
+                sql.push_str(" NOT ENFORCED");
+            }
+            if options.not_valid {
+                sql.push_str(" NOT VALID");
+            }
+            Ok(sql)
+        }
+    }
+}
+
+fn append_column_check_sql(
+    out: &mut String,
+    column_name: &str,
+    vals: &[String],
+    generator: &dyn SqlGenerator,
+) -> Result<(), String> {
+    if vals.len() == 1
+        && vals[0]
+            .trim_start()
+            .to_ascii_uppercase()
+            .starts_with("CONSTRAINT ")
+    {
+        out.push(' ');
+        if vals[0].contains('\0') || contains_unquoted_statement_delimiter(&vals[0]) {
+            return Err(format!(
+                "/* ERROR: Invalid column check constraint for {column_name} */"
+            ));
+        } else {
+            out.push_str(&vals[0]);
+        }
+        return Ok(());
+    }
+
+    let looks_like_expr = vals.len() == 1
+        || vals.iter().any(|v| {
+            v.chars()
+                .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | '=' | '!' | '(' | ')'))
+        });
+
+    if looks_like_expr {
+        let raw_check = checked_sql_expr_fragment(&vals.join(" "), "column check expression")?;
+        out.push_str(&format!(" CHECK ({raw_check})"));
+    } else {
+        out.push_str(&format!(
+            " CHECK ({} IN ({}))",
+            generator.quote_identifier(column_name),
+            vals.iter()
+                .map(|v| format!("'{}'", escape_single_string(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// Generate CREATE TABLE SQL.
+pub fn build_create_table(cmd: &Qail, dialect: Dialect) -> String {
+    let generator = dialect.generator();
+    let mut sql = String::new();
+    sql.push_str("CREATE TABLE ");
+    sql.push_str(&generator.quote_identifier(&cmd.table));
+    sql.push_str(" (\n");
+
+    let composite_pk_columns: Vec<String> = cmd
+        .columns
+        .iter()
+        .filter_map(|col| match col {
+            Expr::Def {
+                name, constraints, ..
+            } if constraints.contains(&Constraint::PrimaryKey) => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let use_composite_pk = composite_pk_columns.len() > 1;
+
+    let mut defs = Vec::new();
+    for col in &cmd.columns {
+        if let Expr::Def {
+            name,
+            data_type,
+            constraints,
+        } = col
+        {
+            let sql_type = data_type_to_sql(data_type);
+            let mut line = format!("    {} {}", generator.quote_identifier(name), sql_type);
+            match column_collate_sql(constraints) {
+                Ok(collate) => line.push_str(&collate),
+                Err(err) => return err,
+            }
+
+            // Default to NOT NULL unless Nullable (?) constraint is present
+            let is_nullable = constraints.contains(&Constraint::Nullable);
+            if !is_nullable {
+                line.push_str(" NOT NULL");
+            }
+
+            for constraint in constraints {
+                if let Constraint::Default(val) = constraint {
+                    line.push_str(" DEFAULT ");
+                    // Map common functions to SQL equivalents
+                    let sql_default = match val.as_str() {
+                        "uuid()" => "gen_random_uuid()".to_string(),
+                        "now()" => "NOW()".to_string(),
+                        other => {
+                            match checked_sql_expr_fragment(other, "column default expression") {
+                                Ok(expr) => expr,
+                                Err(err) => return err,
+                            }
+                        }
+                    };
+                    line.push_str(&sql_default);
+                }
+                if let Constraint::Generated(generation) = constraint {
+                    match generation {
+                        ColumnGeneration::Identity {
+                            by_default,
+                            options,
+                        } => {
+                            line.push_str(&identity_generation_sql(*by_default, options));
+                        }
+                        ColumnGeneration::Stored(expr) if expr == "identity" => {
+                            line.push_str(" GENERATED ALWAYS AS IDENTITY");
+                        }
+                        ColumnGeneration::Stored(expr) if expr == "identity_by_default" => {
+                            line.push_str(" GENERATED BY DEFAULT AS IDENTITY");
+                        }
+                        ColumnGeneration::Stored(expr) => {
+                            let expr = match checked_sql_expr_fragment(
+                                expr,
+                                "generated column expression",
+                            ) {
+                                Ok(expr) => expr,
+                                Err(err) => return err,
+                            };
+                            line.push_str(&format!(" GENERATED ALWAYS AS ({}) STORED", expr));
+                        }
+                        ColumnGeneration::Virtual(expr) => {
+                            let expr = match checked_sql_expr_fragment(
+                                expr,
+                                "generated column expression",
