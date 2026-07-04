@@ -485,3 +485,124 @@ fn extract_limit(sql: &str) -> Option<u64> {
 fn parse_insert_table_columns(sql: &str) -> Option<(String, Vec<String>)> {
     if !starts_with_keyword(sql, "INSERT INTO") {
         return None;
+    }
+
+    let mut cursor = skip_ws(sql, "INSERT INTO".len());
+    let (table, next) = parse_sql_object_name(sql, cursor)?;
+    cursor = skip_ws(sql, next);
+
+    let bytes = sql.as_bytes();
+    if bytes.get(cursor).copied() != Some(b'(') {
+        return Some((table, Vec::new()));
+    }
+
+    let close = find_matching_paren(sql, cursor)?;
+    let raw_cols = sql.get(cursor + 1..close).unwrap_or_default();
+    let columns = split_top_level(raw_cols, ',')
+        .into_iter()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(normalize_ref_name)
+        .filter(|c| !c.is_empty())
+        .collect::<Vec<_>>();
+
+    Some((table, columns))
+}
+
+fn parse_update_set_assignments(sql: &str) -> Option<(String, Vec<(String, String)>)> {
+    if !starts_with_keyword(sql, "UPDATE") {
+        return None;
+    }
+
+    let mut cursor = skip_ws(sql, "UPDATE".len());
+    let (table, next) = parse_sql_object_name(sql, cursor)?;
+    cursor = skip_ws(sql, next);
+
+    let set_idx = find_keyword_top_level_from(sql, "SET", cursor)?;
+    let set_start = set_idx + "SET".len();
+    let where_idx = find_keyword_top_level_from(sql, "WHERE", set_start).unwrap_or(sql.len());
+    let set_raw = sql.get(set_start..where_idx).unwrap_or_default().trim();
+
+    let assignments = split_top_level(set_raw, ',')
+        .into_iter()
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .filter_map(|pair| {
+            let eq = find_token_top_level(pair, "=")?;
+            let col = normalize_ref_name(pair.get(..eq)?.trim());
+            let val = pair.get(eq + 1..)?.trim().to_string();
+            Some((col, val))
+        })
+        .collect::<Vec<_>>();
+
+    Some((table, assignments))
+}
+
+fn parse_delete_table(sql: &str) -> Option<String> {
+    if !starts_with_keyword(sql, "DELETE FROM") {
+        return None;
+    }
+
+    let cursor = skip_ws(sql, "DELETE FROM".len());
+    parse_sql_object_name(sql, cursor).map(|(table, _)| table)
+}
+
+fn parse_create_table_name(sql: &str) -> Option<String> {
+    if !starts_with_keyword(sql, "CREATE TABLE") {
+        return None;
+    }
+
+    let mut cursor = skip_ws(sql, "CREATE TABLE".len());
+    if starts_with_keyword(sql.get(cursor..).unwrap_or_default(), "IF NOT EXISTS") {
+        cursor = skip_ws(sql, cursor + "IF NOT EXISTS".len());
+    }
+
+    parse_sql_object_name(sql, cursor).map(|(table, _)| table)
+}
+
+fn parse_drop_object(sql: &str) -> Option<(String, String)> {
+    if !starts_with_keyword(sql, "DROP") {
+        return None;
+    }
+
+    let mut cursor = skip_ws(sql, "DROP".len());
+    let (kind_raw, next) = parse_keyword_word(sql, cursor)?;
+    let kind = kind_raw.to_ascii_uppercase();
+    if kind != "TABLE" && kind != "INDEX" {
+        return None;
+    }
+
+    cursor = skip_ws(sql, next);
+    if starts_with_keyword(sql.get(cursor..).unwrap_or_default(), "IF EXISTS") {
+        cursor = skip_ws(sql, cursor + "IF EXISTS".len());
+    }
+
+    let (name, _) = parse_sql_object_name(sql, cursor)?;
+    Some((kind, name))
+}
+
+fn parse_truncate_table(sql: &str) -> Option<String> {
+    if !starts_with_keyword(sql, "TRUNCATE") {
+        return None;
+    }
+
+    let mut cursor = skip_ws(sql, "TRUNCATE".len());
+    if starts_with_keyword(sql.get(cursor..).unwrap_or_default(), "TABLE") {
+        cursor = skip_ws(sql, cursor + "TABLE".len());
+    }
+
+    parse_sql_object_name(sql, cursor).map(|(table, _)| table)
+}
+
+fn rewrite_param_literal(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Some(stripped) = raw.strip_prefix('$')
+        && let Ok(n) = stripped.parse::<u32>()
+    {
+        return format!("param_{} /* replace with actual value */", n);
+    }
+    raw.to_string()
+}
+
+fn split_top_level(text: &str, delimiter: char) -> Vec<&str> {
+    let mut out = Vec::new();

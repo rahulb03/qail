@@ -2883,3 +2883,415 @@ fn collect_sql_insert_conflict_columns(
             target_alias,
             set_end,
             update_end,
+            cols,
+            seen,
+        );
+    }
+}
+
+fn collect_sql_conflict_where_columns(
+    sql: &str,
+    target_table: &str,
+    target_alias: &str,
+    start: usize,
+    end: usize,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let mut cursor = start;
+    while let Some(where_idx) = find_keyword_top_level_from(sql, "WHERE", cursor) {
+        if where_idx >= end {
+            break;
+        }
+        let segment_start = where_idx + "WHERE".len();
+        let segment_end =
+            top_level_sql_clause_start(sql, segment_start, &["DO UPDATE SET", "RETURNING"])
+                .filter(|idx| *idx <= end)
+                .unwrap_or(end);
+        if let Some(segment) = sql.get(segment_start..segment_end) {
+            collect_sql_target_columns_from_segment(
+                segment,
+                target_table,
+                target_alias,
+                true,
+                cols,
+                seen,
+            );
+        }
+        cursor = segment_end;
+    }
+}
+
+fn collect_sql_assignment_target_columns(
+    segment: &str,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    for assignment in split_sql_top_level(segment, ',') {
+        let left = assignment
+            .split_once('=')
+            .map_or(assignment, |(left, _)| left);
+        if let Some((column, _, _)) = parse_sql_identifier_path(left.trim(), 0) {
+            push_column_ref(&column, cols, seen);
+        } else if left.trim_start().starts_with('(')
+            && let Some((columns, _)) = balanced_paren_segment(left.trim_start(), 0)
+        {
+            collect_sql_column_list(columns, cols, seen);
+        }
+    }
+}
+
+fn collect_sql_target_columns_from_segment(
+    segment: &str,
+    target_table: &str,
+    target_alias: &str,
+    include_unqualified: bool,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    collect_sql_target_columns_from_segment_with_aliases(
+        segment,
+        target_table,
+        &[target_alias],
+        include_unqualified,
+        cols,
+        seen,
+    );
+}
+
+fn collect_sql_target_columns_from_segment_with_aliases(
+    segment: &str,
+    target_table: &str,
+    target_aliases: &[&str],
+    include_unqualified: bool,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let mut qualified = Vec::new();
+    let mut unqualified = Vec::new();
+    collect_sql_column_refs(segment, &mut qualified, &mut unqualified);
+
+    let sources = target_aliases
+        .iter()
+        .map(|alias| SqlTableSource {
+            table: target_table.to_string(),
+            alias: (*alias).to_string(),
+        })
+        .collect::<Vec<_>>();
+    for column_set in columns_for_qualified_refs(&sources, qualified) {
+        for column in column_set {
+            push_column_ref(&column, cols, seen);
+        }
+    }
+    if include_unqualified {
+        for column in unqualified {
+            push_column_ref(&column, cols, seen);
+        }
+    }
+}
+
+fn collect_sql_target_projection_columns_from_segment(
+    segment: &str,
+    target_table: &str,
+    target_alias: &str,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let (segment, returning_aliases) = strip_sql_returning_with_aliases(segment);
+    let mut target_aliases = vec![target_alias, "old", "new"];
+    target_aliases.extend(returning_aliases.iter().map(String::as_str));
+
+    for projection in split_sql_top_level(segment, ',') {
+        let base = strip_sql_projection_alias(projection);
+        collect_sql_target_columns_from_segment_with_aliases(
+            base,
+            target_table,
+            &target_aliases,
+            true,
+            cols,
+            seen,
+        );
+    }
+}
+
+fn strip_sql_returning_with_aliases(segment: &str) -> (&str, Vec<String>) {
+    let trimmed = segment.trim_start();
+    if !starts_with_keyword_at(trimmed, 0, "WITH") {
+        return (segment, Vec::new());
+    }
+
+    let after_with = skip_sql_ws(trimmed.as_bytes(), "WITH".len());
+    if trimmed.as_bytes().get(after_with).copied() != Some(b'(') {
+        return (segment, Vec::new());
+    }
+
+    let Some((alias_segment, end)) = balanced_paren_segment(trimmed, after_with) else {
+        return (segment, Vec::new());
+    };
+    let aliases = parse_sql_returning_with_aliases(alias_segment);
+    let rest = trimmed.get(end..).unwrap_or_default().trim_start();
+    (rest, aliases)
+}
+
+fn parse_sql_returning_with_aliases(segment: &str) -> Vec<String> {
+    let mut aliases = Vec::new();
+    for item in split_sql_top_level(segment, ',') {
+        let item = item.trim();
+        let Some(as_idx) = find_keyword_top_level_from(item, "AS", 0) else {
+            continue;
+        };
+        let kind = item.get(..as_idx).unwrap_or_default().trim();
+        if !starts_with_keyword_at(kind, 0, "OLD") && !starts_with_keyword_at(kind, 0, "NEW") {
+            continue;
+        }
+        if let Some((alias, _)) = parse_sql_identifier_segment(item, as_idx + "AS".len()) {
+            aliases.push(alias);
+        }
+    }
+    aliases
+}
+
+fn strip_sql_projection_alias(projection: &str) -> &str {
+    let projection = projection.trim();
+    if let Some(as_idx) = find_keyword_top_level_from(projection, "AS", 0) {
+        projection.get(..as_idx).unwrap_or(projection).trim()
+    } else if let Some(alias_start) = sql_trailing_projection_alias_start(projection) {
+        projection.get(..alias_start).unwrap_or(projection).trim()
+    } else {
+        projection
+    }
+}
+
+fn sql_trailing_projection_alias_start(projection: &str) -> Option<usize> {
+    let trimmed_end = projection.trim_end().len();
+    if trimmed_end == 0 {
+        return None;
+    }
+    let bytes = projection.as_bytes();
+    let mut alias_start = trimmed_end;
+    let quote = bytes[trimmed_end - 1];
+
+    if matches!(quote, b'"' | b'`') {
+        alias_start = find_sql_opening_quote_before(projection, trimmed_end - 1, quote)?;
+    } else {
+        while alias_start > 0 && is_ident_char(bytes[alias_start - 1] as char) {
+            alias_start -= 1;
+        }
+        if alias_start == trimmed_end {
+            return None;
+        }
+        let first = bytes[alias_start];
+        if !matches!(first, b'a'..=b'z' | b'A'..=b'Z' | b'_') {
+            return None;
+        }
+    }
+
+    if alias_start == 0 || !bytes[alias_start - 1].is_ascii_whitespace() {
+        return None;
+    }
+    let base = projection.get(..alias_start)?.trim_end();
+    if base.is_empty() || sql_projection_alias_base_blocks_strip(base) {
+        return None;
+    }
+
+    Some(alias_start)
+}
+
+fn find_sql_opening_quote_before(input: &str, close_idx: usize, quote: u8) -> Option<usize> {
+    input
+        .as_bytes()
+        .get(..close_idx)?
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, byte)| (*byte == quote).then_some(idx))
+}
+
+fn sql_projection_alias_base_blocks_strip(base: &str) -> bool {
+    let previous = base
+        .rsplit(|ch: char| !is_ident_char(ch))
+        .find(|part| !part.is_empty());
+
+    previous.is_some_and(|word| {
+        matches!(
+            word.to_ascii_uppercase().as_str(),
+            "AT" | "COLLATE" | "TIME" | "ZONE"
+        )
+    })
+}
+
+fn collect_sql_column_list(segment: &str, cols: &mut Vec<String>, seen: &mut HashSet<String>) {
+    for item in split_sql_top_level(segment, ',') {
+        if let Some((column, _, _)) = parse_sql_identifier_path(item.trim(), 0) {
+            push_column_ref(&column, cols, seen);
+        }
+    }
+}
+
+fn collect_sql_copy_columns(sql: &str, table_end: usize) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+    let cursor = skip_sql_ws(sql.as_bytes(), table_end);
+    if sql.as_bytes().get(cursor).copied() == Some(b'(')
+        && let Some((segment, _)) = balanced_paren_segment(sql, cursor)
+    {
+        collect_sql_column_list(segment, &mut cols, &mut seen);
+    }
+    if let Some(where_segment) = top_level_sql_clause_segment(sql, "WHERE", table_end) {
+        collect_sql_identifier_columns(where_segment, &mut cols, &mut seen);
+    }
+    cols
+}
+
+fn normalize_projection_column(expr: &str) -> Option<String> {
+    let expr = expr.trim();
+    if expr.is_empty() {
+        return None;
+    }
+    if expr == "*" {
+        return Some("*".to_string());
+    }
+
+    let mut base = expr;
+    if let Some(as_idx) = find_keyword_top_level_from(expr, "AS", 0) {
+        base = expr.get(..as_idx).unwrap_or(expr).trim();
+    }
+    if let Some(cast_idx) = find_sql_top_level_cast_operator(base) {
+        base = base.get(..cast_idx).unwrap_or(base).trim();
+    }
+    let token = base.split_whitespace().next().unwrap_or(base).trim();
+    if token.is_empty() {
+        return None;
+    }
+
+    let normalized = token.trim_matches('"').trim_matches('`');
+    let tail = normalized.rsplit('.').next().unwrap_or(normalized).trim();
+    if tail.is_empty() {
+        None
+    } else {
+        Some(tail.to_string())
+    }
+}
+
+fn balanced_paren_segment(input: &str, open_idx: usize) -> Option<(&str, usize)> {
+    let bytes = input.as_bytes();
+    if bytes.get(open_idx).copied() != Some(b'(') {
+        return None;
+    }
+
+    let mut depth = 1i32;
+    let mut i = open_idx + 1;
+    let start = i;
+    let mut in_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if let Some(next) = advance_sql_quoted_index(bytes, i, q) {
+                i = next;
+                continue;
+            }
+            in_quote = None;
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' | b'"' | b'`' => in_quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((input.get(start..i)?, i + 1));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    None
+}
+
+fn collect_sql_identifier_columns(
+    segment: &str,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let bytes = segment.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i = skip_sql_single_quote(bytes, i + 1);
+                continue;
+            }
+            b'(' => {
+                if let Some((nested, end)) = balanced_paren_segment(segment, i)
+                    && classify_sql_kind(&normalize_whitespace(nested.trim())).is_some()
+                {
+                    i = end;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            b'"' | b'`' | b'a'..=b'z' | b'A'..=b'Z' | b'_' => {}
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+
+        if is_sql_cast_type_start(segment, i) || is_sql_cast_as_type_start(segment, i) {
+            i = parse_sql_identifier_path_parts(segment, i)
+                .map(|(_, next)| next)
+                .unwrap_or(i + 1);
+            continue;
+        }
+
+        let Some((column, next, segment_count)) = parse_sql_identifier_path(segment, i) else {
+            i += 1;
+            continue;
+        };
+        let after = skip_sql_ws(bytes, next);
+        if after < bytes.len() && bytes[after] == b'(' {
+            i = next;
+            continue;
+        }
+        if segment_count == 1 && previous_sql_keyword_is(segment, i, "OVER") {
+            i = next;
+            continue;
+        }
+        if segment_count == 1 && previous_sql_keyword_is(segment, i, "COLLATE") {
+            i = next;
+            continue;
+        }
+        if segment_count == 1 && should_skip_sql_syntax_identifier(segment, i, next, &column) {
+            i = next;
+            continue;
+        }
+        if !is_sql_reference_keyword(&column) {
+            push_column_ref(&column, cols, seen);
+        }
+        i = next;
+    }
+}
+
+fn parse_sql_identifier_path(input: &str, start: usize) -> Option<(String, usize, usize)> {
+    let bytes = input.as_bytes();
+    let (mut last, mut cursor) = parse_sql_identifier_segment(input, start)?;
+    let mut count = 1usize;
+
+    loop {
+        cursor = skip_sql_ws(bytes, cursor);
+        if cursor < bytes.len() && bytes[cursor] == b'.' {
+            let (segment, next) = parse_sql_identifier_segment(input, cursor + 1)?;
+            last = segment;
+            count += 1;
+            cursor = next;
+            continue;
+        }
+        break;
+    }

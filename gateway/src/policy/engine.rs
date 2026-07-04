@@ -1484,3 +1484,215 @@ impl PolicyEngine {
                 "Create policy filter on '{}' cannot be enforced for INSERT ... SELECT target/source column count mismatch: target has {}, source has {}",
                 column,
                 expected_len,
+                source_query.columns.len()
+            )));
+        }
+
+        for (_, set_query) in &source_query.set_ops {
+            Self::ensure_source_projection_can_be_rewritten(set_query, expected_len, column)?;
+        }
+
+        Ok(())
+    }
+
+    fn rewrite_source_projection_create_policy(
+        source_query: &mut Qail,
+        column_index: usize,
+        append_column: bool,
+        value: &Value,
+    ) {
+        if append_column {
+            source_query.columns.push(Expr::Literal(value.clone()));
+        } else {
+            source_query.columns[column_index] = Expr::Literal(value.clone());
+        }
+
+        for (_, set_query) in &mut source_query.set_ops {
+            Self::rewrite_source_projection_create_policy(
+                set_query,
+                column_index,
+                append_column,
+                value,
+            );
+        }
+    }
+
+    fn apply_create_policy_constraint_to_source_query(
+        cmd: &mut Qail,
+        column: &str,
+        value: &Value,
+    ) -> Result<(), GatewayError> {
+        Self::ensure_explicit_insert_select_target_columns(cmd, column)?;
+
+        let target_column_count = cmd
+            .columns
+            .iter()
+            .filter(|expr| Self::expr_named_eq(expr, column))
+            .count();
+        if target_column_count > 1 {
+            return Err(GatewayError::AccessDenied(format!(
+                "Create policy filter on '{}' cannot be enforced for duplicate target columns",
+                column
+            )));
+        }
+
+        let append_column = target_column_count == 0;
+        let column_index = cmd
+            .columns
+            .iter()
+            .position(|expr| Self::expr_named_eq(expr, column))
+            .unwrap_or(cmd.columns.len());
+        let expected_source_len = cmd.columns.len();
+
+        let Some(source_query) = cmd.source_query.as_deref() else {
+            return Ok(());
+        };
+        Self::ensure_source_projection_can_be_rewritten(source_query, expected_source_len, column)?;
+
+        if append_column {
+            cmd.columns.push(Expr::Named(column.to_string()));
+        }
+
+        if let Some(source_query) = cmd.source_query.as_deref_mut() {
+            Self::rewrite_source_projection_create_policy(
+                source_query,
+                column_index,
+                append_column,
+                value,
+            );
+        }
+
+        Ok(())
+    }
+
+    fn apply_create_policy_constraint(
+        cmd: &mut Qail,
+        condition: &Condition,
+    ) -> Result<(), GatewayError> {
+        if condition.op != Operator::Eq {
+            return Err(GatewayError::AccessDenied(format!(
+                "Create policy filter on '{}' cannot be enforced for INSERT payloads; use equality filters",
+                condition.left
+            )));
+        }
+
+        let column = Self::create_policy_column(condition)?;
+
+        if cmd.source_query.is_some() {
+            return Self::apply_create_policy_constraint_to_source_query(
+                cmd,
+                &column,
+                &condition.value,
+            );
+        }
+
+        let payload_idx = cmd
+            .cages
+            .iter()
+            .position(|cage| matches!(cage.kind, CageKind::Payload));
+
+        let Some(idx) = payload_idx else {
+            cmd.cages.push(Cage {
+                kind: CageKind::Payload,
+                conditions: vec![Self::payload_condition(column, condition.value.clone())],
+                logical_op: LogicalOp::And,
+            });
+            return Ok(());
+        };
+
+        if Self::payload_is_positional(&cmd.cages[idx]) {
+            if cmd.columns.is_empty() {
+                return Err(GatewayError::AccessDenied(format!(
+                    "Create policy filter on '{}' requires explicit columns for positional INSERT payloads",
+                    column
+                )));
+            }
+
+            if let Some(col_idx) = cmd
+                .columns
+                .iter()
+                .position(|expr| Self::expr_named_eq(expr, &column))
+            {
+                let placeholder = format!("${}", col_idx + 1);
+                let cage = &mut cmd.cages[idx];
+                if let Some(cond) = cage
+                    .conditions
+                    .iter_mut()
+                    .find(|cond| Self::expr_named_eq(&cond.left, &placeholder))
+                {
+                    *cond = Self::payload_condition(placeholder, condition.value.clone());
+                } else {
+                    cage.conditions.push(Self::payload_condition(
+                        placeholder,
+                        condition.value.clone(),
+                    ));
+                }
+                return Ok(());
+            }
+
+            cmd.columns.push(Expr::Named(column));
+            let col_idx = cmd.columns.len() - 1;
+            cmd.cages[idx].conditions.push(Self::payload_condition(
+                format!("${}", col_idx + 1),
+                condition.value.clone(),
+            ));
+            return Ok(());
+        }
+
+        let cage = &mut cmd.cages[idx];
+        cage.conditions
+            .retain(|cond| !Self::expr_named_eq(&cond.left, &column));
+        cage.conditions
+            .push(Self::payload_condition(column, condition.value.clone()));
+        Ok(())
+    }
+
+    fn on_conflict_do_update(cmd: &Qail) -> bool {
+        cmd.action == Action::Add
+            && cmd.on_conflict.as_ref().is_some_and(|on_conflict| {
+                matches!(
+                    on_conflict.action,
+                    qail_core::ast::ConflictAction::DoUpdate { .. }
+                )
+            })
+    }
+
+    fn policy_filters_for(
+        &self,
+        auth: &AuthContext,
+        policies: &[&PolicyDef],
+        qualifier: &str,
+        qualify: bool,
+    ) -> Result<(Vec<Condition>, bool), GatewayError> {
+        let mut filters = Vec::new();
+        let mut has_unrestricted_policy = false;
+
+        for policy in policies {
+            if let Some(ref filter_template) = policy.filter {
+                let filter_str = self.expand_filter(filter_template, auth);
+                let mut condition = self.parse_filter_to_condition(&filter_str)?;
+                if qualify {
+                    Self::qualify_condition_left(&mut condition, qualifier);
+                }
+                filters.push(condition);
+            } else {
+                has_unrestricted_policy = true;
+                break;
+            }
+        }
+
+        Ok((filters, has_unrestricted_policy))
+    }
+
+    #[cfg(any(feature = "qdrant", test))]
+    pub(crate) fn filter_cages_for_operation(
+        &self,
+        auth: &AuthContext,
+        table: &str,
+        op: OperationType,
+    ) -> Result<Vec<Cage>, GatewayError> {
+        if self.policies.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let applicable_policies = self.applicable_policies(auth, table, op)?;
