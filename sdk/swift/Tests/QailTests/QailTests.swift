@@ -202,3 +202,106 @@ final class QailTests: XCTestCase {
             return jsonResponse(["data": ["id": 42, "name": "Bob"]])
         }
 
+        let client = createClient()
+        let _: User = try await client.from("users").get(id: "tenant/a?b#c")
+    }
+
+    func testExpand() async throws {
+        MockURLProtocol.handler = { request in
+            let url = request.url!.absoluteString
+            XCTAssert(url.contains("expand=users,products"))
+            return jsonResponse(["data": [], "count": 0, "limit": 50, "offset": 0])
+        }
+
+        let client = createClient()
+        let _: [User] = try await client.from("orders")
+            .expand("users")
+            .expand("products")
+            .all()
+    }
+
+    // MARK: Insert Builder
+
+    func testInsert() async throws {
+        MockURLProtocol.handler = { request in
+            return jsonResponse(["data": ["id": 1, "name": "New"], "count": 1])
+        }
+
+        let client = createClient()
+        let res: MutationResponse<User> = try await client.into("users")
+            .values(["name": "New"])
+            .exec()
+
+        XCTAssertEqual(res.data.name, "New")
+        XCTAssertEqual(res.count, 1)
+    }
+
+    func testUpsert() async throws {
+        MockURLProtocol.handler = { request in
+            return jsonResponse(["data": ["id": 1, "name": "Updated"], "count": 1])
+        }
+
+        let client = createClient()
+        let _: MutationResponse<User> = try await client.into("users")
+            .values(["id": 1, "name": "Updated"])
+            .onConflict("id", action: "update")
+            .exec()
+    }
+
+    // MARK: Update Builder
+
+    func testUpdate() async throws {
+        MockURLProtocol.handler = { request in
+            return jsonResponse(["data": ["id": 1, "name": "Updated"], "count": 1])
+        }
+
+        let client = createClient()
+        let res: MutationResponse<User> = try await client.update("users")
+            .set(["name": "Updated"])
+            .exec(id: 1)
+
+        XCTAssertEqual(res.data.name, "Updated")
+    }
+
+    func testUpdateEncodesPathSeparators() async throws {
+        MockURLProtocol.handler = { request in
+            XCTAssertEqual(
+                URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+                "/api/users/tenant%2Fa%3Fb%23c"
+            )
+            XCTAssertEqual(request.httpMethod, "PATCH")
+            return jsonResponse(["data": ["id": 1, "name": "Updated"], "count": 1])
+        }
+
+        let client = createClient()
+        let _: MutationResponse<User> = try await client.update("users")
+            .set(["name": "Updated"])
+            .exec(id: "tenant/a?b#c")
+    }
+
+    // MARK: Delete Builder
+
+    func testDelete() async throws {
+        MockURLProtocol.handler = { request in
+            XCTAssertEqual(request.url?.path, "/api/users/42")
+            XCTAssertEqual(request.httpMethod, "DELETE")
+            return jsonResponse(["deleted": true])
+        }
+
+        let client = createClient()
+        let res = try await client.delete("users").exec(id: 42)
+        XCTAssertTrue(res.deleted)
+    }
+
+    func testDeleteEncodesPathSeparators() async throws {
+        MockURLProtocol.handler = { request in
+            XCTAssertEqual(
+                URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+                "/api/users/tenant%2Fa%3Fb%23c"
+            )
+            XCTAssertEqual(request.httpMethod, "DELETE")
+            return jsonResponse(["deleted": true])
+        }
+
+        let client = createClient()
+        let res = try await client.delete("users").exec(id: "tenant/a?b#c")

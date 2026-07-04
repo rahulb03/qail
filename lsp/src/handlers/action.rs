@@ -239,3 +239,124 @@ fn missing_tenant_scope_edit(
     new_text: &str,
 ) -> Option<TextEdit> {
     let index = Utf16Index::new(content);
+    let (range_start, range_end) = range_to_offsets(&index, &diagnostic.range)?;
+    let snippet = content.get(range_start..range_end)?;
+
+    if !has_qail_constructor_outside_non_code(snippet) {
+        return None;
+    }
+    if has_method_call_with_first_string_arg(snippet, ".eq", "tenant_id")
+        || has_method_call_with_first_string_arg(snippet, ".where_eq", "tenant_id")
+        || has_method_call_with_first_string_arg(snippet, ".is_null", "tenant_id")
+    {
+        return None;
+    }
+
+    let insertion_rel = with_rls_insertion_rel(snippet)?;
+    let insertion_offset = range_start + insertion_rel;
+    let pos = index.offset_to_position(insertion_offset);
+
+    Some(TextEdit {
+        range: Range {
+            start: pos,
+            end: pos,
+        },
+        new_text: new_text.to_string(),
+    })
+}
+
+fn has_method_call_outside_non_code(source: &str, method: &str) -> bool {
+    find_method_call_outside_non_code(source, method).is_some()
+}
+
+fn has_qail_constructor_outside_non_code(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if starts_with_bytes(bytes, i, b"//") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if starts_with_bytes(bytes, i, b"/*") {
+            i = consume_block_comment(bytes, i);
+            continue;
+        }
+
+        if let Some(next) = consume_rust_literal(bytes, i) {
+            i = next;
+            continue;
+        }
+
+        if starts_with_bytes(bytes, i, b"Qail::") && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+            return true;
+        }
+
+        i += 1;
+    }
+
+    false
+}
+
+fn has_method_call_with_first_string_arg(source: &str, method: &str, expected: &str) -> bool {
+    for (_, open_idx) in method_calls_outside_non_code(source, method) {
+        let bytes = source.as_bytes();
+        let arg_start = skip_ws(bytes, open_idx + 1);
+        if string_literal_equals_at(source, arg_start, expected) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn find_method_call_outside_non_code(source: &str, method: &str) -> Option<usize> {
+    method_calls_outside_non_code(source, method)
+        .into_iter()
+        .next()
+        .map(|(method_idx, _)| method_idx)
+}
+
+fn method_calls_outside_non_code(source: &str, method: &str) -> Vec<(usize, usize)> {
+    let bytes = source.as_bytes();
+    let needle = method.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if starts_with_bytes(bytes, i, b"//") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if starts_with_bytes(bytes, i, b"/*") {
+            i = consume_block_comment(bytes, i);
+            continue;
+        }
+
+        if let Some(next) = consume_rust_literal(bytes, i) {
+            i = next;
+            continue;
+        }
+
+        if starts_with_bytes(bytes, i, needle)
+            && !bytes
+                .get(i + needle.len())
+                .copied()
+                .is_some_and(is_ident_byte)
+        {
+            let open_idx = skip_ws(bytes, i + needle.len());
+            if bytes.get(open_idx).copied() == Some(b'(') {
+                out.push((i, open_idx));
+            }
+            i += needle.len();
+            continue;
+        }
+

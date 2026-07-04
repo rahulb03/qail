@@ -210,3 +210,109 @@ impl BackendMessage {
                 Ok(BackendMessage::AuthenticationSASL(mechanisms))
             }
             11 => {
+                // SASL Continue - server challenge
+                Ok(BackendMessage::AuthenticationSASLContinue(
+                    payload[4..].to_vec(),
+                ))
+            }
+            12 => {
+                // SASL Final - server signature
+                Ok(BackendMessage::AuthenticationSASLFinal(
+                    payload[4..].to_vec(),
+                ))
+            }
+            _ => Err(format!("Unknown auth type: {}", auth_type)),
+        }
+    }
+
+    fn decode_parameter_status(payload: &[u8]) -> Result<Self, String> {
+        let name_end = payload
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or("ParameterStatus missing name terminator")?;
+        if name_end == 0 {
+            return Err("ParameterStatus name is empty".to_string());
+        }
+        let value_start = name_end + 1;
+        if value_start > payload.len() {
+            return Err("ParameterStatus missing value".to_string());
+        }
+        let value_end_rel = payload[value_start..]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or("ParameterStatus missing value terminator")?;
+        let value_end = value_start + value_end_rel;
+        if value_end + 1 != payload.len() {
+            return Err("ParameterStatus has trailing bytes".to_string());
+        }
+        Ok(BackendMessage::ParameterStatus {
+            name: decode_utf8(&payload[..name_end], "ParameterStatus name")?,
+            value: decode_utf8(&payload[value_start..value_end], "ParameterStatus value")?,
+        })
+    }
+
+    fn decode_backend_key(payload: &[u8]) -> Result<Self, String> {
+        if payload.len() < 8 {
+            return Err("BackendKeyData payload too short".to_string());
+        }
+        let key_len = payload.len() - 4;
+        if !(4..=256).contains(&key_len) {
+            return Err(format!(
+                "BackendKeyData invalid secret key length: {} (expected 4..=256)",
+                key_len
+            ));
+        }
+        let process_id = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+        if process_id <= 0 {
+            return Err(format!("BackendKeyData invalid process id: {process_id}"));
+        }
+        Ok(BackendMessage::BackendKeyData {
+            process_id,
+            secret_key: payload[4..].to_vec(),
+        })
+    }
+
+    fn decode_negotiate_protocol_version(payload: &[u8]) -> Result<Self, String> {
+        if payload.len() < 8 {
+            return Err("NegotiateProtocolVersion payload too short".to_string());
+        }
+
+        let newest_minor_supported =
+            i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+        if newest_minor_supported < 0 {
+            return Err("NegotiateProtocolVersion newest_minor_supported is negative".to_string());
+        }
+
+        let unrecognized_count =
+            i32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+        if unrecognized_count < 0 {
+            return Err(
+                "NegotiateProtocolVersion unrecognized option count is negative".to_string(),
+            );
+        }
+        let unrecognized_count = unrecognized_count as usize;
+        let remaining = payload.len() - 8;
+        // Each option is NUL-terminated, so even an empty option consumes one byte.
+        // This bound keeps malformed counts from forcing huge pre-allocations.
+        if unrecognized_count > remaining {
+            return Err(format!(
+                "NegotiateProtocolVersion unrecognized option count {} exceeds payload capacity {}",
+                unrecognized_count, remaining
+            ));
+        }
+
+        let mut options = Vec::with_capacity(unrecognized_count);
+        let mut pos = 8usize;
+        for _ in 0..unrecognized_count {
+            if pos >= payload.len() {
+                return Err("NegotiateProtocolVersion missing option string terminator".to_string());
+            }
+            let rel_end = payload[pos..]
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or("NegotiateProtocolVersion option missing null terminator")?;
+            let end = pos + rel_end;
+            options.push(decode_utf8(
+                &payload[pos..end],
+                "NegotiateProtocolVersion option",
+            )?);
