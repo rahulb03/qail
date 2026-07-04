@@ -571,3 +571,118 @@ From `parse_expression`, lowest to highest:
 
 Recognised by `parse_operator`:
 
+`=` `!=` `<>` `<` `<=` `>` `>=` · `like` `not like` `ilike` `not ilike` `similar to` ·
+`in` `not in` · `between` `not between` · `is null` `is not null` ·
+`~` `~*` `regex` · `@>` `<@` `&&` `?` `?|` `?&` `#>` `#>>` `@@` ·
+`json_exists` `json_query` `json_value`
+
+`~` is fuzzy match and expands to a wrapped `ILIKE`:
+
+```qail
+get users fields id where name ~ "john"
+```
+```sql
+SELECT id FROM users WHERE name ILIKE '%john%'
+```
+
+`in` and `not in` against a named parameter become array predicates:
+
+```qail
+get users fields id where id in :ids
+```
+```sql
+SELECT id FROM users WHERE id = ANY(:ids)
+```
+
+```qail
+get users fields id where id not in :blocked_ids
+```
+```sql
+SELECT id FROM users WHERE id != ALL(:blocked_ids)
+```
+
+### 5.3 Parameters
+
+`$1`-style positional parameters and `:name`-style named parameters both pass through:
+
+```qail
+get users fields id where email = $1
+```
+```sql
+SELECT id FROM users WHERE email = $1
+```
+
+### 5.4 String literals
+
+Double-quoted and single-quoted strings both become SQL single-quoted strings. Doubling the
+delimiter escapes it.
+
+```qail
+get users fields id where quote = "say ""hi"""
+```
+```sql
+SELECT id FROM users WHERE quote = 'say "hi"'
+```
+
+```qail
+get users fields id where name = 'O''Reilly'
+```
+```sql
+SELECT id FROM users WHERE name = 'O''Reilly'
+```
+
+Triple-quoted strings (`'''...'''` or `"""..."""`) hold multi-line content verbatim — see §2.2.
+
+### 5.5 Interval shorthand
+
+A bare number plus a unit suffix becomes an SQL `INTERVAL`. Units: `s` seconds, `m` minutes,
+`h` hours, `d` days, `w` weeks, `mo` months, `y` years.
+
+```qail
+get subscriptions fields id where age = 6mo
+```
+```sql
+SELECT id FROM subscriptions WHERE age = INTERVAL '6 months'
+```
+
+### 5.6 JSON access
+
+Dotted paths on a column become `->>` text extraction:
+
+```qail
+get users fields * where metadata.theme = "dark"
+```
+```sql
+SELECT * FROM users WHERE metadata->>'theme' = 'dark'
+```
+
+Explicit `->`, `->>`, `#>`, `#>>` and `::` casts are also accepted directly.
+
+A brace/bracket literal in value position is captured as JSON and cast to `jsonb`:
+
+```qail
+get docs fields id where metadata @> {"tags":["a",{"b":true}],"n":1}
+```
+```sql
+SELECT id FROM docs WHERE metadata @> '{"tags":["a",{"b":true}],"n":1}'::jsonb
+```
+
+### 5.7 Functions and aggregates
+
+Function calls parse generically as `name(arg, ...)`, with `*` allowed as an argument, an
+optional `as` alias, an optional `filter (where ...)` clause on aggregates, and an optional
+`over (partition by ... order by ... rows|range between ...)` window spec.
+
+`CASE WHEN cond THEN expr [ELSE expr] END` is a first-class expression — see §4.2 for a
+verified example.
+
+Keyword-argument functions `EXTRACT(field FROM expr)` and `SUBSTRING(expr FROM pos [FOR len])`
+have dedicated productions.
+
+---
+
+## 6. What the language rejects
+
+These are real failures with the real error text, from `docs/generated/invalid-examples.json`.
+§6.2 and §6.4 record forms that 2.x rejected and 3.0 accepts.
+
