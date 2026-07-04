@@ -585,3 +585,120 @@ fn render_sql_keyword(keyword: &str) -> Option<String> {
 fn checked_sql_type_fragment(fragment: &str) -> Option<String> {
     let fragment = fragment.trim();
     if fragment.is_empty()
+        || fragment.contains('\0')
+        || fragment.contains(';')
+        || fragment.contains('\'')
+        || fragment.contains('"')
+        || fragment.contains("--")
+        || fragment.contains("/*")
+        || fragment.contains("*/")
+        || !fragment.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'.' | b' ' | b'(' | b')' | b',' | b'[' | b']' | b'%' | b'+' | b'-'
+                )
+        })
+    {
+        None
+    } else {
+        Some(fragment.to_string())
+    }
+}
+
+fn render_qualified_identifier(value: &str, generator: &dyn SqlGenerator) -> String {
+    if value.is_empty() || value.as_bytes().contains(&0) || value.split('.').any(str::is_empty) {
+        "/* ERROR: Invalid identifier */".to_string()
+    } else {
+        generator.quote_identifier(value)
+    }
+}
+
+fn render_json_access(
+    column: &str,
+    path_segments: &[(JsonPathSegment, bool)],
+    generator: &dyn SqlGenerator,
+) -> String {
+    let mut result = generator.quote_identifier(column);
+    for (segment, as_text) in path_segments {
+        let op = if *as_text { "->>" } else { "->" };
+        result.push_str(&format!("{}{}", op, segment));
+    }
+    result
+}
+
+fn fuzzy_pattern_sql(value: &Value, generator: &dyn SqlGenerator) -> String {
+    match value {
+        Value::String(s) => format!("'%{}%'", escape_sql_string_literal(s)),
+        Value::Param(n) => {
+            let p = generator.placeholder(*n);
+            generator.string_concat(&["'%'", &p, "'%'"])
+        }
+        Value::NamedParam(name) => {
+            let p = render_named_param(name);
+            generator.string_concat(&["'%'", &p, "'%'"])
+        }
+        // Inside quotes the error marker would become pattern text.
+        v @ Value::Float(n) if !n.is_finite() => v.to_string(),
+        v => format!("'%{}%'", escape_sql_string_literal(&v.to_string())),
+    }
+}
+
+fn json_path_arg(condition: &Condition, generator: &dyn SqlGenerator) -> String {
+    match &condition.value {
+        Value::String(path) => path.clone(),
+        Value::Param(n) => generator.placeholder(*n),
+        Value::NamedParam(name) => render_named_param(name),
+        _ => condition.to_value_sql(generator),
+    }
+}
+
+fn condition_value_sql(value: &Value, generator: &dyn SqlGenerator) -> String {
+    condition_value_sql_with_context(value, generator, None)
+}
+
+fn condition_value_sql_with_context(
+    value: &Value,
+    generator: &dyn SqlGenerator,
+    context: Option<&Qail>,
+) -> String {
+    match value {
+        Value::Param(n) => generator.placeholder(*n),
+        Value::String(s) => format!("'{}'", escape_sql_string_literal(s)),
+        Value::Bool(b) => generator.bool_literal(*b),
+        Value::Subquery(cmd) => format!("({})", read_only_subquery_sql(cmd)),
+        Value::Column(col) => {
+            if let Some(cmd) = context {
+                resolve_col_syntax(col, cmd, generator)
+            } else {
+                generator.quote_identifier(col)
+            }
+        }
+        Value::Array(values) => {
+            let values = values
+                .iter()
+                .map(|value| condition_value_sql_with_context(value, generator, context))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({values})")
+        }
+        Value::Expr(expr) => condition_left_sql(expr, generator, context),
+        Value::NamedParam(name) => render_named_param(name),
+        Value::Function(function) => render_raw_function_value(function),
+        v => v.to_string(),
+    }
+}
+
+fn render_named_param(name: &str) -> String {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return "/* ERROR: Invalid parameter name */".to_string();
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return "/* ERROR: Invalid parameter name */".to_string();
+    }
+    format!(":{}", name)
+}
+

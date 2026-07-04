@@ -183,3 +183,96 @@ print_latency_summary() {
   local p50_runs=() p95_runs=() p99_runs=()
   eval "p50_runs=(\"\${${p50_name}[@]}\")"
   eval "p95_runs=(\"\${${p95_name}[@]}\")"
+  eval "p99_runs=(\"\${${p99_name}[@]}\")"
+
+  local p50_med p95_med p99_med
+  p50_med="$(calc_median "${p50_runs[@]}")"
+  p95_med="$(calc_median "${p95_runs[@]}")"
+  p99_med="$(calc_median "${p99_runs[@]}")"
+  printf "    %-9s p50/p95/p99: %8.3f / %8.3f / %8.3f ms\n" "${label}" "${p50_med}" "${p95_med}" "${p99_med}"
+}
+
+echo "🏁 PGX vs QAIL (Go/Rust/Zig)"
+echo "============================"
+echo "rounds=${ROUNDS}"
+echo "runners=${RUNNERS}"
+echo "modes=${MODES}"
+echo "statement_modes=${STMT_MODES}"
+echo "workloads=${WORKLOADS}"
+if [[ -n "${DATABASE_URL:-${QAIL_BENCH_DATABASE_URL:-}}" ]]; then
+  echo "db_target=env-configured"
+else
+  echo "db_target=local defaults"
+fi
+echo
+
+echo "Building QAIL Rust runner..."
+(
+  cd "${REPO_ROOT}"
+  CARGO_TARGET_DIR="${RUST_TARGET_DIR}" cargo build --release -p qail-pg --example qail_native_pgx_once >/dev/null
+)
+
+echo "Building PGX runner..."
+(
+  cd "${REPO_ROOT}/pg/examples"
+  GOCACHE=/tmp/go-build-cache GOFLAGS=-mod=readonly go build -o /tmp/pgx_modes_once ./pgx_benchmark.go
+)
+
+ZIG_AVAILABLE=0
+if runner_enabled qail_zig; then
+  if [[ -d "${ZIG_REPO_ROOT}" ]]; then
+    echo "Building QAIL Zig runner..."
+    (
+      cd "${ZIG_REPO_ROOT}"
+      export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR}"
+      export ZIG_LOCAL_CACHE_DIR="${ZIG_LOCAL_CACHE_DIR}"
+      zig_cmd=(
+        zig build-exe
+        src/qail_pgx_modes_once.zig
+        -O ReleaseFast
+        --cache-dir
+        "${ZIG_CACHE_DIR}"
+        "-femit-bin=${ZIG_BIN}"
+      )
+      if [[ -n "${ZIG_TARGET}" ]]; then
+        zig_cmd+=(-target "${ZIG_TARGET}")
+      fi
+      "${zig_cmd[@]}" >/dev/null
+    )
+    ZIG_AVAILABLE=1
+  else
+    echo "Skipping qail-zig: ZIG_REPO_ROOT not found: ${ZIG_REPO_ROOT}"
+  fi
+fi
+
+echo
+for workload in ${WORKLOADS}; do
+  case "${workload}" in
+    point) workload_label="Workload: point lookup (1 row)" ;;
+    wide_rows) workload_label="Workload: wide rows (128-512 rows/query, mixed types)" ;;
+    large_rows) workload_label="Workload: large rows (10k-16k rows/query, table-backed)" ;;
+    many_params) workload_label="Workload: many params (32 binds/query, indexed lookup)" ;;
+    aggregate) workload_label="Workload: aggregate (server-heavy, 4-scalar result)" ;;
+    *) workload_label="Workload: ${workload}" ;;
+  esac
+  echo "${workload_label}"
+
+  for mode in ${MODES}; do
+    case "${mode}" in
+      single) label="  Mode 1: multi single-query (1 conn)" ;;
+      pipeline) label="  Mode 2: pipelined batch (1 conn)" ;;
+      pool10) label="  Mode 3: pooling (10 open conns)" ;;
+      latency) label="  Mode 4: single-query latency (1 conn)" ;;
+      *) label="  ${mode}" ;;
+    esac
+
+    for stmt_mode in ${STMT_MODES}; do
+      echo "${label} [${stmt_mode}]"
+
+      active_runners=()
+      for runner in ${RUNNERS}; do
+        case "${runner}" in
+          qail_rs)
+            if [[ "${stmt_mode}" != "prepared" ]]; then
+              continue
+            fi
