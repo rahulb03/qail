@@ -340,3 +340,117 @@ pub(crate) async fn apply_branch_overlay(
     pk_column: &str,
 ) -> Result<(), ApiError> {
     let overlay_rows = read_branch_overlay_rows(conn, branch_name, table_name).await?;
+    apply_branch_overlay_rows(&overlay_rows, data, pk_column)
+}
+
+/// Redirect a write to the branch overlay (CoW Write).
+///
+/// Instead of inserting into the main table, stores the row in `_qail_branch_rows`.
+pub(crate) async fn redirect_to_overlay(
+    conn: &mut qail_pg::driver::PooledConnection,
+    branch_name: &str,
+    table_name: &str,
+    row_pk: &str,
+    operation: &str,
+    row_data: &Value,
+) -> Result<(), ApiError> {
+    let sql =
+        qail_pg::driver::branch_sql::write_overlay_sql(branch_name, table_name, row_pk, operation);
+    let data_str = serde_json::to_string(row_data)
+        .map_err(|e| ApiError::internal(format!("Branch overlay JSON encode failed: {}", e)))?;
+    let params = vec![Some(data_str.into_bytes())];
+    let rows = conn
+        .query_raw_with_params(&sql, &params)
+        .await
+        .map_err(|e| ApiError::internal(format!("Branch overlay write failed: {}", e)))?;
+    if rows.is_empty() {
+        return Err(ApiError::not_found(format!("branch '{}'", branch_name)));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BranchOverlayRowState, apply_branch_overlay_rows, apply_branch_overlay_to_single_row,
+        branch_overlay_row_state, branch_overlay_row_state_from_ops, patch_overlay_row,
+        project_rows_to_selected_columns, upsert_overlay_row,
+    };
+    use crate::middleware::ApiError;
+    use serde_json::json;
+
+    fn overlay_row(
+        row_pk: Option<&str>,
+        operation: Option<&str>,
+        row_data: Option<&str>,
+    ) -> qail_pg::PgRow {
+        qail_pg::PgRow {
+            columns: vec![
+                row_pk.map(|value| value.as_bytes().to_vec()),
+                operation.map(|value| value.as_bytes().to_vec()),
+                row_data.map(|value| value.as_bytes().to_vec()),
+            ],
+            column_info: None,
+        }
+    }
+
+    fn assert_internal_error(err: ApiError) {
+        assert_eq!(err.code, "INTERNAL_ERROR");
+        assert_eq!(err.message, "An internal error occurred.");
+    }
+
+    #[test]
+    fn project_rows_to_selected_columns_removes_overlay_extras() {
+        let mut rows = vec![json!({
+            "id": 1,
+            "total": 50,
+            "secret": "hidden",
+            "tenant_id": "tenant-a"
+        })];
+        let selected = vec!["id".to_string(), "tenant_id".to_string()];
+
+        project_rows_to_selected_columns(&mut rows, &selected);
+
+        assert_eq!(rows[0], json!({"id": 1, "tenant_id": "tenant-a"}));
+    }
+
+    #[test]
+    fn chronological_overlay_helpers_patch_inserted_rows_once() {
+        let mut rows = Vec::new();
+        let mut data_map = std::collections::HashMap::new();
+        let mut to_delete = std::collections::HashSet::new();
+
+        upsert_overlay_row(
+            &mut rows,
+            &mut data_map,
+            &mut to_delete,
+            "order-1",
+            json!({"id": "order-1", "status": "draft"}),
+            "id",
+        )
+        .unwrap();
+        patch_overlay_row(
+            &mut rows,
+            &mut data_map,
+            &mut to_delete,
+            "order-1",
+            json!({"status": "submitted"}),
+            "id",
+        )
+        .unwrap();
+
+        assert_eq!(rows, vec![json!({"id": "order-1", "status": "submitted"})]);
+    }
+
+    #[test]
+    fn chronological_overlay_helpers_allow_reinsert_after_delete() {
+        let mut rows = vec![json!({"id": "order-1", "status": "main"})];
+        let mut data_map = std::collections::HashMap::from([("order-1".to_string(), 0)]);
+        let mut to_delete = std::collections::HashSet::from([0]);
+        data_map.remove("order-1");
+
+        upsert_overlay_row(
+            &mut rows,
+            &mut data_map,
+            &mut to_delete,
+            "order-1",

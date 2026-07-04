@@ -3295,3 +3295,415 @@ fn parse_sql_identifier_path(input: &str, start: usize) -> Option<(String, usize
         }
         break;
     }
+
+    Some((last, cursor, count))
+}
+
+fn parse_sql_identifier_path_parts(input: &str, start: usize) -> Option<(Vec<String>, usize)> {
+    let bytes = input.as_bytes();
+    let (first, mut cursor) = parse_sql_identifier_segment(input, start)?;
+    let mut parts = vec![first];
+
+    loop {
+        cursor = skip_sql_ws(bytes, cursor);
+        if cursor < bytes.len() && bytes[cursor] == b'.' {
+            let next_start = skip_sql_ws(bytes, cursor + 1);
+            if bytes.get(next_start).copied() == Some(b'*') {
+                parts.push("*".to_string());
+                cursor = next_start + 1;
+                break;
+            }
+            let (segment, next) = parse_sql_identifier_segment(input, next_start)?;
+            parts.push(segment);
+            cursor = next;
+            continue;
+        }
+        break;
+    }
+
+    Some((parts, cursor))
+}
+
+fn parse_sql_identifier_segment(input: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = input.as_bytes();
+    let cursor = skip_sql_ws(bytes, start);
+    if cursor >= bytes.len() {
+        return None;
+    }
+
+    if matches!(bytes[cursor], b'"' | b'`') {
+        return parse_sql_quoted_identifier(input, cursor);
+    }
+
+    if !matches!(bytes[cursor], b'a'..=b'z' | b'A'..=b'Z' | b'_') {
+        return None;
+    }
+
+    let mut i = cursor + 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+
+    Some((input.get(cursor..i)?.to_string(), i))
+}
+
+fn previous_sql_keyword_is(input: &str, idx: usize, keyword: &str) -> bool {
+    let before = input.get(..idx).unwrap_or_default().trim_end();
+    let Some(start) = before.rfind(|ch: char| !is_ident_char(ch)) else {
+        return before.eq_ignore_ascii_case(keyword);
+    };
+    before
+        .get(start + 1..)
+        .is_some_and(|word| word.eq_ignore_ascii_case(keyword))
+}
+
+fn should_skip_sql_syntax_identifier(segment: &str, start: usize, end: usize, ident: &str) -> bool {
+    let upper = ident.to_ascii_uppercase();
+    match upper.as_str() {
+        "AT" => {
+            let after = skip_sql_ws(segment.as_bytes(), end);
+            starts_with_keyword_at(segment, after, "TIME")
+        }
+        "TIME" => previous_sql_keyword_is(segment, start, "AT"),
+        "ZONE" => previous_sql_keyword_is(segment, start, "TIME"),
+        "INTERVAL" => {
+            matches!(
+                previous_sql_non_ws_byte(segment, start),
+                Some(b'+' | b'-' | b'*' | b'/' | b'(' | b'=' | b'<' | b'>')
+            )
+        }
+        "ESCAPE" => has_unclosed_like_before(segment, start),
+        "EPOCH" => {
+            let after = skip_sql_ws(segment.as_bytes(), end);
+            starts_with_keyword_at(segment, after, "FROM")
+        }
+        _ => false,
+    }
+}
+
+fn is_sql_cast_type_start(segment: &str, idx: usize) -> bool {
+    let bytes = segment.as_bytes();
+    let mut cursor = idx;
+    while cursor > 0 && bytes[cursor - 1].is_ascii_whitespace() {
+        cursor -= 1;
+    }
+
+    cursor >= 2 && bytes[cursor - 1] == b':' && bytes[cursor - 2] == b':'
+}
+
+fn is_sql_cast_as_type_start(segment: &str, idx: usize) -> bool {
+    if !previous_sql_keyword_is(segment, idx, "AS") {
+        return false;
+    }
+
+    let bytes = segment.as_bytes();
+    let mut cursor = 0usize;
+    let mut depth = 0i32;
+    let mut cast_depths = Vec::new();
+    let mut in_quote: Option<u8> = None;
+    let mut pending_cast_open = None;
+
+    while cursor < idx && cursor < bytes.len() {
+        if let Some(q) = in_quote {
+            if let Some(next) = advance_sql_quoted_index(bytes, cursor, q) {
+                cursor = next;
+                continue;
+            }
+            in_quote = None;
+            cursor += 1;
+            continue;
+        }
+
+        match bytes[cursor] {
+            b'\'' | b'"' | b'`' => {
+                in_quote = Some(bytes[cursor]);
+                cursor += 1;
+                continue;
+            }
+            b'(' => {
+                depth += 1;
+                if pending_cast_open == Some(cursor) {
+                    cast_depths.push(depth);
+                    pending_cast_open = None;
+                }
+                cursor += 1;
+                continue;
+            }
+            b')' => {
+                if cast_depths.last().copied() == Some(depth) {
+                    cast_depths.pop();
+                }
+                depth -= 1;
+                cursor += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        if starts_with_keyword_at(segment, cursor, "CAST") {
+            let after_cast = skip_sql_ws(bytes, cursor + "CAST".len());
+            if bytes.get(after_cast).copied() == Some(b'(') {
+                pending_cast_open = Some(after_cast);
+            }
+            cursor += "CAST".len();
+            continue;
+        }
+
+        cursor += 1;
+    }
+
+    !cast_depths.is_empty()
+}
+
+fn previous_sql_non_ws_byte(segment: &str, idx: usize) -> Option<u8> {
+    segment
+        .as_bytes()
+        .get(..idx)?
+        .iter()
+        .rev()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace())
+}
+
+fn has_unclosed_like_before(segment: &str, idx: usize) -> bool {
+    let mut cursor = 0usize;
+    let mut like_idx = None;
+    while let Some(found) = find_keyword_top_level_from(segment, "LIKE", cursor) {
+        if found >= idx {
+            break;
+        }
+        like_idx = Some(found);
+        cursor = found + "LIKE".len();
+    }
+
+    let Some(like_idx) = like_idx else {
+        return false;
+    };
+    for boundary in ["AND", "OR", "WHERE", "HAVING", "ORDER BY", "GROUP BY"] {
+        if find_keyword_top_level_from(segment, boundary, like_idx + "LIKE".len())
+            .is_some_and(|found| found < idx)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_sql_quoted_identifier(input: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = input.as_bytes();
+    let quote = *bytes.get(start)?;
+    if !matches!(quote, b'"' | b'`') {
+        return None;
+    }
+
+    let mut out = String::new();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == quote {
+            if bytes.get(i + 1).copied() == Some(quote) {
+                out.push(quote as char);
+                i += 2;
+                continue;
+            }
+            return Some((out, i + 1));
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    None
+}
+
+fn skip_sql_single_quote(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() {
+        if bytes[idx] == b'\'' {
+            if idx + 1 < bytes.len() && bytes[idx + 1] == b'\'' {
+                idx += 2;
+                continue;
+            }
+            return idx + 1;
+        }
+        idx += 1;
+    }
+    idx
+}
+
+fn is_sql_reference_keyword(ident: &str) -> bool {
+    matches!(
+        ident.to_ascii_uppercase().as_str(),
+        "ALL"
+            | "AND"
+            | "ANY"
+            | "ASC"
+            | "AS"
+            | "BETWEEN"
+            | "BY"
+            | "CASE"
+            | "COLLATE"
+            | "CONFLICT"
+            | "CONSTRAINT"
+            | "CROSS"
+            | "CUBE"
+            | "CURRENT_DATE"
+            | "CURRENT_TIME"
+            | "CURRENT_TIMESTAMP"
+            | "DESC"
+            | "DISTINCT"
+            | "DO"
+            | "ELSE"
+            | "END"
+            | "EXCLUDED"
+            | "FALSE"
+            | "FIRST"
+            | "FROM"
+            | "FOLLOWING"
+            | "GROUP"
+            | "GROUPING"
+            | "GROUPS"
+            | "HAVING"
+            | "IN"
+            | "INNER"
+            | "INSERT"
+            | "IS"
+            | "JOIN"
+            | "LAST"
+            | "LEFT"
+            | "LIKE"
+            | "LIMIT"
+            | "LOCALTIME"
+            | "LOCALTIMESTAMP"
+            | "NATURAL"
+            | "NOT"
+            | "NOTHING"
+            | "NULL"
+            | "NULLS"
+            | "OFFSET"
+            | "ON"
+            | "OR"
+            | "ORDER"
+            | "ORDINALITY"
+            | "OUTER"
+            | "OVER"
+            | "PARTITION"
+            | "PRECEDING"
+            | "RANGE"
+            | "RIGHT"
+            | "ROW"
+            | "ROWS"
+            | "ROLLUP"
+            | "SELECT"
+            | "SET"
+            | "SETS"
+            | "TABLESAMPLE"
+            | "THEN"
+            | "TIES"
+            | "TRUE"
+            | "UNBOUNDED"
+            | "UPDATE"
+            | "USING"
+            | "VALUES"
+            | "WHEN"
+            | "WHERE"
+            | "WINDOW"
+            | "WITH"
+    )
+}
+
+fn split_sql_top_level(input: &str, delimiter: char) -> Vec<&str> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if let Some(next) = advance_sql_quoted_index(bytes, i, q) {
+                i = next;
+                continue;
+            }
+            in_quote = None;
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' | b'"' | b'`' => in_quote = Some(b),
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+
+        if b == delimiter as u8 && depth == 0 {
+            out.push(input.get(start..i).unwrap_or_default());
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(input.get(start..).unwrap_or_default());
+    out
+}
+
+fn find_sql_top_level_byte(sql: &str, min_idx: usize, needle: u8) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut i = min_idx;
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if let Some(next) = advance_sql_quoted_index(bytes, i, q) {
+                i = next;
+                continue;
+            }
+            in_quote = None;
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' | b'"' | b'`' => in_quote = Some(b),
+            b'(' => {
+                if depth == 0 && b == needle {
+                    return Some(i);
+                }
+                depth += 1;
+            }
+            b')' => depth -= 1,
+            _ if depth == 0 && b == needle => return Some(i),
+            _ => {}
+        }
+
+        i += 1;
+    }
+
+    None
+}
+
+fn find_sql_top_level_cast_operator(sql: &str) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if let Some(next) = advance_sql_quoted_index(bytes, i, q) {
+                i = next;
+                continue;
+            }
+            in_quote = None;
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' | b'"' | b'`' => in_quote = Some(b),
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b':' if depth == 0 && bytes.get(i + 1).copied() == Some(b':') => return Some(i),
+            _ => {}
+        }

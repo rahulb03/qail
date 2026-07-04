@@ -465,3 +465,120 @@ async fn connect_bench_pool(cfg: &BenchDbConfig) -> Result<PgPool, Box<dyn std::
     Ok(PgPool::connect(config).await?)
 }
 
+fn build_param_batch(spec: WorkloadSpec) -> Vec<Vec<Option<Vec<u8>>>> {
+    match spec.workload {
+        Workload::Point => build_point_params(spec.total_queries),
+        Workload::WideRows => build_wide_rows_params(spec.total_queries),
+        Workload::LargeRows => build_large_rows_params(spec.total_queries),
+        Workload::ManyParams => build_many_params_batch(spec.total_queries),
+        Workload::MonsterCte => build_monster_cte_params(spec.total_queries),
+    }
+}
+
+fn build_point_params(total: usize) -> Vec<Vec<Option<Vec<u8>>>> {
+    (1..=total)
+        .map(|i| {
+            let id = ((i % 10_000) + 1).to_string();
+            vec![Some(id.into_bytes())]
+        })
+        .collect()
+}
+
+fn build_wide_rows_params(total: usize) -> Vec<Vec<Option<Vec<u8>>>> {
+    const ROW_COUNTS: [&str; 4] = ["128", "256", "384", "512"];
+
+    (0..total)
+        .map(|i| vec![Some(ROW_COUNTS[i % ROW_COUNTS.len()].as_bytes().to_vec())])
+        .collect()
+}
+
+fn build_many_params_batch(total: usize) -> Vec<Vec<Option<Vec<u8>>>> {
+    let cache: Vec<Vec<u8>> = (1..=256).map(|i| i.to_string().into_bytes()).collect();
+
+    (0..total)
+        .map(|query_idx| {
+            (0..MANY_PARAMS_PARAM_COUNT)
+                .map(|param_idx| {
+                    let value_idx = (query_idx + param_idx * 7) % cache.len();
+                    Some(cache[value_idx].clone())
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn build_large_rows_params(total: usize) -> Vec<Vec<Option<Vec<u8>>>> {
+    const ROW_COUNTS: [&str; 4] = ["10000", "12000", "14000", "16000"];
+
+    (0..total)
+        .map(|i| vec![Some(ROW_COUNTS[i % ROW_COUNTS.len()].as_bytes().to_vec())])
+        .collect()
+}
+
+fn build_monster_cte_params(total: usize) -> Vec<Vec<Option<Vec<u8>>>> {
+    const ROW_COUNTS: [&str; 4] = ["8000", "12000", "16000", "20000"];
+
+    (0..total)
+        .map(|i| vec![Some(ROW_COUNTS[i % ROW_COUNTS.len()].as_bytes().to_vec())])
+        .collect()
+}
+
+fn parse_first_i64(rows: &[PgRow]) -> Result<i64, Box<dyn std::error::Error>> {
+    let value = rows
+        .first()
+        .and_then(|row| row.get_bytes(0))
+        .ok_or_else(|| "expected one scalar row".to_string())?;
+    let parsed = std::str::from_utf8(value)
+        .map_err(|e| format!("benchmark setup value is not utf8: {}", e))?
+        .parse::<i64>()
+        .map_err(|e| format!("benchmark setup value is not integer: {}", e))?;
+    Ok(parsed)
+}
+
+async fn ensure_bench_payload(conn: &mut PgConnection) -> Result<(), Box<dyn std::error::Error>> {
+    conn.execute_simple(BENCH_SETUP_LOCK_SQL).await?;
+    let setup_result = async {
+        conn.execute_simple(CREATE_BENCH_PAYLOAD_SQL).await?;
+
+        let current_rows = parse_first_i64(
+            &conn
+                .query_rows_with_result_format(
+                    "SELECT COALESCE(MAX(id), 0) FROM qail_bench_payload",
+                    &[],
+                    PgEncoder::FORMAT_TEXT,
+                )
+                .await?,
+        )?;
+
+        if current_rows < BENCH_PAYLOAD_TARGET_ROWS as i64 {
+            let start_id = current_rows + 1;
+            let insert_sql = format!(
+                concat!(
+                    "INSERT INTO qail_bench_payload ",
+                    "(id, name, bio, region, visits, active, ratio, optional_note) ",
+                    "SELECT gs, ",
+                    "       ('harbor-' || gs)::text, ",
+                    "       repeat(md5(gs::text), 4), ",
+                    "       repeat(md5((gs * 17)::text), 3), ",
+                    "       (gs * 11), ",
+                    "       (gs % 2 = 0), ",
+                    "       round((gs::numeric / 7.0), 3), ",
+                    "       CASE WHEN gs % 5 = 0 THEN NULL ELSE repeat(md5((gs * 3)::text), 2) END ",
+                    "FROM generate_series({}, {}) AS gs ",
+                    "ON CONFLICT (id) DO NOTHING"
+                ),
+                start_id, BENCH_PAYLOAD_TARGET_ROWS
+            );
+            conn.execute_simple(&insert_sql).await?;
+            let _ = conn.execute_simple("ANALYZE qail_bench_payload").await;
+        }
+
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await;
+    let unlock_result = conn.execute_simple(BENCH_SETUP_UNLOCK_SQL).await;
+
+    setup_result?;
+    unlock_result?;
+    Ok(())
+}
