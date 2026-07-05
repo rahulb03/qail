@@ -827,3 +827,122 @@ mod tests {
     impl From<TestTable> for String {
         fn from(_: TestTable) -> String {
             "test_table".to_string()
+        }
+    }
+
+    #[test]
+    fn test_table_into_string() {
+        let name: String = TestTable.into();
+        assert_eq!(name, "test_table");
+    }
+
+    #[test]
+    fn test_typed_column() {
+        let col: TypedColumn<i64> = TypedColumn::new("users", "age");
+        assert_eq!(col.name(), "age");
+        assert_eq!(col.table(), "users");
+    }
+
+    #[test]
+    fn test_unlock_protected_with_admin_cap() {
+        // Protected column
+        let password: TypedColumn<String, Protected> = TypedColumn::new("users", "password_hash");
+
+        // Can unlock with AdminCap (minted via CapabilityProvider)
+        let admin_cap = CapabilityProvider::mint_admin();
+        let unlocked = password.unlock(&admin_cap);
+        assert_eq!(unlocked.name(), "password_hash");
+
+        // Verify it's now Public
+        let _public: TypedColumn<String, Public> = unlocked;
+    }
+
+    #[test]
+    fn test_unlock_restricted_with_system_cap() {
+        // Restricted column
+        let audit: TypedColumn<String, Restricted> = TypedColumn::new("audit", "raw_data");
+
+        // Can unlock with SystemCap (minted via CapabilityProvider)
+        let system_cap = CapabilityProvider::mint_system();
+        let unlocked = audit.unlock(&system_cap);
+        assert_eq!(unlocked.name(), "raw_data");
+    }
+
+    #[test]
+    fn test_public_always_allowed() {
+        // Public column doesn't need unlock but can accept any cap
+        let email: TypedColumn<String, Public> = TypedColumn::new("users", "email");
+
+        let _with_no_cap = email.clone().unlock(&NoCap);
+        let _with_admin = email.clone().unlock(&CapabilityProvider::mint_admin());
+        let _with_system = email.unlock(&CapabilityProvider::mint_system());
+    }
+
+    #[test]
+    fn test_cap_query_builder() {
+        use crate::transpiler::ToSql;
+
+        // Simulated typed columns
+        let email: TypedColumn<String, Public> = TypedColumn::new("users", "email");
+        let password: TypedColumn<String, Protected> = TypedColumn::new("users", "password_hash");
+
+        // Build query with AdminCap (minted by auth layer)
+        let admin_cap = CapabilityProvider::mint_admin();
+        let query = Qail::get("users")
+            .with_cap(&admin_cap)
+            .column(email)
+            .column_protected(password)
+            .build();
+
+        let sql = query.to_sql();
+        assert!(sql.contains("email"), "Should have email column");
+        assert!(
+            sql.contains("password_hash"),
+            "Should have password_hash column"
+        );
+    }
+
+    // =========================================================================
+    // TypedQail + join_related tests
+    // =========================================================================
+
+    // Non-RLS tables
+    struct Users;
+    impl Table for Users {
+        fn table_name() -> &'static str {
+            "users"
+        }
+    }
+    impl AsRef<str> for Users {
+        fn as_ref(&self) -> &str {
+            "users"
+        }
+    }
+    impl From<Users> for String {
+        fn from(_: Users) -> String {
+            "users".into()
+        }
+    }
+    impl DirectBuild for Users {}
+
+    struct Posts;
+    impl Table for Posts {
+        fn table_name() -> &'static str {
+            "posts"
+        }
+    }
+    impl AsRef<str> for Posts {
+        fn as_ref(&self) -> &str {
+            "posts"
+        }
+    }
+    impl From<Posts> for String {
+        fn from(_: Posts) -> String {
+            "posts".into()
+        }
+    }
+    impl DirectBuild for Posts {}
+
+    struct Products;
+    impl Table for Products {
+        fn table_name() -> &'static str {

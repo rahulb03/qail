@@ -911,3 +911,117 @@ impl PooledConnection {
                 }
             };
             match msg {
+                crate::protocol::BackendMessage::ReadyForQuery(_) => {
+                    // RLS setup done — break to Extended Query phase
+                    if let Some(err) = rls_error {
+                        rollback_cache_miss_statement_registration(
+                            conn, registers, sql_hash, &stmt_name,
+                        );
+                        if let Err(drain_err) =
+                            drain_extended_responses_after_rls_setup_error(conn).await
+                        {
+                            tracing::warn!(
+                                error = %drain_err,
+                                "failed to drain pipelined extended responses after RLS setup error"
+                            );
+                        }
+                        return Err(err);
+                    }
+                    break;
+                }
+                crate::protocol::BackendMessage::ErrorResponse(err) => {
+                    if rls_error.is_none() {
+                        rls_error = Some(PgError::QueryServer(err.into()));
+                    }
+                }
+                // CommandComplete, DataRow (from set_config), RowDescription — ignore
+                crate::protocol::BackendMessage::CommandComplete(_)
+                | crate::protocol::BackendMessage::DataRow(_)
+                | crate::protocol::BackendMessage::RowDescription(_)
+                | crate::protocol::BackendMessage::ParseComplete
+                | crate::protocol::BackendMessage::BindComplete => {}
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    rollback_cache_miss_statement_registration(
+                        conn, registers, sql_hash, &stmt_name,
+                    );
+                    return return_with_desync(
+                        conn,
+                        unexpected_backend_message("pool rls setup", &other),
+                    );
+                }
+            }
+        }
+
+        // ── Phase 2: Consume Extended Query responses (actual data) ──
+        // A Parse gets a fresh RowDescription; the key's entry may describe
+        // other SQL.
+        let cached_column_info = if is_cache_miss {
+            None
+        } else {
+            conn.column_info_cache.get(&sql_hash).cloned()
+        };
+
+        let mut rows: Vec<crate::driver::PgRow> = Vec::with_capacity(32);
+        let mut column_info: Option<std::sync::Arc<ColumnInfo>> = cached_column_info;
+        let mut error: Option<PgError> = None;
+        let mut flow = ExtendedFlowTracker::new(
+            ExtendedFlowConfig::parse_describe_statement_bind_execute(is_cache_miss),
+        );
+
+        loop {
+            let msg = match conn.recv().await {
+                Ok(msg) => msg,
+                Err(err) => {
+                    if is_cache_miss && !flow.saw_parse_complete() {
+                        rollback_cache_miss_statement_registration(
+                            conn, registers, sql_hash, &stmt_name,
+                        );
+                    }
+                    return Err(err);
+                }
+            };
+            if let Err(err) =
+                flow.validate(&msg, "pool fetch_all_with_rls execute", error.is_some())
+            {
+                if is_cache_miss && !flow.saw_parse_complete() {
+                    rollback_cache_miss_statement_registration(
+                        conn, registers, sql_hash, &stmt_name,
+                    );
+                }
+                return return_with_desync(conn, err);
+            }
+            match msg {
+                crate::protocol::BackendMessage::ParseComplete => {}
+                crate::protocol::BackendMessage::BindComplete => {}
+                crate::protocol::BackendMessage::ParameterDescription(_) => {}
+                crate::protocol::BackendMessage::RowDescription(fields) => {
+                    let info = std::sync::Arc::new(ColumnInfo::from_fields(&fields));
+                    if registers {
+                        conn.column_info_cache
+                            .insert(sql_hash, std::sync::Arc::clone(&info));
+                    }
+                    column_info = Some(info);
+                }
+                crate::protocol::BackendMessage::DataRow(data) => {
+                    if error.is_none() {
+                        rows.push(crate::driver::PgRow {
+                            columns: data,
+                            column_info: column_info.clone(),
+                        });
+                    }
+                }
+                crate::protocol::BackendMessage::CommandComplete(_) => {}
+                crate::protocol::BackendMessage::ReadyForQuery(_) => {
+                    if let Some(err) = error {
+                        if !flow.saw_parse_complete() {
+                            release_failed_cache_miss_registration(
+                                conn, registers, sql_hash, &stmt_name, &err,
+                            );
+                        }
+                        return Err(err);
+                    }
+                    if is_cache_miss && !flow.saw_parse_complete() {
+                        rollback_cache_miss_statement_registration(
+                            conn, registers, sql_hash, &stmt_name,
+                        );
