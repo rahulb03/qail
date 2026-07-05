@@ -117,3 +117,122 @@ pub(crate) struct ColumnCatalog {
     pub foreign_type: Option<String>,
 }
 
+/// Read per-column type identity, generation kind, and collation for every
+/// table column in `namespace_oid`, keyed by `(table, column)`.
+pub(crate) async fn fetch_column_catalog(
+    driver: &mut PgDriver,
+    namespace_oid: &str,
+) -> Result<HashMap<(String, String), ColumnCatalog>> {
+    let cmd = Qail::get("pg_catalog.pg_attribute")
+        .table_alias("a")
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class c",
+            "c.oid",
+            "a.attrelid",
+        )
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_type t",
+            "t.oid",
+            "a.atttypid",
+        )
+        .left_join_conds(
+            "pg_catalog.pg_collation co",
+            vec![join_eq("co.oid", "a.attcollation")],
+        )
+        .left_join_conds(
+            "pg_catalog.pg_namespace cn",
+            vec![join_eq("cn.oid", "co.collnamespace")],
+        )
+        .columns_expr([
+            named("c.relname"),
+            named("a.attname"),
+            catalog_call("format_type", &["a.atttypid", "a.atttypmod"]),
+            named("a.attgenerated"),
+            named("a.attcollation"),
+            named("t.typcollation"),
+            named("co.collname"),
+            named("cn.nspname"),
+            named("a.atttypid"),
+            named("t.typelem"),
+            named("t.typcategory"),
+        ])
+        .filter("c.relnamespace", Operator::Eq, namespace_oid.to_string())
+        .filter("c.relkind", Operator::In, text_list(&["r", "p"]))
+        .filter("a.attnum", Operator::Gt, 0)
+        .filter("a.attisdropped", Operator::Eq, false);
+    let rows = driver
+        .fetch_all(&cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query column catalog: {}", e))?;
+
+    let foreign_types = foreign_type_names(driver, namespace_oid).await?;
+
+    let mut out = HashMap::new();
+    for row in rows {
+        let formatted_type = row.get_string(2).ok_or_else(|| {
+            anyhow!(
+                "format_type returned NULL for {}.{}",
+                row.text(0),
+                row.text(1)
+            )
+        })?;
+        let attcollation = row.text(4);
+        let collation = (attcollation != "0" && attcollation != row.text(5))
+            .then(|| row.get_string(6))
+            .flatten();
+        let custom_collation = collation.is_some() && row.text(7) != "pg_catalog";
+        let effective_type = if row.text(10) == "A" && row.text(9) != "0" {
+            row.text(9)
+        } else {
+            row.text(8)
+        };
+        out.insert(
+            (row.text(0), row.text(1)),
+            ColumnCatalog {
+                formatted_type,
+                attgenerated: row.text(3),
+                collation,
+                custom_collation,
+                foreign_type: foreign_types.get(&effective_type).cloned(),
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// `oid -> schema.type` for types in non-system schemas other than the
+/// pulled one, excluding extension members.
+async fn foreign_type_names(
+    driver: &mut PgDriver,
+    namespace_oid: &str,
+) -> Result<HashMap<String, String>> {
+    let cmd = Qail::get("pg_catalog.pg_type")
+        .table_alias("t")
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_namespace n",
+            "n.oid",
+            "t.typnamespace",
+        )
+        .columns(["t.oid", "n.nspname", "t.typname"])
+        .filter("t.typnamespace", Operator::Ne, namespace_oid.to_string());
+    let rows = driver
+        .fetch_all(&cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query type namespaces: {}", e))?;
+    let members = extension_members(driver).await?;
+    let extension_types = members.get(PG_TYPE_RELID);
+    let mut out = HashMap::new();
+    for row in rows {
+        let oid = row.text(0);
+        let schema = row.text(1);
+        if is_system_schema(&schema) || extension_types.is_some_and(|set| set.contains(&oid)) {
+            continue;
+        }
+        out.insert(oid, format!("{}.{}", schema, row.text(2)));
+    }
+    Ok(out)
+}
+

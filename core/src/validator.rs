@@ -469,3 +469,121 @@ impl Validator {
             for cond in &cage.conditions {
                 if let Some(name) = Self::extract_column_name(&cond.left) {
                     // Skip validation for columns that match a computed alias
+                    if aliases.iter().any(|a| a == &name) {
+                        continue;
+                    }
+                    // For join conditions, column might be qualified (table.column)
+                    if name.contains('.') {
+                        let parts: Vec<&str> = name.split('.').collect();
+                        if parts.len() == 2 {
+                            if let Err(e) = self.validate_column(parts[0], parts[1]) {
+                                errors.push(e);
+                            }
+                            // Type validation for qualified column
+                            if let Err(e) =
+                                self.validate_value_type(parts[0], parts[1], &cond.value)
+                            {
+                                errors.push(e);
+                            }
+                        }
+                    } else {
+                        if let Err(e) = self.validate_column(&cmd.table, &name) {
+                            errors.push(e);
+                        }
+                        // Type validation for unqualified column
+                        if let Err(e) = self.validate_value_type(&cmd.table, &name, &cond.value) {
+                            errors.push(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        for cond in &cmd.having {
+            if let Some(name) = Self::extract_column_name(&cond.left) {
+                if name.contains('(') || name == "*" {
+                    continue;
+                }
+                if name.contains('.') {
+                    let parts: Vec<&str> = name.split('.').collect();
+                    if parts.len() == 2 {
+                        if let Err(e) = self.validate_column(parts[0], parts[1]) {
+                            errors.push(e);
+                        }
+                        if let Err(e) = self.validate_value_type(parts[0], parts[1], &cond.value) {
+                            errors.push(e);
+                        }
+                    }
+                } else {
+                    if let Err(e) = self.validate_column(&cmd.table, &name) {
+                        errors.push(e);
+                    }
+                    if let Err(e) = self.validate_value_type(&cmd.table, &name, &cond.value) {
+                        errors.push(e);
+                    }
+                }
+            }
+        }
+
+        for join in &cmd.joins {
+            if let Err(e) = self.validate_table(&join.table) {
+                errors.push(e);
+            }
+
+            if let Some(conditions) = &join.on {
+                for cond in conditions {
+                    if let Some(name) = Self::extract_column_name(&cond.left)
+                        && name.contains('.')
+                    {
+                        let parts: Vec<&str> = name.split('.').collect();
+                        if parts.len() == 2
+                            && let Err(e) = self.validate_column(parts[0], parts[1])
+                        {
+                            errors.push(e);
+                        }
+                    }
+                    // Also check right side if it's a column reference
+                    if let crate::ast::Value::Column(col_name) = &cond.value
+                        && col_name.contains('.')
+                    {
+                        let parts: Vec<&str> = col_name.split('.').collect();
+                        if parts.len() == 2
+                            && let Err(e) = self.validate_column(parts[0], parts[1])
+                        {
+                            errors.push(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(returning) = &cmd.returning {
+            for col in returning {
+                if let Some(name) = Self::extract_column_name(col)
+                    && let Err(e) = self.validate_column(&cmd.table, &name)
+                {
+                    errors.push(e);
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Find the best match with Levenshtein distance within threshold.
+    fn did_you_mean(&self, input: &str, candidates: &[impl AsRef<str>]) -> Option<String> {
+        let mut best_match = None;
+        let mut min_dist = usize::MAX;
+
+        for cand in candidates {
+            let cand_str = cand.as_ref();
+            let dist = levenshtein(input, cand_str);
+
+            // Dynamic threshold based on length
+            let threshold = match input.len() {
+                0..=2 => 0, // Precise match only for very short strings
+                3..=5 => 2, // Allow 2 char diff (e.g. usr -> users)
