@@ -298,3 +298,103 @@ fn empty_variadic_arg_sql(
 
     let oid = signature
         .arg_type_oids
+        .first()
+        .copied()
+        .filter(|oid| *oid != 0)
+        .ok_or_else(|| {
+            ApiError::internal("Invalid RPC signature metadata: missing variadic array type OID")
+        })?;
+    params.push(Some(b"{}".to_vec()));
+    param_type_oids.push(oid);
+    Ok(Some(format!("VARIADIC ${}", params.len())))
+}
+
+fn build_rpc_param_expr(
+    params: &mut Vec<Option<Vec<u8>>>,
+    param_type_oids: &mut RpcParamTypeOids,
+    value: &Value,
+    expected: Option<(&str, u32)>,
+) -> Result<String, ApiError> {
+    params.push(encode_rpc_param_value(value, expected.map(|(ty, _)| ty))?);
+    if let Some((_, oid)) = expected {
+        param_type_oids.push(oid);
+    }
+    Ok(format!("${}", params.len()))
+}
+
+fn encode_rpc_param_value(
+    value: &Value,
+    expected_type: Option<&str>,
+) -> Result<Option<Vec<u8>>, ApiError> {
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
+
+    let expected_type = expected_type.map(str::trim).filter(|ty| !ty.is_empty());
+    let expects_json = expected_type.is_some_and(is_json_rpc_type);
+    let expects_array = expected_type.and_then(|ty| ty.strip_suffix("[]"));
+
+    if expects_json {
+        return serde_json::to_vec(value)
+            .map(Some)
+            .map_err(|e| ApiError::parse_error(format!("Invalid JSON value: {}", e)));
+    }
+
+    if let Some(element_type) = expects_array
+        && let Value::Array(items) = value
+    {
+        return encode_pg_array_param(items, element_type).map(Some);
+    }
+
+    match value {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(if *b { b"t".to_vec() } else { b"f".to_vec() })),
+        Value::Number(n) => Ok(Some(n.to_string().into_bytes())),
+        Value::String(s) => {
+            if s.as_bytes().contains(&0) {
+                return Err(ApiError::parse_error(
+                    "RPC string arguments cannot contain NULL bytes",
+                ));
+            }
+            Ok(Some(s.as_bytes().to_vec()))
+        }
+        Value::Array(_) | Value::Object(_) => serde_json::to_vec(value)
+            .map(Some)
+            .map_err(|e| ApiError::parse_error(format!("Invalid JSON value: {}", e))),
+    }
+}
+
+fn encode_pg_array_param(items: &[Value], element_type: &str) -> Result<Vec<u8>, ApiError> {
+    let mut out = Vec::with_capacity(items.len() * 8 + 2);
+    write_pg_array_items(&mut out, items, element_type)?;
+    Ok(out)
+}
+
+fn write_pg_array_items(
+    out: &mut Vec<u8>,
+    items: &[Value],
+    element_type: &str,
+) -> Result<(), ApiError> {
+    out.push(b'{');
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        write_pg_array_element(out, item, element_type)?;
+    }
+    out.push(b'}');
+    Ok(())
+}
+
+fn write_pg_array_element(
+    out: &mut Vec<u8>,
+    value: &Value,
+    element_type: &str,
+) -> Result<(), ApiError> {
+    if is_json_rpc_type(element_type) {
+        let json = serde_json::to_string(value)
+            .map_err(|e| ApiError::parse_error(format!("Invalid JSON value: {}", e)))?;
+        write_pg_quoted_array_string(out, &json)?;
+        return Ok(());
+    }
+

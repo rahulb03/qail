@@ -686,3 +686,118 @@ have dedicated productions.
 These are real failures with the real error text, from `docs/generated/invalid-examples.json`.
 §6.2 and §6.4 record forms that 2.x rejected and 3.0 accepts.
 
+### 6.1 Flat `and` + `or` in the same condition chain
+
+The condition chain cannot mix `and` and `or` at the same level. The parser stops at the
+mixing point and the rest of the query is reported as trailing content.
+
+```text
+get users fields * where active = true and role = "admin" or age > 18
+```
+```text
+Parse error at position 0: Unexpected trailing content: 'where active = true and role = "admin" or age > 18'
+```
+
+Same failure on an update:
+
+```text
+set users values verified = true where id = $1 and active = true or role = "admin"
+```
+```text
+Parse error at position 0: Unexpected trailing content: 'where id = $1 and active = true or role = "admin"'
+```
+
+Note what this error looks like: the offending text is echoed back, and the reported position
+is `0`. Use a single connective per chain, or build the query with the AST builder API.
+
+### 6.2 `add` without a `fields` list
+
+Accepted since 3.0; 2.x transpiled it to invalid SQL with `/* ERROR: Invalid insert column */`
+in the column list. It now emits a positional `INSERT INTO <table> VALUES (...)`, which depends on
+the table's column order — see §4.8 and give `add` an explicit `fields` list.
+
+```text
+add users values 1 conflict (id) update name = excluded.name
+```
+```text
+INSERT INTO users VALUES (1) ON CONFLICT (id) DO UPDATE SET name = excluded.name
+```
+
+### 6.3 Oversized input
+
+Anything over 64 KB is rejected before parsing (§2.1).
+
+### 6.4 `having` with an aggregate
+
+Accepted since 3.0; 2.x embedded `/* ERROR: Invalid condition expression */` in place of the
+aggregate. QAIL text has no `group by` (§6.5): when `fields` mixes plain columns and aggregates,
+the transpiler groups by the plain columns, so put the aggregate in `fields` as well.
+
+```text
+get orders fields status, count(*) having count(*) > 1
+```
+```text
+SELECT status, COUNT(*) FROM orders GROUP BY status HAVING COUNT(*) > 1
+```
+
+Without an aggregate in `fields` there is no `GROUP BY`. `get orders fields status having count(*) > 1`
+transpiles to `SELECT status FROM orders HAVING COUNT(*) > 1`, which PostgreSQL rejects because
+`status` is neither grouped nor aggregated.
+
+### 6.5 `group by`
+
+QAIL has **no** `group by` clause. There is no group-by production in the grammar, and a trailing
+`group by ...` is reported as trailing content:
+
+```text
+get orders fields status group by status
+```
+```text
+Parse error at position 0: Unexpected trailing content: 'group by status'
+```
+
+Text syntax groups only implicitly: by the plain columns, when `fields` also holds an aggregate
+(§6.4). Explicit keys, ROLLUP, CUBE and GROUPING SETS go through the builder API's `group_by_mode`.
+
+---
+
+## 7. SQL → QAIL translation
+
+### Statements
+
+| SQL | QAIL |
+|-----|------|
+| `SELECT` | `get` |
+| `INSERT` | `add` (alias `insert`) |
+| `UPDATE` | `set` (no alias — `update` is not an action) |
+| `DELETE` | `del` (alias `delete`) |
+| `MERGE INTO` | `merge` |
+| `CREATE TABLE` | `make` (alias `create`) — colon-delimited columns, see §4.14 |
+| `CREATE INDEX` | `index <name> on <table> <cols>` — no parens, `unique` trails, see §4.14 |
+| `BEGIN` / `COMMIT` / `ROLLBACK` | `begin` / `commit` / `rollback` |
+| `SET` / `SHOW` / `RESET` | `session set` / `session show` / `session reset` |
+| `CALL` | `call` |
+| `DO $$ ... $$` | `do $$ ... $$` |
+
+### Clauses
+
+| SQL | QAIL | Note |
+|-----|------|------|
+| `SELECT a, b` | `fields a, b` | comes **after** joins |
+| `FROM t` | the table name after the action | |
+| `WHERE` | `where` | one connective per chain |
+| `LEFT JOIN` | `join` or `left join` | bare `join` is LEFT |
+| `INNER JOIN` | `inner join` | |
+| `RIGHT JOIN` | `right join` | |
+| `ORDER BY x DESC` | `order by x desc` | `asc` is the default |
+| `LIMIT` / `OFFSET` | `limit` / `offset` | |
+| `HAVING` | `having` | put the aggregate in `fields` too — see §6.4 | |
+| `SET a = 1` (UPDATE) | `values a = 1` | before `where` |
+| `VALUES (1, 'x')` (INSERT) | `values 1, "x"` | positional; pair with `fields` |
+| `INSERT ... SELECT` | `from (get ...)` | |
+| `ON CONFLICT (c) DO UPDATE` | `conflict (c) update ...` | |
+| `ON CONFLICT (c) DO NOTHING` | `conflict (c) nothing` | |
+| `WITH` / `WITH RECURSIVE` | `with` / `with recursive` | precedes the action |
+| `DISTINCT` / `DISTINCT ON` | `get distinct` / `get distinct on (...)` | |
+| `LIKE '%x%'` | `~ "x"` | fuzzy → `ILIKE '%x%'` |
+| `= ANY(:p)` | `in :p` | |
