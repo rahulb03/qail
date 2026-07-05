@@ -118,3 +118,123 @@ fn validate_json_payload_value(value: &serde_json::Value) -> Result<(), String> 
 }
 
 fn point_id_to_json(value: &Value) -> Result<String, String> {
+    match value {
+        Value::Int(n) if *n >= 0 => Ok(n.to_string()),
+        Value::String(s) if !s.trim().is_empty() => Ok(json_string(s)),
+        Value::Uuid(u) => Ok(json_string(&u.to_string())),
+        _ => Err(
+            "Qdrant point id must be a non-negative integer, non-empty string, or UUID".to_string(),
+        ),
+    }
+}
+
+fn point_id_array_to_json(value: &Value) -> Result<String, String> {
+    let Value::Array(values) = value else {
+        return Err("Qdrant id IN filters require an array value".to_string());
+    };
+    if values.is_empty() {
+        return Err("Qdrant id IN filters require at least one id".to_string());
+    }
+    let values = values
+        .iter()
+        .map(point_id_to_json)
+        .map(|result| result.map_err(|err| format!("Qdrant id IN value is invalid: {err}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(values.join(", "))
+}
+
+fn qdrant_limit(cmd: &Qail) -> Result<usize, String> {
+    let mut limit = None;
+    for cage in &cmd.cages {
+        if let CageKind::Limit(n) = cage.kind {
+            if n == 0 {
+                return Err("Qdrant limit must be greater than zero".to_string());
+            }
+            if limit.replace(n).is_some() {
+                return Err("Duplicate Qdrant LIMIT clauses are not supported".to_string());
+            }
+        }
+    }
+    Ok(limit.unwrap_or(10))
+}
+
+fn qdrant_offset(cmd: &Qail) -> Result<Option<usize>, String> {
+    let mut offset = None;
+    for cage in &cmd.cages {
+        if let CageKind::Offset(n) = cage.kind
+            && offset.replace(n).is_some()
+        {
+            return Err("Duplicate Qdrant OFFSET clauses are not supported".to_string());
+        }
+    }
+    Ok(offset)
+}
+
+fn append_qdrant_projection_options(cmd: &Qail, parts: &mut Vec<String>) -> Result<(), String> {
+    let mut wants_vector = cmd.with_vector;
+    if !cmd.columns.is_empty() {
+        let mut payload_includes = Vec::new();
+        let mut has_wildcard = false;
+        for c in &cmd.columns {
+            let raw_field = raw_named_qdrant_field(c)?;
+            let field =
+                normalize_qdrant_field(qdrant_requested_projection_segment(raw_field, &cmd.table));
+            if qdrant_projection_is_wildcard(raw_field, &cmd.table) {
+                has_wildcard = true;
+                continue;
+            }
+            if qdrant_reserved_field_matches(field, "vector") {
+                wants_vector = true;
+                continue;
+            }
+            if qdrant_reserved_field_matches(field, "id")
+                || qdrant_reserved_field_matches(field, "score")
+            {
+                continue;
+            }
+            payload_includes.push(json_string(field));
+        }
+        if has_wildcard {
+            parts.push("\"with_payload\": true".to_string());
+        } else if payload_includes.is_empty() {
+            parts.push("\"with_payload\": false".to_string());
+        } else {
+            parts.push(format!(
+                "\"with_payload\": {{ \"include\": [{}] }}",
+                payload_includes.join(", ")
+            ));
+        }
+    } else {
+        parts.push("\"with_payload\": true".to_string());
+    }
+    if wants_vector {
+        parts.push("\"with_vector\": true".to_string());
+    }
+    Ok(())
+}
+
+fn build_qdrant_upsert(cmd: &Qail) -> Result<String, String> {
+    // POST /collections/{name}/points?wait=true
+    // Body: { "points": [ { "id": 1, "vector": [...], "payload": {...} } ] }
+
+    // Single point upsert from payload/filter cages.
+    let mut point_id = None;
+    let mut vector = cmd
+        .vector
+        .as_ref()
+        .map(|values| vector_values_to_json(values))
+        .transpose()?;
+    let mut payload_parts = Vec::new();
+    let mut payload_fields = std::collections::HashSet::new();
+
+    for cage in &cmd.cages {
+        match cage.kind {
+            CageKind::Payload => {
+                for cond in &cage.conditions {
+                    if cond.op != Operator::Eq {
+                        return Err(
+                            "Qdrant upsert payload fields require equality values".to_string()
+                        );
+                    }
+                    let name = named_qdrant_field(&cond.left)?;
+                    if qdrant_reserved_field_matches(name, "id") {
