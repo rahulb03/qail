@@ -249,3 +249,129 @@ mod tests {
     fn test_encode_float() {
         let mut buf = BytesMut::new();
         encode_copy_value(&mut buf, &Value::Float(9.87654));
+        assert!(buf.starts_with(b"9.87"));
+    }
+
+    #[test]
+    fn test_encode_string_escaping() {
+        let mut buf = BytesMut::new();
+        encode_copy_value(&mut buf, &Value::String("hello\tworld\n".to_string()));
+        assert_eq!(&buf[..], b"hello\\tworld\\n");
+    }
+
+    #[test]
+    fn test_try_encode_rejects_expression_values() {
+        let mut buf = BytesMut::new();
+        let err = try_encode_copy_value(&mut buf, &Value::Function("now()\n1\t2".to_string()))
+            .unwrap_err();
+
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("COPY data value cannot be an expression")),
+            "{err}"
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_try_encode_rejects_null_bytes() {
+        let mut buf = BytesMut::new();
+        let err =
+            try_encode_copy_value(&mut buf, &Value::String("bad\0value".to_string())).unwrap_err();
+
+        assert_eq!(err, EncodeError::NullByte);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_try_encode_rejects_non_finite_float() {
+        let mut buf = BytesMut::new();
+        let err = try_encode_copy_value(&mut buf, &Value::Float(f64::INFINITY)).unwrap_err();
+
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("must be finite")),
+            "{err}"
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_try_encode_rejects_non_finite_vector() {
+        let mut buf = BytesMut::new();
+        let err = try_encode_copy_value(&mut buf, &Value::Vector(vec![1.0, f32::NAN])).unwrap_err();
+
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("must be finite")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_copy_value_leaves_buffer_unchanged_on_invalid_value() {
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(b"prefix");
+        encode_copy_value(&mut buf, &Value::Function("now()".to_string()));
+        assert_eq!(&buf[..], b"prefix");
+    }
+
+    #[test]
+    fn test_try_encode_array_quotes_delimiter_values() {
+        let mut buf = BytesMut::new();
+
+        try_encode_copy_value(
+            &mut buf,
+            &Value::Array(vec![
+                Value::String("a,b".to_string()),
+                Value::String("line\nnext".to_string()),
+            ]),
+        )
+        .unwrap();
+
+        assert_eq!(&buf[..], br#"{"a,b","line\nnext"}"#);
+    }
+
+    #[test]
+    fn test_try_encode_batch_rejects_expression_values() {
+        let rows = vec![vec![Value::Int(1), Value::Column("users.id".to_string())]];
+
+        let err = try_encode_copy_batch(&rows).unwrap_err();
+
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("COPY data value cannot be an expression")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_copy_batch_returns_empty_on_invalid_value() {
+        let rows = vec![vec![Value::Int(1), Value::Function("now()".to_string())]];
+
+        let buf = encode_copy_batch(&rows);
+
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_encode_null() {
+        let mut buf = BytesMut::new();
+        encode_copy_value(&mut buf, &Value::Null);
+        assert_eq!(&buf[..], b"\\N");
+    }
+
+    #[test]
+    fn test_encode_batch() {
+        let rows = vec![
+            vec![Value::Int(1), Value::String("foo".to_string())],
+            vec![Value::Int(2), Value::String("bar".to_string())],
+        ];
+        let buf = encode_copy_batch(&rows);
+        assert_eq!(&buf[..], b"1\tfoo\n2\tbar\n");
+    }
+
+    #[test]
+    fn test_encode_uuid() {
+        let mut buf = BytesMut::new();
+        let uuid = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        encode_copy_value(&mut buf, &Value::Uuid(uuid));
+        assert_eq!(&buf[..], b"550e8400-e29b-41d4-a716-446655440000");
+    }
+}

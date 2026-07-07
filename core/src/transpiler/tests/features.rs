@@ -1105,3 +1105,280 @@ fn test_top_level_ddl_quotes_untrusted_identifiers() {
 
     let lock = Qail {
         action: Action::Lock,
+        table: "orders; DROP TABLE users; --".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        lock.to_sql_with_dialect(Dialect::Postgres),
+        "LOCK TABLE \"orders; DROP TABLE users; --\" IN ACCESS EXCLUSIVE MODE"
+    );
+
+    let alter_rls = Qail {
+        action: Action::AlterEnableRls,
+        table: "orders; DROP TABLE users; --".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        alter_rls.to_sql_with_dialect(Dialect::Postgres),
+        "ALTER TABLE \"orders; DROP TABLE users; --\" ENABLE ROW LEVEL SECURITY"
+    );
+}
+
+#[test]
+fn test_pubsub_and_savepoint_escape_names_and_payloads() {
+    let notify = Qail {
+        action: Action::Notify,
+        channel: Some("tenant\"; DROP TABLE users; --".to_string()),
+        payload: Some("ok'; SELECT 'bad".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        notify.to_sql_with_dialect(Dialect::Postgres),
+        "NOTIFY \"tenant\"\"; DROP TABLE users; --\", 'ok''; SELECT ''bad'"
+    );
+
+    let savepoint = Qail {
+        action: Action::Savepoint,
+        savepoint_name: Some("sp\"; DROP TABLE users; --\0tail".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        savepoint.to_sql_with_dialect(Dialect::Postgres),
+        "SAVEPOINT \"sp\"\"; DROP TABLE users; --\0tail\""
+    );
+
+    let nul_notify = Qail {
+        action: Action::Notify,
+        channel: Some("tenant\0events".to_string()),
+        payload: Some("ok\0payload".to_string()),
+        ..Default::default()
+    };
+    let sql = nul_notify.to_sql_with_dialect(Dialect::Postgres);
+    assert!(sql.contains('\0'));
+    assert_eq!(sql, "NOTIFY \"tenant\0events\", 'ok\0payload'");
+}
+
+// ============= Upsert Tests =============
+
+#[test]
+fn test_upsert_postgres() {
+    // Manual construction for UPSERT
+    let mut cmd = Qail::put("users");
+    cmd.columns.push(Expr::Named("id".to_string())); // Conflict key
+    cmd.cages.push(Cage {
+        kind: CageKind::Payload,
+        conditions: vec![
+            Condition {
+                left: Expr::Named("id".to_string()),
+                op: Operator::Eq,
+                value: Value::Int(1),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("name".to_string()),
+                op: Operator::Eq,
+                value: Value::String("John".to_string()),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("role".to_string()),
+                op: Operator::Eq,
+                value: Value::String("admin".to_string()),
+                is_array_unnest: false,
+            },
+        ],
+        logical_op: LogicalOp::And,
+    });
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert!(sql.contains("INSERT INTO users"));
+    assert!(sql.contains("ON CONFLICT (id) DO UPDATE SET"));
+    assert!(sql.contains("name = EXCLUDED.name"));
+    assert!(sql.contains("RETURNING *"));
+}
+
+#[test]
+fn test_upsert_single_reserved_pk_column_quotes_fallback_update() {
+    let cmd = Qail::put("events").columns(["order"]).set_value("order", 1);
+
+    assert_eq!(
+        cmd.to_sql_with_dialect(Dialect::Postgres),
+        "INSERT INTO events (\"order\") VALUES (1) ON CONFLICT (\"order\") DO UPDATE SET \"order\" = EXCLUDED.\"order\" RETURNING *"
+    );
+}
+
+#[test]
+fn test_merge_postgres_builder() {
+    let cmd = Qail::merge_into("users")
+        .target_alias("u")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("u.id", Operator::Eq, "s.id")
+        .when_matched_update(&[
+            ("name", Expr::Named("s.name".to_string())),
+            ("email", Expr::Named("s.email".to_string())),
+        ])
+        .when_not_matched_insert(
+            &["id", "name", "email"],
+            &[
+                Expr::Named("s.id".to_string()),
+                Expr::Named("s.name".to_string()),
+                Expr::Named("s.email".to_string()),
+            ],
+        );
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert_eq!(
+        sql,
+        "MERGE INTO users AS u USING staging_users AS s ON u.id = s.id \
+         WHEN MATCHED THEN UPDATE SET name = s.name, email = s.email \
+         WHEN NOT MATCHED BY TARGET THEN INSERT (id, name, email) VALUES (s.id, s.name, s.email)"
+    );
+}
+
+#[test]
+fn test_merge_postgres_parser_to_sql() {
+    let cmd = crate::parser::parse(
+        "merge users using staging_users on users.id = staging_users.id \
+         when not matched by source then delete \
+         when matched then do nothing",
+    )
+    .unwrap();
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert_eq!(
+        sql,
+        "MERGE INTO users USING staging_users ON users.id = staging_users.id \
+         WHEN NOT MATCHED BY SOURCE THEN DELETE \
+         WHEN MATCHED THEN DO NOTHING"
+    );
+}
+
+#[test]
+fn test_merge_postgres_using_table_inline_alias_renders_as_reference() {
+    let cmd = Qail::merge_into("orders")
+        .target_alias("o")
+        .using_table("stage_orders s")
+        .merge_on_column("o.id", Operator::Eq, "s.order_id")
+        .when_matched_update(&[("status", Expr::Named("s.status".to_string()))]);
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert_eq!(
+        sql,
+        "MERGE INTO orders AS o USING stage_orders s ON o.id = s.order_id \
+         WHEN MATCHED THEN UPDATE SET status = s.status"
+    );
+}
+
+#[test]
+fn test_merge_postgres_with_cte() {
+    let source = Qail::get("staging_users").columns(["id", "name"]);
+    let cmd = Qail::merge_into("users")
+        .with("incoming", source)
+        .using_table_as("incoming", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update(&[("name", Expr::Named("s.name".to_string()))])
+        .when_not_matched_insert(
+            &["id", "name"],
+            &[
+                Expr::Named("s.id".to_string()),
+                Expr::Named("s.name".to_string()),
+            ],
+        );
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert_eq!(
+        sql,
+        "WITH incoming(id, name) AS (SELECT id, name FROM staging_users) \
+         MERGE INTO users USING incoming AS s ON users.id = s.id \
+         WHEN MATCHED THEN UPDATE SET name = s.name \
+         WHEN NOT MATCHED BY TARGET THEN INSERT (id, name) VALUES (s.id, s.name)"
+    );
+}
+
+#[test]
+fn test_merge_postgres_rejects_invalid_action_shape() {
+    let mut cmd = Qail::merge_into("users")
+        .using_table("staging_users")
+        .merge_on_column("users.id", Operator::Eq, "staging_users.id")
+        .when_matched_do_nothing();
+
+    let merge = cmd.merge.as_mut().expect("merge spec");
+    merge.clauses[0].action = MergeAction::Insert {
+        columns: vec!["id".to_string()],
+        values: vec![Expr::Named("staging_users.id".to_string())],
+        overriding: None,
+        default_values: false,
+    };
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert_eq!(sql, "/* ERROR: WHEN MATCHED cannot INSERT */");
+}
+
+#[test]
+fn test_merge_postgres_rejects_invalid_builder_write_targets_and_aliases() {
+    fn base_merge() -> Qail {
+        Qail::merge_into("users")
+            .using_table_as("staging_users", "s")
+            .merge_on_column("users.id", Operator::Eq, "s.id")
+    }
+
+    fn matched_update(assignments: &[(&str, Expr)]) -> Qail {
+        base_merge().when_matched_update(assignments)
+    }
+
+    fn source_update(assignments: &[(&str, Expr)]) -> Qail {
+        base_merge().when_not_matched_by_source_update(assignments)
+    }
+
+    fn target_insert(columns: &[&str]) -> Qail {
+        let values = columns
+            .iter()
+            .map(|column| Expr::Named(format!("s.{}", column.replace(['.', '-', '*'], "x"))))
+            .collect::<Vec<_>>();
+        base_merge().when_not_matched_insert(columns, &values)
+    }
+
+    let valid_expr = || Expr::Named("s.name".to_string());
+    let mut invalids = vec![
+        matched_update(&[("name", valid_expr()), ("name", valid_expr())]),
+        source_update(&[("status", valid_expr()), ("status", valid_expr())]),
+        matched_update(&[
+            ("name", valid_expr()),
+            ("email", valid_expr()),
+            ("name", valid_expr()),
+        ]),
+        matched_update(&[("users.name", valid_expr())]),
+        matched_update(&[("name.", valid_expr())]),
+        matched_update(&[(".name", valid_expr())]),
+        matched_update(&[("*", valid_expr())]),
+        matched_update(&[("lower(name)", valid_expr())]),
+        matched_update(&[("display name", valid_expr())]),
+        matched_update(&[("", valid_expr())]),
+        matched_update(&[("1name", valid_expr())]),
+        matched_update(&[("first-name", valid_expr())]),
+        matched_update(&[("na\0me", valid_expr())]),
+        target_insert(&["id", "id"]),
+        target_insert(&["id", "email", "id"]),
+        target_insert(&["users.id"]),
+        target_insert(&["id."]),
+        target_insert(&[".id"]),
+        target_insert(&["*"]),
+        target_insert(&["lower(id)"]),
+        target_insert(&["display id"]),
+        target_insert(&[""]),
+        target_insert(&["1id"]),
+        target_insert(&["first-id"]),
+        target_insert(&["i\0d"]),
+        base_merge()
+            .target_alias("public.u")
+            .when_matched_do_nothing(),
+        base_merge().target_alias("1u").when_matched_do_nothing(),
+        base_merge().target_alias("").when_matched_do_nothing(),
+        Qail::merge_into("users")
+            .using_table_as("staging_users", "staging.s")
+            .merge_on_column("users.id", Operator::Eq, "s.id")
+            .when_matched_do_nothing(),
+        Qail::merge_into("users")
+            .using_query_as(Qail::get("staging_users").columns(["id"]), "staging.s")
+            .merge_on_column("users.id", Operator::Eq, "s.id")
+            .when_matched_do_nothing(),
+    ];
