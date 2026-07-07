@@ -130,3 +130,136 @@ fn build_cte_query(depth: usize) -> Qail {
                     .gt("price", Value::Int(j as i64 * 100));
                 ctes_so_far.push(q.to_cte(format!("cte_{}", j)));
             }
+
+            for c in ctes_so_far {
+                new_cmd = new_cmd.with_cte(c);
+            }
+            cmd = new_cmd;
+        }
+        prev_cte_name = cte_name;
+    }
+
+    cmd
+}
+
+/// Generate equivalent QAIL text for parsing benchmark.
+/// Uses the text format that the parser accepts.
+fn build_cte_text(_depth: usize) -> String {
+    // CTE syntax isn't available in the text parser, so we measure
+    // parse + transpile of the base query and compare it against the
+    // AST builder path.
+    "get routes fields id, title, origin, destination, price, operator_id where active = true limit 100".to_string()
+}
+
+// ── Stats ───────────────────────────────────────────────────────────
+
+struct Stats {
+    min: Duration,
+    max: Duration,
+    avg: Duration,
+    p50: Duration,
+    p95: Duration,
+    p99: Duration,
+}
+
+fn compute_stats(times: &mut [Duration]) -> Stats {
+    times.sort();
+    let n = times.len();
+    let total: Duration = times.iter().sum();
+    Stats {
+        min: times[0],
+        max: times[n - 1],
+        avg: total / n as u32,
+        p50: times[n / 2],
+        p95: times[(n as f64 * 0.95) as usize],
+        p99: times[(n as f64 * 0.99) as usize],
+    }
+}
+
+fn us(d: Duration) -> f64 {
+    d.as_secs_f64() * 1_000_000.0
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1_000.0
+}
+
+// ── Benchmark ───────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn bench_cte_depth() {
+    println!("\n╔══════════════════════════════════════════════════════════════╗");
+    println!("║   CTE DEPTH BENCHMARK — QAIL Gateway Overhead              ║");
+    println!(
+        "║   {} iterations per depth, {} warmup                     ║",
+        ITERATIONS, WARMUP
+    );
+    println!("╚══════════════════════════════════════════════════════════════╝\n");
+
+    // ── 1. AST Build + Transpile ─────────────────────────────────────
+    println!("═══ Phase 1: AST Build → SQL Transpile (pure CPU) ═══\n");
+    println!(
+        "{:>7} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}  {:>6}",
+        "CTEs", "min(μs)", "avg(μs)", "p50(μs)", "p95(μs)", "p99(μs)", "max(μs)", "SQL len"
+    );
+
+    for &depth in CTE_DEPTHS {
+        // Warmup
+        for _ in 0..WARMUP {
+            let q = build_cte_query(depth);
+            let _ = std::hint::black_box(q.to_sql());
+        }
+
+        // Measure
+        let mut times = Vec::with_capacity(ITERATIONS);
+        let mut sql_len = 0;
+        for _ in 0..ITERATIONS {
+            let start = Instant::now();
+            let q = build_cte_query(depth);
+            let sql = q.to_sql();
+            let elapsed = start.elapsed();
+            sql_len = sql.len();
+            times.push(elapsed);
+        }
+
+        let s = compute_stats(&mut times);
+        println!(
+            "{:>7} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1}  {:>6}",
+            depth,
+            us(s.min),
+            us(s.avg),
+            us(s.p50),
+            us(s.p95),
+            us(s.p99),
+            us(s.max),
+            sql_len
+        );
+    }
+
+    // ── 2. Text Parse + Transpile ────────────────────────────────────
+    println!("\n═══ Phase 2: QAIL Text → Parse → SQL (includes parser cost) ═══\n");
+    println!(
+        "{:>7} {:>10} {:>10} {:>10} {:>10} {:>10}",
+        "depth", "min(μs)", "avg(μs)", "p50(μs)", "p95(μs)", "p99(μs)"
+    );
+
+    for &depth in &[0usize] {
+        let text = build_cte_text(depth);
+
+        // Warmup
+        for _ in 0..WARMUP {
+            let q = qail_core::parser::parse(&text).unwrap();
+            let _ = std::hint::black_box(q.to_sql());
+        }
+
+        // Measure
+        let mut times = Vec::with_capacity(ITERATIONS);
+        for _ in 0..ITERATIONS {
+            let start = Instant::now();
+            let q = qail_core::parser::parse(&text).unwrap();
+            let _sql = q.to_sql();
+            let elapsed = start.elapsed();
+            times.push(elapsed);
+        }
+
+        let s = compute_stats(&mut times);
