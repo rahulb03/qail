@@ -394,3 +394,103 @@ let count = driver.copy_bulk(&cmd, &rows).await?;
 // count = 2
 ```
 
+### Performance Comparison
+
+| Operation | Rows/sec | Notes |
+|-----------|----------|-------|
+| **COPY bulk insert** | **1.63M** | Native COPY protocol |
+| Pipelined INSERT | 180K | Extended Query |
+| Single INSERT | 22K | Per-statement |
+
+---
+
+## Cursor Streaming
+
+Stream large result sets in batches:
+
+```rust
+let cmd = Qail::get("logs").select_all();
+
+let batches = driver.stream_cmd(&cmd, 1000).await?;
+for batch in batches {
+    for row in batch {
+        // Process row
+    }
+}
+```
+
+---
+
+## Transactions
+
+```rust
+let mut conn = pool.acquire().await?;
+
+conn.begin_transaction().await?;
+// ... queries ...
+conn.commit().await?;
+
+// Or rollback on error
+conn.rollback().await?;
+```
+
+---
+
+## Row Decoding
+
+### By Index
+```rust
+let name = row.get_string(0);
+let age = row.get_i32(1);
+```
+
+### By Column Name (Recommended)
+```rust
+// Safer — column order changes don't break code
+let name = row.get_string_by_name("name");
+let age = row.get_i32_by_name("age");
+let email = row.get_string_by_name("email");
+
+// Check if NULL
+if row.is_null_by_name("deleted_at") { ... }
+```
+
+Available `get_by_name` methods:
+- `get_string_by_name`, `get_i32_by_name`, `get_i64_by_name`
+- `get_f64_by_name`, `get_bool_by_name`
+- `get_uuid_by_name`, `get_json_by_name`
+- `is_null_by_name`, `column_index`
+
+---
+
+## Supported Types
+
+| Rust Type | PostgreSQL Type |
+|-----------|-----------------|
+| `i16/i32/i64` | `INT2/INT4/INT8` |
+| `f32/f64` | `FLOAT4/FLOAT8` |
+| `bool` | `BOOLEAN` |
+| `String` | `TEXT/VARCHAR` |
+| `Vec<u8>` | `BYTEA` |
+| `Uuid` | `UUID` |
+| `Timestamp` | `TIMESTAMPTZ` |
+| `Date` | `DATE` |
+| `Time` | `TIME` |
+| `Json` | `JSONB` |
+| `Inet` | `INET` |
+| `Cidr` | `CIDR` |
+| `MacAddr` | `MACADDR` |
+| `Numeric` | `NUMERIC/DECIMAL` |
+
+---
+
+## ✅ AST-Only Driver
+
+Raw SQL helper APIs (`execute_raw`, `fetch_raw`) were removed.
+
+```rust
+// ✅ Use AST-native transaction APIs
+driver.begin().await?;
+// ... execute QAIL commands ...
+driver.commit().await?;
+```
