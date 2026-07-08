@@ -217,3 +217,113 @@ fn native_encoder_rejects_unsafe_pulled_properties() {
         ..Default::default()
     };
     assert!(native(&empty_alter).is_err());
+}
+
+fn database_url() -> String {
+    std::env::var("QAIL_TEST_DB_URL").unwrap_or_else(|_| {
+        "postgres://qail_lab:qail_lab@127.0.0.1:55432/qail_engine_lab".to_string()
+    })
+}
+
+async fn one_row(driver: &mut PgDriver, sql: &str) -> PgResult<Vec<String>> {
+    let rows = driver.simple_query(sql).await?;
+    let row = rows.first().expect("one row");
+    Ok((0..row.len()).map(|i| row.text(i)).collect())
+}
+
+#[tokio::test]
+#[ignore = "Requires a local PostgreSQL in QAIL_TEST_DB_URL (temp objects only)"]
+async fn server_keeps_encoded_pull_properties() -> PgResult<()> {
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    let table = "pg_temp.qail_probe_pull";
+    driver
+        .execute_simple("CREATE SEQUENCE pg_temp.qail_probe_seq START 7 CACHE 3")
+        .await?;
+    driver
+        .execute_simple(
+            "CREATE FUNCTION pg_temp.qail_probe_trg_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+        )
+        .await?;
+    for cmd in [
+        table_cmd(table),
+        index_cmd(table),
+        function_cmd("pg_temp.qail_probe_fn"),
+        alter_sequence_cmd("pg_temp.qail_probe_seq", "pg_temp.qail_probe_pull.seq_val"),
+    ] {
+        let sql = native(&cmd).expect("encodes");
+        println!("{sql}");
+        driver.execute(&cmd).await?;
+    }
+    for (name, when) in [("qail_probe_when", true), ("qail_probe_transition", false)] {
+        let mut cmd = trigger_cmd(table, name, when);
+        cmd.trigger_def.as_mut().unwrap().execute_function = "pg_temp.qail_probe_trg_fn".into();
+        println!("{}", native(&cmd).expect("encodes"));
+        driver.execute(&cmd).await?;
+    }
+
+    let identity = one_row(
+        &mut driver,
+        "SELECT a.attidentity, q.seqstart, q.seqincrement, q.seqmin, q.seqmax, q.seqcache, q.seqcycle \
+         FROM pg_attribute a JOIN pg_depend d ON d.refobjid = a.attrelid AND d.refobjsubid = a.attnum AND d.deptype = 'i' \
+         JOIN pg_sequence q ON q.seqrelid = d.objid \
+         WHERE a.attrelid = 'pg_temp.qail_probe_pull'::regclass AND a.attname = 'id'",
+    )
+    .await?;
+    println!("identity: {identity:?}");
+    assert_eq!(identity, ["d", "100", "5", "50", "100000", "10", "t"]);
+
+    let columns = one_row(
+        &mut driver,
+        "SELECT (SELECT collname FROM pg_collation WHERE oid = (SELECT attcollation FROM pg_attribute WHERE attrelid = 'pg_temp.qail_probe_pull'::regclass AND attname = 'name')), \
+                format_type((SELECT atttypid FROM pg_attribute WHERE attrelid = 'pg_temp.qail_probe_pull'::regclass AND attname = 'doc'), -1), \
+                (SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'pg_temp.qail_probe_pull'::regclass AND attname = 'label')",
+    )
+    .await?;
+    println!("columns: {columns:?}");
+    assert_eq!(columns, ["C", "json", "character varying"]);
+
+    let index = one_row(
+        &mut driver,
+        "SELECT array_to_string(reloptions, ',') FROM pg_class WHERE oid = 'pg_temp.qail_probe_name_idx'::regclass",
+    )
+    .await?;
+    println!("index reloptions: {index:?}");
+    assert_eq!(index, ["fillfactor=70"]);
+
+    let function = one_row(
+        &mut driver,
+        "SELECT provolatile, proisstrict, prosecdef, proparallel, procost, array_to_string(proconfig, ';') \
+         FROM pg_proc WHERE oid = 'pg_temp.qail_probe_fn(int)'::regprocedure",
+    )
+    .await?;
+    println!("function: {function:?}");
+    assert_eq!(
+        function,
+        ["i", "t", "t", "s", "50", "search_path=pg_catalog, pg_temp"]
+    );
+
+    let owner = one_row(
+        &mut driver,
+        "SELECT d.deptype, a.attname FROM pg_depend d \
+         JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid \
+         WHERE d.objid = 'pg_temp.qail_probe_seq'::regclass AND d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass",
+    )
+    .await?;
+    println!("sequence owner: {owner:?}");
+    assert_eq!(owner, ["a", "seq_val"]);
+
+    let triggers = driver
+        .simple_query(
+            "SELECT pg_get_triggerdef(oid) FROM pg_trigger \
+             WHERE tgrelid = 'pg_temp.qail_probe_pull'::regclass ORDER BY tgname",
+        )
+        .await?;
+    let triggers: Vec<String> = triggers.iter().map(|row| row.text(0)).collect();
+    println!("triggers: {triggers:#?}");
+    assert!(
+        triggers[0]
+            .contains("REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT")
+    );
+    assert!(triggers[1].contains("FOR EACH ROW WHEN ((old.name IS DISTINCT FROM new.name))"));
+    Ok(())
+}
