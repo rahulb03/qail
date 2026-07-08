@@ -704,3 +704,120 @@ impl PgDriver {
         );
 
         loop {
+            let msg = self.connection.recv().await?;
+            if let Err(err) = flow.validate(&msg, "driver execute mutation", error.is_some()) {
+                return return_with_desync(self, err);
+            }
+            match msg {
+                crate::protocol::BackendMessage::ParseComplete
+                | crate::protocol::BackendMessage::BindComplete => {}
+                crate::protocol::BackendMessage::RowDescription(_) => {}
+                crate::protocol::BackendMessage::DataRow(_) => {}
+                crate::protocol::BackendMessage::NoData => {}
+                crate::protocol::BackendMessage::CommandComplete(tag) => {
+                    if error.is_none() {
+                        match super::parse_affected_rows(&tag) {
+                            Ok(parsed) => affected = parsed,
+                            Err(err) => return return_with_desync(self, err),
+                        }
+                    }
+                }
+                crate::protocol::BackendMessage::ReadyForQuery(_) => {
+                    if let Some(err) = error {
+                        return Err(err);
+                    }
+                    return Ok(affected);
+                }
+                crate::protocol::BackendMessage::ErrorResponse(err) => {
+                    if error.is_none() {
+                        error = Some(PgError::QueryServer(err.into()));
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("driver execute mutation", &other),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Query a QAIL command and return rows (for SELECT/GET queries).
+    /// Like `execute()` but collects RowDescription + DataRow messages
+    /// instead of discarding them.
+    pub async fn query_ast(&mut self, cmd: &Qail) -> PgResult<QueryResult> {
+        self.query_ast_with_format(cmd, ResultFormat::Text).await
+    }
+
+    /// Query a QAIL command and return rows using an explicit result format.
+    pub async fn query_ast_with_format(
+        &mut self,
+        cmd: &Qail,
+        result_format: ResultFormat,
+    ) -> PgResult<QueryResult> {
+        use crate::protocol::AstEncoder;
+
+        let wire_bytes = AstEncoder::encode_cmd_reuse_with_result_format(
+            cmd,
+            &mut self.connection.sql_buf,
+            &mut self.connection.params_buf,
+            result_format.as_wire_code(),
+        )
+        .map_err(|e| PgError::Encode(e.to_string()))?;
+
+        self.connection.send_bytes(&wire_bytes).await?;
+
+        let mut columns: Vec<String> = Vec::new();
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+        let mut error: Option<PgError> = None;
+        let mut flow = super::extended_flow::ExtendedFlowTracker::new(
+            super::extended_flow::ExtendedFlowConfig::parse_bind_describe_portal_execute(),
+        );
+
+        loop {
+            let msg = self.connection.recv().await?;
+            if let Err(err) = flow.validate(&msg, "driver query_ast", error.is_some()) {
+                return return_with_desync(self, err);
+            }
+            match msg {
+                crate::protocol::BackendMessage::ParseComplete
+                | crate::protocol::BackendMessage::BindComplete => {}
+                crate::protocol::BackendMessage::RowDescription(fields) => {
+                    columns = fields.into_iter().map(|f| f.name).collect();
+                }
+                crate::protocol::BackendMessage::DataRow(data) => {
+                    if error.is_none() {
+                        match data
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, col)| {
+                                col.map(|bytes| {
+                                    String::from_utf8(bytes).map_err(|err| {
+                                        PgError::Protocol(format!(
+                                            "query_ast column {idx} is not valid UTF-8: {err}"
+                                        ))
+                                    })
+                                })
+                                .transpose()
+                            })
+                            .collect::<PgResult<Vec<Option<String>>>>()
+                        {
+                            Ok(row) => rows.push(row),
+                            Err(err) => error = Some(err),
+                        }
+                    }
+                }
+                crate::protocol::BackendMessage::CommandComplete(_) => {}
+                crate::protocol::BackendMessage::NoData => {}
+                crate::protocol::BackendMessage::ReadyForQuery(_) => {
+                    if let Some(err) = error {
+                        return Err(err);
+                    }
+                    return Ok(QueryResult { columns, rows });
+                }
+                crate::protocol::BackendMessage::ErrorResponse(err) => {
+                    if error.is_none() {
+                        error = Some(PgError::QueryServer(err.into()));
+                    }

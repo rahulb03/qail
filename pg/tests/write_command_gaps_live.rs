@@ -138,3 +138,144 @@ async fn conflict_constraint_and_action_parity_run_against_the_server() -> PgRes
              INSERT INTO gap_slots VALUES (1, 'A', 'open')",
         )
         .await?;
+
+    // B6: ON CONFLICT ON CONSTRAINT.
+    let upsert = Qail::add("gap_slots")
+        .set_value("id", 2)
+        .set_value("code", "A")
+        .set_value("status", "held")
+        .on_conflict_constraint_update(
+            "gap_slots_code_key",
+            &[("status", Expr::Named("excluded.status".into()))],
+        );
+    let affected = driver.execute(&upsert).await?;
+    let state = scalar(
+        &mut driver,
+        "SELECT id || ':' || status FROM gap_slots WHERE code = 'A'",
+    )
+    .await?;
+    println!("B6 ON CONSTRAINT DO UPDATE: {affected} row; row = {state}");
+    assert_eq!(state, "1:held");
+
+    let skip = Qail::add("gap_slots")
+        .set_value("id", 3)
+        .set_value("code", "A")
+        .set_value("status", "dup")
+        .on_conflict_constraint_nothing("gap_slots_code_key");
+    let affected = driver.execute(&skip).await?;
+    println!("B6 ON CONSTRAINT DO NOTHING: {affected} rows");
+    assert_eq!(affected, 0);
+
+    // A7: EXPLAIN / EXPLAIN ANALYZE with a bound parameter.
+    let plan = driver
+        .fetch_all(&Qail::explain("gap_slots").eq("code", "A"))
+        .await?;
+    let first = plan
+        .first()
+        .and_then(|row| row.get_string(0))
+        .unwrap_or_default();
+    println!("A7 EXPLAIN: {} plan rows; first = {first}", plan.len());
+    assert!(first.contains("gap_slots"), "{first}");
+    let analyzed = driver
+        .fetch_all(&Qail::explain_analyze("gap_slots").eq("code", "A"))
+        .await?;
+    let text: Vec<String> = analyzed
+        .iter()
+        .filter_map(|row| row.get_string(0))
+        .collect();
+    println!("A7 EXPLAIN ANALYZE: {}", text.join(" | "));
+    assert!(text.iter().any(|line| line.contains("actual")), "{text:?}");
+
+    // A7: LOCK needs a transaction block; inside one it succeeds.
+    let outside = driver.execute(&Qail::lock("gap_slots")).await;
+    println!("A7 LOCK outside a transaction: {outside:?}");
+    assert!(outside.is_err());
+    driver.begin().await?;
+    driver.execute(&Qail::lock("gap_slots")).await?;
+    let mode = scalar(
+        &mut driver,
+        "SELECT mode FROM pg_locks WHERE relation = 'gap_slots'::regclass \
+         AND pid = pg_backend_pid() AND granted",
+    )
+    .await?;
+    driver.commit().await?;
+    println!("A7 LOCK inside a transaction: granted {mode}");
+    assert_eq!(mode, "AccessExclusiveLock");
+
+    // A7: TRUNCATE.
+    driver.execute(&Qail::truncate("gap_slots")).await?;
+    let count = scalar(&mut driver, "SELECT count(*) FROM gap_slots").await?;
+    println!("A7 TRUNCATE: rows left = {count}");
+    assert_eq!(count, "0");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires a live PostgreSQL at QAIL_TEST_DB_URL"]
+async fn unicode_identifiers_and_update_targets_run_against_the_server() -> PgResult<()> {
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    driver
+        .execute_simple(
+            "CREATE TEMP TABLE café (naïve text, größe bigint); \
+             CREATE TEMP TABLE gap_addr (city text, zip text); \
+             CREATE TEMP TABLE gap_people (id bigint, names text[], slot int, \
+             address gap_addr, stops gap_addr[]); \
+             INSERT INTO gap_people VALUES (1, ARRAY['a','b','c'], 2, \
+             ROW('Kuta','80361')::gap_addr, ARRAY[ROW('X','1')::gap_addr, ROW('Y','2')::gap_addr])",
+        )
+        .await?;
+
+    // D9: native INSERT and SELECT over Unicode identifiers.
+    driver
+        .execute(
+            &Qail::add("café")
+                .set_value("naïve", "oui")
+                .set_value("größe", 7),
+        )
+        .await?;
+    let rows = driver
+        .fetch_all(&Qail::get("café").columns(["naïve"]).eq("größe", 7))
+        .await?;
+    let got = rows
+        .first()
+        .and_then(|row| row.get_string(0))
+        .unwrap_or_default();
+    println!("D9 SELECT naïve FROM café WHERE größe = $1: {got}");
+    assert_eq!(got, "oui");
+
+    // D15: array element, composite field, and element field targets.
+    let element = Expr::Subscript {
+        expr: Box::new(Expr::Named("names".into())),
+        index: Box::new(Expr::Literal(Value::Int(2))),
+        alias: None,
+    };
+    let field = Expr::FieldAccess {
+        expr: Box::new(Expr::Named("address".into())),
+        field: "city".into(),
+        alias: None,
+    };
+    let element_field = Expr::FieldAccess {
+        expr: Box::new(Expr::Subscript {
+            expr: Box::new(Expr::Named("stops".into())),
+            index: Box::new(Expr::Named("slot".into())),
+            alias: None,
+        }),
+        field: "city".into(),
+        alias: None,
+    };
+    let update = Qail::set("gap_people")
+        .set_target(element, "B")
+        .set_target(field, "Ubud")
+        .set_target(element_field, "Gili")
+        .eq("id", 1);
+    let affected = driver.execute(&update).await?;
+    let state = scalar(
+        &mut driver,
+        "SELECT names::text || ' ' || (address).city || ' ' || stops[2].city \
+         || ' ' || (address).zip FROM gap_people WHERE id = 1",
+    )
+    .await?;
+    println!("D15 UPDATE names[2], address.city, stops[slot].city: {affected} row; {state}");
+    assert_eq!(state, "{a,B,c} Ubud Gili 80361");
+    Ok(())
+}
