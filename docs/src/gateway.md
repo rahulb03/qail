@@ -234,3 +234,122 @@ Subscribe to table changes via WebSocket (PostgreSQL LISTEN/NOTIFY):
 const ws = new WebSocket('ws://localhost:8080/ws');
 ws.send(JSON.stringify({
   type: 'subscribe',
+  channel: 'order_updates'
+}));
+
+ws.onmessage = (event) => {
+  const msg = JSON.parse(event.data);
+  // type: "subscribed" | "notification" | "error"
+  console.log(msg);
+};
+```
+
+`channel` is a client-visible fragment. The gateway derives a tenant-scoped
+(`t_...`) or user-scoped (`u_...`) PostgreSQL channel. Produce on the matching
+channel with `Qail::notify_scoped`, and use `channel_policies` in
+`policies.yaml` when fragments require authorization. The reserved
+`qail_table_` and `qail_lq_` namespaces are only for live-query wake-ups and
+cannot be manually subscribed.
+
+### Live Queries
+
+Auto-refresh query results when underlying data changes:
+
+```javascript
+ws.send(JSON.stringify({
+  type: 'live_query',
+  qail: "get orders where status = 'paid' order by created_at desc limit 10",
+  table: 'orders',
+  interval_ms: 2000
+}));
+```
+
+### Event Triggers
+
+Fire webhooks on database mutations:
+
+```yaml
+- name: order_created
+  table: orders
+  operations: [create]
+  webhook_url: "https://api.example.com/hooks/order-created"
+  retry_count: 3
+  headers:
+    X-Secret: webhook-secret-key
+- name: order_updated
+  table: orders
+  operations: [update]
+  webhook_url: "https://api.example.com/hooks/order-updated"
+```
+
+## Performance
+
+### Response Streaming
+
+For large datasets, stream results as NDJSON:
+
+```
+GET /api/large_table?stream=true
+```
+
+Each row is sent as a newline-delimited JSON object — no buffering the entire result set.
+
+### EXPLAIN Endpoint
+
+Inspect query plans without touching production:
+
+```
+GET /api/orders/_explain?status=paid&expand=users
+```
+
+Returns the PostgreSQL `EXPLAIN ANALYZE` output for the generated query.
+
+### Prepared Statement Caching
+
+The gateway caches prepared statements per query shape, eliminating repeated parse overhead.
+
+### Query Cache
+
+LRU cache with TTL and table-level invalidation. Identical queries hit cache instead of the database.
+
+## Observability
+
+### Prometheus Metrics
+
+```
+GET /metrics
+```
+
+Exposes request counts, latencies, error rates, and connection pool stats.
+
+### Request Tracing
+
+Every response includes:
+- `x-request-id` — unique request identifier
+- `x-response-time` — duration in milliseconds
+
+### Health Check
+
+```
+GET /health
+```
+
+### Schema Introspection
+
+```
+GET /api/_schema         # Full schema with tables, columns, types, FKs
+GET /api/_openapi        # Auto-generated OpenAPI 3.0 spec
+```
+
+## Benchmark: Gateway vs GraphQL (Current)
+
+The gateway's `?expand=` executes server-side JOINs over HTTP (single-query shape).
+
+| Network Profile | Qail AST (uncached) | Gateway (`?expand=`) | GraphQL + DataLoader | GraphQL naive (N+1) |
+|----------|------------|------------|---------|---------|
+| Loopback (`RTT=0us`) | 146.9us (1 query) | 164.5us (1 query) | 146.8us (2 queries) | 4.74ms (101 queries) |
+| Simulated RTT (`RTT=1000us/query`) | 1237.8us (1 query) | 1248.4us (1 query) | 2287.0us (2 queries) | 111.56ms (101 queries) |
+
+On loopback, DataLoader and single-query paths are very close. As RTT increases, one-query gateway/AST paths pull ahead because they pay fewer round trips.
+
+> `?expand=` resolves expansions through JOINs in one SQL execution shape, avoiding resolver-level fan-out.

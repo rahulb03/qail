@@ -467,3 +467,121 @@ fn build_select_inner(
             let on_sql: Vec<String> = on_conds
                 .iter()
                 .map(|c| c.to_sql(generator.as_ref(), Some(cmd)))
+                .collect();
+            sql.push_str(&format!(
+                " {} JOIN {} ON {}",
+                kind,
+                target_table,
+                on_sql.join(" AND ")
+            ));
+        } else if join.on_true {
+            // Explicit ON TRUE (unconditional join, used for CTE joins)
+            sql.push_str(&format!(" {} JOIN {} ON TRUE", kind, target_table));
+        } else if needs_on {
+            sql.push_str(&format!(
+                " {} JOIN {} ON {}.{} = {}.id",
+                kind,
+                target_table,
+                target_qualifier,
+                generator.quote_identifier(&source_fk),
+                source_table
+            ));
+        } else {
+            sql.push_str(&format!(" {} JOIN {}", kind, target_table));
+        }
+    }
+
+    // Process cages
+    let mut where_groups: Vec<String> = Vec::new();
+    let mut order_by_clauses: Vec<String> = Vec::new();
+    let mut limit: Option<usize> = None;
+    let mut offset: Option<usize> = None;
+
+    for cage in &cmd.cages {
+        match &cage.kind {
+            CageKind::Filter => {
+                if !cage.conditions.is_empty() {
+                    let joiner = match cage.logical_op {
+                        LogicalOp::And => " AND ",
+                        LogicalOp::Or => " OR ",
+                    };
+                    let conditions: Vec<String> = cage
+                        .conditions
+                        .iter()
+                        .map(|c| c.to_sql(generator.as_ref(), Some(cmd)))
+                        .collect();
+                    let group = conditions.join(joiner);
+                    // Wrap OR groups in parentheses for correct precedence
+                    if cage.logical_op == LogicalOp::Or && cage.conditions.len() > 1 {
+                        where_groups.push(format!("({})", group));
+                    } else {
+                        where_groups.push(group);
+                    }
+                }
+            }
+            CageKind::Sort(order) => {
+                if let Some(cond) = cage.conditions.first() {
+                    let dir = match order {
+                        SortOrder::Asc => "ASC",
+                        SortOrder::Desc => "DESC",
+                        SortOrder::AscNullsFirst => "ASC NULLS FIRST",
+                        SortOrder::AscNullsLast => "ASC NULLS LAST",
+                        SortOrder::DescNullsFirst => "DESC NULLS FIRST",
+                        SortOrder::DescNullsLast => "DESC NULLS LAST",
+                    };
+                    let col_sql = render_expr_for_orderby(&cond.left, generator.as_ref(), cmd);
+                    order_by_clauses.push(format!("{} {}", col_sql, dir));
+                }
+            }
+            CageKind::Limit(n) => {
+                limit = Some(*n);
+            }
+            CageKind::Offset(n) => {
+                offset = Some(*n);
+            }
+            CageKind::Payload => {
+                // Not used in SELECT
+            }
+            CageKind::Sample(_) => {
+                // Handled separately after FROM clause
+            }
+            CageKind::Qualify => {
+                // Will be processed separately after ORDER BY for QUALIFY clause
+            }
+            CageKind::Partition => {
+                // GROUP BY keys, rendered by build_group_by_clause
+            }
+        }
+    }
+
+    // WHERE - each cage group is joined with AND
+    if !where_groups.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&where_groups.join(" AND "));
+    }
+
+    sql.push_str(&build_group_by_clause(cmd, columns, generator.as_ref()));
+
+    // HAVING (filter on aggregates)
+    if !cmd.having.is_empty() {
+        let having_conds: Vec<String> = cmd
+            .having
+            .iter()
+            .map(|c| c.to_sql(generator.as_ref(), Some(cmd)))
+            .collect();
+        sql.push_str(" HAVING ");
+        sql.push_str(&having_conds.join(" AND "));
+    }
+
+    if !order_by_clauses.is_empty() {
+        sql.push_str(" ORDER BY ");
+        sql.push_str(&order_by_clauses.join(", "));
+    }
+
+    // QUALIFY (Snowflake, BigQuery, Databricks) - filter on window function results
+    // Appears after ORDER BY, before LIMIT
+    for cage in &cmd.cages {
+        if let CageKind::Qualify = cage.kind
+            && !cage.conditions.is_empty()
+        {
+            let qualify_conds: Vec<String> = cage

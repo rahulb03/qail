@@ -571,3 +571,117 @@ fn read_query_action_allowed(action: Action) -> bool {
 
 pub(crate) fn query_complexity(cmd: &qail_core::ast::Qail) -> (usize, usize, usize) {
     use qail_core::ast::CageKind;
+
+    let mut depth = cmd.ctes.len() + cmd.set_ops.len() + usize::from(cmd.source_query.is_some());
+    let mut filter_count: usize = cmd
+        .cages
+        .iter()
+        .filter(|c| matches!(c.kind, CageKind::Filter))
+        .map(|c| c.conditions.len())
+        .sum();
+
+    let mut join_count = cmd.joins.len();
+    let mut nested_complexity = (0, 0, 0);
+
+    for expr in &cmd.columns {
+        add_complexity(&mut nested_complexity, expression_subquery_complexity(expr));
+    }
+    for expr in &cmd.distinct_on {
+        add_complexity(&mut nested_complexity, expression_subquery_complexity(expr));
+    }
+    if let Some(returning) = &cmd.returning {
+        for expr in returning {
+            add_complexity(&mut nested_complexity, expression_subquery_complexity(expr));
+        }
+    }
+    for cage in &cmd.cages {
+        for condition in &cage.conditions {
+            add_complexity(
+                &mut nested_complexity,
+                condition_subquery_complexity(condition),
+            );
+        }
+    }
+    for condition in &cmd.having {
+        add_complexity(
+            &mut nested_complexity,
+            condition_subquery_complexity(condition),
+        );
+    }
+    for join in &cmd.joins {
+        if let Some(conditions) = &join.on {
+            for condition in conditions {
+                add_complexity(
+                    &mut nested_complexity,
+                    condition_subquery_complexity(condition),
+                );
+            }
+        }
+    }
+    if let Some(on_conflict) = &cmd.on_conflict
+        && let qail_core::ast::ConflictAction::DoUpdate { assignments } = &on_conflict.action
+    {
+        for (_, expr) in assignments {
+            add_complexity(&mut nested_complexity, expression_subquery_complexity(expr));
+        }
+    }
+    if let Some(query) = from_source_query(cmd) {
+        let child = query_complexity(query);
+        add_complexity(&mut nested_complexity, (1 + child.0, child.1, child.2));
+    }
+    for expr in from_source_args(cmd) {
+        add_complexity(&mut nested_complexity, expression_subquery_complexity(expr));
+    }
+    if let Some(merge) = &cmd.merge {
+        if let MergeSource::Query { query, .. } = &merge.source {
+            let child = query_complexity(query);
+            add_complexity(&mut nested_complexity, (1 + child.0, child.1, child.2));
+        }
+        for condition in &merge.on {
+            add_complexity(
+                &mut nested_complexity,
+                condition_subquery_complexity(condition),
+            );
+        }
+        for clause in &merge.clauses {
+            for condition in &clause.condition {
+                add_complexity(
+                    &mut nested_complexity,
+                    condition_subquery_complexity(condition),
+                );
+            }
+            match &clause.action {
+                MergeAction::Update { assignments } => {
+                    for (_, expr) in assignments {
+                        add_complexity(
+                            &mut nested_complexity,
+                            expression_subquery_complexity(expr),
+                        );
+                    }
+                }
+                MergeAction::Insert { values, .. } => {
+                    for expr in values {
+                        add_complexity(
+                            &mut nested_complexity,
+                            expression_subquery_complexity(expr),
+                        );
+                    }
+                }
+                MergeAction::Delete | MergeAction::DoNothing => {}
+            }
+        }
+    }
+
+    for cte in &cmd.ctes {
+        let (child_depth, child_filters, child_joins) = query_complexity(&cte.base_query);
+        depth += child_depth;
+        filter_count += child_filters;
+        join_count += child_joins;
+
+        if let Some(ref recursive_query) = cte.recursive_query {
+            let (child_depth, child_filters, child_joins) = query_complexity(recursive_query);
+            depth += child_depth;
+            filter_count += child_filters;
+            join_count += child_joins;
+        }
+    }

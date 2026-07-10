@@ -108,3 +108,113 @@ pub async fn migrate_rollback(
                     version,
                     checksum: row.get(2).and_then(|v| v.as_ref()).cloned(),
                     name: row.get(3).and_then(|v| v.as_ref()).cloned(),
+                    sql_up: row.get(4).and_then(|v| v.as_ref()).cloned(),
+                    git_sha: row.get(5).and_then(|v| v.as_ref()).cloned(),
+                    qail_version: row.get(6).and_then(|v| v.as_ref()).cloned(),
+                    actor: row.get(7).and_then(|v| v.as_ref()).cloned(),
+                    started_at_ms: parse_i64_field(row.get(8).and_then(|v| v.as_ref())),
+                    finished_at_ms: parse_i64_field(row.get(9).and_then(|v| v.as_ref())),
+                    duration_ms: parse_i64_field(row.get(10).and_then(|v| v.as_ref())),
+                    affected_rows_est: parse_i64_field(row.get(11).and_then(|v| v.as_ref())),
+                    risk_summary: row.get(12).and_then(|v| v.as_ref()).cloned(),
+                    shadow_checksum: row.get(13).and_then(|v| v.as_ref()).cloned(),
+                    receipt_sig: row.get(14).and_then(|v| v.as_ref()).cloned(),
+                },
+            );
+        }
+    }
+
+    if applied_versions.is_empty() {
+        println!(
+            "{}",
+            "No applied folder migrations found to roll back.".green()
+        );
+        return Ok(());
+    }
+
+    let target = normalize_target_version(to_version);
+    let mut up_group_by_version = HashMap::<String, String>::new();
+    for version in &applied_versions {
+        let group = up_by_version
+            .get(version)
+            .map(|m| m.group_key.clone())
+            .ok_or_else(|| {
+                anyhow!(
+                    "Missing migration metadata for applied version '{}'",
+                    version
+                )
+            })?;
+        up_group_by_version.insert(version.clone(), group);
+    }
+
+    let plan = plan_rollbacks(&applied_versions, &up_group_by_version, target)?;
+    if plan.versions_to_delete.is_empty() {
+        let label = target.unwrap_or("base");
+        println!(
+            "{} Already at requested target {}",
+            "✓".green(),
+            label.cyan()
+        );
+        return Ok(());
+    }
+
+    println!(
+        "{} {} group rollback(s), {} applied version(s) to remove",
+        "→".cyan(),
+        plan.groups_to_rollback.len(),
+        plan.versions_to_delete.len()
+    );
+
+    validate_rollback_receipts(
+        &plan.versions_to_delete,
+        &up_by_version,
+        &applied_receipts,
+        policy.receipt_validation,
+    )?;
+
+    let target_label = target.unwrap_or("base");
+    let rollback_version =
+        execute_rollback_plan_atomic(&mut driver, &plan, &down_by_group, target_label, None)
+            .await?;
+
+    println!(
+        "{}",
+        format!(
+            "✓ Rolled back {} group(s) / {} version(s) to {}",
+            plan.groups_to_rollback.len(),
+            plan.versions_to_delete.len(),
+            target_label
+        )
+        .green()
+        .bold()
+    );
+    println!("  Recorded rollback receipt: {}", rollback_version.cyan());
+    Ok(())
+}
+
+async fn execute_rollback_plan_atomic(
+    driver: &mut PgDriver,
+    plan: &RollbackPlan,
+    down_by_group: &HashMap<String, MigrationFile>,
+    target_label: &str,
+    failpoint_override: Option<&str>,
+) -> Result<String> {
+    driver
+        .begin()
+        .await
+        .map_err(|e| anyhow!("Failed to begin rollback transaction: {}", e))?;
+    let started_ms = now_epoch_ms();
+
+    let mut executed_sql = String::new();
+    for (idx, group) in plan.groups_to_rollback.iter().enumerate() {
+        let Some(down_migration) = down_by_group.get(group) else {
+            let _ = driver.rollback().await;
+            return Err(anyhow!(
+                "Missing down migration for group '{}'. Reconcile migration files before rollback.",
+                group
+            ));
+        };
+
+        let content = match fs::read_to_string(&down_migration.path) {
+            Ok(content) => content,
+            Err(err) => {
