@@ -285,3 +285,147 @@ fn find_keyword_top_level_from(text: &str, keyword: &str, min_idx: usize) -> Opt
             };
 
             if before_ok && after_ok {
+                return Some(i);
+            }
+        }
+
+        i += 1;
+    }
+
+    None
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_basic_dml() {
+        assert_eq!(
+            classify_sql_kind("SELECT id FROM users"),
+            Some(SqlStmtKind::Select)
+        );
+        assert_eq!(
+            classify_sql_kind("INSERT INTO users (id) VALUES ($1)"),
+            Some(SqlStmtKind::Insert)
+        );
+        assert_eq!(
+            classify_sql_kind("UPDATE users SET active = true"),
+            Some(SqlStmtKind::Update)
+        );
+        assert_eq!(
+            classify_sql_kind("DELETE FROM users WHERE id = $1"),
+            Some(SqlStmtKind::Delete)
+        );
+    }
+
+    #[test]
+    fn classifies_cte_by_outer_statement() {
+        let cte_select = "WITH x AS (SELECT id FROM users) SELECT * FROM x";
+        let cte_delete =
+            "WITH x AS (SELECT id FROM users) DELETE FROM users WHERE id IN (SELECT id FROM x)";
+
+        assert_eq!(classify_sql_kind(cte_select), Some(SqlStmtKind::Select));
+        assert_eq!(classify_sql_kind(cte_delete), Some(SqlStmtKind::Delete));
+    }
+
+    #[test]
+    fn ignores_keywords_inside_strings() {
+        let sql = "UPDATE users SET note = 'DELETE FROM x', active = true";
+        assert_eq!(classify_sql_kind(sql), Some(SqlStmtKind::Update));
+    }
+
+    #[test]
+    fn rejects_sql_keywords_that_do_not_start_a_statement() {
+        assert_eq!(classify_sql_kind("debug SELECT id FROM users"), None);
+        assert_eq!(classify_sql_kind("message: DELETE FROM sessions"), None);
+    }
+
+    #[test]
+    fn classifies_postgres_merge() {
+        let sql = "MERGE INTO orders USING staging_orders ON orders.id = staging_orders.id WHEN MATCHED THEN UPDATE SET status = staging_orders.status";
+
+        assert_eq!(
+            classify_sql_kind(sql).map(|kind| kind.as_str()),
+            Some("MERGE")
+        );
+    }
+
+    #[test]
+    fn classifies_table_touching_utility_statements() {
+        assert_eq!(
+            classify_sql_kind("TRUNCATE TABLE users"),
+            Some(SqlStmtKind::Truncate)
+        );
+        assert_eq!(
+            classify_sql_kind("COPY users (email) FROM STDIN"),
+            Some(SqlStmtKind::Copy)
+        );
+        assert_eq!(
+            classify_sql_kind("LOCK TABLE users IN ACCESS EXCLUSIVE MODE"),
+            Some(SqlStmtKind::Lock)
+        );
+    }
+
+    #[test]
+    fn classifies_postgres_schema_utility_statements() {
+        assert_eq!(
+            classify_sql_kind("CREATE INDEX users_email_idx ON users (email)"),
+            Some(SqlStmtKind::Create)
+        );
+        assert_eq!(
+            classify_sql_kind("ALTER TABLE users DROP COLUMN email"),
+            Some(SqlStmtKind::Alter)
+        );
+        assert_eq!(
+            classify_sql_kind("ALTER VIEW active_users RENAME TO users_active"),
+            Some(SqlStmtKind::Alter)
+        );
+        assert_eq!(
+            classify_sql_kind(
+                "ALTER POLICY tenant_users ON users USING (tenant_id = current_setting('app.tenant_id')::uuid)"
+            ),
+            Some(SqlStmtKind::Alter)
+        );
+        assert_eq!(
+            classify_sql_kind("COMMENT ON COLUMN users.email IS 'legacy'"),
+            Some(SqlStmtKind::Comment)
+        );
+        assert_eq!(
+            classify_sql_kind("GRANT SELECT (email) ON TABLE users TO app"),
+            Some(SqlStmtKind::Grant)
+        );
+        assert_eq!(
+            classify_sql_kind("REVOKE UPDATE (email) ON users FROM app"),
+            Some(SqlStmtKind::Revoke)
+        );
+        assert_eq!(
+            classify_sql_kind("ANALYZE users (email)"),
+            Some(SqlStmtKind::Analyze)
+        );
+        assert_eq!(
+            classify_sql_kind("VACUUM (VERBOSE, ANALYZE) users"),
+            Some(SqlStmtKind::Vacuum)
+        );
+        assert_eq!(
+            classify_sql_kind("REINDEX TABLE users"),
+            Some(SqlStmtKind::Reindex)
+        );
+        assert_eq!(
+            classify_sql_kind("CLUSTER users USING users_email_idx"),
+            Some(SqlStmtKind::Cluster)
+        );
+        assert_eq!(
+            classify_sql_kind("REFRESH MATERIALIZED VIEW active_users"),
+            Some(SqlStmtKind::Refresh)
+        );
+        assert_eq!(
+            classify_sql_kind("DROP TABLE IF EXISTS users"),
+            Some(SqlStmtKind::Drop)
+        );
+    }
+}

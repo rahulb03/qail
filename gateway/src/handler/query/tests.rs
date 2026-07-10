@@ -360,3 +360,124 @@ fn auth_scoped_cache_key_includes_claim_values() {
         auth_scoped_cache_key(&base_scope, &cmd),
         auth_scoped_cache_key(&narrowed_scope, &cmd),
         "claim values must be part of the read cache scope"
+    );
+}
+
+#[test]
+fn auth_scoped_cache_key_canonicalizes_nested_claim_objects() {
+    let cmd = qail_core::ast::Qail::get("orders");
+    let mut left_claims = HashMap::new();
+    left_claims.insert(
+        "scope".to_string(),
+        serde_json::json!({"b": 2, "a": {"z": true, "m": [1, 2]}}),
+    );
+    let mut right_claims = HashMap::new();
+    right_claims.insert(
+        "scope".to_string(),
+        serde_json::json!({"a": {"m": [1, 2], "z": true}, "b": 2}),
+    );
+    let left = crate::auth::AuthContext {
+        user_id: "user-1".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-a".to_string()),
+        claims: left_claims,
+    };
+    let right = crate::auth::AuthContext {
+        user_id: "user-1".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-a".to_string()),
+        claims: right_claims,
+    };
+
+    assert_eq!(
+        auth_scoped_cache_key(&left, &cmd),
+        auth_scoped_cache_key(&right, &cmd)
+    );
+}
+
+#[test]
+fn allow_list_disabled_allows_query() {
+    let allow_list = QueryAllowList::new();
+    let cmd = qail_core::ast::Qail::get("users");
+    assert!(is_query_allowed(&allow_list, &cmd));
+}
+
+#[test]
+fn allow_list_accepts_canonical_qail() {
+    let cmd = qail_core::ast::Qail::get("users")
+        .columns(["id"])
+        .eq("active", true);
+    let mut allow_list = QueryAllowList::new();
+    allow_list.allow(&cmd.to_string());
+    assert!(is_query_allowed(&allow_list, &cmd));
+}
+
+#[test]
+fn allow_list_rejects_unlisted_query() {
+    let cmd = qail_core::ast::Qail::get("users").columns(["id"]);
+    let mut allow_list = QueryAllowList::new();
+    allow_list.allow("get other_table");
+    assert!(!is_query_allowed(&allow_list, &cmd));
+}
+
+// ── Regression: query_complexity is pub(crate) for WS parity ─────
+
+#[test]
+fn query_complexity_simple_query() {
+    let cmd = qail_core::ast::Qail::get("users")
+        .columns(["id"])
+        .eq("active", true);
+    let (depth, filters, joins) = super::query_complexity(&cmd);
+    assert_eq!(depth, 0);
+    assert_eq!(filters, 1);
+    assert_eq!(joins, 0);
+}
+
+#[test]
+fn query_complexity_with_joins() {
+    use qail_core::ast::JoinKind;
+    let cmd = qail_core::ast::Qail::get("orders")
+        .join(JoinKind::Left, "users", "orders.user_id", "users.id")
+        .eq("status", "active")
+        .eq("visible", true);
+    let (depth, filters, joins) = super::query_complexity(&cmd);
+    assert_eq!(depth, 0);
+    assert_eq!(filters, 2);
+    assert_eq!(joins, 1);
+}
+
+#[test]
+fn query_complexity_counts_nested_cte_filters_and_joins() {
+    use qail_core::ast::JoinKind;
+
+    let nested = qail_core::ast::Qail::get("orders")
+        .join(
+            JoinKind::Left,
+            "customers",
+            "orders.customer_id",
+            "customers.id",
+        )
+        .eq("status", "active")
+        .eq("visible", true);
+    let cmd = qail_core::ast::Qail::get("recent_orders").with("recent_orders", nested);
+
+    let (depth, filters, joins) = super::query_complexity(&cmd);
+    assert_eq!(depth, 1);
+    assert_eq!(filters, 2);
+    assert_eq!(joins, 1);
+}
+
+#[test]
+fn query_complexity_counts_source_query_and_set_op_children() {
+    use qail_core::ast::SetOp;
+
+    let mut cmd = qail_core::ast::Qail::add("order_archive");
+    cmd.source_query = Some(Box::new(
+        qail_core::ast::Qail::get("orders").eq("status", "closed"),
+    ));
+    cmd.set_ops.push((
+        SetOp::UnionAll,
+        Box::new(qail_core::ast::Qail::get("legacy_orders").eq("archived", true)),
+    ));
+
+    let (depth, filters, joins) = super::query_complexity(&cmd);
