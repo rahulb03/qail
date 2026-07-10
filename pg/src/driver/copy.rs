@@ -458,3 +458,118 @@ impl PgConnection {
                     );
                 }
             }
+        }
+
+        // Single write - data is already encoded!
+        self.send_copy_data(data).await?;
+
+        // Send CopyDone
+        self.send_copy_done().await?;
+
+        // Wait for CommandComplete
+        let mut affected = 0u64;
+        let mut final_error: Option<PgError> = None;
+        let mut saw_command_complete = false;
+        loop {
+            let msg = self.recv().await?;
+            match msg {
+                BackendMessage::CommandComplete(tag) => {
+                    if saw_command_complete {
+                        return return_with_desync(
+                            self,
+                            PgError::Protocol(
+                                "COPY IN raw received duplicate CommandComplete".to_string(),
+                            ),
+                        );
+                    }
+                    saw_command_complete = true;
+                    if final_error.is_none() {
+                        match parse_affected_rows(&tag) {
+                            Ok(parsed) => affected = parsed,
+                            Err(err) => return return_with_desync(self, err),
+                        }
+                    }
+                }
+                BackendMessage::ReadyForQuery(_) => {
+                    if let Some(err) = final_error {
+                        return Err(err);
+                    }
+                    if !saw_command_complete {
+                        return return_with_desync(
+                            self,
+                            PgError::Protocol(
+                                "COPY IN raw completion missing CommandComplete before ReadyForQuery"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                    return Ok(affected);
+                }
+                BackendMessage::ErrorResponse(err) => {
+                    if final_error.is_none() {
+                        final_error = Some(PgError::QueryServer(err.into()));
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("copy-in raw completion", &other),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Send CopyData message (raw bytes).
+    pub(crate) async fn send_copy_data(&mut self, data: &[u8]) -> PgResult<()> {
+        let total_len = data
+            .len()
+            .checked_add(4)
+            .ok_or_else(|| PgError::Protocol("CopyData frame length overflow".to_string()))?;
+        let len = i32::try_from(total_len)
+            .map_err(|_| PgError::Protocol("CopyData frame exceeds i32::MAX".to_string()))?;
+
+        // CopyData: 'd' + length + data
+        let mut buf = BytesMut::with_capacity(1 + 4 + data.len());
+        buf.extend_from_slice(b"d");
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(data);
+        self.send_bytes(&buf).await?;
+        Ok(())
+    }
+
+    async fn send_copy_done(&mut self) -> PgResult<()> {
+        // CopyDone: 'c' + length (4)
+        self.send_bytes(&[b'c', 0, 0, 0, 4]).await?;
+        Ok(())
+    }
+
+    async fn start_copy_out(&mut self, sql: &str, context: &str) -> PgResult<()> {
+        let bytes = PgEncoder::try_encode_query_string(sql)?;
+        self.send_bytes(&bytes).await?;
+
+        let mut startup_error: Option<PgError> = None;
+        loop {
+            let msg = self.recv().await?;
+            match msg {
+                BackendMessage::CopyOutResponse { .. } => {
+                    if let Some(err) = startup_error {
+                        return return_with_desync(self, err);
+                    }
+                    return Ok(());
+                }
+                BackendMessage::ReadyForQuery(_) => {
+                    return return_with_desync(
+                        self,
+                        startup_error.unwrap_or_else(|| {
+                            PgError::Protocol(format!(
+                                "{} failed before CopyOutResponse (unexpected ReadyForQuery)",
+                                context
+                            ))
+                        }),
+                    );
+                }
+                BackendMessage::ErrorResponse(err) => {
+                    if startup_error.is_none() {
+                        startup_error = Some(PgError::QueryServer(err.into()));

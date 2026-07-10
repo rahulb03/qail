@@ -715,3 +715,122 @@ fn detect_fetch_method(chain: &str) -> FetchMethod {
             b'[' => {
                 bracket += 1;
                 i += 1;
+                continue;
+            }
+            b']' => {
+                bracket = bracket.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            b'{' => {
+                brace += 1;
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                brace = brace.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            b'.' if paren == 0 && bracket == 0 && brace == 0 => {
+                let name_start = skip_ws(bytes, i + 1);
+                let Some((method, mut cursor)) = parse_ident_at_bytes(chain, name_start) else {
+                    i += 1;
+                    continue;
+                };
+                cursor = skip_ws(bytes, cursor);
+
+                if starts_with(bytes, cursor, b"::") {
+                    cursor = skip_ws(bytes, cursor + 2);
+                    if bytes.get(cursor).copied() == Some(b'<') {
+                        if let Some(angle_end) = find_matching_delim(chain, cursor, b'<', b'>') {
+                            cursor = skip_ws(bytes, angle_end + 1);
+                        } else {
+                            i += 1;
+                            continue;
+                        }
+                    }
+                }
+
+                if bytes.get(cursor).copied() != Some(b'(') {
+                    i += 1;
+                    continue;
+                }
+
+                detected = match method {
+                    "fetch_optional" => FetchMethod::FetchOptional,
+                    "fetch_one" => FetchMethod::FetchOne,
+                    "fetch_all" => FetchMethod::FetchAll,
+                    "execute" => FetchMethod::Execute,
+                    _ => detected,
+                };
+
+                i = cursor + 1;
+                continue;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    detected
+}
+
+fn parse_ident_at_bytes(text: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    let mut end = start;
+    while end < bytes.len() && is_ident_byte(bytes[end]) {
+        end += 1;
+    }
+
+    if end == start {
+        None
+    } else {
+        Some((text.get(start..end)?, end))
+    }
+}
+
+fn extract_second_turbofish_type(args: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut angle = 0usize;
+
+    let bytes = args.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            b',' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                if let Some(part) = args.get(start..i) {
+                    parts.push(part.trim().to_string());
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if let Some(part) = args.get(start..) {
+        parts.push(part.trim().to_string());
+    }
+
+    parts
+        .get(1)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
