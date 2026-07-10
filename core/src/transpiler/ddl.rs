@@ -752,3 +752,154 @@ pub fn build_create_table(cmd: &Qail, dialect: Dialect) -> String {
                             let expr = match checked_sql_expr_fragment(
                                 expr,
                                 "generated column expression",
+                            ) {
+                                Ok(expr) => expr,
+                                Err(err) => return err,
+                            };
+                            line.push_str(&format!(" GENERATED ALWAYS AS ({})", expr));
+                        }
+                    }
+                }
+            }
+
+            if constraints.contains(&Constraint::PrimaryKey) && !use_composite_pk {
+                line.push_str(" PRIMARY KEY");
+            }
+            if constraints.contains(&Constraint::Unique) {
+                line.push_str(" UNIQUE");
+            }
+
+            for constraint in constraints {
+                if let Constraint::Check(vals) = constraint
+                    && let Err(err) =
+                        append_column_check_sql(&mut line, name, vals, generator.as_ref())
+                {
+                    return err;
+                }
+                if let Constraint::References(target) = constraint {
+                    line.push_str(" REFERENCES ");
+                    line.push_str(&references_target_to_sql(target, generator.as_ref()));
+                }
+            }
+
+            defs.push(line);
+        }
+    }
+
+    if use_composite_pk {
+        let cols = composite_pk_columns
+            .iter()
+            .map(|c| generator.quote_identifier(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        defs.push(format!("    PRIMARY KEY ({cols})"));
+    }
+
+    for tc in &cmd.table_constraints {
+        let constraint_sql = match table_constraint_to_sql(tc, generator.as_ref(), false) {
+            Ok(sql) => sql,
+            Err(err) => return err,
+        };
+        defs.push(format!("    {}", constraint_sql));
+    }
+
+    sql.push_str(&defs.join(",\n"));
+    sql.push_str("\n)");
+
+    let mut comments = Vec::new();
+    for col in &cmd.columns {
+        if let Expr::Def {
+            name, constraints, ..
+        } = col
+        {
+            for c in constraints {
+                if let Constraint::Comment(text) = c {
+                    comments.push(format!(
+                        "COMMENT ON COLUMN {}.{} IS '{}'",
+                        generator.quote_identifier(&cmd.table),
+                        generator.quote_identifier(name),
+                        text.replace('\'', "''")
+                    ));
+                }
+            }
+        }
+    }
+    if !comments.is_empty() {
+        sql.push_str(";\n");
+        sql.push_str(&comments.join(";\n"));
+    }
+
+    sql
+}
+
+/// Generate ALTER TABLE SQL.
+pub fn build_alter_table(cmd: &Qail, dialect: Dialect) -> String {
+    let generator = dialect.generator();
+    let mut stmts = Vec::new();
+    let table_name = generator.quote_identifier(&cmd.table);
+
+    for col in &cmd.columns {
+        match col {
+            Expr::Mod { kind, col } => match kind {
+                ModKind::Add => {
+                    if let Expr::Def {
+                        name,
+                        data_type,
+                        constraints,
+                    } = col.as_ref()
+                    {
+                        let sql_type = data_type_to_sql(data_type);
+                        let mut line = format!(
+                            "ALTER TABLE {} ADD COLUMN {} {}",
+                            table_name,
+                            generator.quote_identifier(name),
+                            sql_type
+                        );
+
+                        let is_nullable = constraints.contains(&Constraint::Nullable);
+                        if !is_nullable {
+                            line.push_str(" NOT NULL");
+                        }
+
+                        if constraints.contains(&Constraint::Unique) {
+                            line.push_str(" UNIQUE");
+                        }
+                        stmts.push(line);
+                    }
+                }
+                ModKind::Drop => {
+                    if let Expr::Named(name) = col.as_ref() {
+                        stmts.push(format!(
+                            "ALTER TABLE {} DROP COLUMN {}",
+                            table_name,
+                            generator.quote_identifier(name)
+                        ));
+                    }
+                }
+            },
+            Expr::Named(rename_expr) if rename_expr.contains(" -> ") => {
+                let parts: Vec<&str> = rename_expr.split(" -> ").collect();
+                if parts.len() == 2 {
+                    let old_name = parts[0].trim();
+                    let new_name = parts[1].trim();
+                    stmts.push(format!(
+                        "ALTER TABLE {} RENAME COLUMN {} TO {}",
+                        table_name,
+                        generator.quote_identifier(old_name),
+                        generator.quote_identifier(new_name)
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    stmts.join(";\n")
+}
+
+/// Generate CREATE INDEX SQL.
+pub fn build_create_index(cmd: &Qail, dialect: Dialect) -> String {
+    let generator = dialect.generator();
+    match &cmd.index_def {
+        Some(idx) => {
+            if idx.columns.is_empty() {
+                return "/* ERROR: CREATE INDEX requires at least one column */".to_string();

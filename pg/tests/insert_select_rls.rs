@@ -206,3 +206,107 @@ fn scoped_values_inserts_keep_rendering() {
     setup();
     let tenant = RlsContext::tenant("tenant-a");
     let update = [("status", Expr::Named("EXCLUDED.status".into()))];
+    let values = || {
+        Qail::add(TARGET)
+            .set_value("id", 1)
+            .set_value("status", "ok")
+    };
+    let cases: Vec<(&str, Qail, &str)> = vec![
+        (
+            "named + returning",
+            values().with_rls(&tenant).unwrap().returning(["id"]),
+            "tenant-a",
+        ),
+        (
+            "forged tenant restamped",
+            values()
+                .set_value("tenant_id", "tenant-b")
+                .with_rls(&tenant)
+                .unwrap(),
+            "tenant-a",
+        ),
+        (
+            "conflict update then scope",
+            values()
+                .on_conflict_update(&["id"], &update)
+                .with_rls(&tenant)
+                .unwrap(),
+            "tenant-a",
+        ),
+        (
+            "scope then conflict update",
+            values()
+                .with_rls(&tenant)
+                .unwrap()
+                .on_conflict_update(&["id"], &update),
+            "tenant-a",
+        ),
+        (
+            "scope then conflict nothing",
+            values()
+                .with_rls(&tenant)
+                .unwrap()
+                .on_conflict_nothing(&["id"]),
+            "tenant-a",
+        ),
+        (
+            "column added after scope",
+            values().with_rls(&tenant).unwrap().set_value("note", "x"),
+            "tenant-a",
+        ),
+        (
+            "tenant and owner",
+            Qail::add(OWNED)
+                .set_value("id", 1)
+                .with_rls(&RlsContext::tenant("tenant-a").with_user("user-1"))
+                .unwrap(),
+            "user-1",
+        ),
+        (
+            "positional columns",
+            Qail::add(TARGET)
+                .columns(["id", "tenant_id"])
+                .values([Value::Int(1), Value::String("tenant-b".into())])
+                .with_rls(&tenant)
+                .unwrap(),
+            "tenant-a",
+        ),
+    ];
+    for (name, cmd, expected) in cases {
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd)
+            .unwrap_or_else(|error| panic!("{name}: native rejected: {error}"));
+        assert!(
+            params
+                .iter()
+                .any(|p| p.as_deref() == Some(expected.as_bytes())),
+            "{name}: {sql} {params:?}"
+        );
+        assert!(
+            params
+                .iter()
+                .all(|p| p.as_deref() != Some(b"tenant-b".as_slice())),
+            "{name}: {sql}"
+        );
+        let preview = cmd.to_sql();
+        assert!(preview.starts_with("INSERT INTO"), "{name}: {preview}");
+    }
+
+    let global = values().with_rls(&RlsContext::global()).unwrap();
+    AstEncoder::encode_cmd_sql(&global).expect("global scope renders");
+    assert!(global.to_sql().starts_with("INSERT INTO"));
+}
+
+fn mutated_inserts() -> Vec<(&'static str, Qail)> {
+    let scoped = insert(TARGET, &["id"], &["id"])
+        .returning(["id", "tenant_id"])
+        .with_rls(&RlsContext::tenant("tenant-a"))
+        .unwrap();
+    let mut cases = Vec::new();
+    let mut cmd = scoped.clone();
+    cmd.source_query.as_mut().unwrap().cages.clear();
+    cases.push(("removed source filters", cmd));
+    let mut cmd = scoped.clone();
+    cmd.source_query.as_mut().unwrap().columns[1] = Expr::Named("tenant_id".into());
+    cases.push(("replaced stamp with source column", cmd));
+    let mut cmd = scoped.clone();
+    cmd.source_query.as_mut().unwrap().columns[1] = Expr::Literal(Value::String("tenant-b".into()));

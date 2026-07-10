@@ -966,3 +966,326 @@ impl Qail {
             Expr::Case {
                 when_clauses,
                 else_value,
+                ..
+            } => {
+                for (condition, then_expr) in when_clauses {
+                    Self::scope_condition_nested_rls(condition, ctx)?;
+                    Self::scope_expr_nested_rls(then_expr, ctx)?;
+                }
+                if let Some(expr) = else_value {
+                    Self::scope_expr_nested_rls(expr, ctx)?;
+                }
+            }
+            Expr::FunctionCall { args, .. } => {
+                for expr in args {
+                    Self::scope_expr_nested_rls(expr, ctx)?;
+                }
+            }
+            Expr::SpecialFunction { args, .. } => {
+                for (_, expr) in args {
+                    Self::scope_expr_nested_rls(expr, ctx)?;
+                }
+            }
+            Expr::Binary { left, right, .. } => {
+                Self::scope_expr_nested_rls(left, ctx)?;
+                Self::scope_expr_nested_rls(right, ctx)?;
+            }
+            Expr::Literal(value) => Self::scope_value_nested_rls(value, ctx)?,
+            Expr::ArrayConstructor { elements, .. } | Expr::RowConstructor { elements, .. } => {
+                for expr in elements {
+                    Self::scope_expr_nested_rls(expr, ctx)?;
+                }
+            }
+            Expr::Subscript { expr, index, .. } => {
+                Self::scope_expr_nested_rls(expr, ctx)?;
+                Self::scope_expr_nested_rls(index, ctx)?;
+            }
+            Expr::ArraySlice {
+                expr, lower, upper, ..
+            } => {
+                Self::scope_expr_nested_rls(expr, ctx)?;
+                for bound in [lower, upper].into_iter().flatten() {
+                    Self::scope_expr_nested_rls(bound, ctx)?;
+                }
+            }
+            Expr::FieldAccess { expr, .. } => Self::scope_expr_nested_rls(expr, ctx)?,
+            Expr::Subquery { query, .. } | Expr::Exists { query, .. } => {
+                Self::scope_boxed_query_rls(query, ctx)?;
+            }
+            Expr::Star
+            | Expr::Named(_)
+            | Expr::Aliased { .. }
+            | Expr::Def { .. }
+            | Expr::JsonAccess { .. }
+            | Expr::Default => {}
+        }
+
+        Ok(())
+    }
+
+    fn scope_embedded_expr_rls(&mut self, ctx: &RlsContext) -> QailBuildResult<()> {
+        for expr in &mut self.columns {
+            Self::scope_expr_nested_rls(expr, ctx)?;
+        }
+        for expr in &mut self.distinct_on {
+            Self::scope_expr_nested_rls(expr, ctx)?;
+        }
+        if let Some(returning) = &mut self.returning {
+            for expr in returning {
+                Self::scope_expr_nested_rls(expr, ctx)?;
+            }
+        }
+        for cage in &mut self.cages {
+            for condition in &mut cage.conditions {
+                Self::scope_condition_nested_rls(condition, ctx)?;
+            }
+        }
+        for condition in &mut self.having {
+            Self::scope_condition_nested_rls(condition, ctx)?;
+        }
+        for join in &mut self.joins {
+            if let Some(conditions) = &mut join.on {
+                for condition in conditions {
+                    Self::scope_condition_nested_rls(condition, ctx)?;
+                }
+            }
+        }
+        if let Some(on_conflict) = &mut self.on_conflict {
+            for condition in &mut on_conflict.where_conditions {
+                Self::scope_condition_nested_rls(condition, ctx)?;
+            }
+        }
+        if let Some(on_conflict) = &mut self.on_conflict
+            && let crate::ast::ConflictAction::DoUpdate { assignments } = &mut on_conflict.action
+        {
+            for (_, expr) in assignments {
+                Self::scope_expr_nested_rls(expr, ctx)?;
+            }
+        }
+        if let Some(merge) = &mut self.merge {
+            for condition in &mut merge.on {
+                Self::scope_condition_nested_rls(condition, ctx)?;
+            }
+            for clause in &mut merge.clauses {
+                for condition in &mut clause.condition {
+                    Self::scope_condition_nested_rls(condition, ctx)?;
+                }
+                match &mut clause.action {
+                    MergeAction::Update { assignments } => {
+                        for (_, expr) in assignments {
+                            Self::scope_expr_nested_rls(expr, ctx)?;
+                        }
+                    }
+                    MergeAction::Insert { values, .. } => {
+                        for expr in values {
+                            Self::scope_expr_nested_rls(expr, ctx)?;
+                        }
+                    }
+                    MergeAction::Delete | MergeAction::DoNothing => {}
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn scope_update_tenant(self, tenant_col: &str, ctx: &RlsContext) -> QailBuildResult<Self> {
+        self.reject_tenant_payload_mutation(tenant_col)?;
+        let condition_col = self.primary_tenant_condition_col(tenant_col);
+        Ok(self.scope_to_tenant(&condition_col, ctx))
+    }
+
+    fn scope_update_global(self, tenant_col: &str) -> QailBuildResult<Self> {
+        self.reject_tenant_payload_mutation(tenant_col)?;
+        let condition_col = self.primary_tenant_condition_col(tenant_col);
+        Ok(self.scope_to_global(&condition_col))
+    }
+
+    fn reject_tenant_payload_mutation(&self, tenant_col: &str) -> QailBuildResult<()> {
+        let assigns_tenant = self
+            .cages
+            .iter()
+            .filter(|cage| matches!(cage.kind, CageKind::Payload))
+            .flat_map(|cage| cage.conditions.iter())
+            .any(|cond| expr_named_eq(assignment_target_base(&cond.left), tenant_col));
+
+        if assigns_tenant {
+            return Err(QailBuildError::RlsTenantColumnMutationDenied {
+                table: self.table.clone(),
+                tenant_column: tenant_col.to_string(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Inject a `WHERE tenant_col = scope_id` filter for reads.
+    ///
+    /// Adds the condition to the existing Filter cage (AND), or creates
+    /// a new one. Uses the same pattern as `.filter()`.
+    fn scope_to_tenant(self, tenant_col: &str, ctx: &RlsContext) -> Self {
+        self.scope_to_value(tenant_col, Value::String(ctx.tenant_id.clone()))
+    }
+
+    /// Inject a `WHERE col = value` filter, ANDed into the existing Filter cage.
+    fn scope_to_value(self, col: &str, value: Value) -> Self {
+        self.scope_to_condition(make_named_condition(col, value))
+    }
+
+    fn scope_to_condition(mut self, condition: Condition) -> Self {
+        let col = match &condition.left {
+            Expr::Named(name) => name.clone(),
+            _ => String::new(),
+        };
+        let primary = self.primary_relation_qualifier();
+        let joined = self.join_qualifiers();
+
+        // Try to append to existing filter cage. Replace only a predicate on
+        // the SAME relation's scope column — a `b.tenant_id` predicate from a
+        // CROSS-joined relation must survive an `a.tenant_id` injection.
+        let existing = self
+            .cages
+            .iter_mut()
+            .find(|c| matches!(c.kind, CageKind::Filter) && c.logical_op == LogicalOp::And);
+
+        if let Some(cage) = existing {
+            cage.conditions.retain(|cond| {
+                !matches!(&cond.left, Expr::Named(existing)
+                    if same_scoped_column(existing, &col, &primary, &joined))
+            });
+            cage.conditions.push(condition);
+        } else {
+            self.cages.push(Cage {
+                kind: CageKind::Filter,
+                conditions: vec![condition],
+                logical_op: LogicalOp::And,
+            });
+        }
+
+        self
+    }
+
+    /// Alias if the primary relation has one, else its base name.
+    fn primary_relation_qualifier(&self) -> String {
+        let (base, alias) = split_table_reference(&self.table);
+        alias.unwrap_or(base).to_string()
+    }
+
+    /// Normalized qualifier (alias or base name) of every JOINed relation.
+    fn join_qualifiers(&self) -> Vec<String> {
+        self.joins
+            .iter()
+            .map(|join| {
+                let (base, alias) = split_table_reference(&join.table);
+                normalize_ident(alias.unwrap_or(base))
+            })
+            .collect()
+    }
+
+    fn primary_tenant_condition_col(&self, tenant_col: &str) -> String {
+        // ALWAYS qualify with the alias (if any) or the base table name.
+        // A bare `tenant_col` is ambiguous the moment the query joins any
+        // other table that carries the same column — Postgres rejects the
+        // whole statement with 42702 ("column reference is ambiguous"),
+        // which took down every joined read/update under `with_rls` the
+        // first time the scope registries went live in production
+        // (articles, app_chat, admin order lists, 2026-08-24). Qualifying
+        // unconditionally is always-valid SQL, including UPDATE/DELETE
+        // WHERE clauses.
+        let (base, alias) = split_table_reference(&self.table);
+        let qualifier = alias.unwrap_or(base);
+        if qualifier.is_empty() {
+            tenant_col.to_string()
+        } else {
+            format!("{qualifier}.{tenant_col}")
+        }
+    }
+
+    /// Inject a `WHERE tenant_col IS NULL` filter for global/platform reads.
+    /// Same qualifier-aware de-duplication as the tenant path.
+    fn scope_to_global(self, tenant_col: &str) -> Self {
+        self.scope_to_condition(Self::scope_condition(tenant_col, None))
+    }
+
+    /// Auto-set tenant scope in INSERT/UPSERT payload.
+    ///
+    /// Adds the tenant column to the Payload cage so the scope id
+    /// is always included in INSERT statements.
+    fn scope_insert_tenant(self, tenant_col: &str, ctx: &RlsContext) -> QailBuildResult<Self> {
+        self.scope_insert_value(tenant_col, Value::String(ctx.tenant_id.clone()))
+    }
+
+    /// Auto-set `tenant_col = NULL` in INSERT/UPSERT payload for global rows.
+    fn scope_insert_global(self, tenant_col: &str) -> QailBuildResult<Self> {
+        self.scope_insert_value(tenant_col, Value::Null)
+    }
+
+    fn scope_insert_value(
+        mut self,
+        tenant_col: &str,
+        tenant_value: Value,
+    ) -> QailBuildResult<Self> {
+        // PostgreSQL discards supplied values for identity columns under
+        // USER VALUE, for VALUES and SELECT sources alike: refuse before
+        // either source is stamped.
+        if self.overriding == Some(OverridingKind::UserValue) {
+            return Err(QailBuildError::RlsInsertOverridingUserValueDenied {
+                table: self.table,
+                column: tenant_col.to_string(),
+            });
+        }
+        if self.source_query.is_some() {
+            return self.scope_insert_select_value(tenant_col, tenant_value);
+        }
+
+        let payload_idx = self
+            .cages
+            .iter()
+            .position(|c| matches!(c.kind, CageKind::Payload));
+
+        let Some(idx) = payload_idx else {
+            self.cages.push(Cage {
+                kind: CageKind::Payload,
+                conditions: vec![make_named_condition(tenant_col, tenant_value)],
+                logical_op: LogicalOp::And,
+            });
+            return Ok(self);
+        };
+
+        let positional = payload_is_positional(&self.cages[idx]);
+        if positional {
+            if self.columns.is_empty() {
+                return Err(QailBuildError::RlsInsertRequiresExplicitColumns {
+                    table: self.table,
+                    tenant_column: tenant_col.to_string(),
+                });
+            }
+
+            if let Some(col_idx) = self
+                .columns
+                .iter()
+                .position(|expr| expr_named_eq(expr, tenant_col))
+            {
+                let placeholder = format!("${}", col_idx + 1);
+                let cage = &mut self.cages[idx];
+                if let Some(cond) = cage
+                    .conditions
+                    .iter_mut()
+                    .find(|cond| expr_named_eq(&cond.left, &placeholder))
+                {
+                    cond.value = tenant_value;
+                    cond.op = Operator::Eq;
+                    cond.is_array_unnest = false;
+                } else {
+                    cage.conditions
+                        .push(make_positional_condition(col_idx, tenant_value));
+                }
+                return Ok(self);
+            }
+
+            if !self.columns.is_empty() {
+                self.columns.push(Expr::Named(tenant_col.to_string()));
+                let idx_col = self.columns.len() - 1;
+                let cage = &mut self.cages[idx];
+                cage.conditions
+                    .push(make_positional_condition(idx_col, tenant_value));
