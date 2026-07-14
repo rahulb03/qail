@@ -431,3 +431,112 @@ impl PooledConnection {
         access_ctx: &AccessContext,
         access_policy: &AccessPolicy,
     ) -> PgResult<Vec<PgRow>> {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.fetch_all_cached_with_format(cmd, result_format).await
+    }
+
+    /// Execute a checked QAIL command using the uncached pooled path.
+    pub async fn fetch_all_uncached_checked(
+        &mut self,
+        cmd: &Qail,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Vec<PgRow>> {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.fetch_all_uncached(cmd).await
+    }
+
+    /// Execute a checked QAIL command using the uncached pooled path with explicit format.
+    pub async fn fetch_all_uncached_with_format_checked(
+        &mut self,
+        cmd: &Qail,
+        result_format: ResultFormat,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Vec<PgRow>> {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.fetch_all_uncached_with_format(cmd, result_format)
+            .await
+    }
+
+    /// Execute a checked QAIL command using the fast pooled path.
+    pub async fn fetch_all_fast_checked(
+        &mut self,
+        cmd: &Qail,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Vec<PgRow>> {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.fetch_all_fast(cmd).await
+    }
+
+    /// Execute a checked QAIL command using the fast pooled path with explicit format.
+    pub async fn fetch_all_fast_with_format_checked(
+        &mut self,
+        cmd: &Qail,
+        result_format: ResultFormat,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Vec<PgRow>> {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.fetch_all_fast_with_format(cmd, result_format).await
+    }
+
+    /// Execute a checked QAIL command under an already prepared RLS setup string.
+    pub async fn fetch_all_with_rls_checked(
+        &mut self,
+        cmd: &Qail,
+        rls_sql: &str,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Vec<PgRow>> {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.fetch_all_with_rls(cmd, rls_sql).await
+    }
+
+    /// Execute a checked QAIL command under RLS with an explicit result format.
+    pub async fn fetch_all_with_rls_with_format_checked(
+        &mut self,
+        cmd: &Qail,
+        rls_sql: &str,
+        result_format: ResultFormat,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Vec<PgRow>> {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.fetch_all_with_rls_with_format(cmd, rls_sql, result_format)
+            .await
+    }
+
+    /// Export checked data using AST-native COPY TO STDOUT.
+    pub async fn copy_export_checked(
+        &mut self,
+        cmd: &Qail,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Vec<Vec<String>>> {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.copy_export(cmd).await
+    }
+
+    /// Stream a checked AST-native COPY export as raw chunks.
+    pub async fn copy_export_stream_raw_checked<F, Fut>(
+        &mut self,
+        cmd: &Qail,
+        on_chunk: F,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<()>
+    where
+        F: FnMut(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = PgResult<()>>,
+    {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.copy_export_stream_raw(cmd, on_chunk).await
+    }
+
+    /// Stream a checked AST-native COPY export as parsed rows.
+    pub async fn copy_export_stream_rows_checked<F>(
+        &mut self,
+        cmd: &Qail,
+        on_row: F,
