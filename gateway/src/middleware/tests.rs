@@ -200,3 +200,104 @@ fn error_code_validation_error_is_400() {
 
 #[test]
 fn error_code_bad_request_codes_are_400() {
+    for code in [
+        "EMPTY_QUERY",
+        "EMPTY_BATCH",
+        "DECODE_ERROR",
+        "UNSUPPORTED_ACTION",
+        "INVALID_BRANCH_NAME",
+        "MISSING_TXN_ID",
+        "INVALID_TXN_ID",
+        "INVALID_SAVEPOINT_NAME",
+        "TXN_REJECTED",
+        "TENANT_GUARD_PROJECTION",
+        "ENCODE_ERROR",
+        "MISSING_VECTOR",
+        "MISSING_VECTOR_SIZE",
+        "MISSING_POINT_ID",
+        "INVALID_POINT_ID",
+        "INVALID_VECTOR",
+        "INVALID_VECTOR_SIZE",
+        "INVALID_QDRANT_PAYLOAD",
+    ] {
+        let err = ApiError::bad_request(code, "test");
+        assert_eq!(
+            err.status_code(),
+            StatusCode::BAD_REQUEST,
+            "{} should be 400",
+            code
+        );
+    }
+}
+
+#[test]
+fn error_code_conflict_is_409() {
+    let err = ApiError::with_code("CONFLICT", "dup");
+    assert_eq!(err.status_code(), StatusCode::CONFLICT);
+    let err = ApiError::with_code("TXN_SESSION_EXPIRED", "expired");
+    assert_eq!(err.status_code(), StatusCode::CONFLICT);
+    let err = ApiError::with_code("TXN_STATEMENT_LIMIT", "too many");
+    assert_eq!(err.status_code(), StatusCode::CONFLICT);
+}
+
+#[test]
+fn error_code_query_error_is_500() {
+    let err = ApiError::with_code("QUERY_ERROR", "fail");
+    assert_eq!(err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[test]
+fn error_code_expensive_is_422() {
+    let err = ApiError::with_code("QUERY_TOO_EXPENSIVE", "cost");
+    assert_eq!(err.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[test]
+fn error_code_complex_is_422() {
+    let err = ApiError::with_code("QUERY_TOO_COMPLEX", "depth");
+    assert_eq!(err.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[test]
+fn error_code_unauthorized_is_401() {
+    assert_eq!(
+        ApiError::auth_error("test").status_code(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[test]
+fn error_code_forbidden_variants_are_403() {
+    for code in [
+        "FORBIDDEN",
+        "QUERY_NOT_ALLOWED",
+        "POLICY_DENIED",
+        "ACTION_DENIED",
+    ] {
+        let err = ApiError::with_code(code, "test");
+        assert_eq!(
+            err.status_code(),
+            StatusCode::FORBIDDEN,
+            "{} should be 403",
+            code
+        );
+    }
+}
+
+#[test]
+fn error_code_not_found_is_404() {
+    assert_eq!(
+        ApiError::not_found("resource").status_code(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[test]
+fn error_code_connection_errors_are_503() {
+    for code in [
+        "CONNECTION_ERROR",
+        "POOL_BACKPRESSURE",
+        "QDRANT_NOT_CONFIGURED",
+        "QDRANT_CONNECTION_ERROR",
+        "BINARY_REQUIRES_ALLOW_LIST",
+    ] {
