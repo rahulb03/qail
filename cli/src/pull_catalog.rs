@@ -236,3 +236,122 @@ async fn foreign_type_names(
     Ok(out)
 }
 
+/// Resolve a pulled column type against `format_type` output.
+///
+/// Returns the type to emit and whether it is the exact declared type. When
+/// the information_schema mapping normalized the type (json→jsonb, char→varchar,
+/// lost typmods, ...) the exact spelling is parsed back; when no `ColumnType`
+/// reproduces the declared type, the mapping is kept and `false` is returned
+/// so the caller reports the loss instead of hiding it.
+pub(crate) fn exact_column_type(mapped: ColumnType, formatted: &str) -> (ColumnType, bool) {
+    let target = normalize_type_text(formatted);
+    if canonical_pg_type(&mapped) == target {
+        return (mapped, true);
+    }
+    if let Ok(parsed) = formatted.parse::<ColumnType>()
+        && canonical_pg_type(&parsed) == target
+        && parsed
+            .to_pg_type()
+            .parse::<ColumnType>()
+            .is_ok_and(|again| again == parsed)
+    {
+        return (parsed, true);
+    }
+    (mapped, false)
+}
+
+fn normalize_type_text(raw: &str) -> String {
+    let mut base = raw.trim();
+    let mut dims = 0usize;
+    while let Some(stripped) = base.strip_suffix("[]") {
+        base = stripped.trim_end();
+        dims += 1;
+    }
+    let mut out = match base
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+    {
+        // Quoted identifiers are case-sensitive.
+        Some(inner) if !inner.is_empty() => inner.replace("\"\"", "\""),
+        _ => base
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase(),
+    };
+    for _ in 0..dims {
+        out.push_str("[]");
+    }
+    out
+}
+
+/// `format_type` spelling of a `ColumnType`.
+pub(crate) fn canonical_pg_type(ty: &ColumnType) -> String {
+    match ty {
+        ColumnType::Uuid => "uuid".to_string(),
+        ColumnType::Text => "text".to_string(),
+        ColumnType::Varchar(None) => "character varying".to_string(),
+        ColumnType::Varchar(Some(len)) => format!("character varying({len})"),
+        ColumnType::Int | ColumnType::Serial => "integer".to_string(),
+        ColumnType::BigInt | ColumnType::BigSerial => "bigint".to_string(),
+        ColumnType::Bool => "boolean".to_string(),
+        ColumnType::Float => "double precision".to_string(),
+        ColumnType::Decimal(None) => "numeric".to_string(),
+        ColumnType::Decimal(Some((p, s))) => format!("numeric({p},{s})"),
+        ColumnType::Jsonb => "jsonb".to_string(),
+        ColumnType::Timestamp => "timestamp without time zone".to_string(),
+        ColumnType::Timestamptz => "timestamp with time zone".to_string(),
+        ColumnType::Date => "date".to_string(),
+        ColumnType::Time => "time without time zone".to_string(),
+        ColumnType::Bytea => "bytea".to_string(),
+        ColumnType::Array(inner) => format!("{}[]", canonical_pg_type(inner)),
+        ColumnType::Enum { name, .. } => name.clone(),
+        ColumnType::Range(raw) => canonical_raw_type(raw),
+        ColumnType::Interval => "interval".to_string(),
+        ColumnType::Cidr => "cidr".to_string(),
+        ColumnType::Inet => "inet".to_string(),
+        ColumnType::MacAddr => "macaddr".to_string(),
+    }
+}
+
+fn canonical_raw_type(raw: &str) -> String {
+    let lower = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let with_args = |prefix: &str, replacement: &str, suffix: &str| -> Option<String> {
+        let args = lower.strip_prefix(prefix)?.strip_prefix('(')?;
+        Some(format!("{replacement}({args}{suffix}"))
+    };
+    match lower.as_str() {
+        "timetz" => return "time with time zone".to_string(),
+        "varbit" => return "bit varying".to_string(),
+        _ => {}
+    }
+    if let Some(out) = with_args("varchar", "character varying", "") {
+        return out;
+    }
+    if let Some(out) = with_args("varbit", "bit varying", "") {
+        return out;
+    }
+    if let Some(out) = with_args("decimal", "numeric", "") {
+        return out;
+    }
+    // `TIMESTAMP(3)` → `timestamp(3) without time zone`; the precision group
+    // is the whole argument list for these types.
+    for (prefix, replacement, zone) in [
+        ("timestamptz", "timestamp", " with time zone"),
+        ("timestamp", "timestamp", " without time zone"),
+        ("timetz", "time", " with time zone"),
+        ("time", "time", " without time zone"),
+    ] {
+        if let Some(args) = lower
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix('('))
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            return format!("{replacement}({args}){zone}");
+        }
+    }
+    lower

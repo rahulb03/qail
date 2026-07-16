@@ -238,3 +238,123 @@ impl PgConnection {
                         let err = PgError::Connection(
                             "Server accepted GSSENCRequest but GSSAPI encryption requires \
                              feature enterprise-gssapi on Linux"
+                                .to_string(),
+                        );
+                        metrics::histogram!(
+                            "qail_pg_connect_duration_seconds",
+                            "transport" => CONNECT_TRANSPORT_GSSENC,
+                            "backend" => CONNECT_BACKEND_TOKIO,
+                            "outcome" => "error"
+                        )
+                        .record(connect_started.elapsed().as_secs_f64());
+                        metrics::counter!(
+                            "qail_pg_connect_failure_total",
+                            "transport" => CONNECT_TRANSPORT_GSSENC,
+                            "backend" => CONNECT_BACKEND_TOKIO,
+                            "error_kind" => super::helpers::connect_error_kind(&err)
+                        )
+                        .increment(1);
+                        return Err(err);
+                    }
+                }
+                Ok(GssEncNegotiationResult::Rejected)
+                | Ok(GssEncNegotiationResult::ServerError) => {
+                    if gss_enc_mode == GssEncMode::Require {
+                        return Err(PgError::Connection(
+                            "gssencmode=require but server rejected GSSENCRequest".to_string(),
+                        ));
+                    }
+                    // gss_enc_mode == Prefer — fall through to TLS / plain
+                }
+                Err(e) => {
+                    if gss_enc_mode == GssEncMode::Require {
+                        return Err(e);
+                    }
+                    // gss_enc_mode == Prefer — connection error, fall through
+                    tracing::debug!(
+                        host = %host,
+                        port = %port,
+                        error = %e,
+                        "gssenc_prefer_fallthrough"
+                    );
+                }
+            }
+        }
+
+        // ── Phase 2: TLS / plain per sslmode ──────────────────────────
+        match tls_mode {
+            TlsMode::Disable => {
+                Self::connect_with_password_and_auth_and_gss(ConnectParams {
+                    host,
+                    port,
+                    user,
+                    database,
+                    password,
+                    auth_settings: auth,
+                    gss_token_provider,
+                    io_uring,
+                    protocol_minor: Self::default_protocol_minor(),
+                    startup_params: startup_params.clone(),
+                })
+                .await
+            }
+            TlsMode::Require => {
+                Self::connect_tls_with_auth_and_gss(
+                    ConnectParams {
+                        host,
+                        port,
+                        user,
+                        database,
+                        password,
+                        auth_settings: auth,
+                        gss_token_provider,
+                        io_uring,
+                        protocol_minor: Self::default_protocol_minor(),
+                        startup_params: startup_params.clone(),
+                    },
+                    tls_ca_cert_pem.as_deref(),
+                )
+                .await
+            }
+            TlsMode::Prefer => {
+                match Self::connect_tls_with_auth_and_gss(
+                    ConnectParams {
+                        host,
+                        port,
+                        user,
+                        database,
+                        password,
+                        auth_settings: auth,
+                        gss_token_provider: gss_token_provider.clone(),
+                        io_uring,
+                        protocol_minor: Self::default_protocol_minor(),
+                        startup_params: startup_params.clone(),
+                    },
+                    tls_ca_cert_pem.as_deref(),
+                )
+                .await
+                {
+                    Ok(conn) => Ok(conn),
+                    // Exact-sentinel match: only the SSLRequest-rejected case
+                    // may fall back to plaintext. Handshake and certificate
+                    // failures propagate and fail closed.
+                    Err(e) if e.is_tls_unsupported_by_server() => {
+                        Self::connect_with_password_and_auth_and_gss(ConnectParams {
+                            host,
+                            port,
+                            user,
+                            database,
+                            password,
+                            auth_settings: auth,
+                            gss_token_provider,
+                            io_uring,
+                            protocol_minor: Self::default_protocol_minor(),
+                            startup_params: startup_params.clone(),
+                        })
+                        .await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }

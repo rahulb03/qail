@@ -569,3 +569,117 @@ fn parse_gateway(root: &toml::Table) -> ConfigResult<Option<GatewayConfig>> {
 
     cfg.cache = if let Some(cache_tbl) = nested_table(tbl, "gateway", "cache")? {
         let mut cache = CacheConfig::default();
+        if let Some(v) = opt_bool(cache_tbl, "gateway.cache", "enabled")? {
+            cache.enabled = v;
+        }
+        if let Some(v) = opt_usize(cache_tbl, "gateway.cache", "max_entries")? {
+            cache.max_entries = v;
+        }
+        if let Some(v) = opt_u64(cache_tbl, "gateway.cache", "ttl_secs")? {
+            cache.ttl_secs = v;
+        }
+        Some(cache)
+    } else {
+        None
+    };
+
+    Ok(Some(cfg))
+}
+
+fn parse_access(root: &toml::Table) -> ConfigResult<Option<AccessPolicyConfig>> {
+    let Some(tbl) = subtable(root, "access")? else {
+        return Ok(None);
+    };
+
+    let mut cfg = AccessPolicyConfig::default();
+    if let Some(v) = opt_bool(tbl, "access", "enabled")? {
+        cfg.enabled = v;
+    }
+    cfg.path = opt_string(tbl, "access", "path")?;
+
+    if cfg.enabled && cfg.path.is_none() {
+        return Err(ConfigError::Invalid(
+            "access.path is required when access.enabled is true".to_string(),
+        ));
+    }
+
+    Ok(Some(cfg))
+}
+
+fn parse_sync(root: &toml::Table) -> ConfigResult<Vec<SyncRule>> {
+    let Some(value) = root.get("sync") else {
+        return Ok(Vec::new());
+    };
+
+    let arr = value
+        .as_array()
+        .ok_or_else(|| ConfigError::Invalid("sync must be an array of tables".to_string()))?;
+
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let path = format!("sync[{idx}]");
+        let tbl = item
+            .as_table()
+            .ok_or_else(|| ConfigError::Invalid(format!("{path} must be a table")))?;
+
+        out.push(SyncRule {
+            source_table: required_string(tbl, &path, "source_table")?,
+            target_collection: required_string(tbl, &path, "target_collection")?,
+            trigger_column: opt_string(tbl, &path, "trigger_column")?,
+            embedding_model: opt_string(tbl, &path, "embedding_model")?,
+        });
+    }
+
+    Ok(out)
+}
+
+fn subtable<'a>(root: &'a toml::Table, section: &str) -> ConfigResult<Option<&'a toml::Table>> {
+    match root.get(section) {
+        None => Ok(None),
+        Some(value) => value.as_table().map(Some).ok_or_else(|| {
+            ConfigError::Invalid(format!("{section} must be a table (e.g. [{section}])"))
+        }),
+    }
+}
+
+fn nested_table<'a>(
+    table: &'a toml::Table,
+    parent: &str,
+    key: &str,
+) -> ConfigResult<Option<&'a toml::Table>> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_table()
+            .map(Some)
+            .ok_or_else(|| ConfigError::Invalid(format!("{parent}.{key} must be a table"))),
+    }
+}
+
+fn required_string(table: &toml::Table, section: &str, key: &str) -> ConfigResult<String> {
+    opt_string(table, section, key)?
+        .ok_or_else(|| ConfigError::Invalid(format!("{section}.{key} is required")))
+}
+
+fn opt_string(table: &toml::Table, section: &str, key: &str) -> ConfigResult<Option<String>> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(|s| Some(s.to_string()))
+            .ok_or_else(|| ConfigError::Invalid(format!("{section}.{key} must be a string"))),
+    }
+}
+
+fn opt_bool(table: &toml::Table, section: &str, key: &str) -> ConfigResult<Option<bool>> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| ConfigError::Invalid(format!("{section}.{key} must be a boolean"))),
+    }
+}
+
+fn opt_usize(table: &toml::Table, section: &str, key: &str) -> ConfigResult<Option<usize>> {
+    match table.get(key) {
