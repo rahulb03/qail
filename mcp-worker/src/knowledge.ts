@@ -147,3 +147,152 @@ function qailVersion(): string {
  * `use` and `using` were removed after the check because the index does keep
  * them, and `using` is load-bearing in MERGE syntax.
  *
+ * The list still earns its place: the literal fallback scorer and the snippet
+ * window both use these terms, and there a match on "the" is pure noise.
+ */
+const STOPWORDS = new Set([
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "does",
+    "for", "from", "has", "have", "how", "i", "if", "in", "into", "is", "it",
+    "its", "me", "my", "no", "not", "of", "on", "or", "should", "so", "than",
+    "that", "the", "their", "them", "then", "there", "these", "they", "this",
+    "to", "was", "what", "when", "where", "which", "will", "with", "would",
+    "you", "your",
+
+    // Instructional filler. These carry no intent in a question but are real,
+    // reasonably rare terms in the prose, so an unfiltered "how do I write an
+    // upsert" ranks every page that happens to discuss writes above the actual
+    // conflict documentation. Measured against the shipped corpus.
+    "write", "writes", "writing", "wrote", "want", "wants", "need", "needs",
+    "please", "tell", "explain", "way", "thing", "things", "doing",
+]);
+
+function tokenize(text: string): string[] {
+    const out: string[] = [];
+    for (const raw of text.toLowerCase().split(/[^a-z0-9]+/)) {
+        if (raw.length < 2) continue;
+        if (STOPWORDS.has(raw)) continue;
+        out.push(raw);
+    }
+    return out;
+}
+
+/**
+ * Agents arrive thinking in SQL. Someone searching "insert on conflict" must
+ * land on the `add` / `conflict` documentation even though neither word appears
+ * in their query, so the query is expanded through this map before scoring.
+ *
+ * Two QAIL keywords are deliberately absent as expansion *targets*: `where` and
+ * `with`. Both are English stopwords, so the index generator dropped them from
+ * the vocabulary and expanding to them would score exactly zero. Queries about
+ * those constructs are routed to the words that were indexed instead
+ * (`condition`, `clause`, `cte`), which is why the right-hand sides below are
+ * not simply the QAIL keyword in every case.
+ */
+const ALIASES: Record<string, string[]> = Object.assign(Object.create(null) as Record<string, string[]>, {
+    // Actions. get/add/set/del/merge are the five DML verbs.
+    select: ["get"],
+    query: ["get"],
+    read: ["get"],
+    fetch: ["get"],
+    insert: ["add"],
+    create: ["add"],
+    update: ["set"],
+    modify: ["set"],
+    delete: ["del"],
+    remove: ["del"],
+    drop: ["del"],
+    upsert: ["conflict", "add"],
+    conflict: ["conflict", "add"],
+    merge: ["merge"],
+
+    // Clauses. `with` is unindexed, so CTE questions route through "cte".
+    join: ["join"],
+    joins: ["join"],
+    cte: ["cte", "recursive"],
+    recursive: ["recursive", "cte"],
+    subquery: ["subquery", "cte"],
+    order: ["order", "sort"],
+    sort: ["order"],
+    sorting: ["order"],
+    group: ["group", "having"],
+    aggregate: ["group", "having"],
+    limit: ["limit", "offset"],
+    paginate: ["limit", "offset"],
+    pagination: ["limit", "offset"],
+    // `where` is unindexed; "condition"/"filter"/"clause" carry these queries.
+    filter: ["filter", "condition"],
+    filtering: ["filter", "condition"],
+    predicate: ["condition", "filter"],
+    condition: ["condition", "filter"],
+    column: ["fields", "column"],
+    columns: ["fields", "column"],
+    projection: ["fields"],
+    row: ["values"],
+    rows: ["values"],
+
+    // Schema and platform.
+    table: ["table", "schema"],
+    schema: ["schema", "table"],
+    migration: ["migrate", "migration"],
+    migrations: ["migrate", "migration"],
+    ddl: ["migration", "table"],
+    rls: ["rls", "policy"],
+    policy: ["policy", "rls"],
+    tenant: ["rls", "policy", "tenant"],
+    auth: ["auth", "policy"],
+    index: ["index"],
+    transaction: ["begin", "commit", "rollback"],
+    param: ["param"],
+    params: ["param"],
+    binding: ["param"],
+    placeholder: ["param"],
+    codegen: ["codegen", "typed"],
+});
+
+/**
+ * Multi-word aliases, checked against the raw query before tokenisation
+ * because tokenising destroys adjacency. Targets are single indexed tokens:
+ * the index splits on underscores too, so "primary_key" is not a term and
+ * expanding to it would match nothing.
+ */
+const PHRASE_ALIASES: [string, string[]][] = [
+    ["on conflict", ["conflict", "add"]],
+    ["order by", ["order"]],
+    ["group by", ["group", "having"]],
+    ["inner join", ["join", "inner"]],
+    ["left join", ["join", "left"]],
+    ["common table expression", ["cte", "recursive"]],
+    ["row level security", ["rls", "policy"]],
+    ["foreign key", ["references", "foreign"]],
+    ["primary key", ["primary", "key"]],
+    ["not null", ["null", "column"]],
+    ["prepared statement", ["param", "prepared"]],
+    ["where clause", ["condition", "clause", "filter"]],
+];
+
+/**
+ * Expanded terms carry less weight than what the user actually typed, so an
+ * alias can surface a document but cannot outrank a literal match.
+ */
+const EXPANSION_WEIGHT = 0.6;
+
+/** Query terms with per-term weights, literal terms at 1.0. */
+function expandQuery(query: string): Map<string, number> {
+    const weighted = new Map<string, number>();
+    const bump = (term: string, w: number) => {
+        weighted.set(term, Math.max(weighted.get(term) ?? 0, w));
+    };
+
+    for (const term of tokenize(query)) bump(term, 1);
+
+    const lowered = query.toLowerCase();
+    for (const [phrase, targets] of PHRASE_ALIASES) {
+        if (lowered.includes(phrase)) {
+            for (const t of targets) bump(t, EXPANSION_WEIGHT);
+        }
+    }
+
+    for (const term of tokenize(query)) {
+        for (const t of ALIASES[term] ?? []) bump(t, EXPANSION_WEIGHT);
+    }
+

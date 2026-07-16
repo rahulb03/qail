@@ -368,3 +368,127 @@ fn want_single_profile() -> bool {
         .map(|v| {
             let normalized = v.trim().to_ascii_lowercase();
             !(normalized.is_empty()
+                || normalized == "0"
+                || normalized == "false"
+                || normalized == "no"
+                || normalized == "off")
+        })
+        .unwrap_or(false)
+}
+
+fn env_usize(name: &str) -> Option<usize> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+}
+
+fn percent_decode(s: &str) -> String {
+    let mut result = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            let hex: String = chars.by_ref().take(2).collect();
+            if hex.len() == 2
+                && let Ok(byte) = u8::from_str_radix(&hex, 16)
+            {
+                result.push(byte as char);
+                continue;
+            }
+            result.push('%');
+            result.push_str(&hex);
+        } else {
+            result.push(c);
+        }
+    }
+
+    result
+}
+
+async fn connect_bench_connection(
+    cfg: &BenchDbConfig,
+) -> Result<PgConnection, Box<dyn std::error::Error>> {
+    let options = ConnectOptions {
+        tls_mode: cfg.tls_mode,
+        ..Default::default()
+    };
+    Ok(PgConnection::connect_with_options(
+        &cfg.host,
+        cfg.port,
+        &cfg.user,
+        &cfg.database,
+        cfg.password.as_deref(),
+        options,
+    )
+    .await?)
+}
+
+async fn connect_bench_pool(cfg: &BenchDbConfig) -> Result<PgPool, Box<dyn std::error::Error>> {
+    let mut config = PoolConfig::new_dev(&cfg.host, cfg.port, &cfg.user, &cfg.database)
+        .max_connections(POOL_SIZE)
+        .min_connections(POOL_SIZE)
+        .tls_mode(cfg.tls_mode);
+    if let Some(password) = &cfg.password {
+        config = config.password(password);
+    }
+    Ok(PgPool::connect(config).await?)
+}
+
+fn parse_first_i64(rows: &[PgRow]) -> Result<i64, Box<dyn std::error::Error>> {
+    let value = rows
+        .first()
+        .and_then(|row| row.get_bytes(0))
+        .ok_or_else(|| "expected one scalar row".to_string())?;
+    let parsed = std::str::from_utf8(value)
+        .map_err(|e| format!("benchmark setup value is not utf8: {}", e))?
+        .parse::<i64>()
+        .map_err(|e| format!("benchmark setup value is not integer: {}", e))?;
+    Ok(parsed)
+}
+
+fn many_param_column_name(idx: usize) -> String {
+    format!("p{:02}", idx + 1)
+}
+
+fn build_many_params_create_sql() -> String {
+    let mut sql = String::from(
+        "CREATE TABLE IF NOT EXISTS qail_bench_many_params (slot INTEGER PRIMARY KEY, total BIGINT NOT NULL",
+    );
+    for idx in 0..MANY_PARAMS_PARAM_COUNT {
+        sql.push_str(", ");
+        sql.push_str(&many_param_column_name(idx));
+        sql.push_str(" INTEGER NOT NULL");
+    }
+    sql.push(')');
+    sql
+}
+
+fn build_many_params_index_sql() -> String {
+    let cols = (0..MANY_PARAMS_PARAM_COUNT)
+        .map(many_param_column_name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "CREATE UNIQUE INDEX IF NOT EXISTS qail_bench_many_params_lookup_idx ON qail_bench_many_params ({})",
+        cols
+    )
+}
+
+fn build_many_params_insert_sql(start_slot: usize, end_slot: usize) -> String {
+    let sum_coeff: i64 = (1..=MANY_PARAMS_PARAM_COUNT as i64).sum();
+    let mut sql = String::from("INSERT INTO qail_bench_many_params (slot, total");
+    for idx in 0..MANY_PARAMS_PARAM_COUNT {
+        sql.push_str(", ");
+        sql.push_str(&many_param_column_name(idx));
+    }
+    sql.push_str(") SELECT gs, ");
+    sql.push_str(&format!("(gs * {})::bigint", sum_coeff));
+    for idx in 0..MANY_PARAMS_PARAM_COUNT {
+        sql.push_str(", ");
+        sql.push_str(&format!("gs * {}", idx + 1));
+    }
+    sql.push_str(&format!(
+        " FROM generate_series({}, {}) AS gs ON CONFLICT (slot) DO NOTHING",
+        start_slot, end_slot
+    ));
+    sql

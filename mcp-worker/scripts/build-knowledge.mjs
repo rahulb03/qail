@@ -352,3 +352,121 @@ const addAll = (cs) => cs.forEach((c) => corpus.push(c));
 
 // 2. top-level guides: docs/*.md  (docs/internal/** never walked)
 {
+  const dir = join(REPO, "docs");
+  const files = readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isFile() && e.name.endsWith(".md"))
+    .map((e) => ({ abs: join(dir, e.name), rel: `docs/${e.name}` }))
+    .filter(({ rel }) => TRACKED_PATHS.has(rel))
+    .sort((a, b) => a.rel.localeCompare(b.rel));
+  for (const { abs, rel } of files) {
+    const text = readTextFile(abs, rel);
+    if (text === null) continue;
+    const idBase = basename(rel, ".md");
+    addAll(chunkMarkdown({ rel, text, kind: "guide", weight: 2.0, idPrefix: "guide", idBase }));
+  }
+}
+
+// 3. crate READMEs
+{
+  const crates = ["core", "pg", "gateway", "qdrant", "workflow", "workflow-postgres", "cli", "lsp", "mcp"];
+  for (const c of crates) {
+    const rel = `${c}/README.md`;
+    const abs = join(REPO, rel);
+    if (!existsSync(abs)) throw new Error(`expected crate README missing: ${rel}`);
+    const text = readTextFile(abs, rel);
+    if (text === null) continue;
+    addAll(chunkMarkdown({ rel, text, kind: "crate-readme", weight: 1.3, idPrefix: "crate", idBase: c }));
+  }
+}
+
+// 4. SDK READMEs (only dart + typescript exist; swift/kotlin have none)
+{
+  for (const s of ["dart", "typescript", "swift", "kotlin"]) {
+    const rel = `sdk/${s}/README.md`;
+    const abs = join(REPO, rel);
+    if (!existsSync(abs)) continue;
+    const text = readTextFile(abs, rel);
+    if (text === null) continue;
+    addAll(chunkMarkdown({ rel, text, kind: "sdk-readme", weight: 1.3, idPrefix: "sdk", idBase: s }));
+  }
+}
+
+// 5. schema samples: examples/schema/** — whole file, never split
+{
+  const files = walk(join(REPO, "examples", "schema"), (rel) => rel.endsWith(".qail") || rel.endsWith(".md"))
+    .sort((a, b) => a.rel.localeCompare(b.rel));
+  if (files.length === 0) throw new Error("no schema samples found under examples/schema");
+  for (const { abs, rel } of files) {
+    const text = readTextFile(abs, rel);
+    if (text === null) continue;
+    if (rel.endsWith(".md")) {
+      addAll(chunkMarkdown({ rel, text, kind: "schema-sample", weight: 3.0, idPrefix: "schema", idBase: "readme" }));
+      continue;
+    }
+    const idBase = rel.replace(/^examples\/schema\//, "").replace(/\.qail$/, "");
+    const content = `Schema sample: ${rel}\n\n${text.trim()}`;
+    corpus.push({
+      id: `schema/${idBase}`,
+      path: rel,
+      kind: "schema-sample",
+      area: "core",
+      title: `Schema sample: ${idBase}`,
+      headingPath: ["Schema samples", idBase],
+      content,
+      tokens: estTokens(content),
+      weight: 3.0,
+      dialect: detectDialect(text),
+    });
+  }
+}
+
+// 6. core/examples/*.rs  (pg/examples excluded entirely)
+{
+  const dir = join(REPO, "core", "examples");
+  const files = readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isFile() && e.name.endsWith(".rs"))
+    .map((e) => ({ abs: join(dir, e.name), rel: `core/examples/${e.name}` }))
+    .filter(({ rel }) => TRACKED_PATHS.has(rel))
+    .sort((a, b) => a.rel.localeCompare(b.rel));
+  if (files.length === 0) throw new Error("no rust examples found under core/examples");
+  for (const { abs, rel } of files) {
+    const text = readTextFile(abs, rel);
+    if (text === null) continue;
+    addAll(chunkRust({ rel, text }));
+  }
+}
+
+// 7. docs/generated/*.json from knowledge_export
+{
+  const gdir = join(REPO, "docs", "generated");
+  const readJson = (name) => {
+    const abs = join(gdir, name);
+    if (!existsSync(abs)) throw new Error(`missing generated knowledge file: docs/generated/${name} (run: cargo run -p qail-core --example knowledge_export)`);
+    return JSON.parse(readFileSync(abs, "utf8"));
+  };
+
+  // 7a. grammar productions
+  const productions = readJson("grammar-productions.json");
+  if (!Array.isArray(productions) || productions.length === 0) throw new Error("grammar-productions.json is empty");
+  for (const p of productions) {
+    const parts = [`Grammar production: ${p.production}`, `Construct: ${p.construct}`, `Source: ${p.file}`];
+    if (p.doc) parts.push(`\n${p.doc}`);
+    if (p.example) parts.push(`\nExample:\n${p.example}`);
+    if (Array.isArray(p.keywords) && p.keywords.length) parts.push(`\nKeywords: ${p.keywords.join(", ")}`);
+    if (Array.isArray(p.calls) && p.calls.length) parts.push(`Calls: ${p.calls.join(", ")}`);
+    const content = parts.join("\n");
+    corpus.push({
+      id: `production/${p.construct}/${p.production}`,
+      path: p.file,
+      kind: "production",
+      area: areaFor(p.file || "core/"),
+      title: `${p.construct}: ${p.production}`,
+      headingPath: ["Grammar", p.construct, p.production],
+      content,
+      tokens: estTokens(content),
+      weight: 3.0,
+      dialect: detectDialect(content),
+    });
+  }
+
+  // 7b. verified examples — every one actually ran through parser + transpiler

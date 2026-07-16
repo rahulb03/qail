@@ -280,3 +280,145 @@ impl WorkflowStep {
             condition_key: condition_key.into(),
             branches: branches
                 .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+            default,
+        }
+    }
+
+    /// Create a BranchWhen step with richer predicates.
+    pub fn branch_when(
+        condition_key: &str,
+        branches: Vec<(WorkflowBranchCondition, Vec<WorkflowStep>)>,
+        default: Vec<WorkflowStep>,
+    ) -> Self {
+        WorkflowStep::BranchWhen {
+            condition_key: condition_key.into(),
+            branches,
+            default,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_notify_step() {
+        let step = WorkflowStep::notify(ChannelKind::WhatsApp, "booking_confirm", "guest.phone");
+        match step {
+            WorkflowStep::Notify {
+                channel,
+                template,
+                recipient_key,
+                payload_key,
+            } => {
+                assert!(matches!(channel, ChannelKind::WhatsApp));
+                assert_eq!(template, "booking_confirm");
+                assert_eq!(recipient_key, "guest.phone");
+                assert!(payload_key.is_none());
+            }
+            _ => panic!("Expected Notify step"),
+        }
+    }
+
+    #[test]
+    fn test_wait_with_timeout() {
+        let step = WorkflowStep::wait_or(
+            "operator_accept",
+            Duration::from_secs(3600),
+            vec![WorkflowStep::transition("cancelled")],
+        );
+        match step {
+            WorkflowStep::Wait {
+                event,
+                timeout,
+                on_timeout,
+            } => {
+                assert_eq!(event, "operator_accept");
+                assert_eq!(timeout.as_secs(), 3600);
+                assert_eq!(on_timeout.len(), 1);
+            }
+            _ => panic!("Expected Wait step"),
+        }
+    }
+
+    #[test]
+    fn test_branch_step() {
+        let step = WorkflowStep::branch(
+            "decline_reason",
+            vec![
+                ("full", vec![WorkflowStep::log("Boat is full")]),
+                (
+                    "maintenance",
+                    vec![WorkflowStep::log("Boat under maintenance")],
+                ),
+            ],
+            vec![WorkflowStep::log("Unknown reason")],
+        );
+        match step {
+            WorkflowStep::Branch {
+                condition_key,
+                branches,
+                default,
+            } => {
+                assert_eq!(condition_key, "decline_reason");
+                assert_eq!(branches.len(), 2);
+                assert_eq!(default.len(), 1);
+            }
+            _ => panic!("Expected Branch step"),
+        }
+    }
+
+    #[test]
+    fn test_branch_when_step() {
+        let step = WorkflowStep::branch_when(
+            "payment.attempts",
+            vec![(
+                WorkflowBranchCondition::NumberGte(3),
+                vec![WorkflowStep::log("Manual review")],
+            )],
+            vec![WorkflowStep::log("Retry")],
+        );
+        match step {
+            WorkflowStep::BranchWhen {
+                condition_key,
+                branches,
+                default,
+            } => {
+                assert_eq!(condition_key, "payment.attempts");
+                assert_eq!(branches.len(), 1);
+                assert_eq!(branches[0].0, WorkflowBranchCondition::NumberGte(3));
+                assert_eq!(default.len(), 1);
+            }
+            _ => panic!("Expected BranchWhen step"),
+        }
+    }
+
+    #[test]
+    fn test_for_each_step() {
+        let step = WorkflowStep::for_each(
+            "alternatives",
+            vec![WorkflowStep::notify(
+                ChannelKind::WhatsApp,
+                "opportunity",
+                "item.phone",
+            )],
+        );
+        match step {
+            WorkflowStep::ForEach { list_key, steps } => {
+                assert_eq!(list_key, "alternatives");
+                assert_eq!(steps.len(), 1);
+            }
+            _ => panic!("Expected ForEach step"),
+        }
+    }
+
+    #[test]
+    fn test_step_serialization() {
+        let step = WorkflowStep::transition("fulfilled");
+        let json = serde_json::to_string(&step).unwrap();
+        let _: WorkflowStep = serde_json::from_str(&json).unwrap();
+    }
+}
