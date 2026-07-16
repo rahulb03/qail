@@ -211,3 +211,109 @@ fn rust_context_contains_qail_constructor(context: &str) -> bool {
                     i += 1;
                 }
             }
+            LexState::String { escaped } => {
+                if escaped {
+                    state = LexState::String { escaped: false };
+                } else if bytes[i] == b'\\' {
+                    state = LexState::String { escaped: true };
+                } else if bytes[i] == b'"' {
+                    state = LexState::Code;
+                }
+                i += 1;
+            }
+            LexState::Char { escaped } => {
+                if escaped {
+                    state = LexState::Char { escaped: false };
+                } else if bytes[i] == b'\\' {
+                    state = LexState::Char { escaped: true };
+                } else if bytes[i] == b'\'' {
+                    state = LexState::Code;
+                }
+                i += 1;
+            }
+            LexState::RawString { hashes } => {
+                if bytes[i] == b'"' && rust_raw_string_closes(bytes, i, hashes, limit) {
+                    state = LexState::Code;
+                    i += 1 + hashes;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn rust_statement_start_before(content: &str, offset: usize) -> usize {
+    #[derive(Clone, Copy)]
+    enum LexState {
+        Code,
+        LineComment,
+        BlockComment { depth: usize },
+        String { escaped: bool },
+        Char { escaped: bool },
+        RawString { hashes: usize },
+    }
+
+    let bytes = content.as_bytes();
+    let limit = offset.min(bytes.len());
+    let mut stmt_start = 0;
+    let mut i = 0;
+    let mut state = LexState::Code;
+
+    while i < limit {
+        match state {
+            LexState::Code => {
+                if bytes[i] == b'/' && i + 1 < limit && bytes[i + 1] == b'/' {
+                    state = LexState::LineComment;
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'/' && i + 1 < limit && bytes[i + 1] == b'*' {
+                    state = LexState::BlockComment { depth: 1 };
+                    i += 2;
+                    continue;
+                }
+                if let Some((raw_start, hashes)) = rust_raw_string_start(bytes, i, limit) {
+                    state = LexState::RawString { hashes };
+                    i = raw_start;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    state = LexState::String { escaped: false };
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == b'\'' && rust_char_literal_end(bytes, i, limit).is_some() {
+                    state = LexState::Char { escaped: false };
+                    i += 1;
+                    continue;
+                }
+                if matches!(bytes[i], b';' | b'{' | b'}') {
+                    stmt_start = i + 1;
+                }
+                i += 1;
+            }
+            LexState::LineComment => {
+                if bytes[i] == b'\n' {
+                    state = LexState::Code;
+                }
+                i += 1;
+            }
+            LexState::BlockComment { depth } => {
+                if bytes[i] == b'/' && i + 1 < limit && bytes[i + 1] == b'*' {
+                    state = LexState::BlockComment { depth: depth + 1 };
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < limit && bytes[i + 1] == b'/' {
+                    if depth == 1 {
+                        state = LexState::Code;
+                    } else {
+                        state = LexState::BlockComment { depth: depth - 1 };
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            LexState::String { escaped } => {
