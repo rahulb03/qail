@@ -702,3 +702,121 @@ fn render_named_param(name: &str) -> String {
     format!(":{}", name)
 }
 
+fn render_raw_function_value(value: &str) -> String {
+    if value.len() > 1024
+        || value.contains('\0')
+        || value.contains(';')
+        || value.contains("--")
+        || value.contains("/*")
+        || value.contains("*/")
+    {
+        "/* ERROR: Invalid function expression */".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+fn in_condition_sql(
+    col: &str,
+    op: Operator,
+    value: &Value,
+    generator: &dyn SqlGenerator,
+    context: Option<&Qail>,
+) -> String {
+    match value {
+        Value::Array(values) if !values.is_empty() => {
+            let values = values
+                .iter()
+                .map(|value| condition_value_sql_with_context(value, generator, context))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{col} {} ({values})", op.sql_symbol())
+        }
+        Value::Subquery(_) => {
+            format!(
+                "{col} {} {}",
+                op.sql_symbol(),
+                condition_value_sql_with_context(value, generator, context)
+            )
+        }
+        Value::Param(_) | Value::NamedParam(_) if op == Operator::In => {
+            generator.in_array(col, &condition_value_sql(value, generator))
+        }
+        Value::Param(_) | Value::NamedParam(_) => {
+            generator.not_in_array(col, &condition_value_sql(value, generator))
+        }
+        _ => invalid_in_condition_sql(),
+    }
+}
+
+fn invalid_exists_condition_sql() -> String {
+    "FALSE /* ERROR: EXISTS condition requires subquery value */".to_string()
+}
+
+fn invalid_in_condition_sql() -> String {
+    "FALSE /* ERROR: IN condition requires a non-empty array, subquery, or array parameter */"
+        .to_string()
+}
+
+fn invalid_between_condition_sql() -> String {
+    "FALSE /* ERROR: BETWEEN condition requires exactly two array values */".to_string()
+}
+
+fn invalid_array_membership_sql(op: Operator) -> String {
+    if op == Operator::ArrayElemContainedInText {
+        "FALSE /* ERROR: ArrayElemContainedInText requires is_array_unnest */".to_string()
+    } else {
+        format!(
+            "FALSE /* ERROR: is_array_unnest supports comparisons, Fuzzy and \
+             ArrayElemContainedInText, got {op:?} */"
+        )
+    }
+}
+
+/// Trait for converting AST conditions to SQL strings.
+pub trait ConditionToSql {
+    /// Render this condition as a SQL string.
+    fn to_sql(&self, generator: &dyn SqlGenerator, context: Option<&Qail>) -> String;
+    /// Render the right-hand value of this condition as a SQL string.
+    fn to_value_sql(&self, generator: &dyn SqlGenerator) -> String;
+
+    /// Convert condition to SQL with parameterized values.
+    fn to_sql_parameterized(
+        &self,
+        generator: &dyn SqlGenerator,
+        context: Option<&Qail>,
+        params: &mut ParamContext,
+    ) -> String;
+}
+
+impl ConditionToSql for Condition {
+    /// Convert condition to SQL string.
+    fn to_sql(&self, generator: &dyn SqlGenerator, context: Option<&Qail>) -> String {
+        let col = condition_left_sql(&self.left, generator, context);
+        let value_sql = || condition_value_sql_with_context(&self.value, generator, context);
+
+        if self.is_array_unnest {
+            let inner_condition = match self.op {
+                Operator::Eq => format!("_el = {}", value_sql()),
+                Operator::Ne => format!("_el != {}", value_sql()),
+                Operator::Gt => format!("_el > {}", value_sql()),
+                Operator::Gte => format!("_el >= {}", value_sql()),
+                Operator::Lt => format!("_el < {}", value_sql()),
+                Operator::Lte => format!("_el <= {}", value_sql()),
+                Operator::Fuzzy => {
+                    let val = fuzzy_pattern_sql(&self.value, generator);
+                    format!("_el {} {}", generator.fuzzy_operator(), val)
+                }
+                Operator::ArrayElemContainedInText => {
+                    format!("LOWER({}) LIKE '%' || LOWER(_el) || '%'", value_sql())
+                }
+                _ => return invalid_array_membership_sql(self.op),
+            };
+            return format!(
+                "EXISTS (SELECT 1 FROM unnest({}) _el WHERE {})",
+                col, inner_condition
+            );
+        }
+
+        // Normal conditions
+        // Simple binary operators use sql_symbol() for unified handling
