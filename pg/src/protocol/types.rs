@@ -460,3 +460,119 @@ pub fn decode_int_array(s: &str) -> Result<Vec<i64>, String> {
         .into_iter()
         .map(|s| {
             s.parse::<i64>()
+                .map_err(|e| format!("Invalid integer: {}", e))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_oid_to_name() {
+        assert_eq!(oid_to_name(oid::INT4), "int4");
+        assert_eq!(oid_to_name(oid::UUID), "uuid");
+        assert_eq!(oid_to_name(oid::INET), "inet");
+        assert_eq!(oid_to_name(oid::CIDR), "cidr");
+        assert_eq!(oid_to_name(oid::MACADDR), "macaddr");
+        assert_eq!(oid_to_name(oid::JSONB), "jsonb");
+        assert_eq!(oid_to_name(12345), "unknown");
+    }
+
+    #[test]
+    fn test_is_array_oid() {
+        assert!(is_array_oid(oid::INT4_ARRAY));
+        assert!(is_array_oid(oid::UUID_ARRAY));
+        assert!(is_array_oid(oid::INET_ARRAY));
+        assert!(is_array_oid(oid::CIDR_ARRAY));
+        assert!(is_array_oid(oid::MACADDR_ARRAY));
+        assert!(!is_array_oid(oid::INT4));
+        assert!(!is_array_oid(oid::UUID));
+        assert!(!is_array_oid(oid::INET));
+        assert!(!is_array_oid(oid::CIDR));
+        assert!(!is_array_oid(oid::MACADDR));
+    }
+
+    #[test]
+    fn test_uuid_encode_decode() {
+        let uuid_str = "550e8400-e29b-41d4-a716-446655440000";
+        let bytes = encode_uuid(uuid_str).unwrap();
+        assert_eq!(bytes.len(), 16);
+
+        let decoded = decode_uuid(&bytes).unwrap();
+        assert_eq!(decoded, uuid_str);
+    }
+
+    #[test]
+    fn test_jsonb_encode_decode() {
+        let json = r#"{"key": "value"}"#;
+        let bytes = encode_jsonb(json);
+        assert_eq!(bytes[0], 1); // Version byte
+
+        let decoded = decode_jsonb(&bytes).unwrap();
+        assert_eq!(decoded, json);
+    }
+
+    #[test]
+    fn test_text_array_decode() {
+        assert_eq!(decode_text_array("{}"), Vec::<String>::new());
+        assert_eq!(decode_text_array("{a,b,c}"), vec!["a", "b", "c"]);
+        assert_eq!(
+            decode_text_array("{\"hello, world\",foo}"),
+            vec!["hello, world", "foo"]
+        );
+        assert_eq!(decode_text_array("{NULL}"), Vec::<String>::new());
+        assert_eq!(decode_text_array("{\"unterminated}"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_text_array_strict_decode_rejects_malformed_arrays() {
+        assert_eq!(try_decode_text_array(r#"{""}"#).unwrap(), vec![""]);
+        assert_eq!(
+            try_decode_text_array(r#"{"hello, world",foo}"#).unwrap(),
+            vec!["hello, world", "foo"]
+        );
+        assert!(try_decode_text_array("a,b").is_err());
+        assert!(try_decode_text_array("{\"unterminated}").is_err());
+        assert!(try_decode_text_array("{a,}").is_err());
+        assert!(try_decode_text_array("{,a}").is_err());
+        assert!(try_decode_text_array(r#"{a\}"#).is_err());
+        assert!(try_decode_text_array("{NULL}").is_err());
+        assert!(try_decode_text_array("{{a,b},{c,d}}").is_err());
+        assert!(try_decode_text_array("{a}}").is_err());
+        assert_eq!(
+            try_decode_text_array(r#"{"{a}",\{}"#).unwrap(),
+            vec!["{a}", "{"]
+        );
+        assert_eq!(try_decode_text_array(r#"{"NULL"}"#).unwrap(), vec!["NULL"]);
+    }
+
+    #[test]
+    fn test_text_array_encode() {
+        assert_eq!(encode_text_array(&[]), "{}");
+        assert_eq!(
+            encode_text_array(&["a".to_string(), "b".to_string()]),
+            "{a,b}"
+        );
+        assert_eq!(
+            encode_text_array(&["".to_string(), "NULL".to_string(), "two words".to_string()]),
+            r#"{"","NULL","two words"}"#
+        );
+        assert_eq!(
+            try_decode_text_array(&encode_text_array(&[
+                "".to_string(),
+                "NULL".to_string(),
+                "two words".to_string()
+            ]))
+            .unwrap(),
+            vec!["", "NULL", "two words"]
+        );
+    }
+
+    #[test]
+    fn test_int_array_decode() {
+        assert_eq!(decode_int_array("{1,2,3}").unwrap(), vec![1, 2, 3]);
+        assert_eq!(decode_int_array("{}").unwrap(), Vec::<i64>::new());
+    }
+}

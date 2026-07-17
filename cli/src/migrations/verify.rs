@@ -296,3 +296,103 @@ fn verify_indexes(expected: &Schema, live: &Schema) -> Result<()> {
             ));
         }
     }
+
+    if !missing.is_empty() {
+        return Err(anyhow!(
+            "Index verification failed. Missing indexes:\n{}",
+            missing.join("\n")
+        ));
+    }
+
+    if skipped > 0 {
+        println!(
+            "  {} Skipped {} advanced index check(s) (expression/partial/include)",
+            "⚠".yellow(),
+            skipped
+        );
+    }
+
+    Ok(())
+}
+
+async fn verify_policies(driver: &mut PgDriver, expected_schema: &Schema) -> Result<()> {
+    if expected_schema.policies.is_empty() {
+        return Ok(());
+    }
+
+    let rows = Qail::get("pg_policies")
+        .columns(["tablename", "policyname", "cmd", "permissive"])
+        .filter("schemaname", Operator::Eq, "public");
+    let rows = driver
+        .fetch_all(&rows)
+        .await
+        .map_err(|e| anyhow!("Failed to query pg_policies: {}", e))?;
+
+    let mut live_policies = HashSet::<String>::new();
+    for row in rows {
+        let table = row.get_string(0).unwrap_or_default();
+        let name = row.get_string(1).unwrap_or_default();
+        let cmd = normalize_policy_cmd(&row.get_string(2).unwrap_or_default());
+        let permissive = normalize_policy_permissive(&row.get_string(3).unwrap_or_default());
+        live_policies.insert(format!("{}|{}|{}|{}", table, name, cmd, permissive));
+    }
+
+    let mut missing = Vec::<String>::new();
+    for p in &expected_schema.policies {
+        let cmd = normalize_policy_cmd(&p.target.to_string());
+        let permissive = match p.permissiveness {
+            PolicyPermissiveness::Permissive => "PERMISSIVE".to_string(),
+            PolicyPermissiveness::Restrictive => "RESTRICTIVE".to_string(),
+        };
+        let key = format!("{}|{}|{}|{}", p.table, p.name, cmd, permissive);
+        if !live_policies.contains(&key) {
+            missing.push(format!(
+                "{} on {} (cmd={}, {})",
+                p.name, p.table, cmd, permissive
+            ));
+        }
+    }
+
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "Policy verification failed. Missing policies:\n{}",
+            missing.join("\n")
+        ))
+    }
+}
+
+async fn smoke_read_checks(
+    driver: &mut PgDriver,
+    expected_schema: &Schema,
+    cmds: &[Qail],
+) -> Result<()> {
+    let expected_tables: HashSet<String> = expected_schema.tables.keys().cloned().collect();
+    let mut touched = BTreeSet::<String>::new();
+    for cmd in cmds {
+        if expected_tables.contains(&cmd.table) {
+            touched.insert(cmd.table.clone());
+        }
+    }
+
+    // Fallback: if no touched tables in target state, sample the first few tables.
+    let mut smoke_tables: Vec<String> = touched.into_iter().collect();
+    if smoke_tables.is_empty() {
+        smoke_tables = expected_schema
+            .tables
+            .keys()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>();
+    }
+    smoke_tables.sort();
+    if smoke_tables.len() > 20 {
+        smoke_tables.truncate(20);
+    }
+
+    for table in &smoke_tables {
+        let cmd = Qail::get(table)
+            .column_expr(crate::util::qail_exists_projection())
+            .limit(1);
+        driver
