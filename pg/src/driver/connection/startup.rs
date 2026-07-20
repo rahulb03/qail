@@ -338,3 +338,116 @@ impl PgConnection {
                             ));
                         }
                     }
+
+                    let client = scram_client.as_mut().ok_or_else(|| {
+                        PgError::Auth("Received SASL Continue without SASL init".to_string())
+                    })?;
+
+                    let final_message = client
+                        .process_server_first(&server_data)
+                        .map_err(|e| PgError::Auth(format!("SCRAM error: {}", e)))?;
+
+                    self.send(FrontendMessage::SASLResponse(final_message))
+                        .await?;
+                }
+                BackendMessage::AuthenticationSASLFinal(server_signature) => {
+                    match startup_auth_flow {
+                        Some(StartupAuthFlow::Scram {
+                            server_final_seen: false,
+                        }) => {
+                            startup_auth_flow = Some(StartupAuthFlow::Scram {
+                                server_final_seen: true,
+                            });
+                        }
+                        Some(StartupAuthFlow::Scram {
+                            server_final_seen: true,
+                        }) => {
+                            return Err(PgError::Protocol(
+                                "Received duplicate AuthenticationSASLFinal".to_string(),
+                            ));
+                        }
+                        Some(flow) => {
+                            return Err(PgError::Protocol(format!(
+                                "Received AuthenticationSASLFinal while {} authentication is in progress",
+                                flow.label()
+                            )));
+                        }
+                        None => {
+                            return Err(PgError::Auth(
+                                "Received SASL Final without SASL init".to_string(),
+                            ));
+                        }
+                    }
+
+                    let client = scram_client.as_ref().ok_or_else(|| {
+                        PgError::Auth("Received SASL Final without SASL init".to_string())
+                    })?;
+                    client
+                        .verify_server_final(&server_signature)
+                        .map_err(|e| PgError::Auth(format!("Server verification failed: {}", e)))?;
+                }
+                BackendMessage::ParameterStatus { .. } => {
+                    if !saw_auth_ok {
+                        return Err(PgError::Protocol(
+                            "Received ParameterStatus before AuthenticationOk".to_string(),
+                        ));
+                    }
+                }
+                BackendMessage::NegotiateProtocolVersion {
+                    newest_minor_supported,
+                    unrecognized_protocol_options,
+                } => {
+                    if saw_auth_ok {
+                        return Err(PgError::Protocol(
+                            "Received NegotiateProtocolVersion after AuthenticationOk".to_string(),
+                        ));
+                    }
+                    let negotiated = if let Ok(minor) = u16::try_from(newest_minor_supported) {
+                        minor
+                    } else {
+                        let packed = u32::try_from(newest_minor_supported).map_err(|_| {
+                            PgError::Protocol(format!(
+                                "Invalid NegotiateProtocolVersion newest_minor_supported: {}",
+                                newest_minor_supported
+                            ))
+                        })?;
+                        let major = (packed >> 16) as u16;
+                        let minor = (packed & 0xFFFF) as u16;
+                        if major != 3 {
+                            return Err(PgError::Protocol(format!(
+                                "Invalid NegotiateProtocolVersion newest_minor_supported: {}",
+                                newest_minor_supported
+                            )));
+                        }
+                        minor
+                    };
+                    if negotiated > self.requested_protocol_minor {
+                        return Err(PgError::Protocol(format!(
+                            "Server negotiated protocol minor {} above requested {}",
+                            negotiated, self.requested_protocol_minor
+                        )));
+                    }
+                    self.negotiated_protocol_minor = negotiated;
+                    if !unrecognized_protocol_options.is_empty() {
+                        tracing::debug!(
+                            negotiated_minor = negotiated,
+                            unrecognized_count = unrecognized_protocol_options.len(),
+                            "startup_negotiate_protocol_version"
+                        );
+                    }
+                }
+                BackendMessage::BackendKeyData {
+                    process_id,
+                    secret_key,
+                } => {
+                    if !saw_auth_ok {
+                        return Err(PgError::Protocol(
+                            "Received BackendKeyData before AuthenticationOk".to_string(),
+                        ));
+                    }
+                    self.process_id = process_id;
+                    self.cancel_key_bytes = secret_key;
+                }
+                BackendMessage::ReadyForQuery(TransactionStatus::Idle) => {
+                    if !saw_auth_ok {
+                        return Err(PgError::Protocol(

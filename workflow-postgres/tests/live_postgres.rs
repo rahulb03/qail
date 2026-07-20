@@ -342,3 +342,117 @@ async fn live_postgres_storage_runtime_guarantees() {
     assert_eq!(
         WorkflowExecutor::begin_workflow_side_effect(&executor, &retry_side_effect)
             .await
+            .unwrap(),
+        WorkflowSideEffectStatus::Execute,
+        "failed side effect should be retryable"
+    );
+    WorkflowExecutor::complete_workflow_side_effect(&executor, &retry_side_effect, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        WorkflowExecutor::begin_workflow_side_effect(&executor, &retry_side_effect)
+            .await
+            .unwrap(),
+        WorkflowSideEffectStatus::AlreadyCompleted { result: None }
+    );
+    assert_error_contains(
+        WorkflowExecutor::fail_workflow_side_effect(&executor, &retry_side_effect, "late failure")
+            .await,
+        "was not found in started state",
+    );
+
+    let stale_side_effect = WorkflowSideEffect {
+        workflow_id: "wf-live".to_string(),
+        state: "awaiting_vendor".to_string(),
+        step_path: "steps[3]".to_string(),
+        kind: WorkflowSideEffectKind::Notify,
+        operation_id: "notify-stale-live".to_string(),
+    };
+    assert_eq!(
+        WorkflowExecutor::begin_workflow_side_effect(&executor, &stale_side_effect)
+            .await
+            .unwrap(),
+        WorkflowSideEffectStatus::Execute
+    );
+    assert_error_contains(
+        WorkflowExecutor::begin_workflow_side_effect(&executor, &stale_side_effect).await,
+        "already in progress",
+    );
+    set_side_effect_updated_at(
+        &database_url,
+        &tables,
+        "notify-stale-live",
+        &stale_started_at,
+    )
+    .await;
+    assert_eq!(
+        WorkflowExecutor::begin_workflow_side_effect(&executor, &stale_side_effect)
+            .await
+            .unwrap(),
+        WorkflowSideEffectStatus::Execute,
+        "stale started side effects must be retryable after a worker crash"
+    );
+    WorkflowExecutor::complete_workflow_side_effect(&executor, &stale_side_effect, None)
+        .await
+        .unwrap();
+
+    let mut timed_out = WorkflowContext::new("wf-timeout-live", "awaiting_vendor");
+    timed_out.definition_name = Some("booking_recovery".to_string());
+    timed_out.set_cursor(WorkflowCursor {
+        state: "awaiting_vendor".to_string(),
+        frames: vec![WorkflowCursorFrame::Steps { index: 1 }],
+        wait: Some(WorkflowPendingWait {
+            event: "vendor.accepted".to_string(),
+            deadline_at: Utc::now() - chrono::Duration::minutes(1),
+            on_timeout: vec![WorkflowStep::transition("expired")],
+        }),
+    });
+    WorkflowExecutor::save_state(&executor, &timed_out)
+        .await
+        .unwrap();
+
+    let due =
+        WorkflowExecutor::load_due_workflow_timeouts(&executor, "booking_recovery", Utc::now(), 10)
+            .await
+            .unwrap();
+    assert_eq!(due, vec!["wf-timeout-live".to_string()]);
+
+    let claimed_again =
+        WorkflowExecutor::load_due_workflow_timeouts(&executor, "booking_recovery", Utc::now(), 10)
+            .await
+            .unwrap();
+    assert!(
+        claimed_again.is_empty(),
+        "claimed timeout row must not be rediscovered until claim TTL expires"
+    );
+
+    let mut future_due = WorkflowContext::new("wf-timeout-future-live", "awaiting_vendor");
+    future_due.definition_name = Some("future_booking_recovery".to_string());
+    future_due.set_cursor(WorkflowCursor {
+        state: "awaiting_vendor".to_string(),
+        frames: vec![WorkflowCursorFrame::Steps { index: 1 }],
+        wait: Some(WorkflowPendingWait {
+            event: "vendor.accepted".to_string(),
+            deadline_at: Utc::now() + chrono::Duration::minutes(10),
+            on_timeout: vec![WorkflowStep::transition("expired")],
+        }),
+    });
+    WorkflowExecutor::save_state(&executor, &future_due)
+        .await
+        .unwrap();
+
+    let scheduler_now = Utc::now() + chrono::Duration::minutes(20);
+    let future_due_ids = WorkflowExecutor::load_due_workflow_timeouts(
+        &executor,
+        "future_booking_recovery",
+        scheduler_now,
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(future_due_ids, vec!["wf-timeout-future-live".to_string()]);
+    let future_claimed_again = WorkflowExecutor::load_due_workflow_timeouts(
+        &executor,
+        "future_booking_recovery",
+        scheduler_now,
+        10,

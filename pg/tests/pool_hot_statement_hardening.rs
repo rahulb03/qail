@@ -116,3 +116,122 @@ fn error_response(code: &str, message: &str) -> Vec<u8> {
 const RELEASE_ROLLBACK_SQL: &str = "ROLLBACK; CLOSE ALL; \
      SET SESSION AUTHORIZATION DEFAULT; \
      RESET ALL; \
+     UNLISTEN *; \
+     SELECT pg_advisory_unlock_all(); \
+     DISCARD TEMP; \
+     DISCARD SEQUENCES";
+
+/// Answer the pool reset's marker query with the token row it asks for.
+async fn answer_reset_marker(sock: &mut TcpStream) {
+    let (msg_type, payload) = read_frontend_frame(sock).await;
+    assert_eq!(msg_type, b'Q');
+    let sql = payload_cstr(&payload);
+    let token = sql
+        .strip_prefix("SELECT '")
+        .and_then(|rest| rest.strip_suffix('\''))
+        .expect("marker query");
+    let mut row = Vec::new();
+    row.extend_from_slice(&1i16.to_be_bytes());
+    row.extend_from_slice(&(token.len() as i32).to_be_bytes());
+    row.extend_from_slice(token.as_bytes());
+    sock.write_all(&backend_frame(b'D', &row)).await.unwrap();
+    sock.write_all(&command_complete("SELECT 1")).await.unwrap();
+    sock.write_all(&ready_idle()).await.unwrap();
+}
+
+fn pool_config(port: u16) -> PoolConfig {
+    pool_config_with_max(port, 1)
+}
+
+fn pool_config_with_max(port: u16, max_connections: usize) -> PoolConfig {
+    PoolConfig::new_dev("127.0.0.1", port, "test_user", "test_db")
+        .min_connections(0)
+        .max_connections(max_connections)
+        .acquire_timeout(Duration::from_secs(2))
+        .connect_timeout(Duration::from_secs(2))
+}
+
+#[tokio::test]
+async fn parse_failed_cache_miss_does_not_poison_pool_hot_registry() {
+    let (listener, port) = mock_listener().await;
+    let (checked_tx, checked_rx) = oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let first = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(first.first().copied(), Some(b'P'));
+
+        sock.write_all(&error_response("42P01", "relation does not exist"))
+            .await
+            .unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+        assert_eq!(payload_cstr(&payload), RELEASE_ROLLBACK_SQL);
+        sock.write_all(&command_complete("ROLLBACK")).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        answer_reset_marker(&mut sock).await;
+        sock.flush().await.unwrap();
+
+        match timeout(Duration::from_millis(200), read_frontend_frame(&mut sock)).await {
+            Ok((unexpected, _)) => {
+                panic!(
+                    "pool checkout attempted hot pre-prepare after parse failure; first frame was {}",
+                    unexpected as char
+                );
+            }
+            Err(_) => {
+                checked_tx.send(()).unwrap();
+            }
+        }
+
+        let (msg_type, payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+        assert_eq!(payload_cstr(&payload), RELEASE_ROLLBACK_SQL);
+        sock.write_all(&command_complete("ROLLBACK")).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        answer_reset_marker(&mut sock).await;
+        sock.flush().await.unwrap();
+    });
+
+    let pool = PgPool::connect(pool_config(port)).await.unwrap();
+    let mut first_conn = pool.acquire_raw().await.unwrap();
+    let err = match first_conn
+        .fetch_all_cached(&Qail::get("missing_table"))
+        .await
+    {
+        Ok(_) => panic!("parse failure should be surfaced"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("relation does not exist"),
+        "unexpected parse error: {err}"
+    );
+    first_conn.release().await;
+
+    let second_conn = pool.acquire_raw().await.unwrap();
+    checked_rx.await.unwrap();
+    second_conn.release().await;
+
+    pool.close().await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_hot_preprepare_failure_evicts_pool_hot_registry_entry() {
+    let (listener, port) = mock_listener().await;
+    let (checked_tx, checked_rx) = oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        // First connection: successfully cache and promote a hot statement.
+        let (mut first_sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut first_sock).await;
+        first_sock.write_all(&auth_ok()).await.unwrap();
+        first_sock.write_all(&ready_idle()).await.unwrap();

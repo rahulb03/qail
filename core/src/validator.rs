@@ -587,3 +587,121 @@ impl Validator {
             let threshold = match input.len() {
                 0..=2 => 0, // Precise match only for very short strings
                 3..=5 => 2, // Allow 2 char diff (e.g. usr -> users)
+                _ => 3,     // Allow 3 char diff for longer strings
+            };
+
+            if dist <= threshold && dist < min_dist {
+                min_dist = dist;
+                best_match = Some(cand_str.to_string());
+            }
+        }
+
+        best_match
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_did_you_mean_table() {
+        let mut v = Validator::new();
+        v.add_table("users", &["id", "name"]);
+        v.add_table("orders", &["id", "total"]);
+
+        assert!(v.validate_table("users").is_ok());
+
+        let err = v.validate_table("usr").unwrap_err();
+        assert!(
+            matches!(err, ValidationError::TableNotFound { suggestion: Some(ref s), .. } if s == "users")
+        );
+
+        let err = v.validate_table("usrs").unwrap_err();
+        assert!(
+            matches!(err, ValidationError::TableNotFound { suggestion: Some(ref s), .. } if s == "users")
+        );
+    }
+
+    #[test]
+    fn test_did_you_mean_column() {
+        let mut v = Validator::new();
+        v.add_table("users", &["email", "password"]);
+
+        assert!(v.validate_column("users", "email").is_ok());
+        assert!(v.validate_column("users", "*").is_ok());
+
+        let err = v.validate_column("users", "emial").unwrap_err();
+        assert!(
+            matches!(err, ValidationError::ColumnNotFound { suggestion: Some(ref s), .. } if s == "email")
+        );
+    }
+
+    #[test]
+    fn test_qualified_column_name() {
+        let mut v = Validator::new();
+        v.add_table("users", &["id", "name"]);
+        v.add_table("profiles", &["user_id", "avatar"]);
+
+        // Qualified names should pass through
+        assert!(v.validate_column("users", "users.id").is_ok());
+        assert!(v.validate_column("users", "profiles.user_id").is_ok());
+    }
+
+    #[test]
+    fn test_validate_command() {
+        let mut v = Validator::new();
+        v.add_table("users", &["id", "email", "name"]);
+
+        let cmd = Qail::get("users").columns(["id", "email"]);
+        assert!(v.validate_command(&cmd).is_ok());
+
+        let cmd = Qail::get("users").columns(["id", "emial"]); // typo
+        let errors = v.validate_command(&cmd).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert!(
+            matches!(&errors[0], ValidationError::ColumnNotFound { column, .. } if column == "emial")
+        );
+    }
+
+    #[test]
+    fn test_validate_having_columns() {
+        let mut v = Validator::new();
+        v.add_table("orders", &["id", "status", "total"]);
+
+        let mut cmd = Qail::get("orders");
+        cmd.having.push(crate::ast::Condition {
+            left: Expr::Named("totl".to_string()),
+            op: crate::ast::Operator::Eq,
+            value: crate::ast::Value::Int(1),
+            is_array_unnest: false,
+        });
+
+        let errors = v.validate_command(&cmd).unwrap_err();
+        assert!(errors.iter().any(
+            |e| matches!(e, ValidationError::ColumnNotFound { column, .. } if column == "totl")
+        ));
+    }
+
+    #[test]
+    fn test_error_display() {
+        let err = ValidationError::TableNotFound {
+            table: "usrs".to_string(),
+            suggestion: Some("users".to_string()),
+        };
+        assert_eq!(
+            err.to_string(),
+            "Table 'usrs' not found. Did you mean 'users'?"
+        );
+
+        let err = ValidationError::ColumnNotFound {
+            table: "users".to_string(),
+            column: "emial".to_string(),
+            suggestion: Some("email".to_string()),
+        };
+        assert_eq!(
+            err.to_string(),
+            "Column 'emial' not found in table 'users'. Did you mean 'email'?"
+        );
+    }
+}
