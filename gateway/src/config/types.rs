@@ -276,3 +276,143 @@ pub struct GatewayConfig {
 
     /// Post-auth tenant rate limiter: requests per second per tenant+user.
     #[serde(default = "default_tenant_rate_limit_rate")]
+    pub tenant_rate_limit_rate: f64,
+
+    /// Post-auth tenant rate limiter: maximum burst capacity.
+    #[serde(default = "default_tenant_rate_limit_burst")]
+    pub tenant_rate_limit_burst: u32,
+
+    /// PostgreSQL TLS mode: "disable", "prefer", "require" (default: "prefer").
+    /// Applied to the connection pool. URL `?sslmode=` overrides this.
+    #[serde(default = "default_pg_sslmode")]
+    pub pg_sslmode: String,
+
+    /// PostgreSQL SCRAM channel binding: "disable", "prefer", "require" (default: "prefer").
+    /// Applied to the connection pool. URL `?channel_binding=` overrides this.
+    #[serde(default = "default_pg_channel_binding")]
+    pub pg_channel_binding: String,
+
+    /// Opt into Linux io_uring for plain TCP PostgreSQL transport.
+    ///
+    /// Disabled by default because some deployments disallow io_uring for
+    /// kernel attack-surface policy reasons. URL `?io_uring=` overrides this.
+    #[serde(default)]
+    pub pg_io_uring: bool,
+
+    /// Tables to block from auto-REST endpoint generation.
+    /// Blocked tables will not have any CRUD routes, cannot be referenced
+    /// via `?expand=`, and cannot appear as nested route targets.
+    /// Use this to hide sensitive tables (e.g., `users`) from the HTTP API.
+    #[serde(default)]
+    pub blocked_tables: Vec<String>,
+
+    /// Tables to allow for auto-REST endpoint generation (whitelist mode).
+    /// When set, ONLY these tables are exposed — all others are blocked.
+    /// Takes precedence over `blocked_tables`.
+    #[serde(default)]
+    pub allowed_tables: Vec<String>,
+
+    /// Transaction session idle timeout in seconds (default: 30).
+    /// Sessions idle beyond this are rolled back and released.
+    #[serde(default = "default_txn_session_timeout")]
+    pub txn_session_timeout_secs: u64,
+
+    /// Maximum concurrent transaction sessions (default: 0 = pool_size / 2).
+    /// Prevents transaction starvation of the connection pool.
+    #[serde(default)]
+    pub txn_max_sessions: usize,
+
+    /// Maximum wall-clock lifetime of a transaction session in seconds.
+    /// Sessions older than this are terminated on next use.
+    /// Default: 900 (15 minutes).
+    #[serde(default = "default_txn_max_lifetime_secs")]
+    pub txn_max_lifetime_secs: u64,
+
+    /// Maximum number of statements allowed per transaction session.
+    /// Includes `/txn/query` and `/txn/savepoint`.
+    /// Default: 1000.
+    #[serde(default = "default_txn_max_statements_per_session")]
+    pub txn_max_statements_per_session: usize,
+}
+
+/// Per-role limit overrides. All fields optional — omitted fields
+/// fall back to the global default.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct GuardOverrides {
+    /// Override for `max_result_rows`.
+    pub max_result_rows: Option<usize>,
+    /// Override for `statement_timeout_ms`.
+    pub statement_timeout_ms: Option<u32>,
+    /// Override for `lock_timeout_ms`.
+    pub lock_timeout_ms: Option<u32>,
+    /// Override for `explain_max_cost`.
+    pub explain_max_cost: Option<f64>,
+    /// Override for `explain_max_rows`.
+    pub explain_max_rows: Option<u64>,
+    /// Override for `max_expand_depth`.
+    pub max_expand_depth: Option<usize>,
+}
+
+/// Resolved limits for a specific request, after applying role overrides.
+#[derive(Debug, Clone)]
+pub struct EffectiveLimits {
+    /// Maximum rows returned per query.
+    pub max_result_rows: usize,
+    /// Statement timeout in milliseconds.
+    pub statement_timeout_ms: u32,
+    /// Lock timeout in milliseconds.
+    pub lock_timeout_ms: u32,
+    /// EXPLAIN max cost threshold.
+    pub explain_max_cost: f64,
+    /// EXPLAIN max row estimate threshold.
+    pub explain_max_rows: u64,
+    /// Maximum expand (JOIN) depth.
+    pub max_expand_depth: usize,
+}
+
+/// SECURITY (E7): Validate that a config file path does not escape the allowed root.
+///
+/// Canonicalizes the path (resolves `..`, symlinks) and verifies it starts with
+/// the `config_root`. Returns the canonicalized path on success.
+pub fn validate_config_path(
+    path: &str,
+    config_root: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    let canonical = std::path::Path::new(path)
+        .canonicalize()
+        .map_err(|e| format!("Config path '{}' cannot be resolved: {}", path, e))?;
+
+    if let Some(root) = config_root {
+        let root_canonical = std::path::Path::new(root)
+            .canonicalize()
+            .map_err(|e| format!("Config root '{}' cannot be resolved: {}", root, e))?;
+
+        if !canonical.starts_with(&root_canonical) {
+            return Err(format!(
+                "Config path '{}' escapes config_root '{}' (resolved to '{}')",
+                path,
+                root,
+                canonical.display()
+            ));
+        }
+    }
+
+    Ok(canonical)
+}
+
+/// Parse a YAML config file body (policies, event triggers).
+///
+/// serde-saphyr's defaults read `yes`/`no`/`on`/`off` as booleans and expand
+/// `<<` merge keys; serde_yaml 0.9 did neither, so both are turned off here.
+/// Duplicate keys are an error.
+pub(crate) fn parse_config_yaml<T: serde::de::DeserializeOwned>(
+    content: &str,
+) -> Result<T, serde_saphyr::Error> {
+    serde_saphyr::from_str_with_options(
+        content,
+        serde_saphyr::options! {
+            strict_booleans: true,
+            merge_keys: serde_saphyr::MergeKeyPolicy::Error,
+        },
+    )
+}

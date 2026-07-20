@@ -296,3 +296,152 @@ function expandQuery(query: string): Map<string, number> {
         for (const t of ALIASES[term] ?? []) bump(t, EXPANSION_WEIGHT);
     }
 
+    return weighted;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Scoring                                                                    */
+/* -------------------------------------------------------------------------- */
+
+const K1 = 1.2;
+const B = 0.75;
+
+interface Hit {
+    idx: number;
+    score: number;
+}
+
+interface SearchFilter {
+    kind?: string[];
+    area?: string[];
+}
+
+function passesFilter(idx: number, filter: SearchFilter): boolean {
+    if (!VISIBLE_SET.has(idx)) return false;
+    const chunk = CHUNKS[idx];
+    if (filter.kind && filter.kind.length && !filter.kind.includes(chunk.kind)) return false;
+    if (filter.area && filter.area.length && !filter.area.includes(chunk.area)) return false;
+    return true;
+}
+
+/**
+ * Okapi BM25, with each chunk's final score multiplied by its editorial weight
+ * so a verified example beats a passing mention in prose at equal relevance.
+ */
+function scoreBm25(terms: Map<string, number>, filter: SearchFilter): Hit[] {
+    const totals = new Map<number, number>();
+    const n = INDEX.n || CHUNKS.length;
+
+    for (const [term, termWeight] of terms) {
+        const postings = POSTINGS[term];
+        if (!postings) continue;
+
+        const df = DF[term] ?? postings.length;
+        // +1 inside the log keeps the idf non-negative for terms that appear in
+        // more than half the corpus; a bare Robertson idf would go negative and
+        // penalise documents for containing a common keyword like "get".
+        const idf = Math.log(1 + (n - df + 0.5) / (df + 0.5));
+
+        for (const [idx, tf] of postings) {
+            if (!passesFilter(idx, filter)) continue;
+            const len = INDEX.len[idx] || CHUNKS[idx].tokens || INDEX.avgLen;
+            const norm = tf + K1 * (1 - B + (B * len) / INDEX.avgLen);
+            const contribution = (idf * (tf * (K1 + 1))) / norm;
+            totals.set(idx, (totals.get(idx) ?? 0) + contribution * termWeight);
+        }
+    }
+
+    const hits: Hit[] = [];
+    for (const [idx, raw] of totals) {
+        hits.push({ idx, score: raw * (CHUNKS[idx].weight ?? 1) });
+    }
+    return hits;
+}
+
+/**
+ * Fallback used when the index does not match the corpus. Substring counting is
+ * far worse than BM25, but it is honest and keeps the server useful instead of
+ * returning nothing after a partial regeneration.
+ */
+function scoreLiteral(terms: Map<string, number>, filter: SearchFilter): Hit[] {
+    const hits: Hit[] = [];
+    for (const idx of VISIBLE) {
+        if (!passesFilter(idx, filter)) continue;
+        const chunk = CHUNKS[idx];
+        const haystack = (chunk.title + "\n" + chunk.content).toLowerCase();
+        let score = 0;
+        for (const [term, termWeight] of terms) {
+            let from = 0;
+            let count = 0;
+            for (;;) {
+                const at = haystack.indexOf(term, from);
+                if (at === -1) break;
+                count += 1;
+                from = at + term.length;
+                if (count > 20) break;
+            }
+            if (count) score += termWeight * (1 + Math.log(count));
+        }
+        if (score > 0) hits.push({ idx, score: score * (chunk.weight ?? 1) });
+    }
+    return hits;
+}
+
+function search(query: string, filter: SearchFilter, limit: number): Hit[] {
+    const terms = expandQuery(query);
+    if (terms.size === 0) return [];
+    const hits = INDEX_USABLE ? scoreBm25(terms, filter) : scoreLiteral(terms, filter);
+    hits.sort((a, b) => b.score - a.score || a.idx - b.idx);
+    return hits.slice(0, limit);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Rendering helpers                                                          */
+/* -------------------------------------------------------------------------- */
+
+const SNIPPET_TOKENS = 200;
+/** Hard cap on a single full-content chunk, so one huge page cannot blow the reply. */
+const MAX_FULL_CHARS = 12000;
+
+function locationOf(chunk: Chunk): string {
+    const heading = chunk.headingPath && chunk.headingPath.length
+        ? " > " + chunk.headingPath.join(" > ")
+        : "";
+    return chunk.path + heading;
+}
+
+/**
+ * A window of roughly SNIPPET_TOKENS whitespace-separated words centred on the
+ * first query-term hit, rather than the head of the chunk: the answer to a
+ * specific question is usually in the middle of a section, and leading with the
+ * section's preamble wastes the agent's context on boilerplate.
+ */
+function snippet(chunk: Chunk, terms: Map<string, number>): string {
+    const words = chunk.content.split(/\s+/).filter((w) => w.length > 0);
+    if (words.length <= SNIPPET_TOKENS) return chunk.content.trim();
+
+    let hit = -1;
+    outer: for (let i = 0; i < words.length; i += 1) {
+        const normalized = words[i].toLowerCase().replace(/[^a-z0-9_]/g, "");
+        if (!normalized) continue;
+        for (const term of terms.keys()) {
+            if (normalized.includes(term)) {
+                hit = i;
+                break outer;
+            }
+        }
+    }
+
+    // Bias the window to start slightly before the hit so the sentence that
+    // introduces it survives.
+    const start = hit < 0 ? 0 : Math.max(0, hit - 40);
+    const end = Math.min(words.length, start + SNIPPET_TOKENS);
+    const body = words.slice(start, end).join(" ");
+    return (start > 0 ? "... " : "") + body + (end < words.length ? " ..." : "");
+}
+
+function fullContent(chunk: Chunk): string {
+    if (chunk.content.length <= MAX_FULL_CHARS) return chunk.content;
+    return (
+        chunk.content.slice(0, MAX_FULL_CHARS) +
+        "\n\n[truncated at " + MAX_FULL_CHARS + " characters - request a narrower section with qail_doc { path, section }]"

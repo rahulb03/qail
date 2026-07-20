@@ -820,3 +820,120 @@ impl ConditionToSql for Condition {
 
         // Normal conditions
         // Simple binary operators use sql_symbol() for unified handling
+        if self.op.is_simple_binary() {
+            return format!("{} {} {}", col, self.op.sql_symbol(), value_sql());
+        }
+
+        // Special operators that need custom handling
+        match self.op {
+            Operator::Fuzzy => {
+                let val = fuzzy_pattern_sql(&self.value, generator);
+                format!("{} {} {}", col, generator.fuzzy_operator(), val)
+            }
+            Operator::TextSearch => {
+                let vector = resolve_text_search_vector(&self.left, generator, context)
+                    .unwrap_or_else(|| col.clone());
+                format!(
+                    "to_tsvector('english', {}) @@ websearch_to_tsquery('english', {})",
+                    vector,
+                    value_sql()
+                )
+            }
+            Operator::In | Operator::NotIn => {
+                in_condition_sql(&col, self.op, &self.value, generator, context)
+            }
+            op if op.is_postfix() => format!("{} {}", col, op.sql_symbol()),
+            Operator::ArrayElemContainedInText => invalid_array_membership_sql(self.op),
+            Operator::Contains => generator.json_contains(&col, &value_sql()),
+            Operator::KeyExists => generator.json_key_exists(&col, &value_sql()),
+            // Postgres 17+ SQL/JSON standard functions
+            Operator::JsonExists => {
+                let path = json_path_arg(self, generator);
+                generator.json_exists(&col, &path)
+            }
+            Operator::JsonQuery => {
+                let path = json_path_arg(self, generator);
+                format!("{} IS NOT NULL", generator.json_query(&col, &path))
+            }
+            Operator::JsonValue => {
+                let path = json_path_arg(self, generator);
+                format!("{} IS NOT NULL", generator.json_value(&col, &path))
+            }
+            op if op.is_range() => {
+                // Value is Array with 2 elements [min, max]
+                if let Value::Array(vals) = &self.value
+                    && vals.len() == 2
+                {
+                    return format!(
+                        "{} {} {} AND {}",
+                        col,
+                        op.sql_symbol(),
+                        condition_value_sql_with_context(&vals[0], generator, context),
+                        condition_value_sql_with_context(&vals[1], generator, context)
+                    );
+                }
+                invalid_between_condition_sql()
+            }
+            Operator::Exists => {
+                // EXISTS takes subquery, col is ignored
+                if let Value::Subquery(cmd) = &self.value {
+                    let subquery_sql = read_only_subquery_sql(cmd);
+                    format!("EXISTS ({})", subquery_sql)
+                } else {
+                    invalid_exists_condition_sql()
+                }
+            }
+            Operator::NotExists => {
+                if let Value::Subquery(cmd) = &self.value {
+                    let subquery_sql = read_only_subquery_sql(cmd);
+                    format!("NOT EXISTS ({})", subquery_sql)
+                } else {
+                    invalid_exists_condition_sql()
+                }
+            }
+            // Simple binary operators are handled above by is_simple_binary()
+            _ => self.op.infix_sql(&col, &value_sql()),
+        }
+    }
+
+    fn to_value_sql(&self, generator: &dyn SqlGenerator) -> String {
+        condition_value_sql(&self.value, generator)
+    }
+
+    fn to_sql_parameterized(
+        &self,
+        generator: &dyn SqlGenerator,
+        context: Option<&Qail>,
+        params: &mut ParamContext,
+    ) -> String {
+        let col = condition_left_sql(&self.left, generator, context);
+
+        // Helper to convert value to placeholder
+        let value_placeholder = |v: &Value, p: &mut ParamContext| -> String {
+            match v {
+                Value::Param(n) => generator.placeholder(*n), // Already a placeholder
+                Value::NamedParam(name) => p.add_named_param(name.clone(), generator),
+                Value::Column(_) => condition_value_sql_with_context(v, generator, context),
+                Value::Expr(expr) => condition_left_sql(expr, generator, context),
+                Value::Subquery(cmd) => format!("({})", read_only_subquery_sql(cmd)),
+                Value::Null => "NULL".to_string(),
+                other => p.add_param(other.clone(), generator),
+            }
+        };
+
+        if self.is_array_unnest {
+            let inner_condition = match self.op {
+                Operator::Eq => format!("_el = {}", value_placeholder(&self.value, params)),
+                Operator::Ne => format!("_el != {}", value_placeholder(&self.value, params)),
+                Operator::Gt => format!("_el > {}", value_placeholder(&self.value, params)),
+                Operator::Gte => format!("_el >= {}", value_placeholder(&self.value, params)),
+                Operator::Lt => format!("_el < {}", value_placeholder(&self.value, params)),
+                Operator::Lte => format!("_el <= {}", value_placeholder(&self.value, params)),
+                Operator::Fuzzy => {
+                    let val = generator.string_concat(&[
+                        "'%'",
+                        &value_placeholder(&self.value, params),
+                        "'%'",
+                    ]);
+                    format!("_el {} {}", generator.fuzzy_operator(), val)
+                }
