@@ -698,3 +698,120 @@ impl PgDriver {
     pub async fn start_logical_replication(
         &mut self,
         slot_name: &str,
+        start_lsn: &str,
+        options: &[ReplicationOption],
+    ) -> PgResult<ReplicationStreamStart> {
+        self.connection
+            .start_logical_replication(slot_name, start_lsn, options)
+            .await
+    }
+
+    /// Driver wrapper for [`PgConnection::recv_replication_message`].
+    pub async fn recv_replication_message(&mut self) -> PgResult<ReplicationStreamMessage> {
+        self.connection.recv_replication_message().await
+    }
+
+    /// Driver wrapper for [`PgConnection::send_standby_status_update`].
+    pub async fn send_standby_status_update(
+        &mut self,
+        write_lsn: u64,
+        flush_lsn: u64,
+        apply_lsn: u64,
+        reply_requested: bool,
+    ) -> PgResult<()> {
+        self.connection
+            .send_standby_status_update(write_lsn, flush_lsn, apply_lsn, reply_requested)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn test_conn() -> PgConnection {
+        use crate::driver::connection::StatementCache;
+        use crate::driver::stream::PgStream;
+        use bytes::BytesMut;
+        use std::collections::{HashMap, VecDeque};
+        use std::num::NonZeroUsize;
+        use tokio::net::UnixStream;
+
+        let (unix_stream, _peer) = UnixStream::pair().expect("unix stream pair");
+        PgConnection {
+            stream: PgStream::Unix(unix_stream),
+            buffer: BytesMut::with_capacity(1024),
+            write_buf: BytesMut::with_capacity(1024),
+            sql_buf: BytesMut::with_capacity(256),
+            params_buf: Vec::new(),
+            prepared_statements: HashMap::new(),
+            stmt_cache: StatementCache::new(NonZeroUsize::new(2).expect("non-zero")),
+            column_info_cache: HashMap::new(),
+            process_id: 0,
+            cancel_key_bytes: Vec::new(),
+            requested_protocol_minor: PgConnection::default_protocol_minor(),
+            negotiated_protocol_minor: PgConnection::default_protocol_minor(),
+            notifications: VecDeque::new(),
+            replication_stream_active: false,
+            replication_mode_enabled: true,
+            last_replication_wal_end: None,
+            io_desynced: false,
+            pending_statement_closes: Vec::new(),
+            draining_statement_closes: false,
+        }
+    }
+
+    fn text_row(values: &[Option<&str>]) -> PgRow {
+        PgRow {
+            columns: values
+                .iter()
+                .map(|v| v.map(|s| s.as_bytes().to_vec()))
+                .collect(),
+            column_info: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn push_backend_frame(conn: &mut PgConnection, msg_type: u8, payload: &[u8]) {
+        conn.buffer.extend_from_slice(&[msg_type]);
+        conn.buffer
+            .extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+        conn.buffer.extend_from_slice(payload);
+    }
+
+    fn error_response_payload(code: &str, message: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.push(b'S');
+        payload.extend_from_slice(b"ERROR\0");
+        payload.push(b'C');
+        payload.extend_from_slice(code.as_bytes());
+        payload.push(0);
+        payload.push(b'M');
+        payload.extend_from_slice(message.as_bytes());
+        payload.push(0);
+        payload.push(0);
+        payload
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replication_wal_regression_marks_connection_desynced() {
+        let mut conn = test_conn();
+        conn.replication_stream_active = true;
+        conn.last_replication_wal_end = Some(20);
+
+        let err = conn
+            .advance_replication_wal_end("XLogData", 10)
+            .expect_err("wal regression must fail");
+
+        assert!(err.to_string().contains("wal_end regressed"));
+        assert!(!conn.replication_stream_active);
+        assert!(conn.last_replication_wal_end.is_none());
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replication_error_response_marks_connection_desynced() {
+        let mut conn = test_conn();

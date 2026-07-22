@@ -737,3 +737,126 @@ impl GssEncStream {
                 &mut output,
             )
         };
+
+        if is_gss_error(major) {
+            return Err(io::Error::other(format!(
+                "gss_wrap failed: {}",
+                format_gss_error(major, minor)
+            )));
+        }
+
+        if conf_state == 0 {
+            // Server did not apply confidentiality — integrity-only.
+            // For GSSENC this is a protocol violation.
+            let _ = take_gss_buffer(&mut output);
+            return Err(io::Error::other(
+                "gss_wrap did not provide confidentiality (conf_state=0)",
+            ));
+        }
+
+        let wrapped = take_gss_buffer(&mut output);
+
+        // Length-prefix: 4-byte big-endian length of the wrapped token.
+        let mut packet = Vec::with_capacity(4 + wrapped.len());
+        packet.extend_from_slice(&(wrapped.len() as u32).to_be_bytes());
+        packet.extend_from_slice(&wrapped);
+        Ok(packet)
+    }
+
+    /// Unwrap a GSS-wrapped token to plaintext.
+    fn unwrap_token(&self, wrapped: &[u8]) -> io::Result<Vec<u8>> {
+        let mut minor: OmUint32 = 0;
+        let mut conf_state: i32 = 0;
+        let mut qop_state: OmUint32 = 0;
+        let input = GssBufferDesc {
+            length: wrapped.len(),
+            value: wrapped.as_ptr() as *mut c_void,
+        };
+        let mut output = GssBufferDesc {
+            length: 0,
+            value: std::ptr::null_mut(),
+        };
+
+        // SAFETY: `input` borrows `wrapped` for the duration of the call and
+        // `output` is released through `take_gss_buffer`.
+        let major = unsafe {
+            gss_unwrap(
+                &mut minor,
+                self.context,
+                &input,
+                &mut output,
+                &mut conf_state,
+                &mut qop_state,
+            )
+        };
+
+        if is_gss_error(major) {
+            return Err(io::Error::other(format!(
+                "gss_unwrap failed: {}",
+                format_gss_error(major, minor)
+            )));
+        }
+
+        if conf_state == 0 {
+            // Inbound message was integrity-only, not encrypted.
+            // This is a protocol violation for GSSENC.
+            let _ = take_gss_buffer(&mut output);
+            return Err(io::Error::other(
+                "gss_unwrap: inbound message lacks confidentiality (conf_state=0)",
+            ));
+        }
+
+        Ok(take_gss_buffer(&mut output))
+    }
+
+    /// Drive the read-side state machine: read a length-prefixed GSSENC
+    /// packet from TCP, unwrap it, and populate `read_buf`.
+    ///
+    /// Returns `Poll::Ready(Ok(()))` when `read_buf` has plaintext,
+    /// `Poll::Pending` when waiting for TCP data (state is preserved),
+    /// or `Poll::Ready(Err(_))` on failure.
+    fn poll_fill_read_buf(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        loop {
+            match &mut self.read_state {
+                ReadState::Idle => {
+                    self.read_state = ReadState::ReadingHeader {
+                        buf: [0u8; 4],
+                        filled: 0,
+                    };
+                }
+                ReadState::ReadingHeader { buf, filled } => {
+                    while *filled < 4 {
+                        let mut rb = ReadBuf::new(&mut buf[*filled..]);
+                        match Pin::new(&mut self.tcp).poll_read(cx, &mut rb) {
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    self.read_state = ReadState::Idle;
+                                    self.read_buf.clear();
+                                    self.read_pos = 0;
+                                    return Poll::Ready(Ok(()));
+                                }
+                                *filled += n;
+                            }
+                            Poll::Ready(Err(e)) => {
+                                self.read_state = ReadState::Idle;
+                                return Poll::Ready(Err(e));
+                            }
+                            Poll::Pending => return Poll::Pending,
+                        }
+                    }
+
+                    let len = u32::from_be_bytes(*buf) as usize;
+                    if len == 0 {
+                        self.read_state = ReadState::Idle;
+                        self.read_buf.clear();
+                        self.read_pos = 0;
+                        return Poll::Ready(Ok(()));
+                    }
+                    if len > PQ_GSS_MAX_PACKET * 4 {
+                        self.read_state = ReadState::Idle;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("GSSENC packet too large: {} bytes", len),
+                        )));
+                    }

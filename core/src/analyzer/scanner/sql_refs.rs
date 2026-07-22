@@ -3707,3 +3707,415 @@ fn find_sql_top_level_cast_operator(sql: &str) -> Option<usize> {
             b':' if depth == 0 && bytes.get(i + 1).copied() == Some(b':') => return Some(i),
             _ => {}
         }
+
+        i += 1;
+    }
+
+    None
+}
+
+fn find_keyword_at_depth_from(
+    sql: &str,
+    keyword: &str,
+    min_idx: usize,
+    target_depth: i32,
+) -> Option<usize> {
+    if keyword.is_empty() {
+        return None;
+    }
+
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if let Some(next) = advance_sql_quoted_index(bytes, i, q) {
+                i = next;
+                continue;
+            }
+            in_quote = None;
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' | b'"' | b'`' => {
+                in_quote = Some(b);
+                i += 1;
+                continue;
+            }
+            b'(' => {
+                if i >= min_idx && depth == target_depth && starts_with_keyword_at(sql, i, keyword)
+                {
+                    return Some(i);
+                }
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        if i >= min_idx && depth == target_depth && starts_with_keyword_at(sql, i, keyword) {
+            return Some(i);
+        }
+        i += 1;
+    }
+
+    None
+}
+
+fn find_keyword_top_level_from(sql: &str, keyword: &str, min_idx: usize) -> Option<usize> {
+    if keyword.is_empty() {
+        return None;
+    }
+
+    let bytes = sql.as_bytes();
+    let upper = bytes
+        .iter()
+        .map(|b| b.to_ascii_uppercase())
+        .collect::<Vec<_>>();
+    let kw = keyword
+        .as_bytes()
+        .iter()
+        .map(|b| b.to_ascii_uppercase())
+        .collect::<Vec<_>>();
+
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if let Some(next) = advance_sql_quoted_index(bytes, i, q) {
+                i = next;
+                continue;
+            }
+            in_quote = None;
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' | b'"' | b'`' => in_quote = Some(b),
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+
+        if depth == 0
+            && i >= min_idx
+            && upper
+                .get(i..i.saturating_add(kw.len()))
+                .is_some_and(|slice| slice == kw)
+        {
+            let before_ok = if i == 0 {
+                true
+            } else {
+                !is_ident_char(upper[i - 1] as char)
+            };
+            let after = i + kw.len();
+            let after_ok = if after >= upper.len() {
+                true
+            } else {
+                !is_ident_char(upper[after] as char)
+            };
+
+            if before_ok && after_ok {
+                return Some(i);
+            }
+        }
+
+        i += 1;
+    }
+
+    None
+}
+
+fn starts_with_keyword_at(sql: &str, idx: usize, keyword: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let kw = keyword.as_bytes();
+    if idx + kw.len() > bytes.len() {
+        return false;
+    }
+    if !bytes[idx..idx + kw.len()]
+        .iter()
+        .zip(kw)
+        .all(|(left, right)| left.eq_ignore_ascii_case(right))
+    {
+        return false;
+    }
+
+    let before_ok = if idx == 0 {
+        true
+    } else {
+        !is_ident_char(bytes[idx - 1] as char)
+    };
+    let after = idx + kw.len();
+    let after_ok = if after >= bytes.len() {
+        true
+    } else {
+        !is_ident_char(bytes[after] as char)
+    };
+
+    before_ok && after_ok
+}
+
+fn skip_sql_ws(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ref_columns(refs: &[(SqlStmtKind, String, Vec<String>)], table: &str) -> Vec<String> {
+        refs.iter()
+            .find(|(_, ref_table, _)| ref_table == table)
+            .map(|(_, _, columns)| columns.clone())
+            .unwrap_or_else(|| panic!("missing {table} reference in {refs:?}"))
+    }
+
+    fn has_table_ref(refs: &[(SqlStmtKind, String, Vec<String>)], table: &str) -> bool {
+        refs.iter().any(|(_, ref_table, _)| ref_table == table)
+    }
+
+    #[test]
+    fn test_parse_sql_reference_select() {
+        let sql = "SELECT name, email FROM users WHERE id = $1";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Select);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["name", "email", "id"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_select_numeric_projection_is_not_column() {
+        let sql = "SELECT 1 FROM users WHERE active = true";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Select);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["active"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_quoted_schema_table() {
+        let sql = r#"SELECT "id", "email" FROM "public"."users" WHERE "id" = $1"#;
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Select);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["id", "email"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_escaped_quoted_identifier() {
+        let sql = r#"SELECT "weird""column" FROM "weird""users" WHERE "weird""column" = $1"#;
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Select);
+        assert_eq!(table, "weird\"users");
+        assert_eq!(cols, vec!["weird\"column"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_tracks_predicate_and_order_columns() {
+        let sql = "SELECT id FROM users WHERE email = $1 ORDER BY created_at DESC";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Select);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["id", "email", "created_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_tracks_projection_expression_columns() {
+        let sql =
+            "SELECT COUNT(email) AS email_count, date_trunc('day', created_at) AS day FROM users";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Select);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "created_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_skips_projection_alias_without_as() {
+        let sql = "SELECT lower(email) email_lower, id user_id FROM users";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Select);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "id"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_skips_schema_qualified_function_names() {
+        let sql = "SELECT pg_catalog.lower(email), public.coalesce(name, email) FROM users WHERE pg_catalog.lower(users.status) = $1";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Select);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "name", "status"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_skips_cast_type_names() {
+        let sql = "SELECT id::public.user_id, CAST(email AS public.email_text) FROM users WHERE status::public.status_name = $1";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Select);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["id", "email", "status"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_tracks_window_clause_columns() {
+        let sql = "SELECT row_number() OVER w FROM users WINDOW w AS (PARTITION BY tenant_id ORDER BY created_at)";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Select);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["tenant_id", "created_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_skips_params_strings_and_keywords() {
+        let sql = "SELECT id FROM users WHERE lower(users.email) = lower(:email) AND status = 'active' ORDER BY users.created_at DESC NULLS LAST";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Select);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["id", "email", "status", "created_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_skip_expression_syntax_keywords() {
+        let sql = r#"SELECT id FROM users WHERE created_at > CURRENT_TIMESTAMP - INTERVAL '1 day' AND starts_at AT TIME ZONE 'UTC' > CURRENT_DATE AND lower(name COLLATE "C") LIKE $1 ESCAPE '\' ORDER BY EXTRACT(EPOCH FROM created_at)"#;
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(
+            ref_columns(&refs, "users"),
+            vec!["id", "created_at", "starts_at", "name"]
+        );
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_columns_named_like_expression_syntax() {
+        let sql = "SELECT time, interval FROM events WHERE zone = $1 AND escape = true";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(
+            ref_columns(&refs, "events"),
+            vec!["time", "interval", "zone", "escape"]
+        );
+    }
+
+    #[test]
+    fn test_parse_sql_reference_skips_comments_and_dollar_quoted_text() {
+        let sql = r#"
+            -- SELECT id FROM ghosts
+            SELECT id
+            FROM users
+            WHERE note = $$SELECT secret FROM ghosts;$$
+              AND status = 'active'
+              /* AND deleted_at FROM block_users */
+        "#;
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(refs[0].1, "users");
+        assert_eq!(refs[0].2, vec!["id", "note", "status"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_insert_columns() {
+        let sql = "INSERT INTO users (email, status) VALUES ($1, $2)";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Insert);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "status"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_insert_returning_columns() {
+        let sql = "INSERT INTO users (email) VALUES ($1) RETURNING id, created_at";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Insert);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "id", "created_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_insert_returning_alias_is_not_column() {
+        let sql = "INSERT INTO users (email) VALUES ($1) RETURNING id AS user_id";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Insert);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "id"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_insert_returning_alias_without_as_is_not_column() {
+        let sql = "INSERT INTO users (email) VALUES ($1) RETURNING id user_id";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Insert);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "id"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_insert_alias_columns() {
+        let sql = "INSERT INTO users AS u (email, status) VALUES ($1, $2)";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Insert);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "status"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_insert_alias_returning_columns() {
+        let sql = "INSERT INTO users AS u (email) VALUES ($1) RETURNING u.id, u.created_at";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Insert);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "id", "created_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_insert_conflict_columns_without_keywords() {
+        let sql = "INSERT INTO users (email) VALUES ($1) ON CONFLICT (email) DO UPDATE SET last_seen = EXCLUDED.last_seen WHERE users.active RETURNING id";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Insert);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "last_seen", "active", "id"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_insert_alias_conflict_columns() {
+        let sql = "INSERT INTO users AS u (email) VALUES ($1) ON CONFLICT (email) DO UPDATE SET last_seen = EXCLUDED.last_seen WHERE u.active RETURNING u.id";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Insert);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "last_seen", "active", "id"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_insert_conflict_constraint_is_not_column() {
+        let sql =
+            "INSERT INTO users DEFAULT VALUES ON CONFLICT ON CONSTRAINT users_email_key DO NOTHING";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Insert);
+        assert_eq!(table, "users");
+        assert!(cols.is_empty(), "{cols:?}");
+    }
+
+    #[test]
+    fn test_parse_sql_reference_insert_values_is_not_alias() {
+        let sql = "INSERT INTO users VALUES ($1, $2) RETURNING id";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");

@@ -566,3 +566,116 @@ fn queue_item_from_row(row: &qail_pg::PgRow) -> Result<QueueItem> {
                 .map_err(|e| anyhow::anyhow!("Queue row {id} has invalid payload JSON: {e}"))?,
         ),
         None => None,
+    };
+
+    Ok(QueueItem {
+        id,
+        ref_table,
+        ref_id,
+        operation,
+        payload,
+    })
+}
+
+fn required_queue_text(row: &qail_pg::PgRow, column: &str) -> Result<String> {
+    let value = row
+        .get_string_by_name(column)
+        .ok_or_else(|| anyhow::anyhow!("Queue row is missing {column}"))?;
+    if value.is_empty() {
+        anyhow::bail!("Queue row has empty {column}");
+    }
+    Ok(value)
+}
+
+async fn fetch_pending_items(pg: &mut qail_pg::PgDriver, limit: u32) -> Result<Vec<QueueItem>> {
+    // Atomic claim using UPDATE ... WHERE id IN (SELECT ... FOR UPDATE SKIP LOCKED) RETURNING ...
+    // This prevents worker races under concurrent consumers.
+    let claim_subquery = Qail::get("_qail_queue")
+        .column("id")
+        .where_eq("status", "pending")
+        .lt("retry_count", 5) // Poison-pill protection
+        .order_asc("id")
+        .limit(limit as i64)
+        .for_update_skip_locked();
+
+    let claim_cmd = Qail::set("_qail_queue")
+        .set_value("status", "processing")
+        .set_value("processed_at", now())
+        .filter(
+            "id",
+            Operator::In,
+            Value::Subquery(Box::new(claim_subquery)),
+        )
+        .returning(["id", "ref_table", "ref_id", "operation", "payload"]);
+
+    let rows = pg.fetch_all(&claim_cmd).await?;
+
+    let items: Vec<QueueItem> = rows
+        .iter()
+        .map(queue_item_from_row)
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(items)
+}
+
+async fn process_item(
+    item: &QueueItem,
+    sync_rules: &std::collections::HashMap<String, &SyncRule>,
+    pg: &mut qail_pg::PgDriver,
+    qdrant: &mut qail_qdrant::QdrantDriver,
+    embedding_model: &dyn EmbeddingModel,
+) -> Result<()> {
+    let rule = sync_rules
+        .get(&item.ref_table)
+        .ok_or_else(|| anyhow::anyhow!("No sync rule for table: {}", item.ref_table))?;
+
+    match item.operation.as_str() {
+        "UPSERT" => {
+            let point_id = parse_queue_ref_point_id(&item.ref_id)?;
+            // READ-REPAIR PATTERN: Do NOT use stale payload from queue!
+            // The queue is a "dirty flag", not a source of truth.
+            // Always fetch FRESH data from the source table to prevent time-travel bugs.
+
+            let trigger_col = rule.trigger_column.as_deref().unwrap_or("description");
+            let fetch_cmd = Qail::get(item.ref_table.as_str())
+                .column(trigger_col)
+                .where_eq("id", item.ref_id.as_str())
+                .limit(1);
+
+            match pg.fetch_all(&fetch_cmd).await {
+                Ok(rows) if !rows.is_empty() => {
+                    // Row exists - extract fresh text and upsert
+                    let text = rows[0]
+                        .get_string(0)
+                        .ok_or_else(|| anyhow::anyhow!("No text in column '{}'", trigger_col))?;
+
+                    // Generate embedding from FRESH data
+                    let vector = embedding_model.embed(&text);
+
+                    // Upsert to Qdrant
+                    let point = qail_qdrant::Point {
+                        id: point_id.clone(),
+                        vector,
+                        payload: std::collections::HashMap::new(),
+                    };
+
+                    qdrant
+                        .upsert(&rule.target_collection, &[point], true)
+                        .await?;
+                }
+                Ok(_) | Err(_) => {
+                    // Row doesn't exist - treat as DELETE
+                    // This handles the case where the row was deleted after the queue event
+                    qdrant
+                        .delete_points_by_id(&rule.target_collection, &[point_id])
+                        .await?;
+                }
+            }
+        }
+        "DELETE" => {
+            let point_id = parse_queue_ref_point_id(&item.ref_id)?;
+            // Deletes are idempotent and safe to execute out-of-order
+            qdrant
+                .delete_points_by_id(&rule.target_collection, &[point_id])
+                .await?;
+        }
