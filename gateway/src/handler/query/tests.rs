@@ -481,3 +481,123 @@ fn query_complexity_counts_source_query_and_set_op_children() {
     ));
 
     let (depth, filters, joins) = super::query_complexity(&cmd);
+    assert_eq!(depth, 2);
+    assert_eq!(filters, 2);
+    assert_eq!(joins, 0);
+}
+
+#[test]
+fn reject_dangerous_action_blocks_public_ddl() {
+    let cmd = qail_core::ast::Qail::make("qa_pwned");
+
+    assert!(reject_dangerous_action(&cmd).is_err());
+}
+
+#[test]
+fn reject_dangerous_action_blocks_nested_cte_ddl() {
+    let cmd = qail_core::ast::Qail::get("safe").with("safe", qail_core::ast::Qail::make("evil"));
+
+    assert!(reject_dangerous_action(&cmd).is_err());
+}
+
+#[test]
+fn reject_dangerous_action_blocks_merge_query_source_ddl() {
+    let cmd = qail_core::ast::Qail::merge_into("users")
+        .using_query_as(qail_core::ast::Qail::make("evil"), "s")
+        .merge_on_column("users.id", qail_core::ast::Operator::Eq, "s.id")
+        .when_matched_update(&[("name", qail_core::ast::Expr::Named("s.name".into()))]);
+
+    assert!(reject_dangerous_action(&cmd).is_err());
+}
+
+#[test]
+fn reject_dangerous_action_allows_qdrant_collection_management_for_admin_gate() {
+    let mut cmd = qail_core::ast::Qail::get("embeddings");
+    cmd.action = qail_core::ast::Action::CreateCollection;
+
+    reject_dangerous_action(&cmd)
+        .expect("Qdrant collection management must reach the role-aware handler gate");
+
+    cmd.action = qail_core::ast::Action::DeleteCollection;
+    reject_dangerous_action(&cmd)
+        .expect("Qdrant collection delete must reach the role-aware handler gate");
+}
+
+#[test]
+fn reject_dangerous_action_allows_merge_dml() {
+    let cmd = qail_core::ast::Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", qail_core::ast::Operator::Eq, "s.id")
+        .when_matched_update(&[("name", qail_core::ast::Expr::Named("s.name".into()))]);
+
+    reject_dangerous_action(&cmd).expect("MERGE DML must reach policy and execution gates");
+}
+
+#[test]
+fn reject_non_read_action_blocks_mutations() {
+    let cmd = qail_core::ast::Qail::add("orders").set_value("total", 1);
+
+    assert!(reject_non_read_action(&cmd, "test").is_err());
+}
+
+#[test]
+fn reject_non_read_action_blocks_nested_mutations() {
+    let cmd = qail_core::ast::Qail::get("safe").with("safe", qail_core::ast::Qail::add("evil"));
+
+    assert!(reject_non_read_action(&cmd, "test").is_err());
+}
+
+#[test]
+fn reject_non_read_action_blocks_expression_subquery_mutation() {
+    let mut cmd = qail_core::ast::Qail::get("safe");
+    cmd.columns.push(qail_core::ast::Expr::Subquery {
+        query: Box::new(qail_core::ast::Qail::add("evil")),
+        alias: Some("evil_count".to_string()),
+    });
+
+    assert!(reject_non_read_action(&cmd, "test").is_err());
+}
+
+#[test]
+fn shared_read_only_gate_blocks_expression_subquery_mutation() {
+    let mut cmd = qail_core::ast::Qail::get("safe");
+    cmd.columns.push(qail_core::ast::Expr::Subquery {
+        query: Box::new(qail_core::ast::Qail::add("evil")),
+        alias: Some("evil_count".to_string()),
+    });
+
+    assert!(!qail_command_is_read_only(&cmd));
+}
+
+#[test]
+fn read_only_gates_walk_window_filter_subqueries() {
+    use qail_core::ast::{Condition, Expr, Operator, Qail, Value};
+
+    let mut cmd = Qail::get("safe");
+    cmd.columns.push(Expr::Window {
+        name: "total".to_string(),
+        func: "sum".to_string(),
+        params: vec![Expr::Named("amount".to_string())],
+        filter: Some(vec![Condition {
+            left: Expr::Named("id".to_string()),
+            op: Operator::In,
+            value: Value::Subquery(Box::new(Qail::add("evil"))),
+            is_array_unnest: false,
+        }]),
+        partition: vec![],
+        order: vec![],
+        frame: None,
+    });
+
+    assert!(!qail_command_is_read_only(&cmd));
+    assert!(reject_non_read_action(&cmd, "test").is_err());
+}
+
+fn row_lock_variants() -> Vec<(&'static str, qail_core::ast::Qail)> {
+    let plain = qail_core::ast::Qail::get("orders").eq("status", "held");
+    let mut skip_locked_only = plain.clone();
+    skip_locked_only.skip_locked = true;
+    vec![
+        ("for_update", plain.clone().for_update()),
+        ("for_no_key_update", plain.clone().for_no_key_update()),
+        ("for_share", plain.clone().for_share()),

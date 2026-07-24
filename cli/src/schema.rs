@@ -578,3 +578,119 @@ pub async fn diff_live(
             );
         }
         return Ok(());
+    }
+
+    println!(
+        "\n{} {} table/index drift(s) detected:\n",
+        "⚠️".yellow(),
+        cmds.len().to_string().red().bold()
+    );
+
+    match format {
+        OutputFormat::Sql => {
+            for cmd in &cmds {
+                println!("{};", cmd.to_sql_with_dialect(dialect));
+            }
+        }
+        OutputFormat::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&cmds_wire_json(&cmds, dialect))?
+            );
+        }
+        OutputFormat::Pretty => {
+            for (i, cmd) in cmds.iter().enumerate() {
+                let class = classify_migration(cmd);
+                let class_str = match class {
+                    MigrationClass::Reversible => "reversible".green(),
+                    MigrationClass::DataLosing => "data-losing".red(),
+                    MigrationClass::Irreversible => "irreversible".red().bold(),
+                };
+                println!(
+                    "{} {} {}",
+                    format!("{}.", i + 1).cyan(),
+                    format!("{}", cmd.action).yellow(),
+                    cmd.table.white()
+                );
+                println!("   {}", cmd.to_sql_with_dialect(dialect).dimmed());
+                println!("   Class: {}", class_str);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn usage(table: &str, has_rls: bool) -> qail_core::build::QailUsage {
+        qail_core::build::QailUsage {
+            file: "src/main.rs".to_string(),
+            line: 1,
+            column: 1,
+            table: table.to_string(),
+            is_dynamic_table: false,
+            columns: vec!["id".to_string()],
+            action: "GET".to_string(),
+            related_tables: Vec::new(),
+            is_cte_ref: false,
+            has_rls,
+            rls_policy_delegated: false,
+            has_explicit_tenant_scope: false,
+            file_uses_super_admin: false,
+            scope_errors: Vec::new(),
+        }
+    }
+
+    fn unique_temp_dir(name: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock should be after epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!("qail_schema_{name}_{nanos}"))
+    }
+
+    #[test]
+    fn live_table_index_diff_scope_prunes_non_table_families() {
+        use qail_core::migrate::{
+            Comment, EnumType, Extension, Grant, Index, Privilege, RlsPolicy, SchemaFunctionDef,
+            SchemaTriggerDef, Sequence, Table, ViewDef, schema::ResourceDef,
+        };
+
+        let mut schema = Schema::new();
+        schema.add_table(Table::new("users"));
+        schema.add_index(Index::new(
+            "idx_users_email",
+            "users",
+            vec!["email".to_string()],
+        ));
+        schema.add_comment(Comment::on_table("users", "profile rows"));
+        schema.add_enum(EnumType::new("user_status", vec!["active".to_string()]));
+        schema.add_extension(Extension::new("pgcrypto"));
+        schema.add_function(SchemaFunctionDef::new(
+            "touch_users",
+            "trigger",
+            "BEGIN RETURN NEW; END",
+        ));
+        schema.add_grant(Grant::new(vec![Privilege::Select], "users", "app_user"));
+        schema.add_policy(RlsPolicy::create("users_tenant", "users"));
+        schema.add_resource(ResourceDef {
+            name: "avatars".to_string(),
+            kind: qail_core::migrate::schema::ResourceKind::Bucket,
+            provider: Some("s3".to_string()),
+            properties: std::collections::HashMap::new(),
+        });
+        schema.add_sequence(Sequence::new("user_number_seq"));
+        schema.add_trigger(SchemaTriggerDef::new(
+            "touch_users_trigger",
+            "users",
+            "touch_users()",
+        ));
+        schema.add_view(ViewDef::new("active_users", "SELECT 1"));
+
+        let mut skipped = std::collections::BTreeSet::new();
+        let scoped = schema_for_live_table_index_diff(schema, &mut skipped);

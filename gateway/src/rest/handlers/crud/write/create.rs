@@ -224,3 +224,116 @@ fn guard_upsert_conflict_update_tenant(
 fn zero_row_conflict_disposition(cmd: &qail_core::ast::Qail) -> Option<ZeroRowConflictDisposition> {
     match cmd
         .on_conflict
+        .as_ref()
+        .map(|on_conflict| &on_conflict.action)
+    {
+        Some(qail_core::ast::ConflictAction::DoUpdate { .. }) => {
+            Some(ZeroRowConflictDisposition::RejectAsConflict)
+        }
+        Some(qail_core::ast::ConflictAction::DoNothing) => {
+            Some(ZeroRowConflictDisposition::AcceptAsNoop)
+        }
+        None => None,
+    }
+}
+
+fn apply_create_probe_returning(
+    cmd: qail_core::ast::Qail,
+    table: &crate::schema::GatewayTable,
+) -> qail_core::ast::Qail {
+    if let Some(column) = table
+        .primary_key
+        .as_deref()
+        .or_else(|| table.columns.first().map(|column| column.name.as_str()))
+        .filter(|column| crate::rest::filters::is_safe_identifier(column))
+    {
+        cmd.returning([column])
+    } else {
+        cmd.returning_all()
+    }
+}
+
+fn build_upsert_old_row_lookup(
+    table_name: &str,
+    conflict_cols: &[String],
+    obj: &serde_json::Map<String, Value>,
+    tenant_scope: Option<(&str, &str)>,
+) -> Result<qail_core::ast::Qail, ApiError> {
+    if conflict_cols.is_empty() {
+        return Err(ApiError::bad_request(
+            "VALIDATION_ERROR",
+            "on_conflict update requires at least one conflict column for event classification",
+        ));
+    }
+
+    let mut cmd = qail_core::ast::Qail::get(table_name).limit(1);
+    for column in conflict_cols {
+        let value = object_value_for_column(obj, column).ok_or_else(|| {
+            ApiError::bad_request(
+                "VALIDATION_ERROR",
+                format!(
+                    "on_conflict update with triggers requires conflict column '{}' in payload",
+                    column
+                ),
+            )
+        })?;
+        cmd = cmd.filter(column, Operator::Eq, json_to_qail_value(value));
+    }
+
+    if let Some((scope_column, tenant_id)) = tenant_scope {
+        cmd = cmd.filter(
+            scope_column,
+            Operator::Eq,
+            QailValue::String(tenant_id.to_string()),
+        );
+    }
+
+    Ok(cmd)
+}
+
+pub(crate) async fn create_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(mutation_params): Query<MutationParams>,
+    request: axum::extract::Request,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let table_name =
+        extract_table_name(request.uri()).ok_or_else(|| ApiError::not_found("table"))?;
+    check_table_not_blocked(&state, &table_name)?;
+
+    let table = state
+        .schema
+        .table(&table_name)
+        .ok_or_else(|| ApiError::not_found(&table_name))?;
+
+    let auth = authenticate_request(state.as_ref(), &headers).await?;
+    let tenant_scope =
+        crate::rest::tenant_scope_filter_for_table(state.as_ref(), &auth, &table_name);
+    let tenant_scope_column = tenant_scope.as_ref().map(|(column, _)| column.clone());
+    let prefer = parse_prefer_header(&headers);
+
+    // Validate required columns upfront (skip for upserts — conflict rows may exist)
+    let required: Vec<String> = if create_request_can_skip_required_validation(
+        prefer.wants_upsert(),
+        prefer.wants_ignore_duplicates(),
+        mutation_params.on_conflict.is_some(),
+    ) {
+        Vec::new() // Upsert: required columns may already exist in the row
+    } else {
+        table
+            .required_columns()
+            .iter()
+            .map(|c| c.name.clone())
+            // Skip tenant_column from required validation — it will be auto-injected
+            // from the auth context if not provided by the client.
+            .filter(|name| {
+                !(auth.tenant_id.is_some()
+                    && tenant_scope_column
+                        .as_ref()
+                        .is_some_and(|scope_column| name == scope_column))
+            })
+            .collect()
+    };
+
+    // Parse JSON body
+    let body = axum::body::to_bytes(request.into_body(), state.config.max_request_body_bytes)
