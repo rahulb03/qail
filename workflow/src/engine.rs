@@ -4215,3 +4215,606 @@ mod tests {
                 vec![
                     WorkflowStep::notify(ChannelKind::Email, "before_bad_transition", "ops.email"),
                     WorkflowStep::transition(" "),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-invalid-transition-target", "active");
+        ctx.set("ops", serde_json::json!({"email": "ops@example.com"}));
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("invalid transition target must fail during definition validation");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("Transition target state must not be empty"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected transition target validation error, got {other:?}"),
+        }
+        assert!(executor.notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_notify_recipient_key_fails_before_side_effects() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("invalid_notify_recipient")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "bad_notify", " "),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-invalid-notify-recipient", "active");
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("invalid notify recipient key must fail before send");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("Notify recipient_key must not be empty"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected notify recipient validation error, got {other:?}"),
+        }
+        assert!(executor.notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn malformed_lookup_key_fails_before_side_effects() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("malformed_lookup_key_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "before_bad_lookup", "ops.email"),
+                    WorkflowStep::notify(ChannelKind::Email, "bad_lookup", "customer."),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-malformed-lookup-key", "active");
+        ctx.set("ops", serde_json::json!({"email": "ops@example.com"}));
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("malformed lookup key must fail before first notification");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("empty dot-notation path segments"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected malformed lookup key error, got {other:?}"),
+        }
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "definition validation must fail before earlier notification side effects"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_charge_amount_key_fails_before_provider_call() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("invalid_charge_amount_key")
+            .initial_state("created")
+            .transition(
+                "created",
+                "awaiting_payment",
+                vec![WorkflowStep::charge(
+                    PaymentKind::Xendit,
+                    " ",
+                    "order.id",
+                    Some("charge"),
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-invalid-charge-amount", "created");
+        ctx.set(
+            "order",
+            serde_json::json!({"id": "booking-1", "total": 125_000}),
+        );
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("invalid charge amount key must fail before provider call");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("Charge amount_key must not be empty"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected charge amount key validation error, got {other:?}"),
+        }
+        assert!(executor.charges.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn malformed_charge_lookup_key_fails_before_provider_call() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("malformed_charge_lookup_key")
+            .initial_state("created")
+            .transition(
+                "created",
+                "awaiting_payment",
+                vec![WorkflowStep::charge(
+                    PaymentKind::Xendit,
+                    "order..total",
+                    "order.id",
+                    Some("charge"),
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-malformed-charge-lookup", "created");
+        ctx.set(
+            "order",
+            serde_json::json!({"id": "booking-1", "total": 125_000}),
+        );
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("malformed charge lookup key must fail before provider call");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("empty dot-notation path segments"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected malformed lookup key error, got {other:?}"),
+        }
+        assert!(executor.charges.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn charge_rejects_missing_optional_string_key_before_provider_call() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("charge_missing_optional_string_key")
+            .initial_state("created")
+            .transition(
+                "created",
+                "awaiting_payment",
+                vec![WorkflowStep::charge_with(
+                    PaymentKind::Xendit,
+                    "order.total",
+                    "order.id",
+                    Some("order.description"),
+                    Some("order.payment_method"),
+                    Some("charge"),
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-charge-missing-optional-string", "created");
+        ctx.set(
+            "order",
+            serde_json::json!({"id": "booking-1", "total": 125_000}),
+        );
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("missing configured charge string key must fail before provider call");
+
+        match err {
+            WorkflowError::MissingContextKey(key) => {
+                assert_eq!(key, "order.description (expected string)");
+            }
+            other => panic!("expected missing context key error, got {other:?}"),
+        }
+        assert!(executor.charges.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn charge_rejects_non_string_optional_key_before_provider_call() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("charge_non_string_optional_key")
+            .initial_state("created")
+            .transition(
+                "created",
+                "awaiting_payment",
+                vec![WorkflowStep::charge_with(
+                    PaymentKind::Xendit,
+                    "order.total",
+                    "order.id",
+                    None,
+                    Some("order.payment_method"),
+                    Some("charge"),
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-charge-non-string-optional", "created");
+        ctx.set(
+            "order",
+            serde_json::json!({
+                "id": "booking-1",
+                "total": 125_000,
+                "payment_method": 100
+            }),
+        );
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("non-string configured charge key must fail before provider call");
+
+        match err {
+            WorkflowError::MissingContextKey(key) => {
+                assert_eq!(key, "order.payment_method (expected string)");
+            }
+            other => panic!("expected missing context key error, got {other:?}"),
+        }
+        assert!(executor.charges.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_timeout_fallback_fails_before_pre_wait_side_effects() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("invalid_timeout_fallback_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "before_wait", "customer.email"),
+                    WorkflowStep::wait_or(
+                        "payment.success",
+                        std::time::Duration::from_secs(3600),
+                        vec![WorkflowStep::wait(
+                            "manual_review",
+                            std::time::Duration::from_secs(3600),
+                        )],
+                    ),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-invalid-timeout-fallback", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("unsupported timeout fallback must fail before reaching the Wait");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("Wait steps inside on_timeout fallback are not supported"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected timeout fallback validation error, got {other:?}"),
+        }
+        assert!(ctx.cursor.is_none());
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "definition validation must run before the pre-wait notification"
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_transition_stops_parent_block_before_follow_up_side_effects() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("nested_transition_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "fallback",
+                vec![
+                    WorkflowStep::branch(
+                        "decision",
+                        vec![("accepted", vec![WorkflowStep::transition("confirmed")])],
+                        vec![],
+                    ),
+                    WorkflowStep::notify(
+                        ChannelKind::WhatsApp,
+                        "old_state_followup",
+                        "vendor.phone",
+                    ),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-nested-transition", "active");
+        ctx.set("decision", Value::String("accepted".to_string()));
+        ctx.set("vendor", serde_json::json!({"phone": "+628111"}));
+
+        let result = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect("nested transition should finish cleanly");
+
+        assert_eq!(result, "confirmed");
+        assert_eq!(ctx.current_state, "confirmed");
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "parent block must stop after nested transition changes state"
+        );
+    }
+
+    #[test]
+    fn log_message_resolves_nested_context_placeholders() {
+        let mut ctx = WorkflowContext::new("wf-log", "running");
+        ctx.set(
+            "item",
+            serde_json::json!({
+                "name": "Captain A",
+                "phone": "+628111",
+            }),
+        );
+        ctx.set("attempt", serde_json::json!(2));
+
+        assert_eq!(
+            resolve_log_message(
+                &ctx,
+                "Processing {item.name} via {item.phone} attempt {attempt}"
+            ),
+            "Processing Captain A via +628111 attempt 2"
+        );
+        assert_eq!(
+            resolve_log_message(&ctx, "Missing {item.email} stays"),
+            "Missing {item.email} stays"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_workflow_for_each_notify() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("broadcast")
+            .initial_state("broadcasting")
+            .transition(
+                "broadcasting",
+                "waiting",
+                vec![WorkflowStep::for_each(
+                    "operators",
+                    vec![WorkflowStep::notify(
+                        ChannelKind::WhatsApp,
+                        "opportunity",
+                        "item.phone",
+                    )],
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-003", "broadcasting");
+        ctx.set(
+            "operators",
+            serde_json::json!([
+                {"name": "Captain A", "phone": "+628111"},
+                {"name": "Captain B", "phone": "+628222"},
+                {"name": "Captain C", "phone": "+628333"},
+            ]),
+        );
+
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "waiting");
+
+        // Verify all 3 captains were notified
+        let notifs = executor.notifications.lock().unwrap();
+        assert_eq!(notifs.len(), 3);
+        assert_eq!(notifs[0].0, "+628111");
+        assert_eq!(notifs[1].0, "+628222");
+        assert_eq!(notifs[2].0, "+628333");
+        drop(notifs);
+
+        let side_effects = executor.completed_side_effects.lock().unwrap();
+        assert_eq!(side_effects.len(), 3);
+        for operation_id in side_effects.iter() {
+            assert!(
+                !operation_id.contains("+628"),
+                "side-effect operation id must not leak item payload: {operation_id}"
+            );
+            assert!(
+                !operation_id.contains("Captain"),
+                "side-effect operation id must not leak item payload: {operation_id}"
+            );
+        }
+        assert_eq!(
+            side_effects.as_slice(),
+            &[
+                side_effect_operation_id(
+                    "wf-003",
+                    "broadcasting",
+                    0,
+                    WorkflowSideEffectKind::Notify,
+                    "steps[0]/for_each[0].steps[0]",
+                ),
+                side_effect_operation_id(
+                    "wf-003",
+                    "broadcasting",
+                    0,
+                    WorkflowSideEffectKind::Notify,
+                    "steps[0]/for_each[1].steps[0]",
+                ),
+                side_effect_operation_id(
+                    "wf-003",
+                    "broadcasting",
+                    0,
+                    WorkflowSideEffectKind::Notify,
+                    "steps[0]/for_each[2].steps[0]",
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn side_effect_operation_id_does_not_collide_on_delimiters() {
+        let first = side_effect_operation_id(
+            "tenant:wf",
+            "broadcasting",
+            7,
+            WorkflowSideEffectKind::Notify,
+            "steps[0]",
+        );
+        let second = side_effect_operation_id(
+            "tenant",
+            "wf:broadcasting",
+            7,
+            WorkflowSideEffectKind::Notify,
+            "steps[0]",
+        );
+
+        assert_ne!(
+            first, second,
+            "side-effect operation ids must not collide when fields contain delimiters"
+        );
+    }
+
+    #[tokio::test]
+    async fn side_effect_operation_id_changes_when_state_is_reentered() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("reentered_state_side_effect")
+            .initial_state("active")
+            .transition(
+                "active",
+                "idle",
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "active_notice", "customer.email"),
+                    WorkflowStep::transition("idle"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-reentered-state", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+
+        let first = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(first, "idle");
+        ctx.transition_to("active", Some("manual requeue".to_string()));
+        let second = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(second, "idle");
+
+        let notifications = executor.notifications.lock().unwrap();
+        assert_eq!(
+            notifications.len(),
+            2,
+            "same state re-entry must execute the side effect again"
+        );
+        drop(notifications);
+
+        let side_effects = executor.completed_side_effects.lock().unwrap();
+        assert_eq!(
+            side_effects.as_slice(),
+            &[
+                side_effect_operation_id(
+                    "wf-reentered-state",
+                    "active",
+                    0,
+                    WorkflowSideEffectKind::Notify,
+                    "steps[0]",
+                ),
+                side_effect_operation_id(
+                    "wf-reentered-state",
+                    "active",
+                    2,
+                    WorkflowSideEffectKind::Notify,
+                    "steps[0]",
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_with_missing_payload_key_fails_before_send() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("notify_payload_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![WorkflowStep::notify_with_payload(
+                    ChannelKind::Email,
+                    "booking_confirmed",
+                    "customer.email",
+                    "booking.template_payload",
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-notify-payload-guard", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("missing explicit notification payload must fail closed");
+
+        match err {
+            WorkflowError::MissingContextKey(key) => assert_eq!(key, "booking.template_payload"),
+            other => panic!("expected MissingContextKey, got {other:?}"),
+        }
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "notification provider must not receive an empty payload for a missing explicit payload key"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_workflow_pauses_at_wait() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("wait_test")
+            .initial_state("active")
+            .transition(
+                "active",
+                "resolved",
+                vec![
+                    WorkflowStep::log("Before wait"),
+                    WorkflowStep::wait("user_response", std::time::Duration::from_secs(3600)),
+                    // This should NOT execute (paused at Wait)
+                    WorkflowStep::log("After wait"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-004", "active");
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+
+        // Should pause at "active" (Wait encountered before Transition)
+        assert_eq!(result, "active");
+    }
+
+    #[tokio::test]
+    async fn test_workflow_pauses_at_nested_branch_wait() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("nested_branch_wait")
+            .initial_state("active")
+            .transition(
+                "active",
+                "resolved",
+                vec![
+                    WorkflowStep::branch(
+                        "customer.tier",
+                        vec![(
+                            "vip",
+                            vec![WorkflowStep::wait(
+                                "vip_payment",
+                                std::time::Duration::from_secs(7200),
+                            )],
+                        )],

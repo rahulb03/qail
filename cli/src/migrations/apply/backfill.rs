@@ -226,3 +226,118 @@ fn parse_transform(raw: &str) -> Result<BackfillTransform> {
 
     if normalized == "identity" || normalized == "copy" {
         return Ok(BackfillTransform::Identity);
+    }
+
+    let mut ops = Vec::<BackfillTransformOp>::new();
+    for token in normalized.split('|') {
+        ops.push(parse_transform_op(token.trim())?);
+    }
+    Ok(collapse_pipeline_to_transform(ops))
+}
+
+fn parse_transform_op(raw: &str) -> Result<BackfillTransformOp> {
+    match raw {
+        "lower" => Ok(BackfillTransformOp::Lower),
+        "upper" => Ok(BackfillTransformOp::Upper),
+        "trim" => Ok(BackfillTransformOp::Trim),
+        "initcap" => Ok(BackfillTransformOp::Initcap),
+        other => bail!(
+            "Unsupported backfill transform '{}'. Allowed: identity, lower, upper, trim, initcap, or pipelines like lower|trim",
+            other
+        ),
+    }
+}
+
+fn collapse_pipeline_to_transform(ops: Vec<BackfillTransformOp>) -> BackfillTransform {
+    match ops.as_slice() {
+        [] => BackfillTransform::Identity,
+        [BackfillTransformOp::Lower] => BackfillTransform::Lower,
+        [BackfillTransformOp::Upper] => BackfillTransform::Upper,
+        [BackfillTransformOp::Trim] => BackfillTransform::Trim,
+        [BackfillTransformOp::Initcap] => BackfillTransform::Initcap,
+        _ => BackfillTransform::Pipeline(ops),
+    }
+}
+
+fn parse_where_null(raw: &str) -> Result<Option<String>> {
+    let col = raw.trim();
+    if col.is_empty() {
+        return Ok(None);
+    }
+    if !is_valid_ident(col) {
+        bail!("Invalid -- @backfill.where_null identifier '{}'", col);
+    }
+    Ok(Some(col.to_string()))
+}
+
+fn parse_where_is_null(raw: &str) -> Result<Option<String>> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() == 3
+        && parts[1].eq_ignore_ascii_case("is")
+        && parts[2].eq_ignore_ascii_case("null")
+    {
+        return parse_where_null(parts[0]);
+    }
+    bail!(
+        "Unsupported -- @backfill.where expression '{}'. Use '<column> IS NULL' or -- @backfill.where_null: <column>",
+        raw
+    )
+}
+
+async fn ensure_backfill_checkpoint_table(pg: &mut qail_pg::PgDriver) -> Result<()> {
+    let exists_cmd = Qail::get("information_schema.tables")
+        .column_expr(crate::util::qail_exists_projection())
+        .where_eq("table_schema", "public")
+        .where_eq("table_name", "_qail_backfill_checkpoints")
+        .limit(1);
+    let exists = pg
+        .fetch_all(&exists_cmd)
+        .await
+        .context("Failed to inspect _qail_backfill_checkpoints table")?;
+    if exists.is_empty() {
+        let create_cmd = Qail {
+            action: Action::Make,
+            table: "_qail_backfill_checkpoints".to_string(),
+            columns: vec![
+                Expr::Def {
+                    name: "migration_version".to_string(),
+                    data_type: "varchar".to_string(),
+                    constraints: vec![Constraint::PrimaryKey],
+                },
+                Expr::Def {
+                    name: "table_name".to_string(),
+                    data_type: "varchar".to_string(),
+                    constraints: vec![],
+                },
+                Expr::Def {
+                    name: "pk_column".to_string(),
+                    data_type: "varchar".to_string(),
+                    constraints: vec![],
+                },
+                Expr::Def {
+                    name: "last_pk".to_string(),
+                    data_type: "bigint".to_string(),
+                    constraints: vec![Constraint::Default("0".to_string())],
+                },
+                Expr::Def {
+                    name: "last_pk_text".to_string(),
+                    data_type: "text".to_string(),
+                    constraints: vec![Constraint::Nullable],
+                },
+                Expr::Def {
+                    name: "chunk_size".to_string(),
+                    data_type: "int".to_string(),
+                    constraints: vec![],
+                },
+                Expr::Def {
+                    name: "rows_processed".to_string(),
+                    data_type: "bigint".to_string(),
+                    constraints: vec![Constraint::Default("0".to_string())],
+                },
+                Expr::Def {
+                    name: "started_at".to_string(),
+                    data_type: "timestamptz".to_string(),
+                    constraints: vec![Constraint::Default("now()".to_string())],
+                },
+                Expr::Def {
+                    name: "updated_at".to_string(),

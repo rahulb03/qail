@@ -110,3 +110,115 @@ fn policy_expr_to_sql(expr: &impl std::fmt::Display) -> Result<String, String> {
 /// let sql = create_policy_sql(&policy);
 /// assert!(sql.contains("CREATE POLICY"));
 /// assert!(sql.contains("tenant_id"));
+/// ```
+pub fn create_policy_sql(policy: &RlsPolicy) -> String {
+    let mut sql = format!(
+        "CREATE POLICY {} ON {}",
+        escape_identifier(&policy.name),
+        escape_identifier(&policy.table),
+    );
+
+    // AS PERMISSIVE / RESTRICTIVE (only emit if restrictive, permissive is default)
+    if policy.permissiveness == crate::migrate::policy::PolicyPermissiveness::Restrictive {
+        sql.push_str(" AS RESTRICTIVE");
+    }
+
+    // FOR ALL / SELECT / INSERT / UPDATE / DELETE
+    sql.push_str(&format!(" FOR {}", policy.target));
+
+    // TO role[, role...]
+    if policy.validate_roles().is_err() {
+        return "/* ERROR: Invalid policy role list */".to_string();
+    }
+    if let Some(role) = &policy.role {
+        sql.push_str(&format!(" TO {}", escape_identifier(role)));
+        for role in &policy.additional_roles {
+            sql.push_str(&format!(", {}", escape_identifier(role)));
+        }
+    }
+
+    // USING (expr)
+    if let Some(expr) = &policy.using {
+        let Ok(expr) = policy_expr_to_sql(expr) else {
+            return "/* ERROR: Invalid policy expression */".to_string();
+        };
+        sql.push_str(&format!(" USING ({expr})"));
+    }
+
+    // WITH CHECK (expr)
+    if let Some(expr) = &policy.with_check {
+        let Ok(expr) = policy_expr_to_sql(expr) else {
+            return "/* ERROR: Invalid policy expression */".to_string();
+        };
+        sql.push_str(&format!(" WITH CHECK ({expr})"));
+    }
+
+    sql
+}
+
+/// Transpile an `RlsPolicy` to a `DROP POLICY` SQL statement.
+pub fn drop_policy_sql(policy_name: &str, table: &str) -> String {
+    format!(
+        "DROP POLICY IF EXISTS {} ON {}",
+        escape_identifier(policy_name),
+        escape_identifier(table),
+    )
+}
+
+/// Convert a `CheckExpr` AST node to SQL.
+fn check_expr_to_sql(expr: &CheckExpr) -> Result<String, String> {
+    match expr {
+        CheckExpr::GreaterThan { column, value } => {
+            Ok(format!("{} > {}", escape_identifier(column), value))
+        }
+        CheckExpr::GreaterOrEqual { column, value } => {
+            Ok(format!("{} >= {}", escape_identifier(column), value))
+        }
+        CheckExpr::LessThan { column, value } => {
+            Ok(format!("{} < {}", escape_identifier(column), value))
+        }
+        CheckExpr::LessOrEqual { column, value } => {
+            Ok(format!("{} <= {}", escape_identifier(column), value))
+        }
+        CheckExpr::Between { column, low, high } => Ok(format!(
+            "{} BETWEEN {} AND {}",
+            escape_identifier(column),
+            low,
+            high
+        )),
+        CheckExpr::In { column, values } => {
+            let vals: Vec<String> = values
+                .iter()
+                .map(|v| format!("'{}'", escape_sql_string_literal(v)))
+                .collect();
+            Ok(format!(
+                "{} IN ({})",
+                escape_identifier(column),
+                vals.join(", ")
+            ))
+        }
+        CheckExpr::InIntegers { column, values } => Ok(format!(
+            "{} IN ({})",
+            escape_identifier(column),
+            values
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+        CheckExpr::CompareColumns {
+            left_column,
+            op,
+            right_column,
+        } => Ok(format!(
+            "{} {} {}",
+            escape_identifier(left_column),
+            op.as_sql_str(),
+            escape_identifier(right_column)
+        )),
+        CheckExpr::TextCompare { column, op, value } => Ok(format!(
+            "{} {} '{}'",
+            escape_identifier(column),
+            op.as_sql_str(),
+            escape_sql_string_literal(value)
+        )),

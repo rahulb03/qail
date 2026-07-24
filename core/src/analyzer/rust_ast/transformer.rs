@@ -606,3 +606,125 @@ fn rewrite_param_literal(raw: &str) -> String {
 
 fn split_top_level(text: &str, delimiter: char) -> Vec<&str> {
     let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == q {
+                if matches!(q, b'\'' | b'"') && bytes.get(i + 1).copied() == Some(q) {
+                    i += 2;
+                    continue;
+                }
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' | b'"' | b'`' => {
+                in_quote = Some(b);
+            }
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+
+        if b == delimiter as u8 && depth == 0 {
+            out.push(text.get(start..i).unwrap_or_default());
+            start = i + 1;
+        }
+
+        i += 1;
+    }
+
+    out.push(text.get(start..).unwrap_or_default());
+    out
+}
+
+fn split_top_level_keyword<'a>(text: &'a str, keyword: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut cursor = 0usize;
+
+    while let Some(idx) = find_keyword_top_level_from(text, keyword, cursor) {
+        out.push(text.get(start..idx).unwrap_or_default());
+        start = idx + keyword.len();
+        cursor = start;
+    }
+
+    out.push(text.get(start..).unwrap_or_default());
+    out
+}
+
+fn find_token_top_level(text: &str, token: &str) -> Option<usize> {
+    find_keyword_top_level(text, token)
+}
+
+fn find_keyword_top_level(text: &str, keyword: &str) -> Option<usize> {
+    find_keyword_top_level_from(text, keyword, 0)
+}
+
+fn find_keyword_top_level_from(text: &str, keyword: &str, min_idx: usize) -> Option<usize> {
+    if keyword.is_empty() {
+        return None;
+    }
+
+    let bytes = text.as_bytes();
+    let upper = bytes
+        .iter()
+        .map(|b| b.to_ascii_uppercase())
+        .collect::<Vec<_>>();
+    let kw = keyword
+        .as_bytes()
+        .iter()
+        .map(|b| b.to_ascii_uppercase())
+        .collect::<Vec<_>>();
+
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+
+        if let Some(q) = in_quote {
+            if b == q {
+                if matches!(q, b'\'' | b'"') && bytes.get(i + 1).copied() == Some(q) {
+                    i += 2;
+                    continue;
+                }
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' | b'"' | b'`' => {
+                in_quote = Some(b);
+                i += 1;
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+
+        if depth == 0
+            && i >= min_idx
+            && upper
+                .get(i..i.saturating_add(kw.len()))
+                .is_some_and(|slice| slice == kw)
+        {
+            let before_ok = if i == 0 {
+                true
+            } else {
+                !is_ident_byte(upper[i - 1])
+            };
+            let after = i + kw.len();
