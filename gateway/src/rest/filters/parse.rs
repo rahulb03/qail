@@ -143,3 +143,148 @@ pub(crate) fn parse_expand_relations(
             if seen_flat.insert(relation) {
                 flat.push(relation);
             }
+        }
+    }
+
+    let total = flat.len() + nested.len();
+    if total > max_expand_depth {
+        return Err(format!(
+            "Too many expand relations ({}). Maximum is {}",
+            total, max_expand_depth
+        ));
+    }
+
+    Ok((flat, nested))
+}
+
+/// Parse filter operators from query string.
+///
+/// Supports both forms:
+/// - Key-style: `?name.eq=John`, `?price.gte=100`, `?status.in=active,pending`
+/// - Value-style: `?price=gte.100`, `?status=in.(active,pending)`, `?notes=is_null`
+///
+/// If no operator is provided, defaults to `eq`.
+#[cfg(test)]
+pub(crate) fn parse_filters(query_string: &str) -> Vec<(String, Operator, QailValue)> {
+    parse_filters_impl(query_string, false).unwrap_or_default()
+}
+
+/// Parse filter operators and reject unsafe user-provided filter columns.
+pub(crate) fn parse_filters_checked(
+    query_string: &str,
+) -> Result<Vec<(String, Operator, QailValue)>, String> {
+    parse_filters_impl(query_string, true)
+}
+
+fn parse_filters_impl(
+    query_string: &str,
+    fail_on_invalid_identifier: bool,
+) -> Result<Vec<(String, Operator, QailValue)>, String> {
+    let reserved = [
+        "limit",
+        "offset",
+        "sort",
+        "select",
+        "expand",
+        "cursor",
+        "distinct",
+        "returning",
+        "on_conflict",
+        "on_conflict_action",
+        "func",
+        "column",
+        "group_by",
+        "search",
+        "search_columns",
+        "stream",
+    ];
+
+    let mut filters = Vec::new();
+
+    for pair in query_string.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None if fail_on_invalid_identifier => {
+                return Err(format!("Malformed filter parameter '{}'", pair));
+            }
+            None => continue,
+        };
+
+        if reserved.contains(&key) {
+            continue;
+        }
+
+        let (column, mut op, key_has_operator) = if let Some((col, op_str)) = key.rsplit_once('.') {
+            if let Some(operator) = parse_operator_token(op_str) {
+                (col, operator, true)
+            } else {
+                (key, Operator::Eq, false)
+            }
+        } else {
+            (key, Operator::Eq, false)
+        };
+
+        if reserved.contains(&column) {
+            continue;
+        }
+
+        if !is_safe_identifier(column) {
+            tracing::warn!("Filter column rejected by identifier guard: {:?}", column);
+            if fail_on_invalid_identifier {
+                return Err(format!("Invalid filter column '{}'", column));
+            }
+            continue;
+        }
+
+        let decoded_value = match urlencoding::decode(value) {
+            Ok(decoded) => decoded.to_string(),
+            Err(err) if fail_on_invalid_identifier => {
+                return Err(format!("Invalid percent-encoded filter value: {}", err));
+            }
+            Err(_) => value.to_string(),
+        };
+
+        let qail_value = if !key_has_operator {
+            if let Some((value_op, value_val)) = parse_value_style_operator(&decoded_value)? {
+                op = value_op;
+                value_val
+            } else {
+                parse_filter_value_for_op(op, &decoded_value)?
+            }
+        } else {
+            parse_filter_value_for_op(op, &decoded_value)?
+        };
+
+        if matches!(op, Operator::In | Operator::NotIn)
+            && matches!(&qail_value, QailValue::Array(vals) if vals.is_empty())
+        {
+            return Err(format!(
+                "Filter '{}.{}' requires at least one value",
+                column,
+                if matches!(op, Operator::In) {
+                    "in"
+                } else {
+                    "not_in"
+                }
+            ));
+        }
+        if qail_value_contains_non_finite_number(&qail_value) {
+            if fail_on_invalid_identifier {
+                return Err(format!(
+                    "Filter '{}' contains a non-finite numeric value",
+                    column
+                ));
+            }
+            continue;
+        }
+
+        if filters.len() >= MAX_FILTER_CLAUSES {
+            return Err(format!(
+                "Filter query contains more than {} clauses",
+                MAX_FILTER_CLAUSES
+            ));
+        }
+        filters.push((column.to_string(), op, qail_value));
