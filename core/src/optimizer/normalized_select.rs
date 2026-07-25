@@ -352,3 +352,121 @@ fn reject_unsupported_select_features(qail: &Qail) -> Result<(), NormalizeError>
     }
     if qail.vector.is_some()
         || qail.score_threshold.is_some()
+        || qail.vector_name.is_some()
+        || qail.with_vector
+        || qail.vector_size.is_some()
+        || qail.distance.is_some()
+        || qail.on_disk.is_some()
+    {
+        return Err(NormalizeError::UnsupportedFeature("vector search fields"));
+    }
+    if qail.function_def.is_some() || qail.trigger_def.is_some() {
+        return Err(NormalizeError::UnsupportedFeature("procedural objects"));
+    }
+
+    Ok(())
+}
+
+fn condition_signature(condition: &Condition) -> String {
+    // Keyed by variant, not symbol: TextSearch and JsonPathMatch share `@@`.
+    format!(
+        "{}|{:?}|{}|{}",
+        expr_signature(&condition.left),
+        condition.op,
+        value_signature(&condition.value),
+        condition.is_array_unnest
+    )
+}
+
+fn expr_signature(expr: &Expr) -> String {
+    format!("{}", expr)
+}
+
+fn value_signature(value: &Value) -> String {
+    format!("{}", value)
+}
+
+fn order_item_signature(item: &OrderByItem) -> String {
+    format!("{}|{:?}", expr_signature(&item.expr), item.order)
+}
+
+fn dedupe_conditions_sorted(mut conditions: Vec<Condition>) -> Vec<Condition> {
+    conditions.sort_by_key(condition_signature);
+
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::with_capacity(conditions.len());
+    for condition in conditions {
+        let signature = condition_signature(&condition);
+        if seen.insert(signature) {
+            deduped.push(condition);
+        }
+    }
+    deduped
+}
+
+fn dedupe_order_by_stable(items: Vec<OrderByItem>) -> Vec<OrderByItem> {
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::with_capacity(items.len());
+    for item in items {
+        let signature = order_item_signature(&item);
+        if seen.insert(signature) {
+            deduped.push(item);
+        }
+    }
+    deduped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{Cage, Operator};
+    use crate::optimizer::cleanup_select;
+
+    #[test]
+    fn normalize_supported_select_into_canonical_form() {
+        let qail = Qail::get("users")
+            .filter("active", Operator::Eq, true)
+            .or_filter("role", Operator::Eq, "admin")
+            .left_join("teams", "users.team_id", "teams.id")
+            .order_desc("created_at")
+            .limit(10)
+            .offset(5);
+
+        let normalized = normalize_select(&qail).expect("supported select should normalize");
+
+        assert_eq!(normalized.table, "users");
+        assert_eq!(normalized.columns, vec![Expr::Star]);
+        assert_eq!(normalized.joins.len(), 1);
+        assert_eq!(normalized.filters.len(), 2);
+        assert_eq!(normalized.filters[0].logical_op, LogicalOp::And);
+        assert_eq!(normalized.filters[1].logical_op, LogicalOp::Or);
+        assert_eq!(normalized.order_by.len(), 1);
+        assert_eq!(normalized.limit, Some(10));
+        assert_eq!(normalized.offset, Some(5));
+    }
+
+    #[test]
+    fn normalize_flattens_multi_expr_sort_cages() {
+        let qail = Qail {
+            action: Action::Get,
+            table: "users".to_string(),
+            cages: vec![Cage {
+                kind: CageKind::Sort(SortOrder::Asc),
+                conditions: vec![
+                    Condition {
+                        left: Expr::Named("last_name".to_string()),
+                        op: Operator::Eq,
+                        value: Value::Null,
+                        is_array_unnest: false,
+                    },
+                    Condition {
+                        left: Expr::Named("first_name".to_string()),
+                        op: Operator::Eq,
+                        value: Value::Null,
+                        is_array_unnest: false,
+                    },
+                ],
+                logical_op: LogicalOp::And,
+            }],
+            ..Default::default()
+        };
