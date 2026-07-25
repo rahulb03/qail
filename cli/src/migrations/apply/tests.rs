@@ -406,3 +406,139 @@ table users {
     org_id uuid not_null references orgs(id) on_delete cascade on_update restrict
     age int check(age >= 18)
 }
+
+table orgs {
+    id uuid primary_key
+}
+"#;
+
+        let cmds = parse_qail_to_commands_strict(input)
+            .expect("advanced constraints should compile in strict mode");
+        let create_users = cmds
+            .iter()
+            .find(|c| matches!(c.action, qail_core::ast::Action::Make) && c.table == "users")
+            .expect("expected users create command");
+
+        let user_cols = &create_users.columns;
+        let org_id = user_cols
+            .iter()
+            .find_map(|expr| match expr {
+                qail_core::ast::Expr::Def {
+                    name, constraints, ..
+                } if name == "org_id" => Some(constraints),
+                _ => None,
+            })
+            .expect("org_id column should exist");
+        let age = user_cols
+            .iter()
+            .find_map(|expr| match expr {
+                qail_core::ast::Expr::Def {
+                    name, constraints, ..
+                } if name == "age" => Some(constraints),
+                _ => None,
+            })
+            .expect("age column should exist");
+
+        assert!(
+            org_id.iter().any(|c| matches!(
+                c,
+                qail_core::ast::Constraint::References(target)
+                if target.contains("orgs(id)") && target.contains("ON DELETE CASCADE")
+            )),
+            "foreign key actions should be preserved"
+        );
+        assert!(
+            age.iter()
+                .any(|c| matches!(c, qail_core::ast::Constraint::Check(vals) if vals.len() == 1)),
+            "check constraint should be preserved"
+        );
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_supports_composite_foreign_keys() {
+        let input = r#"
+table schedules {
+    route_id text not_null
+    schedule_id text not_null
+}
+
+unique index idx_schedules_route_schedule on schedules (route_id, schedule_id)
+
+table trips {
+    route_id text not_null
+    schedule_id text not_null
+    foreign_key (route_id, schedule_id) references schedules(route_id, schedule_id) constraint fk_trips_schedule on_delete cascade on_update restrict initially_deferred
+}
+"#;
+
+        let cmds = parse_qail_to_commands_strict(input)
+            .expect("composite foreign keys should compile in strict mode");
+        let add_fk = cmds
+            .iter()
+            .find(|cmd| matches!(cmd.action, qail_core::ast::Action::Alter) && cmd.table == "trips")
+            .expect("expected deferred composite FK command");
+
+        assert!(
+            add_fk.table_constraints.iter().any(|constraint| matches!(
+                constraint,
+                qail_core::ast::TableConstraint::ForeignKey {
+                    name,
+                    columns,
+                    ref_table,
+                    ref_columns,
+                    period: false,
+                    on_delete,
+                    on_update,
+                    deferrable,
+                    ..
+                } if name.as_deref() == Some("fk_trips_schedule")
+                    && columns == &["route_id", "schedule_id"]
+                    && ref_table == "schedules"
+                    && ref_columns == &["route_id", "schedule_id"]
+                    && on_delete.as_deref() == Some("CASCADE")
+                    && on_update.as_deref() == Some("RESTRICT")
+                    && deferrable.as_deref() == Some("DEFERRABLE INITIALLY DEFERRED")
+            )),
+            "composite FK options should survive strict CLI compilation"
+        );
+
+        let sql = commands_to_sql(&cmds);
+        assert!(
+            sql.contains("ALTER TABLE trips ADD CONSTRAINT fk_trips_schedule FOREIGN KEY (route_id, schedule_id) REFERENCES schedules(route_id, schedule_id) ON DELETE CASCADE ON UPDATE RESTRICT DEFERRABLE INITIALLY DEFERRED"),
+            "composite FK SQL should preserve options, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_validates_migrate_schema() {
+        let input = r#"
+table schedules {
+    route_id text not_null
+    schedule_id text not_null
+}
+
+table trips {
+    route_id text not_null
+    schedule_id text not_null
+    foreign_key (route_id, schedule_id) references schedules(route_id, schedule_id)
+}
+"#;
+
+        let err = parse_qail_to_commands_strict(input)
+            .expect_err("strict compile should reject invalid schema references");
+        let message = err.to_string();
+        assert!(message.contains("Schema validation failed"), "{message}");
+        assert!(
+            message.contains("matching UNIQUE or PRIMARY KEY"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_allows_external_fk_target() {
+        let input = r#"
+table sessions {
+    id uuid primary_key
+    user_id uuid not_null references users(id)
+}
+"#;

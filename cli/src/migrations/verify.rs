@@ -396,3 +396,102 @@ async fn smoke_read_checks(
             .column_expr(crate::util::qail_exists_projection())
             .limit(1);
         driver
+            .fetch_all(&cmd)
+            .await
+            .map_err(|e| anyhow!("Smoke query failed on table '{}': {}", table, e))?;
+    }
+
+    Ok(())
+}
+
+fn index_key(
+    table: &str,
+    name: &str,
+    unique: bool,
+    cols: &[String],
+    storage_params: &[String],
+) -> String {
+    format!(
+        "{}|{}|{}|{}|with={}",
+        normalize_ident(table),
+        normalize_ident(name),
+        unique,
+        cols.iter()
+            .map(|c| normalize_ident(c))
+            .collect::<Vec<_>>()
+            .join(","),
+        normalized_storage_params(storage_params)
+    )
+}
+
+fn normalized_storage_params(params: &[String]) -> String {
+    let mut params = params
+        .iter()
+        .map(|param| param.replace([' ', '\''], "").to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    params.sort();
+    params.join(",")
+}
+
+fn effective_nullable(col: &Column) -> bool {
+    if col.primary_key || is_identity_generated(&col.generated) {
+        false
+    } else {
+        col.nullable
+    }
+}
+
+fn is_identity_generated(generated: &Option<Generated>) -> bool {
+    matches!(
+        generated,
+        Some(Generated::AlwaysIdentity | Generated::ByDefaultIdentity)
+    )
+}
+
+fn is_simple_index(idx: &Index) -> bool {
+    idx.expressions.is_empty()
+        && idx.where_clause.is_none()
+        && idx.include.is_empty()
+        && idx
+            .columns
+            .iter()
+            .all(|column| is_simple_index_column(column))
+}
+
+fn is_simple_index_column(column: &str) -> bool {
+    column
+        .split('.')
+        .map(|part| part.trim().trim_matches('"'))
+        .all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        })
+}
+
+fn normalize_ident(s: &str) -> String {
+    s.trim()
+        .trim_matches('"')
+        .replace('\"', "")
+        .to_ascii_lowercase()
+}
+
+fn normalize_policy_cmd(s: &str) -> String {
+    let up = s.trim().to_ascii_uppercase();
+    match up.as_str() {
+        "*" => "ALL".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn normalize_policy_permissive(s: &str) -> String {
+    let up = s.trim().to_ascii_uppercase();
+    match up.as_str() {
+        "T" | "TRUE" => "PERMISSIVE".to_string(),
+        "F" | "FALSE" => "RESTRICTIVE".to_string(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]

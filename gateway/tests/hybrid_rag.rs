@@ -243,3 +243,126 @@ async fn hybrid_rag_search_flow() {
 
     println!("  Qdrant returned {} results:", search_results.len());
     let matched_ids: Vec<u64> = search_results
+        .iter()
+        .map(|r| {
+            let id = match &r.id {
+                PointId::Num(n) => *n,
+                PointId::Uuid(s) => s.parse().unwrap_or(0),
+            };
+            println!(
+                "    id={}, score={:.4}, title={:?}",
+                id,
+                r.score,
+                r.payload.get("title")
+            );
+            id
+        })
+        .collect();
+
+    assert!(!matched_ids.is_empty(), "Should get at least 1 result");
+
+    // ── 6. Fetch full records from Postgres by matched IDs ──────────
+    println!("\n▸ Phase 6: Fetching full records from Postgres...");
+    let id_list = matched_ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let pg_rows = pg
+        .simple_query(&format!(
+            "SELECT id, title, content, origin, destination, price_idr FROM {} WHERE id IN ({})",
+            TABLE, id_list
+        ))
+        .await
+        .expect("Postgres query failed");
+
+    println!("  PG returned {} full records:", pg_rows.len());
+    for row in &pg_rows {
+        let title = row.get_string_by_name("title").unwrap_or_default();
+        let origin = row.get_string_by_name("origin").unwrap_or_default();
+        let dest = row.get_string_by_name("destination").unwrap_or_default();
+        let price = row.get_i64_by_name("price_idr").unwrap_or(0);
+        println!("    {} — {} → {} (Rp {})", title, origin, dest, price);
+    }
+    assert_eq!(
+        pg_rows.len(),
+        matched_ids.len(),
+        "PG should return same count as Qdrant matches"
+    );
+
+    // ── 7. Verify search relevance ──────────────────────────────────
+    println!("\n▸ Phase 7: Verifying relevance...");
+    // "fast Bali ferry" gives id=1 and id=5 equal cosine scores. Qdrant does
+    // not guarantee deterministic ordering for exact score ties.
+    let top_score = search_results[0].score;
+    let tied_top_ids: Vec<u64> = search_results
+        .iter()
+        .filter(|r| (r.score - top_score).abs() <= f32::EPSILON)
+        .map(|r| match &r.id {
+            PointId::Num(n) => *n,
+            PointId::Uuid(s) => s.parse().unwrap_or(0),
+        })
+        .collect();
+    assert!(
+        tied_top_ids.contains(&1),
+        "Top score tie should include 'Bali Fast Ferry' (id=1), got {:?}",
+        tied_top_ids
+    );
+    assert!(
+        matched_ids.contains(&5),
+        "id=5 (Fast Lombok Express) should be in top 3"
+    );
+    println!("  ✓ Top score tie includes id=1 (Bali Fast Ferry) — correct!");
+    println!("  ✓ id=5 (Fast Lombok Express) in top 3 — correct!");
+
+    // ── 8. Search: "luxury scenic" ──────────────────────────────────
+    println!("\n▸ Phase 8: Semantic search — 'luxury scenic'...");
+    let query2 = fake_embed("luxury scenic cruise");
+    let results2 = qd.search(COLLECTION, &query2, 3, None).await.unwrap();
+    let ids2: Vec<u64> = results2
+        .iter()
+        .map(|r| match &r.id {
+            PointId::Num(n) => *n,
+            PointId::Uuid(s) => s.parse().unwrap_or(0),
+        })
+        .collect();
+    println!("  Top results: {:?}", ids2);
+    // id=2 (Lombok Scenic Cruise) or id=4 (Bali Luxury Yacht) should be top
+    assert!(
+        ids2[0] == 2 || ids2[0] == 4,
+        "Top result for 'luxury scenic' should be id=2 or id=4, got {}",
+        ids2[0]
+    );
+    println!("  ✓ Top result: id={} — relevant!", ids2[0]);
+
+    // ── 9. Search: "budget Java" ────────────────────────────────────
+    println!("\n▸ Phase 9: Semantic search — 'budget Java'...");
+    let query3 = fake_embed("budget Java");
+    let results3 = qd.search(COLLECTION, &query3, 3, None).await.unwrap();
+    let ids3: Vec<u64> = results3
+        .iter()
+        .map(|r| match &r.id {
+            PointId::Num(n) => *n,
+            PointId::Uuid(s) => s.parse().unwrap_or(0),
+        })
+        .collect();
+    println!("  Top results: {:?}", ids3);
+    assert_eq!(
+        ids3[0], 3,
+        "Top result for 'budget Java' should be id=3 (Java Budget Ferry)"
+    );
+    println!("  ✓ Top result: id=3 (Java Budget Ferry) — correct!");
+
+    // ── 10. Cleanup ─────────────────────────────────────────────────
+    println!("\n▸ Phase 10: Cleanup...");
+    pg.execute_simple(&format!("DROP TABLE IF EXISTS {}", TABLE))
+        .await
+        .ok();
+    qd.delete_collection(COLLECTION).await.ok();
+    println!("  ✓ PG table and Qdrant collection cleaned up");
+
+    println!("\n╔══════════════════════════════════════════════════════════╗");
+    println!("║  ALL HYBRID TESTS PASSED ✓                             ║");
+    println!("║  PG + Qdrant semantic search pipeline verified         ║");
+    println!("╚══════════════════════════════════════════════════════════╝");
+}

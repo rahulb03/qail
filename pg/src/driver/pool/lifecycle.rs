@@ -241,3 +241,124 @@ impl PgPool {
             closed: AtomicBool::new(false),
             active_count: AtomicUsize::new(0),
             total_created: AtomicUsize::new(initial_count),
+            leaked_cleanup_inflight: AtomicUsize::new(0),
+            hot_statements: std::sync::RwLock::new(std::collections::HashMap::new()),
+        });
+
+        Ok(Self { inner })
+    }
+
+    /// Acquire a raw connection from the pool (crate-internal only).
+    ///
+    /// # Safety (not `unsafe` in the Rust sense, but security-critical)
+    ///
+    /// This returns a connection with **no RLS context**. All tenant data
+    /// queries on this connection will bypass row-level security.
+    ///
+    /// **Safe usage**: Pair with `fetch_all_with_rls()` for pipelined
+    /// RLS+query execution (single roundtrip). Or use `acquire_with_rls()`
+    /// / `acquire_with_rls_timeout()` for the 2-roundtrip path.
+    ///
+    /// **Unsafe usage**: Running queries directly on a raw connection
+    /// without RLS context. Every call site MUST include a `// SAFETY:`
+    /// comment explaining why raw acquisition is justified.
+    pub async fn acquire_raw(&self) -> PgResult<PooledConnection> {
+        if self.inner.closed.load(Ordering::Relaxed) {
+            return Err(PgError::PoolClosed);
+        }
+
+        if let Some(remaining) = pool_churn_remaining_open(&self.inner.config) {
+            metrics::counter!("qail_pg_pool_churn_circuit_reject_total").increment(1);
+            tracing::warn!(
+                host = %self.inner.config.host,
+                port = self.inner.config.port,
+                user = %self.inner.config.user,
+                db = %self.inner.config.database,
+                remaining_ms = remaining.as_millis() as u64,
+                "pool_connection_churn_circuit_open"
+            );
+            return Err(PgError::PoolExhausted {
+                max: self.inner.config.max_connections,
+            });
+        }
+
+        // Wait for a slot at this task's nesting level: the shared slots when
+        // it holds none, else the reserve above the highest level it holds.
+        let acquire_timeout = self.inner.config.acquire_timeout;
+        let claim = LevelClaim::new(&self.inner);
+        let semaphore = self.inner.level_semaphore(claim.level);
+        let permit = match tokio::time::timeout(acquire_timeout, semaphore.acquire()).await {
+            Ok(permit) => permit.map_err(|_| PgError::PoolClosed)?,
+            Err(_) => {
+                metrics::counter!("qail_pg_pool_acquire_timeouts_total").increment(1);
+                return Err(PgError::Timeout(if claim.level == 0 {
+                    format!(
+                        "pool acquire after {}s ({} max connections)",
+                        acquire_timeout.as_secs(),
+                        self.inner.config.max_connections
+                    )
+                } else {
+                    format!(
+                        "pool acquire after {}s (nested level {}, {} reserved slots)",
+                        acquire_timeout.as_secs(),
+                        claim.level,
+                        self.inner.config.nested_reserve[claim.level - 1]
+                    )
+                }));
+            }
+        };
+
+        if self.inner.closed.load(Ordering::Relaxed) {
+            return Err(PgError::PoolClosed);
+        }
+
+        // Try to get existing healthy connection
+        let (mut conn, mut created_at) =
+            if let Some(pooled) = self.inner.get_healthy_connection().await {
+                (pooled.conn, pooled.created_at)
+            } else {
+                let conn = Self::create_connection(&self.inner.config).await?;
+                self.inner.total_created.fetch_add(1, Ordering::Relaxed);
+                (conn, Instant::now())
+            };
+
+        if self.inner.config.test_on_acquire
+            && let Err(e) = execute_simple_with_timeout(
+                &mut conn,
+                "SELECT 1",
+                self.inner.config.connect_timeout,
+                "pool checkout health check",
+            )
+            .await
+        {
+            tracing::warn!(
+                host = %self.inner.config.host,
+                port = self.inner.config.port,
+                user = %self.inner.config.user,
+                db = %self.inner.config.database,
+                error = %e,
+                "pool_health_check_failed: checkout probe failed, creating replacement connection"
+            );
+            pool_churn_record_destroy(&self.inner.config, "health_check_failed");
+            conn = Self::create_connection(&self.inner.config).await?;
+            self.inner.total_created.fetch_add(1, Ordering::Relaxed);
+            created_at = Instant::now();
+        }
+
+        // Pre-prepare hot statements that this connection doesn't have yet.
+        // Collect data synchronously (guard dropped before async work).
+        let missing: Vec<(u64, String, String)> = {
+            if let Ok(hot) = self.inner.hot_statements.read() {
+                // A name this connection already records (possibly for other
+                // SQL under a colliding key) is never re-parsed: that would
+                // fail with 42P05 or rebind the name.
+                hot.iter()
+                    .filter(|(hash, (name, _))| {
+                        !conn.stmt_cache.contains(hash)
+                            && !conn.prepared_statements.contains_key(name)
+                    })
+                    .map(|(hash, (name, sql))| (*hash, name.clone(), sql.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            }

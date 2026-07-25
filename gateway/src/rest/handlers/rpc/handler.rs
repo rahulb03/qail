@@ -426,3 +426,110 @@ pub(crate) async fn rpc_handler(
         crate::metrics::record_rpc_call(
             started_at.elapsed().as_secs_f64() * 1000.0,
             false,
+            result_format_label,
+        );
+        return Err(ApiError::with_code(
+            "TENANT_BOUNDARY_VIOLATION",
+            "Data integrity error",
+        ));
+    }
+
+    if let Err(e) = conn.release_checked().await {
+        state.cache.invalidate_all();
+        crate::metrics::record_rpc_call(
+            started_at.elapsed().as_secs_f64() * 1000.0,
+            false,
+            result_format_label,
+        );
+        return Err(ApiError::from_pg_driver_error(&e, None));
+    }
+    state.cache.invalidate_all();
+
+    let count = data.len();
+    crate::metrics::record_rpc_call(
+        started_at.elapsed().as_secs_f64() * 1000.0,
+        true,
+        result_format_label,
+    );
+
+    Ok(Json(json!({
+        "data": data,
+        "count": count,
+        "function": function.canonical(),
+        "result_format": result_format_label,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{enforce_rpc_tenant_arg_boundary, is_rpc_void_context_error};
+    use crate::server::RpcCallableSignature;
+    use serde_json::json;
+
+    fn signature_with_args(arg_names: &[Option<&str>]) -> RpcCallableSignature {
+        RpcCallableSignature {
+            total_args: arg_names.len(),
+            default_args: 0,
+            variadic: false,
+            arg_names: arg_names
+                .iter()
+                .map(|name| name.map(str::to_string))
+                .collect(),
+            arg_types: vec!["text".to_string(); arg_names.len()],
+            arg_type_oids: vec![0; arg_names.len()],
+            variadic_element_oid: None,
+            identity_args: String::new(),
+            result_type: "void".to_string(),
+        }
+    }
+
+    #[test]
+    fn detects_void_context_server_error() {
+        let err = qail_pg::PgError::QueryServer(qail_pg::PgServerError {
+            severity: "ERROR".to_string(),
+            code: "42809".to_string(),
+            message: "function returning void called in context that cannot accept type void"
+                .to_string(),
+            detail: None,
+            hint: None,
+        });
+        assert!(is_rpc_void_context_error(&err));
+    }
+
+    #[test]
+    fn ignores_non_void_server_error() {
+        let err = qail_pg::PgError::QueryServer(qail_pg::PgServerError {
+            severity: "ERROR".to_string(),
+            code: "23505".to_string(),
+            message: "duplicate key value violates unique constraint".to_string(),
+            detail: None,
+            hint: None,
+        });
+        assert!(!is_rpc_void_context_error(&err));
+    }
+
+    #[test]
+    fn rpc_tenant_boundary_rejects_mismatched_named_tenant_arg() {
+        let args = json!({"tenant_id": "tenant-b", "order_id": "order-1"});
+
+        let err = enforce_rpc_tenant_arg_boundary(
+            Some(&args),
+            None,
+            Some("tenant-a"),
+            "tenant_id",
+            "api.delete_order",
+        )
+        .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn rpc_tenant_boundary_rejects_positional_args_without_signature() {
+        let args = json!(["tenant-a", "order-1"]);
+
+        let err = enforce_rpc_tenant_arg_boundary(
+            Some(&args),
+            None,
+            Some("tenant-a"),
+            "tenant_id",
