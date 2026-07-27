@@ -162,3 +162,167 @@ fn decode_varint(buf: &mut &[u8]) -> QdrantResult<u64> {
 
     Err(QdrantError::Decode("Varint too long".to_string()))
 }
+
+/// Decode a field tag (field_number << 3 | wire_type).
+#[inline]
+fn decode_tag(buf: &mut &[u8]) -> QdrantResult<(u32, u8)> {
+    let tag = decode_varint(buf)?;
+    let field_number = tag >> 3;
+    if field_number == 0 || field_number > MAX_PROTO_FIELD_NUMBER {
+        return Err(QdrantError::Decode(format!(
+            "Invalid protobuf field number: {field_number}"
+        )));
+    }
+    let wire_type = (tag & 0x07) as u8;
+    Ok((field_number as u32, wire_type))
+}
+
+/// Skip a field value based on wire type.
+#[inline]
+fn skip_field(buf: &mut &[u8], wire_type: u8) -> QdrantResult<()> {
+    match wire_type {
+        WIRE_VARINT => {
+            decode_varint(buf)?;
+        }
+        WIRE_FIXED64 => {
+            if buf.len() < 8 {
+                return Err(QdrantError::Decode("Unexpected end of data".to_string()));
+            }
+            *buf = &buf[8..];
+        }
+        WIRE_LEN => {
+            let len = decode_varint(buf)? as usize;
+            if buf.len() < len {
+                return Err(QdrantError::Decode("Unexpected end of data".to_string()));
+            }
+            *buf = &buf[len..];
+        }
+        WIRE_FIXED32 => {
+            if buf.len() < 4 {
+                return Err(QdrantError::Decode("Unexpected end of data".to_string()));
+            }
+            *buf = &buf[4..];
+        }
+        _ => {
+            return Err(QdrantError::Decode(format!(
+                "Unknown wire type: {}",
+                wire_type
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Read a length-delimited submessage, returning its data slice.
+#[inline]
+fn read_submessage<'a>(buf: &mut &'a [u8]) -> QdrantResult<&'a [u8]> {
+    let len = decode_varint(buf)? as usize;
+    if buf.len() < len {
+        return Err(QdrantError::Decode("Truncated submessage".to_string()));
+    }
+    let data = &buf[..len];
+    *buf = &buf[len..];
+    Ok(data)
+}
+
+fn read_fixed32_f32(buf: &mut &[u8], label: &str) -> QdrantResult<f32> {
+    if buf.len() < 4 {
+        return Err(QdrantError::Decode(format!("Truncated {label}")));
+    }
+    let bytes: [u8; 4] = buf[..4]
+        .try_into()
+        .map_err(|_| QdrantError::Decode(format!("Truncated {label}")))?;
+    let value = f32::from_le_bytes(bytes);
+    if !value.is_finite() {
+        return Err(QdrantError::Decode(format!("Invalid non-finite {label}")));
+    }
+    *buf = &buf[4..];
+    Ok(value)
+}
+
+// ============================================================================
+// SearchResponse Decoder
+// ============================================================================
+
+/// Decode a SearchResponse protobuf message.
+///
+/// # Zero-Copy Pattern
+/// - Parses in a single pass through the buffer
+/// - Minimal allocations (only for result Vec and PointId strings)
+/// - No intermediate struct copies
+pub fn decode_search_response(data: &[u8]) -> QdrantResult<Vec<ScoredPoint>> {
+    let mut results = Vec::new();
+    let mut buf = data;
+
+    while !buf.is_empty() {
+        let (field_number, wire_type) = decode_tag(&mut buf)?;
+
+        match field_number {
+            SEARCH_RESULT => {
+                if wire_type != WIRE_LEN {
+                    return Err(QdrantError::Decode(
+                        "Expected length-delimited for ScoredPoint".to_string(),
+                    ));
+                }
+                let point_data = read_submessage(&mut buf)?;
+                let point = decode_scored_point(point_data)?;
+                results.push(point);
+            }
+            _ => {
+                skip_field(&mut buf, wire_type)?;
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+/// Decode a single ScoredPoint message (with payload support).
+fn decode_scored_point(data: &[u8]) -> QdrantResult<ScoredPoint> {
+    let mut id = None;
+    let mut score = None;
+    let mut payload = Payload::new();
+    let mut vector = None;
+    let mut buf = data;
+
+    while !buf.is_empty() {
+        let (field_number, wire_type) = decode_tag(&mut buf)?;
+
+        match field_number {
+            SCORED_POINT_ID => {
+                if wire_type != WIRE_LEN {
+                    skip_field(&mut buf, wire_type)?;
+                    continue;
+                }
+                let id_data = read_submessage(&mut buf)?;
+                set_decoded_point_id(&mut id, decode_point_id(id_data)?, "scored point id")?;
+            }
+            SCORED_POINT_PAYLOAD => {
+                if wire_type != WIRE_LEN {
+                    skip_field(&mut buf, wire_type)?;
+                    continue;
+                }
+                let entry_data = read_submessage(&mut buf)?;
+                // Payload is map<string, Value> — each entry is a MapEntry message
+                let (key, value) = decode_map_entry(entry_data, 0)?;
+                insert_payload_entry(&mut payload, key, value, "scored point payload")?;
+            }
+            SCORED_POINT_SCORE => {
+                if wire_type != WIRE_FIXED32 {
+                    skip_field(&mut buf, wire_type)?;
+                    continue;
+                }
+                let decoded_score = read_fixed32_f32(&mut buf, "score value")?;
+                set_decoded_score(&mut score, decoded_score, "scored point score")?;
+            }
+            SCORED_POINT_VECTORS => {
+                if wire_type != WIRE_LEN {
+                    skip_field(&mut buf, wire_type)?;
+                    continue;
+                }
+                let vec_data = read_submessage(&mut buf)?;
+                if let Some(next) = decode_vectors(vec_data)? {
+                    set_decoded_vector(&mut vector, next)?;
+                }
+            }
+            _ => {

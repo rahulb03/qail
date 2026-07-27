@@ -484,3 +484,246 @@ pub fn encode_search_with_filter_grouped_cages_proto(
     must_conditions: &[qail_core::ast::Condition],
     should_groups: &[Vec<qail_core::ast::Condition>],
 ) -> QdrantResult<()> {
+    ensure_search_request(&request)?;
+    buf.clear();
+
+    // Field 1: collection_name
+    buf.put_u8(SEARCH_COLLECTION);
+    encode_varint(buf, request.collection.len());
+    buf.extend_from_slice(request.collection.as_bytes());
+
+    // Field 2: vector (packed floats, zero-copy)
+    buf.put_u8(SEARCH_VECTOR);
+    let vector_bytes_len = request.vector.len() * 4;
+    encode_varint(buf, vector_bytes_len);
+    extend_f32_le_slice(buf, request.vector);
+
+    // Field 3: filter (Filter message)
+    if !must_conditions.is_empty() || !should_groups.is_empty() {
+        let filter_buf = encode_filter_message_grouped_cages(must_conditions, should_groups)?;
+        buf.put_u8(SEARCH_FILTER);
+        encode_varint(buf, filter_buf.len());
+        buf.extend_from_slice(&filter_buf);
+    }
+
+    // Field 4: limit
+    buf.put_u8(SEARCH_LIMIT);
+    encode_varint_u64(buf, request.limit);
+
+    // Field 6: with_payload = true
+    encode_with_payload_true(buf);
+
+    // Field 8: score_threshold
+    if let Some(threshold) = request.score_threshold {
+        buf.put_u8(SEARCH_SCORE_THRESHOLD);
+        buf.put_f32_le(threshold);
+    }
+
+    // Field 10: vector_name
+    if let Some(name) = request.vector_name {
+        buf.put_u8(SEARCH_VECTOR_NAME);
+        encode_varint(buf, name.len());
+        buf.extend_from_slice(name.as_bytes());
+    }
+
+    // Field 11: with_vectors = true (optional)
+    if request.with_vectors {
+        encode_search_with_vectors_selector(buf, request.vector_name);
+    }
+
+    Ok(())
+}
+
+/// Encode with_payload = true as a sub-message.
+pub fn encode_with_payload_true(buf: &mut BytesMut) {
+    // WithPayloadSelector { enable = true }
+    // Field 1: enable (bool) = 0x08, value = 1
+    buf.put_u8(SEARCH_WITH_PAYLOAD);
+    encode_varint(buf, 2); // submessage length
+    buf.put_u8(0x08); // field 1, varint
+    buf.put_u8(0x01); // true
+}
+
+/// Encode search with_vectors = true as a sub-message.
+pub fn encode_search_with_vectors_true(buf: &mut BytesMut) {
+    // WithVectorsSelector { enable = true }
+    // Field 1: enable (bool) = 0x08, value = 1
+    buf.put_u8(SEARCH_WITH_VECTORS);
+    encode_varint(buf, 2); // submessage length
+    buf.put_u8(0x08); // field 1, varint
+    buf.put_u8(0x01); // true
+}
+
+/// Encode search with_vectors selector.
+///
+/// Named vector searches request only the searched vector, because QAIL's
+/// public result shape stores a single dense vector.
+pub fn encode_search_with_vectors_selector(buf: &mut BytesMut, vector_name: Option<&str>) {
+    let Some(name) = vector_name else {
+        encode_search_with_vectors_true(buf);
+        return;
+    };
+
+    let selector_len = 1 + varint_len(name.len() as u64) + name.len();
+    let include_len = 1 + varint_len(selector_len as u64) + selector_len;
+
+    buf.put_u8(SEARCH_WITH_VECTORS);
+    encode_varint(buf, include_len);
+    buf.put_u8(0x12); // WithVectorsSelector.include
+    encode_varint(buf, selector_len);
+    buf.put_u8(0x0A); // VectorsSelector.names
+    encode_varint(buf, name.len());
+    buf.extend_from_slice(name.as_bytes());
+}
+
+// ============================================================================
+// Filter Encoder (QAIL Conditions → Qdrant Protobuf Filter)
+// ============================================================================
+
+/// Encode a Filter message from QAIL AST conditions.
+///
+/// Qdrant's Filter proto:
+/// ```text
+/// message Filter {
+///   repeated Condition should = 1;
+///   repeated Condition must = 2;
+///   repeated Condition must_not = 3;
+/// }
+/// ```
+///
+/// Each Condition wraps a FieldCondition:
+/// ```text
+/// message Condition {
+///   oneof condition_one_of {
+///     FieldCondition field = 1;
+///     IsEmptyCondition is_empty = 2;
+///     HasIdCondition has_id = 3;
+///     IsNullCondition is_null = 5;
+///     Filter filter = 4;     // nested filters
+///   }
+/// }
+/// ```
+fn encode_filter_message_grouped(
+    must_conditions: &[qail_core::ast::Condition],
+    should_conditions: &[qail_core::ast::Condition],
+) -> QdrantResult<BytesMut> {
+    let mut filter_buf =
+        BytesMut::with_capacity((must_conditions.len() + should_conditions.len()) * 32);
+
+    let mut encode_clause =
+        |conditions: &[qail_core::ast::Condition], clause_tag: u8| -> QdrantResult<()> {
+            for cond in conditions {
+                let cond_buf = encode_condition_message(cond)?;
+
+                // Write as repeated Condition in the filter's must/should field
+                filter_buf.put_u8(clause_tag);
+                encode_varint(&mut filter_buf, cond_buf.len());
+                filter_buf.extend_from_slice(&cond_buf);
+            }
+            Ok(())
+        };
+
+    encode_clause(must_conditions, FILTER_MUST)?;
+    encode_clause(should_conditions, FILTER_SHOULD)?;
+
+    Ok(filter_buf)
+}
+
+/// Encode a grouped filter preserving each OR cage as its own nested should-group.
+fn encode_filter_message_grouped_cages(
+    must_conditions: &[qail_core::ast::Condition],
+    should_groups: &[Vec<qail_core::ast::Condition>],
+) -> QdrantResult<BytesMut> {
+    let grouped_condition_count: usize = should_groups.iter().map(Vec::len).sum();
+    let mut filter_buf =
+        BytesMut::with_capacity((must_conditions.len() + grouped_condition_count) * 32);
+
+    for cond in must_conditions {
+        let cond_buf = encode_condition_message(cond)?;
+        filter_buf.put_u8(FILTER_MUST);
+        encode_varint(&mut filter_buf, cond_buf.len());
+        filter_buf.extend_from_slice(&cond_buf);
+    }
+
+    for group in should_groups {
+        if group.is_empty() {
+            continue;
+        }
+
+        if group.len() == 1 {
+            let cond_buf = encode_condition_message(&group[0])?;
+            filter_buf.put_u8(FILTER_MUST);
+            encode_varint(&mut filter_buf, cond_buf.len());
+            filter_buf.extend_from_slice(&cond_buf);
+            continue;
+        }
+
+        let nested_filter = encode_filter_message_grouped(&[], group)?;
+        let mut nested_condition = BytesMut::with_capacity(nested_filter.len() + 4);
+        nested_condition.put_u8(CONDITION_FILTER);
+        encode_varint(&mut nested_condition, nested_filter.len());
+        nested_condition.extend_from_slice(&nested_filter);
+
+        filter_buf.put_u8(FILTER_MUST);
+        encode_varint(&mut filter_buf, nested_condition.len());
+        filter_buf.extend_from_slice(&nested_condition);
+    }
+
+    Ok(filter_buf)
+}
+
+/// Encode a single `Condition` message for Qdrant filters.
+fn encode_condition_message(cond: &qail_core::ast::Condition) -> QdrantResult<BytesMut> {
+    use qail_core::ast::{Expr, Operator, Value};
+
+    let key = match &cond.left {
+        Expr::Named(name) => name.as_str(),
+        Expr::Aliased { name, .. } => name.as_str(),
+        other => {
+            return Err(QdrantError::Encode(format!(
+                "Unsupported filter left expression for Qdrant: {:?}",
+                other
+            )));
+        }
+    };
+    let key = normalize_filter_key(key);
+    if key.is_empty() {
+        return Err(QdrantError::Encode(
+            "Qdrant filter key cannot be empty".to_string(),
+        ));
+    }
+
+    if key.eq_ignore_ascii_case("id") {
+        return match (&cond.op, &cond.value) {
+            (Operator::Eq, value) => encode_has_id_condition_from_value(value),
+            (Operator::In, value) => encode_has_id_condition_from_array(value),
+            (Operator::Ne, value) => {
+                encode_has_id_condition_from_value(value).map(encode_nested_must_not_condition)
+            }
+            (Operator::NotIn, value) => {
+                encode_has_id_condition_from_array(value).map(encode_nested_must_not_condition)
+            }
+            _ => Err(QdrantError::Encode(format!(
+                "Qdrant id filters support equality, inequality, IN, or NOT IN against integer, string, or UUID values: op={:?}, value={:?}",
+                cond.op, cond.value
+            ))),
+        };
+    }
+
+    match (&cond.op, &cond.value) {
+        // Match (equality) conditions
+        (Operator::Eq, Value::String(s)) => Ok(encode_field_condition_match_keyword(key, s)),
+        (Operator::Eq, Value::Uuid(u)) => {
+            Ok(encode_field_condition_match_keyword(key, &u.to_string()))
+        }
+        (Operator::Eq, Value::Int(n)) => Ok(encode_field_condition_match_integer(key, *n)),
+        (Operator::Eq, Value::Bool(b)) => Ok(encode_field_condition_match_bool(key, *b)),
+        (Operator::In, Value::Array(values)) => encode_field_condition_match_any(key, values),
+        (Operator::Ne, Value::String(s)) => Ok(encode_nested_must_not_condition(
+            encode_field_condition_match_keyword(key, s),
+        )),
+        (Operator::Ne, Value::Uuid(u)) => Ok(encode_nested_must_not_condition(
+            encode_field_condition_match_keyword(key, &u.to_string()),
+        )),
+        (Operator::Ne, Value::Int(n)) => Ok(encode_nested_must_not_condition(
+            encode_field_condition_match_integer(key, *n),
