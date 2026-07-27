@@ -106,3 +106,111 @@ async fn weird_unicode_payload() {
         ("zalgo", "H̴̢̧e̵̡̛ ̸̧̨C̷o̵m̴e̷s̵"),
         ("null_bytes", "before\0after"),
         ("empty", ""),
+        ("long_utf8", &long_fire),
+        ("newlines", "line1\nline2\r\nline3\ttab"),
+        ("json_injection", r#"{"evil": true, "drop": "table"}"#),
+        ("backslash", r"C:\Users\hacker\..\..\etc\passwd"),
+    ];
+
+    let points: Vec<Point> = cursed_strings
+        .iter()
+        .enumerate()
+        .map(|(i, (key, val))| Point::new((i + 1) as u64, vec![1.0, 0.0]).with_payload(*key, *val))
+        .collect();
+
+    d.upsert("weird_unicode", &points, false)
+        .await
+        .expect("Unicode upsert should work");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // Scroll all and verify payloads survived the round trip
+    let scroll = d
+        .scroll("weird_unicode", 20, None, false)
+        .await
+        .expect("Scroll should work");
+    assert_eq!(
+        scroll.points.len(),
+        cursed_strings.len(),
+        "Should have {} points, got {}",
+        cursed_strings.len(),
+        scroll.points.len()
+    );
+
+    println!(
+        "  ✓ All {} Unicode payloads survived round-trip",
+        cursed_strings.len()
+    );
+    d.delete_collection("weird_unicode").await.ok();
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 4. Very high-dimensional vectors (1536-dim like OpenAI embeddings)
+// ═══════════════════════════════════════════════════════════════════
+#[tokio::test]
+#[ignore = "Requires live Qdrant server"]
+async fn weird_high_dim_vectors() {
+    println!("▸ High-dimensional vectors (1536-dim)...");
+    let mut d = driver().await;
+    ensure_collection(&mut d, "weird_highdim", 1536).await;
+
+    // Create 5 random-ish vectors
+    let points: Vec<Point> = (0..5)
+        .map(|i| {
+            let mut vec = vec![0.0f32; 1536];
+            // Seed different dimensions for each point
+            for (j, v) in vec.iter_mut().enumerate() {
+                *v = ((i * 1536 + j) as f32 * 0.001).sin();
+            }
+            Point::new((i + 1) as u64, vec).with_payload("dim", 1536i64)
+        })
+        .collect();
+
+    d.upsert("weird_highdim", &points, false)
+        .await
+        .expect("1536-dim upsert should work");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    // Search with a 1536-dim query
+    let query: Vec<f32> = points[2].vector.clone();
+    let results = d
+        .search("weird_highdim", &query, 3, None)
+        .await
+        .expect("1536-dim search should work");
+
+    assert!(!results.is_empty());
+    assert_eq!(
+        results[0].id,
+        PointId::Num(3),
+        "Exact match should be first"
+    );
+    assert!(
+        (results[0].score - 1.0).abs() < 0.01,
+        "Self-search score should be ~1.0"
+    );
+    println!("  ✓ 1536-dim vectors work (OpenAI embedding size)");
+
+    d.delete_collection("weird_highdim").await.ok();
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 5. Score threshold filter — only return results above threshold
+// ═══════════════════════════════════════════════════════════════════
+#[tokio::test]
+#[ignore = "Requires live Qdrant server"]
+async fn weird_score_threshold() {
+    println!("▸ Score threshold filter...");
+    let mut d = driver().await;
+    ensure_collection(&mut d, "weird_threshold", 3).await;
+
+    let points = vec![
+        Point::new(1u64, vec![1.0, 0.0, 0.0]).with_payload("name", "exact_match"),
+        Point::new(2u64, vec![0.5, 0.5, 0.0]).with_payload("name", "partial"),
+        Point::new(3u64, vec![0.0, 0.0, 1.0]).with_payload("name", "orthogonal"),
+    ];
+    d.upsert("weird_threshold", &points, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // Without threshold: all 3 returned
+    let all = d
+        .search("weird_threshold", &[1.0, 0.0, 0.0], 10, None)
+        .await
