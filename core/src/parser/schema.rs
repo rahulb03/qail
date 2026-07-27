@@ -353,3 +353,180 @@ fn constraint_text(input: &str) -> IResult<&str, &str> {
     let mut end = 0;
     let mut iter = input.char_indices().peekable();
 
+    while let Some((i, c)) = iter.next() {
+        match c {
+            '\'' if !in_double => {
+                if in_single && matches!(iter.peek(), Some((_, '\''))) {
+                    iter.next();
+                } else {
+                    in_single = !in_single;
+                }
+            }
+            '"' if !in_single => {
+                if in_double && matches!(iter.peek(), Some((_, '"'))) {
+                    iter.next();
+                } else {
+                    in_double = !in_double;
+                }
+            }
+            '(' if !in_single && !in_double => paren_depth += 1,
+            ')' if !in_single && !in_double => {
+                if paren_depth == 0 {
+                    break; // End at column-level closing paren
+                }
+                paren_depth -= 1;
+            }
+            ',' if !in_single && !in_double && paren_depth == 0 => break,
+            '\n' | '\r' if !in_single && !in_double && paren_depth == 0 => break,
+            _ => {}
+        }
+        end = i + c.len_utf8();
+    }
+
+    if end == 0 {
+        Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::TakeWhile1,
+        )))
+    } else {
+        Ok((&input[end..], &input[..end]))
+    }
+}
+
+fn check_expr_end(rest: &str) -> usize {
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut iter = rest.char_indices().peekable();
+
+    while let Some((idx, ch)) = iter.next() {
+        match ch {
+            '\'' if !in_double => {
+                if in_single && matches!(iter.peek(), Some((_, '\''))) {
+                    iter.next();
+                } else {
+                    in_single = !in_single;
+                }
+            }
+            '"' if !in_single => {
+                if in_double && matches!(iter.peek(), Some((_, '"'))) {
+                    iter.next();
+                } else {
+                    in_double = !in_double;
+                }
+            }
+            '(' if !in_single && !in_double => depth += 1,
+            ')' if !in_single && !in_double => {
+                depth -= 1;
+                if depth == 0 {
+                    return idx;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    rest.len()
+}
+
+fn checked_check_expr_end(rest: &str) -> Option<usize> {
+    let end = check_expr_end(rest);
+    (end < rest.len()).then_some(end)
+}
+
+fn parenthesized_content(input: &str) -> IResult<&str, &str> {
+    let mut paren_depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut iter = input.char_indices().peekable();
+
+    while let Some((idx, ch)) = iter.next() {
+        match ch {
+            '\'' if !in_double => {
+                if in_single && matches!(iter.peek(), Some((_, '\''))) {
+                    iter.next();
+                } else {
+                    in_single = !in_single;
+                }
+            }
+            '"' if !in_single => {
+                if in_double && matches!(iter.peek(), Some((_, '"'))) {
+                    iter.next();
+                } else {
+                    in_double = !in_double;
+                }
+            }
+            '(' if !in_single && !in_double => paren_depth += 1,
+            ')' if !in_single && !in_double => {
+                if paren_depth == 0 {
+                    return Ok((&input[idx + ch.len_utf8()..], &input[..idx]));
+                }
+                paren_depth -= 1;
+            }
+            _ => {}
+        }
+    }
+
+    Err(nom::Err::Error(nom::error::Error::new(
+        input,
+        nom::error::ErrorKind::Char,
+    )))
+}
+
+fn split_top_level_csv(input: &str) -> Result<Vec<String>, ()> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut paren_depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut iter = input.char_indices().peekable();
+
+    while let Some((idx, ch)) = iter.next() {
+        match ch {
+            '\'' if !in_double => {
+                if in_single && matches!(iter.peek(), Some((_, '\''))) {
+                    iter.next();
+                } else {
+                    in_single = !in_single;
+                }
+            }
+            '"' if !in_single => {
+                if in_double && matches!(iter.peek(), Some((_, '"'))) {
+                    iter.next();
+                } else {
+                    in_double = !in_double;
+                }
+            }
+            '(' if !in_single && !in_double => paren_depth += 1,
+            ')' if !in_single && !in_double => {
+                if paren_depth == 0 {
+                    return Err(());
+                }
+                paren_depth -= 1;
+            }
+            ',' if !in_single && !in_double && paren_depth == 0 => {
+                let part = input[start..idx].trim();
+                if part.is_empty() {
+                    return Err(());
+                }
+                parts.push(part.to_string());
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+
+    if in_single || in_double || paren_depth != 0 {
+        return Err(());
+    }
+    let part = input[start..].trim();
+    if part.is_empty() {
+        if !input.trim().is_empty() {
+            return Err(());
+        }
+    } else {
+        parts.push(part.to_string());
+    }
+
+    Ok(parts)
+}
