@@ -341,3 +341,118 @@ fn check_expr(field: &str, expr: &Expr) -> Result<(), SanitizeError> {
             check_expr(field, right)?;
             if let Some(a) = alias {
                 check_ident(&format!("{field}.alias"), a)?;
+            }
+            Ok(())
+        }
+        Expr::Literal(_) => Ok(()),
+        Expr::JsonAccess {
+            column,
+            alias,
+            path_segments,
+            ..
+        } => {
+            check_ident(field, column)?;
+            for (segment, _) in path_segments {
+                // Integer indices are fine; string keys must be safe identifiers
+                if let Some(key) = segment.as_key()
+                    && !is_safe_identifier(key)
+                {
+                    return Err(SanitizeError {
+                        field: format!("{field}.json_path"),
+                        value: key.chars().take(40).collect(),
+                        reason: "JSON path key must be a safe identifier or integer".to_string(),
+                    });
+                }
+            }
+            if let Some(a) = alias {
+                check_ident(&format!("{field}.alias"), a)?;
+            }
+            Ok(())
+        }
+        Expr::Subquery { query, alias } => {
+            validate_ast(query)?;
+            if let Some(a) = alias {
+                check_ident(&format!("{field}.alias"), a)?;
+            }
+            Ok(())
+        }
+        Expr::Exists { query, alias, .. } => {
+            validate_ast(query)?;
+            if let Some(a) = alias {
+                check_ident(&format!("{field}.alias"), a)?;
+            }
+            Ok(())
+        }
+        // For all other complex Expr variants, validate aliases where present
+        Expr::Window {
+            name,
+            func,
+            partition,
+            params,
+            filter,
+            order,
+            ..
+        } => {
+            if !name.is_empty() {
+                check_ident(&format!("{field}.window_alias"), name)?;
+            }
+            check_ident(&format!("{field}.window_func"), func)?;
+            for p in partition {
+                check_ident(&format!("{field}.partition"), p)?;
+            }
+            for p in params {
+                check_expr(&format!("{field}.window_param"), p)?;
+            }
+            if let Some(conditions) = filter {
+                for cond in conditions {
+                    check_expr(&format!("{field}.window_filter"), &cond.left)?;
+                    check_value(&format!("{field}.window_filter"), &cond.value)?;
+                }
+            }
+            for cage in order {
+                for cond in &cage.conditions {
+                    check_expr(&format!("{field}.window_order"), &cond.left)?;
+                    check_value(&format!("{field}.window_order"), &cond.value)?;
+                }
+            }
+            Ok(())
+        }
+        Expr::Case {
+            when_clauses,
+            else_value,
+            alias,
+        } => {
+            for (cond, val) in when_clauses {
+                check_expr(&format!("{field}.case_when"), &cond.left)?;
+                check_value(&format!("{field}.case_when"), &cond.value)?;
+                check_expr(&format!("{field}.case_then"), val)?;
+            }
+            if let Some(e) = else_value {
+                check_expr(&format!("{field}.case_else"), e)?;
+            }
+            if let Some(a) = alias {
+                check_ident(&format!("{field}.alias"), a)?;
+            }
+            Ok(())
+        }
+        Expr::SpecialFunction { args, alias, name } => {
+            check_ident(&format!("{field}.special_func"), name)?;
+            for (_, arg) in args {
+                check_expr(&format!("{field}.special_func_arg"), arg)?;
+            }
+            if let Some(a) = alias {
+                check_ident(&format!("{field}.alias"), a)?;
+            }
+            Ok(())
+        }
+        Expr::ArrayConstructor { elements, alias } | Expr::RowConstructor { elements, alias } => {
+            for elem in elements {
+                check_expr(&format!("{field}.element"), elem)?;
+            }
+            if let Some(a) = alias {
+                check_ident(&format!("{field}.alias"), a)?;
+            }
+            Ok(())
+        }
+        Expr::Subscript { expr, index, alias } => {
+            check_expr(&format!("{field}.subscript_expr"), expr)?;
