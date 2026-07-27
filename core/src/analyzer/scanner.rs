@@ -114,3 +114,120 @@ impl CodebaseScanner {
     fn scan_dir_with_details(&self, dir: &Path, result: &mut ScanResult) {
         let entries = match fs::read_dir(dir) {
             Ok(e) => e,
+            Err(_) => return,
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+
+            // Skip common non-source directories
+            if path.is_dir() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name == "target"
+                    || name == "node_modules"
+                    || name == ".git"
+                    || name == "vendor"
+                    || name == "__pycache__"
+                    || name == "dist"
+                {
+                    continue;
+                }
+                self.scan_dir_with_details(&path, result);
+            } else if let Some(ext) = path.extension()
+                && is_supported_source_extension(ext)
+            {
+                let mode = mode_for_extension(ext);
+                let file_refs = self.scan_file(&path);
+                let ref_count = file_refs.len();
+
+                result.files.push(FileAnalysis {
+                    file: path.clone(),
+                    mode,
+                    ref_count,
+                    safe: true,
+                });
+                result.refs.extend(file_refs);
+            }
+        }
+    }
+
+    /// Scan a single file for references.
+    /// Uses semantic Rust analysis for `.rs` files and parser-based textual
+    /// extraction for non-Rust sources.
+    fn scan_file(&self, path: &Path) -> Vec<CodeReference> {
+        if path.extension().map(|e| e == "rs").unwrap_or(false) {
+            let mut refs = RustAnalyzer::scan_file(path);
+            refs.extend(self.scan_rust_raw_sql(path));
+            return refs;
+        }
+
+        let content = match fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(_) => return Vec::new(),
+        };
+
+        self.scan_text_file(path, &content)
+    }
+
+    fn scan_text_file(&self, path: &Path, content: &str) -> Vec<CodeReference> {
+        if path.extension().is_some_and(|ext| ext == "sql") {
+            return self.scan_sql_document(path, content);
+        }
+
+        let mut refs = Vec::new();
+
+        for literal in extract_text_literals(content) {
+            refs.extend(self.scan_text_literal(path, &literal));
+        }
+
+        refs
+    }
+
+    fn scan_sql_document(&self, path: &Path, content: &str) -> Vec<CodeReference> {
+        self.scan_sql_fragment(path, 1, content)
+    }
+
+    fn scan_sql_fragment(
+        &self,
+        path: &Path,
+        base_line: usize,
+        content: &str,
+    ) -> Vec<CodeReference> {
+        let mut refs = Vec::new();
+        let sanitized = sanitize_sql_for_reference_scan(content);
+
+        for (line_number, statement) in split_sql_document_statements(&sanitized) {
+            let Some((start, end)) = trim_query_bounds(&statement) else {
+                continue;
+            };
+            let Some(candidate) = statement.get(start..end) else {
+                continue;
+            };
+            let normalized = normalize_whitespace(candidate);
+            if normalized.is_empty() {
+                continue;
+            }
+            let statement_line = base_line + line_number - 1
+                + statement[..start].bytes().filter(|b| *b == b'\n').count();
+
+            for (_kind, table, columns) in parse_sql_references(&normalized) {
+                refs.push(CodeReference {
+                    file: path.to_path_buf(),
+                    line: statement_line,
+                    table,
+                    columns,
+                    query_type: QueryType::RawSql,
+                    snippet: normalized.chars().take(60).collect(),
+                });
+            }
+        }
+
+        refs
+    }
+
+    fn scan_text_literal(&self, path: &Path, literal: &TextLiteral) -> Vec<CodeReference> {
+        let mut refs = Vec::new();
+        let Some((start, end)) = trim_query_bounds(&literal.text) else {
+            return refs;
+        };
+        let Some(candidate) = literal.text.get(start..end) else {

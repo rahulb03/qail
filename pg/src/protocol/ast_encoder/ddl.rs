@@ -1157,3 +1157,235 @@ pub fn encode_index(cmd: &Qail, buf: &mut BytesMut) -> Result<(), super::super::
     buf.extend_from_slice(b" ON ");
     push_identifier(buf, &idx.table);
     if let Some(method) = &idx.index_type
+        && !method.trim().is_empty()
+    {
+        let Some(method) = index_method_to_sql(method) else {
+            return Err(crate::protocol::EncodeError::InvalidAst(format!(
+                "invalid index method: {method:?}"
+            )));
+        };
+        buf.extend_from_slice(b" USING ");
+        buf.extend_from_slice(method.as_bytes());
+    }
+    buf.extend_from_slice(b" (");
+    for (i, col) in idx.columns.iter().enumerate() {
+        if i > 0 {
+            buf.extend_from_slice(b", ");
+        }
+        push_index_column(buf, col)?;
+    }
+    buf.extend_from_slice(b")");
+    if !idx.include.is_empty() {
+        buf.extend_from_slice(b" INCLUDE (");
+        for (i, col) in idx.include.iter().enumerate() {
+            if i > 0 {
+                buf.extend_from_slice(b", ");
+            }
+            push_index_include_column(buf, col)?;
+        }
+        buf.extend_from_slice(b")");
+    }
+    // PostgreSQL's order: INCLUDE, NULLS NOT DISTINCT, WITH (...), WHERE.
+    if idx.nulls_not_distinct {
+        if !idx.unique {
+            return Err(crate::protocol::EncodeError::InvalidAst(
+                "NULLS NOT DISTINCT requires a UNIQUE index".to_string(),
+            ));
+        }
+        buf.extend_from_slice(b" NULLS NOT DISTINCT");
+    }
+    let storage_params = qail_core::transpiler::ddl::index_storage_params_sql(&idx.storage_params)
+        .map_err(crate::protocol::EncodeError::InvalidAst)?;
+    buf.extend_from_slice(storage_params.as_bytes());
+    if let Some(where_clause) = &idx.where_clause {
+        if where_clause.trim().is_empty()
+            || where_clause.contains('\0')
+            || contains_unquoted_statement_delimiter(where_clause)
+        {
+            return Err(crate::protocol::EncodeError::InvalidAst(format!(
+                "invalid index predicate: {where_clause:?}"
+            )));
+        }
+        buf.extend_from_slice(b" WHERE ");
+        buf.extend_from_slice(where_clause.trim().as_bytes());
+    }
+    Ok(())
+}
+
+/// Encode DROP TABLE statement.
+pub fn encode_drop_table(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"DROP TABLE IF EXISTS ");
+    push_identifier(buf, &cmd.table);
+}
+
+/// Encode DROP INDEX statement.
+pub fn encode_drop_index(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"DROP INDEX IF EXISTS ");
+    push_identifier(buf, &cmd.table);
+}
+
+/// Encode ALTER TABLE ADD COLUMN statement.
+pub fn encode_alter_add_column(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), super::super::EncodeError> {
+    if cmd.columns.is_empty() && cmd.table_constraints.is_empty() {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "ALTER ADD requires a column or table constraint".to_string(),
+        ));
+    }
+    for col in &cmd.columns {
+        if !matches!(col, Expr::Def { .. }) {
+            return Err(crate::protocol::EncodeError::InvalidAst(
+                "ALTER ADD columns must be column definitions".to_string(),
+            ));
+        }
+    }
+
+    buf.extend_from_slice(b"ALTER TABLE ");
+    push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" ");
+
+    let mut first = true;
+    for col in &cmd.columns {
+        if let Expr::Def {
+            name,
+            data_type,
+            constraints,
+        } = col
+        {
+            if !first {
+                buf.extend_from_slice(b", ");
+            }
+            first = false;
+
+            buf.extend_from_slice(b"ADD COLUMN ");
+            push_identifier(buf, name);
+            buf.extend_from_slice(b" ");
+            buf.extend_from_slice(data_type_to_sql(data_type).as_bytes());
+            buf.extend_from_slice(column_collate_sql(constraints)?.as_bytes());
+
+            if !constraints.contains(&Constraint::Nullable) {
+                buf.extend_from_slice(b" NOT NULL");
+            }
+            if constraints.contains(&Constraint::Unique) {
+                buf.extend_from_slice(b" UNIQUE");
+            }
+
+            for constraint in constraints {
+                if let Constraint::Default(val) = constraint {
+                    buf.extend_from_slice(b" DEFAULT ");
+                    let sql_default = match val.as_str() {
+                        "uuid()" => "gen_random_uuid()".to_string(),
+                        "now()" => "NOW()".to_string(),
+                        other => checked_sql_expr_fragment(
+                            other,
+                            &format!("column default expression for {name:?}"),
+                        )?,
+                    };
+                    buf.extend_from_slice(sql_default.as_bytes());
+                }
+                if let Constraint::Generated(generation) = constraint {
+                    match generation {
+                        ColumnGeneration::Identity {
+                            by_default,
+                            options,
+                        } => {
+                            let identity = qail_core::transpiler::ddl::identity_generation_sql(
+                                *by_default,
+                                options,
+                            );
+                            buf.extend_from_slice(identity.as_bytes());
+                        }
+                        ColumnGeneration::Stored(expr) if expr == "identity" => {
+                            buf.extend_from_slice(b" GENERATED ALWAYS AS IDENTITY");
+                        }
+                        ColumnGeneration::Stored(expr) if expr == "identity_by_default" => {
+                            buf.extend_from_slice(b" GENERATED BY DEFAULT AS IDENTITY");
+                        }
+                        ColumnGeneration::Stored(expr) => {
+                            buf.extend_from_slice(b" GENERATED ALWAYS AS (");
+                            let expr = checked_sql_expr_fragment(
+                                expr,
+                                &format!("generated column expression for {name:?}"),
+                            )?;
+                            buf.extend_from_slice(expr.as_bytes());
+                            buf.extend_from_slice(b") STORED");
+                        }
+                        ColumnGeneration::Virtual(expr) => {
+                            buf.extend_from_slice(b" GENERATED ALWAYS AS (");
+                            let expr = checked_sql_expr_fragment(
+                                expr,
+                                &format!("generated column expression for {name:?}"),
+                            )?;
+                            buf.extend_from_slice(expr.as_bytes());
+                            buf.extend_from_slice(b")");
+                        }
+                    }
+                }
+                if let Constraint::References(target) = constraint {
+                    buf.extend_from_slice(b" REFERENCES ");
+                    buf.extend_from_slice(references_target_to_sql(target).as_bytes());
+                }
+                if let Constraint::Check(vals) = constraint {
+                    encode_column_check_constraint(name, vals, buf)?;
+                }
+            }
+        }
+    }
+
+    for constraint in &cmd.table_constraints {
+        if !first {
+            buf.extend_from_slice(b", ");
+        }
+        first = false;
+        buf.extend_from_slice(b"ADD ");
+        encode_table_constraint(constraint, buf, true)?;
+    }
+
+    Ok(())
+}
+
+/// Encode ALTER TABLE ADD CHECK CONSTRAINT statement.
+pub fn encode_alter_add_check_constraint(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), super::super::EncodeError> {
+    let name = cmd
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            crate::protocol::EncodeError::InvalidAst(
+                "ALTER ADD CONSTRAINT requires a constraint name".to_string(),
+            )
+        })?;
+    let expr = cmd.payload.as_deref().ok_or_else(|| {
+        crate::protocol::EncodeError::InvalidAst(
+            "ALTER ADD CONSTRAINT requires a check expression".to_string(),
+        )
+    })?;
+    let expr = checked_sql_expr_fragment(expr, "check constraint expression")?;
+
+    buf.extend_from_slice(b"ALTER TABLE ");
+    push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" ADD CONSTRAINT ");
+    push_identifier(buf, name);
+    buf.extend_from_slice(b" CHECK (");
+    buf.extend_from_slice(expr.as_bytes());
+    buf.extend_from_slice(b")");
+    Ok(())
+}
+
+/// Encode ALTER TABLE DROP CONSTRAINT statement.
+pub fn encode_alter_drop_constraint(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), super::super::EncodeError> {
+    let name = cmd
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
