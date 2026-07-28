@@ -540,3 +540,111 @@ impl PooledConnection {
         &mut self,
         cmd: &Qail,
         on_row: F,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<()>
+    where
+        F: FnMut(Vec<String>) -> PgResult<()>,
+    {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.copy_export_stream_rows(cmd, on_row).await
+    }
+
+    /// Export a checked table/column selection using COPY TO STDOUT.
+    pub async fn copy_export_table_checked(
+        &mut self,
+        table: &str,
+        columns: &[String],
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Vec<u8>> {
+        check_access(
+            access_policy,
+            access_ctx,
+            &copy_export_table_command(table, columns),
+        )?;
+        self.copy_export_table(table, columns).await
+    }
+
+    /// Stream a checked table/column selection using COPY TO STDOUT.
+    pub async fn copy_export_table_stream_checked<F, Fut>(
+        &mut self,
+        table: &str,
+        columns: &[String],
+        on_chunk: F,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<()>
+    where
+        F: FnMut(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = PgResult<()>>,
+    {
+        check_access(
+            access_policy,
+            access_ctx,
+            &copy_export_table_command(table, columns),
+        )?;
+        self.copy_export_table_stream(table, columns, on_chunk)
+            .await
+    }
+
+    /// Execute a checked QAIL command and decode rows into typed structs.
+    pub async fn fetch_typed_checked<T: super::row::QailRow>(
+        &mut self,
+        cmd: &Qail,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Vec<T>> {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.fetch_typed(cmd).await
+    }
+
+    /// Execute a checked QAIL command and decode typed rows using an explicit result format.
+    pub async fn fetch_typed_with_format_checked<T: super::row::QailRow>(
+        &mut self,
+        cmd: &Qail,
+        result_format: ResultFormat,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Vec<T>> {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.fetch_typed_with_format(cmd, result_format).await
+    }
+
+    /// Execute a checked QAIL command and decode one typed row.
+    pub async fn fetch_one_typed_checked<T: super::row::QailRow>(
+        &mut self,
+        cmd: &Qail,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Option<T>> {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.fetch_one_typed(cmd).await
+    }
+
+    /// Execute a checked QAIL command and decode one typed row using an explicit format.
+    pub async fn fetch_one_typed_with_format_checked<T: super::row::QailRow>(
+        &mut self,
+        cmd: &Qail,
+        result_format: ResultFormat,
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Option<T>> {
+        check_access(access_policy, access_ctx, cmd)?;
+        self.fetch_one_typed_with_format(cmd, result_format).await
+    }
+
+    /// Execute checked AST commands in one pooled pipeline call.
+    pub async fn pipeline_execute_rows_ast_checked(
+        &mut self,
+        cmds: &[Qail],
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<Vec<Vec<Vec<Option<Vec<u8>>>>>> {
+        check_all_access(access_policy, access_ctx, cmds)?;
+        self.pipeline_execute_rows_ast(cmds).await
+    }
+}
+
+impl PgPool {
+    /// Execute checked commands with the pool auto strategy and return both count and plan.

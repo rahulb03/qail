@@ -347,3 +347,119 @@ table posts {
     user_id UUID ref:users.id
 }
 
+table comments {
+    post_id UUID ref:posts.id
+    user_id UUID ref:users.id
+}
+"#;
+
+        let schema = crate::build::Schema::parse(schema_content).unwrap();
+        let registry = RelationRegistry::from_build_schema(&schema);
+
+        // Check posts -> users
+        assert!(registry.get("posts", "users").is_some());
+
+        // Check comments -> posts
+        assert!(registry.get("comments", "posts").is_some());
+
+        // Check comments -> users
+        assert!(registry.get("comments", "users").is_some());
+
+        // Check reverse lookups
+        let referencing = registry.referencing("users");
+        assert!(referencing.contains(&"posts"));
+        assert!(referencing.contains(&"comments"));
+    }
+
+    #[test]
+    fn test_join_on_produces_correct_ast() {
+        use crate::Qail;
+        let _guard = RELATION_TEST_LOCK.lock().expect("relation test lock");
+
+        // Setup: Register a relation manually
+        {
+            let mut reg = super::RUNTIME_RELATIONS.write().unwrap();
+            reg.register("posts", "user_id", "users", "id");
+        }
+
+        // Test forward join: from users, join posts
+        // This should find reverse: posts.user_id -> users.id
+        let query = Qail::get("users")
+            .join_on("posts")
+            .expect("relation should join");
+
+        assert_eq!(query.joins.len(), 1);
+        let join = &query.joins[0];
+        assert_eq!(join.table, "posts");
+
+        // Verify join conditions
+        let on = join.on.as_ref().expect("Should have ON conditions");
+        assert_eq!(on.len(), 1);
+
+        // Clean up
+        {
+            let mut reg = super::RUNTIME_RELATIONS.write().unwrap();
+            *reg = RelationRegistry::new();
+        }
+    }
+
+    #[test]
+    fn test_join_on_optional_returns_self_when_no_relation() {
+        use crate::Qail;
+        let _guard = RELATION_TEST_LOCK.lock().expect("relation test lock");
+
+        // Clear registry
+        {
+            let mut reg = super::RUNTIME_RELATIONS.write().unwrap();
+            *reg = RelationRegistry::new();
+        }
+
+        // join_on_optional should not panic, just return self unchanged
+        let query = Qail::get("users").join_on_optional("nonexistent");
+        assert!(query.joins.is_empty());
+    }
+
+    #[test]
+    fn test_join_on_returns_error_on_ambiguous_relation() {
+        use crate::Qail;
+        let _guard = RELATION_TEST_LOCK.lock().expect("relation test lock");
+
+        {
+            let mut reg = super::RUNTIME_RELATIONS.write().unwrap();
+            *reg = RelationRegistry::new();
+            reg.register("invoices", "buyer_id", "users", "id");
+            reg.register("invoices", "seller_id", "users", "id");
+        }
+
+        let err = Qail::get("invoices")
+            .join_on("users")
+            .expect_err("ambiguous relation should error");
+        assert!(err.to_string().contains("Ambiguous relation"));
+
+        {
+            let mut reg = super::RUNTIME_RELATIONS.write().unwrap();
+            *reg = RelationRegistry::new();
+        }
+    }
+
+    #[test]
+    fn test_join_on_optional_returns_self_on_ambiguous_relation() {
+        use crate::Qail;
+        let _guard = RELATION_TEST_LOCK.lock().expect("relation test lock");
+
+        {
+            let mut reg = super::RUNTIME_RELATIONS.write().unwrap();
+            *reg = RelationRegistry::new();
+            reg.register("invoices", "buyer_id", "users", "id");
+            reg.register("invoices", "seller_id", "users", "id");
+        }
+
+        let query = Qail::get("invoices").join_on_optional("users");
+        assert!(query.joins.is_empty());
+
+        {
+            let mut reg = super::RUNTIME_RELATIONS.write().unwrap();
+            *reg = RelationRegistry::new();
+        }
+    }
+
