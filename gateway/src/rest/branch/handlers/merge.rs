@@ -706,3 +706,122 @@ mod tests {
         let err = build_branch_overlay_merge_cmd(
             "orders",
             "order-1",
+            "update",
+            r#"{"id":"order-2","status":"paid"}"#,
+            Some("id"),
+        )
+        .expect_err("update overlay mismatched pk must fail closed");
+
+        assert!(err.contains("does not match"));
+
+        let err = build_branch_overlay_merge_cmd(
+            "orders",
+            "order-1",
+            "update",
+            r#"{"id":{"nested":"bad"},"status":"paid"}"#,
+            Some("id"),
+        )
+        .expect_err("update overlay non-scalar pk must fail closed");
+
+        assert!(err.contains("must be a scalar"));
+    }
+
+    #[test]
+    fn overlay_merge_cmd_rejects_case_variant_update_pk_drift() {
+        let err = build_branch_overlay_merge_cmd(
+            "orders",
+            "order-1",
+            "update",
+            r#"{"ID":"order-2","status":"paid"}"#,
+            Some("id"),
+        )
+        .expect_err("case-variant update pk drift must fail closed");
+
+        assert!(err.contains("does not match"));
+    }
+
+    #[test]
+    fn overlay_merge_row_parser_accepts_complete_metadata() {
+        let row = overlay_pg_row(
+            Some("orders"),
+            Some("order-1"),
+            Some("insert"),
+            Some(r#"{"id":"order-1"}"#),
+        );
+
+        let parsed = branch_overlay_merge_row_from_pg(&row).unwrap();
+
+        assert_eq!(parsed.table, "orders");
+        assert_eq!(parsed.row_pk, "order-1");
+        assert_eq!(parsed.operation, "insert");
+        assert_eq!(parsed.row_data, r#"{"id":"order-1"}"#);
+    }
+
+    #[test]
+    fn overlay_merge_row_parser_rejects_missing_required_metadata() {
+        let row = overlay_pg_row(None, Some("order-1"), Some("insert"), Some("{}"));
+        let err = branch_overlay_merge_row_from_pg(&row).unwrap_err();
+        assert!(err.contains("table_name"));
+
+        let row = overlay_pg_row(Some("orders"), None, Some("insert"), Some("{}"));
+        let err = branch_overlay_merge_row_from_pg(&row).unwrap_err();
+        assert!(err.contains("row_pk"));
+
+        let row = overlay_pg_row(Some("orders"), Some("order-1"), None, Some("{}"));
+        let err = branch_overlay_merge_row_from_pg(&row).unwrap_err();
+        assert!(err.contains("operation"));
+    }
+
+    #[test]
+    fn overlay_merge_row_parser_rejects_missing_row_data_for_mutations() {
+        let row = overlay_pg_row(Some("orders"), Some("order-1"), Some("insert"), None);
+        let err = branch_overlay_merge_row_from_pg(&row).unwrap_err();
+        assert!(err.contains("row_data"));
+
+        let row = overlay_pg_row(Some("orders"), Some("order-1"), Some("delete"), None);
+        let parsed = branch_overlay_merge_row_from_pg(&row).unwrap();
+        assert_eq!(parsed.row_data, "");
+    }
+
+    #[test]
+    fn overlay_merge_row_parser_rejects_unsafe_table_metadata() {
+        let row = overlay_pg_row(
+            Some("orders;drop table users"),
+            Some("order-1"),
+            Some("delete"),
+            None,
+        );
+        let err = branch_overlay_merge_row_from_pg(&row).unwrap_err();
+        assert!(err.contains("Invalid branch overlay table"));
+    }
+
+    #[test]
+    fn overlay_merge_update_returns_pk_to_detect_missing_target() {
+        let cmd = build_branch_overlay_merge_cmd(
+            "orders",
+            "order-1",
+            "update",
+            r#"{"status":"paid"}"#,
+            Some("id"),
+        )
+        .expect("update overlay should build");
+
+        assert_eq!(cmd.action, Action::Set);
+        assert_eq!(cmd.returning, Some(vec![Expr::Named("id".into())]));
+        assert!(branch_merge_requires_affected_row("update"));
+    }
+
+    #[test]
+    fn overlay_merge_cmd_builds_delete_with_schema_pk() {
+        let cmd =
+            build_branch_overlay_merge_cmd("orders", "order-1", "delete", "null", Some("uuid"))
+                .expect("delete overlay should build without row_data object");
+
+        assert_eq!(cmd.action, Action::Del);
+        assert_eq!(cmd.table, "orders");
+        assert_eq!(cmd.cages[0].conditions[0].left, Expr::Named("uuid".into()));
+        assert_eq!(cmd.returning, Some(vec![Expr::Named("uuid".into())]));
+        assert!(branch_merge_requires_affected_row("delete"));
+        assert!(!branch_merge_requires_affected_row("insert"));
+    }
+}

@@ -115,3 +115,121 @@ pub trait ToSqlParameterized {
 }
 
 /// Trait for converting AST nodes to SQL.
+pub trait ToSql {
+    /// Convert this node to a SQL string using default dialect.
+    fn to_sql(&self) -> String {
+        self.to_sql_with_dialect(Dialect::default())
+    }
+    /// Convert this node to a SQL string with specific dialect.
+    fn to_sql_with_dialect(&self, dialect: Dialect) -> String;
+}
+
+impl ToSql for Qail {
+    fn to_sql_with_dialect(&self, dialect: Dialect) -> String {
+        if self.validate_applied_insert_scope().is_err() {
+            return INVALID_INSERT_SCOPE_SQL.to_string();
+        }
+        // Only SELECT builders read `from_source`; never drop it silently.
+        if let Some(source) = &self.from_source
+            && let Some(error) = dml::select::from_source_error(self, source)
+        {
+            return format!("/* ERROR: {error} */");
+        }
+        match self.action {
+            Action::Get => dml::select::build_select(self, dialect),
+            Action::Cnt => {
+                // Build a count query: SELECT COUNT(*) FROM table WHERE ...
+                let count_columns = [Expr::Aggregate {
+                    col: "*".to_string(),
+                    func: AggregateFunc::Count,
+                    distinct: false,
+                    filter: None,
+                    alias: None,
+                    args: Vec::new(),
+                    order_by: Vec::new(),
+                    within_group: Vec::new(),
+                }];
+                dml::select::build_select_with_columns(self, dialect, &count_columns)
+            }
+            Action::Set => dml::update::build_update(self, dialect),
+            Action::Del => dml::delete::build_delete(self, dialect),
+            Action::Add => dml::insert::build_insert(self, dialect),
+            Action::Merge => dml::merge::build_merge(self, dialect),
+            Action::Gen => format!("-- gen::{}  (generates Rust struct, not SQL)", self.table),
+            Action::Make => ddl::build_create_table(self, dialect),
+            Action::Mod => ddl::build_alter_table(self, dialect),
+            Action::Over => dml::window::build_window(self, dialect),
+            Action::With => dml::cte::build_cte(self, dialect),
+            Action::Index => ddl::build_create_index(self, dialect),
+            Action::DropIndex => format!("DROP INDEX IF EXISTS {}", escape_identifier(&self.table)),
+            Action::Alter => ddl::build_alter_add_column(self, dialect),
+            Action::AlterAddConstraint => ddl::build_alter_add_check_constraint(self, dialect),
+            Action::AlterDropConstraint => ddl::build_alter_drop_constraint(self, dialect),
+            Action::AlterDrop => ddl::build_alter_drop_column(self, dialect),
+            Action::AlterType => ddl::build_alter_column_type(self, dialect),
+            // Stubs
+            Action::TxnStart => "BEGIN TRANSACTION;".to_string(), // Default stub
+            Action::TxnCommit => "COMMIT;".to_string(),
+            Action::TxnRollback => "ROLLBACK;".to_string(),
+            Action::Put => dml::upsert::build_upsert(self, dialect),
+            Action::Drop => format!("DROP TABLE {}", escape_identifier(&self.table)),
+            Action::DropCol | Action::RenameCol => ddl::build_alter_column(self, dialect),
+            // JSON features
+            Action::JsonTable => dml::json_table::build_json_table(self, dialect),
+            // COPY protocol (AST-native in qail-pg, generates SELECT for fallback)
+            Action::Export => dml::select::build_select(self, dialect),
+            // TRUNCATE TABLE
+            Action::Truncate if !is_table_only(self) => {
+                "/* ERROR: TRUNCATE takes only a table */".to_string()
+            }
+            Action::Truncate => format!("TRUNCATE TABLE {}", escape_identifier(&self.table)),
+            // EXPLAIN - wrap SELECT query
+            Action::Explain => format!("EXPLAIN {}", dml::select::build_select(self, dialect)),
+            // EXPLAIN ANALYZE - execute and analyze query
+            Action::ExplainAnalyze => format!(
+                "EXPLAIN ANALYZE {}",
+                dml::select::build_select(self, dialect)
+            ),
+            // LOCK TABLE
+            Action::Lock if !is_table_only(self) => {
+                "/* ERROR: LOCK TABLE takes only a table */".to_string()
+            }
+            Action::Lock => format!(
+                "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
+                escape_identifier(&self.table)
+            ),
+            // CREATE MATERIALIZED VIEW - uses source_query for the view definition
+            Action::CreateMaterializedView => {
+                if self.view_security_barrier || self.view_check_option.is_some() {
+                    return "/* ERROR: security_barrier and CHECK OPTION apply to plain views only */"
+                        .to_string();
+                }
+                if let Some(source) = &self.source_query {
+                    format!(
+                        "CREATE MATERIALIZED VIEW {} AS {}",
+                        escape_identifier(&self.table),
+                        source.to_sql_with_dialect(dialect)
+                    )
+                } else if let Some(query) = &self.payload {
+                    match checked_sql_query_fragment(query, "materialized view query") {
+                        Ok(query) => format!(
+                            "CREATE MATERIALIZED VIEW {} AS {}",
+                            escape_identifier(&self.table),
+                            query
+                        ),
+                        Err(err) => err,
+                    }
+                } else {
+                    format!(
+                        "CREATE MATERIALIZED VIEW {} AS {}",
+                        escape_identifier(&self.table),
+                        dml::select::build_select(self, dialect)
+                    )
+                }
+            }
+            // REFRESH MATERIALIZED VIEW
+            Action::RefreshMaterializedView => {
+                format!(
+                    "REFRESH MATERIALIZED VIEW {}",
+                    escape_identifier(&self.table)
+                )

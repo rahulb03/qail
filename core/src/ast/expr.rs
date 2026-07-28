@@ -264,3 +264,136 @@ impl<'de> serde::Deserialize<'de> for JsonPathSegment {
                 use serde::de::Error;
                 let Some(tag) = map.next_key::<String>()? else {
                     return Err(A::Error::custom("empty JSON path segment object"));
+                };
+                let segment = match tag.as_str() {
+                    "key" => JsonPathSegment::Key(map.next_value()?),
+                    "index" => JsonPathSegment::Index(map.next_value()?),
+                    other => {
+                        return Err(A::Error::unknown_field(other, &["key", "index"]));
+                    }
+                };
+                if map.next_key::<String>()?.is_some() {
+                    return Err(A::Error::custom(
+                        "JSON path segment object takes exactly one field",
+                    ));
+                }
+                Ok(segment)
+            }
+        }
+
+        deserializer.deserialize_any(SegmentVisitor)
+    }
+}
+
+/// An expression node in the AST.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Expr {
+    /// All columns (*)
+    Star,
+    /// A named column or identifier.
+    Named(String),
+    /// An aliased expression (expr AS alias)
+    Aliased {
+        /// Expression name.
+        name: String,
+        /// Alias.
+        alias: String,
+    },
+    /// An aggregate function (COUNT(col)) with optional FILTER and DISTINCT
+    ///
+    /// Shape rules, checked by [`check_aggregate_shape`](crate::ast::check_aggregate_shape)
+    /// in both the transpiler and the native encoder: `col` and `args` are
+    /// never both set; `order_by` and `within_group` are never both set;
+    /// `within_group` is set exactly for ordered-set functions; STRING_AGG
+    /// takes `args: [value, delimiter]`.
+    Aggregate {
+        /// Column to aggregate (`*`, `col`, `t.col`) when `args` is empty.
+        /// Must be empty when `args` is set.
+        col: String,
+        /// Aggregate function.
+        func: AggregateFunc,
+        /// Whether DISTINCT is applied.
+        distinct: bool,
+        /// PostgreSQL FILTER (WHERE ...) clause for aggregates
+        filter: Option<Vec<Condition>>,
+        /// Optional alias.
+        alias: Option<String>,
+        /// Argument expressions, in call order (`SUM(price * quantity)`,
+        /// `STRING_AGG(status, ',')`; the direct arguments of an ordered-set
+        /// aggregate). Empty means the one argument is `col`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<Expr>,
+        /// Aggregate-local ORDER BY inside the call: `ARRAY_AGG(x ORDER BY y)`.
+        /// One `CageKind::Sort` cage per key; the key is its single condition's `left`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        order_by: Vec<Cage>,
+        /// `WITHIN GROUP (ORDER BY ...)` of an ordered-set aggregate, same cage shape.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        within_group: Vec<Cage>,
+    },
+    /// Type cast expression (expr::type)
+    Cast {
+        /// Expression to cast.
+        expr: Box<Expr>,
+        /// Target SQL type.
+        target_type: String,
+        /// Optional alias.
+        alias: Option<String>,
+    },
+    /// Column definition (name, type, constraints).
+    Def {
+        /// Column name.
+        name: String,
+        /// SQL data type.
+        data_type: String,
+        /// Column constraints.
+        constraints: Vec<Constraint>,
+    },
+    /// ALTER TABLE modify (ADD/DROP column).
+    Mod {
+        /// Modification kind.
+        kind: ModKind,
+        /// Column expression.
+        col: Box<Expr>,
+    },
+    /// Window Function Definition
+    Window {
+        /// Window name/alias.
+        name: String,
+        /// Window function name.
+        func: String,
+        /// Function arguments as expressions (e.g., for SUM(amount), use Expr::Named("amount"))
+        params: Vec<Expr>,
+        /// Aggregate FILTER (WHERE ...) applied before OVER.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<Vec<Condition>>,
+        /// PARTITION BY columns.
+        partition: Vec<String>,
+        /// ORDER BY clauses.
+        order: Vec<Cage>,
+        /// Frame specification.
+        frame: Option<WindowFrame>,
+    },
+    /// CASE WHEN expression
+    Case {
+        /// WHEN condition THEN expr pairs (Expr allows functions, values, identifiers)
+        when_clauses: Vec<(Condition, Box<Expr>)>,
+        /// ELSE expr (optional)
+        else_value: Option<Box<Expr>>,
+        /// Optional alias
+        alias: Option<String>,
+    },
+    /// JSON accessor (data->>'key' or data->'key' or chained data->'a'->0->>'b')
+    JsonAccess {
+        /// Base column name
+        column: String,
+        /// JSON path segments: (operand, as_text)
+        /// as_text: true for ->> (extract as text), false for -> (extract as JSON)
+        /// For chained access like x->'a'->0->>'b', this is
+        /// [(Key("a"), false), (Index(0), false), (Key("b"), true)]
+        path_segments: Vec<(JsonPathSegment, bool)>,
+        /// Optional alias
+        alias: Option<String>,
+    },
+    /// Function call expression (COALESCE, NULLIF, etc.)
+    FunctionCall {
