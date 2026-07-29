@@ -834,3 +834,123 @@ fn extract_second_turbofish_type(args: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+fn unescape_rust_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_detect_simple_query() {
+        let code = r#"
+            async fn test() {
+                let rows = query_as::<_, User>("SELECT * FROM users")
+                    .fetch_all(&pool)
+                    .await;
+            }
+        "#;
+
+        let calls = detect_query_calls(code);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].sql, "SELECT * FROM users");
+        assert_eq!(calls[0].sql_type, SqlType::Select);
+        assert_eq!(calls[0].fetch_method, FetchMethod::FetchAll);
+        assert_eq!(calls[0].query_fn, "query_as");
+        assert_eq!(calls[0].return_type.as_deref(), Some("User"));
+    }
+
+    #[test]
+    fn detects_qualified_sqlx_query_calls() {
+        let code = r#"
+            async fn test() {
+                let rows = sqlx::query("SELECT * FROM users")
+                    .fetch_all(&pool)
+                    .await;
+            }
+        "#;
+
+        let calls = detect_query_calls(code);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].query_fn, "query");
+        assert_eq!(calls[0].sql, "SELECT * FROM users");
+    }
+
+    #[test]
+    fn await_detection_requires_exact_keyword() {
+        let code = r#"
+            async fn test() {
+                let rows = query("SELECT * FROM users")
+                    .fetch_all(&pool)
+                    .awaiting()
+                    .await;
+            }
+        "#;
+
+        let calls = detect_query_calls(code);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].end_line, 6,
+            ".awaiting() must not terminate the detected query span"
+        );
+    }
+
+    #[test]
+    fn test_detect_query_with_binds() {
+        let code = r#"
+            async fn test() {
+                let rows = query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+                    .bind(user_id)
+                    .fetch_all(&pool)
+                    .await;
+            }
+        "#;
+
+        let calls = detect_query_calls(code);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].binds.len(), 1);
+        assert!(calls[0].binds[0].contains("user_id"));
+    }
+
+    #[test]
+    fn test_detect_multiple_binds() {
+        let code = r#"
+            async fn test() {
+                let rows = query("SELECT * FROM users WHERE name = $1 AND age > $2")
+                    .bind(name)
+                    .bind(min_age)
+                    .fetch_all(&pool)
+                    .await;
+            }
+        "#;
+
+        let calls = detect_query_calls(code);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].binds.len(), 2);
+    }
+

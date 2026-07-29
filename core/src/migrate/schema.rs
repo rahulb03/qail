@@ -1176,3 +1176,396 @@ impl Schema {
     }
 
     /// Add a standalone ENUM type.
+    pub fn add_enum(&mut self, enum_type: EnumType) {
+        self.enums.push(enum_type);
+    }
+
+    /// Add a view definition.
+    pub fn add_view(&mut self, view: ViewDef) {
+        self.views.push(view);
+    }
+
+    /// Add a function definition.
+    pub fn add_function(&mut self, func: SchemaFunctionDef) {
+        self.functions.push(func);
+    }
+
+    /// Add a trigger definition.
+    pub fn add_trigger(&mut self, trigger: SchemaTriggerDef) {
+        self.triggers.push(trigger);
+    }
+
+    /// Add a GRANT or REVOKE.
+    pub fn add_grant(&mut self, grant: Grant) {
+        self.grants.push(grant);
+    }
+
+    /// Add an infrastructure resource declaration.
+    pub fn add_resource(&mut self, resource: ResourceDef) {
+        self.resources.push(resource);
+    }
+
+    /// Add an RLS policy definition.
+    pub fn add_policy(&mut self, policy: RlsPolicy) {
+        self.policies.push(policy);
+    }
+
+    /// Validate all foreign key references in the schema.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+
+        for table in self.tables.values() {
+            let mut seen_columns = std::collections::BTreeSet::new();
+            for col in &table.columns {
+                if !seen_columns.insert(col.name.as_str()) {
+                    errors.push(format!(
+                        "Schema error: table '{}' has duplicate column '{}'",
+                        table.name, col.name
+                    ));
+                }
+            }
+
+            let table_columns = table
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<std::collections::BTreeSet<_>>();
+            let mut seen_constraint_names = std::collections::BTreeSet::new();
+
+            let column_primary_key = table.columns.iter().any(|col| col.primary_key);
+            let temporal_primary_keys = table.temporal_keys.iter().filter(|k| k.primary).count();
+            if temporal_primary_keys > 1 || (temporal_primary_keys == 1 && column_primary_key) {
+                errors.push(format!(
+                    "Temporal key error: table '{}' declares more than one PRIMARY KEY",
+                    table.name
+                ));
+            }
+            for key in &table.temporal_keys {
+                for column in key.columns.iter().chain(std::iter::once(&key.period)) {
+                    if !table_columns.contains(column.as_str()) {
+                        errors.push(format!(
+                            "Temporal key error: {} references non-existent column '{}.{}'",
+                            table.name, table.name, column
+                        ));
+                    }
+                }
+                if let Some(name) = &key.name
+                    && !seen_constraint_names.insert(name.as_str())
+                {
+                    errors.push(format!(
+                        "Constraint error: table '{}' has duplicate constraint name '{}'",
+                        table.name, name
+                    ));
+                }
+            }
+
+            for col in &table.columns {
+                if !col.identity_options.is_empty()
+                    && !matches!(
+                        col.generated,
+                        Some(Generated::AlwaysIdentity | Generated::ByDefaultIdentity)
+                    )
+                {
+                    errors.push(format!(
+                        "Schema error: {}.{} has identity options but is not an identity column",
+                        table.name, col.name
+                    ));
+                }
+                if col
+                    .collation
+                    .as_deref()
+                    .is_some_and(|collation| collation.trim().is_empty())
+                {
+                    errors.push(format!(
+                        "Schema error: {}.{} has an empty collation",
+                        table.name, col.name
+                    ));
+                }
+                if col.primary_key && !col.data_type.can_be_primary_key() {
+                    errors.push(format!(
+                        "Schema error: {}.{} of type {} cannot be a primary key",
+                        table.name,
+                        col.name,
+                        col.data_type.name()
+                    ));
+                }
+                if col.unique && !col.data_type.supports_indexing() {
+                    errors.push(format!(
+                        "Schema error: {}.{} of type {} cannot have UNIQUE constraint",
+                        table.name,
+                        col.name,
+                        col.data_type.name()
+                    ));
+                }
+
+                for check in col.checks() {
+                    if let Some(name) = &check.name {
+                        if name.trim().is_empty() {
+                            errors.push(format!(
+                                "Constraint error: {}.{} has empty CHECK constraint name",
+                                table.name, col.name
+                            ));
+                        } else if !seen_constraint_names.insert(name.as_str()) {
+                            errors.push(format!(
+                                "Constraint error: table '{}' has duplicate constraint name '{}'",
+                                table.name, name
+                            ));
+                        }
+                    }
+                }
+
+                if let Some(ref fk) = col.foreign_key {
+                    if let Some(error) = fk_on_delete_columns_error(
+                        &fk.on_delete,
+                        &fk.options,
+                        std::slice::from_ref(&col.name),
+                    ) {
+                        errors.push(format!("FK error: {}.{} {}", table.name, col.name, error));
+                    }
+                    if !self.tables.contains_key(&fk.table) {
+                        errors.push(format!(
+                            "FK error: {}.{} references non-existent table '{}'",
+                            table.name, col.name, fk.table
+                        ));
+                    } else {
+                        let ref_table = &self.tables[&fk.table];
+                        if !ref_table.columns.iter().any(|c| c.name == fk.column) {
+                            errors.push(format!(
+                                "FK error: {}.{} references non-existent column '{}.{}'",
+                                table.name, col.name, fk.table, fk.column
+                            ));
+                        } else if !schema_has_unique_key(
+                            self,
+                            &fk.table,
+                            std::slice::from_ref(&fk.column),
+                        ) {
+                            errors.push(format!(
+                                "FK error: {}.{} references '{}.{}' without a UNIQUE or PRIMARY KEY constraint",
+                                table.name, col.name, fk.table, fk.column
+                            ));
+                        }
+                    }
+                }
+
+                for check in col.checks() {
+                    for referenced in check_expr_column_references(&check.expr) {
+                        for referenced_column in check_reference_column_names(referenced) {
+                            if !table_columns.contains(referenced_column.as_str()) {
+                                errors.push(format!(
+                                    "CHECK error: {}.{} references non-existent column '{}.{}'",
+                                    table.name, col.name, table.name, referenced_column
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            for fk in &table.multi_column_fks {
+                if let Some(name) = &fk.name {
+                    if name.trim().is_empty() {
+                        errors.push(format!(
+                            "Multi-column FK error: {} has empty constraint name",
+                            table.name
+                        ));
+                    } else if !seen_constraint_names.insert(name.as_str()) {
+                        errors.push(format!(
+                            "Constraint error: table '{}' has duplicate constraint name '{}'",
+                            table.name, name
+                        ));
+                    }
+                }
+
+                if let Some(error) =
+                    fk_on_delete_columns_error(&fk.on_delete, &fk.options, &fk.columns)
+                {
+                    errors.push(format!("Multi-column FK error: {} {}", table.name, error));
+                }
+                if fk.columns.is_empty() {
+                    errors.push(format!(
+                        "Multi-column FK error: {} has no source columns",
+                        table.name
+                    ));
+                }
+                if fk.ref_columns.is_empty() {
+                    errors.push(format!(
+                        "Multi-column FK error: {} references '{}' with no target columns",
+                        table.name, fk.ref_table
+                    ));
+                }
+                if fk.columns.len() != fk.ref_columns.len() {
+                    errors.push(format!(
+                        "Multi-column FK error: {} column count {} does not match referenced column count {}",
+                        table.name,
+                        fk.columns.len(),
+                        fk.ref_columns.len()
+                    ));
+                }
+
+                for source_col in &fk.columns {
+                    if !table.columns.iter().any(|c| c.name == *source_col) {
+                        errors.push(format!(
+                            "Multi-column FK error: {} references non-existent source column '{}.{}'",
+                            table.name, table.name, source_col
+                        ));
+                    }
+                }
+
+                let Some(ref_table) = self.tables.get(&fk.ref_table) else {
+                    errors.push(format!(
+                        "Multi-column FK error: {} references non-existent table '{}'",
+                        table.name, fk.ref_table
+                    ));
+                    continue;
+                };
+
+                let mut all_ref_columns_exist = true;
+                for ref_col in &fk.ref_columns {
+                    if !ref_table.columns.iter().any(|c| c.name == *ref_col) {
+                        all_ref_columns_exist = false;
+                        errors.push(format!(
+                            "Multi-column FK error: {} references non-existent column '{}.{}'",
+                            table.name, fk.ref_table, ref_col
+                        ));
+                    }
+                }
+
+                if all_ref_columns_exist
+                    && !fk.ref_columns.is_empty()
+                    && fk.columns.len() == fk.ref_columns.len()
+                    && !schema_has_unique_key(self, &fk.ref_table, &fk.ref_columns)
+                {
+                    errors.push(format!(
+                        "Multi-column FK error: {} references '{}({})' without a matching UNIQUE or PRIMARY KEY constraint",
+                        table.name,
+                        fk.ref_table,
+                        fk.ref_columns.join(", ")
+                    ));
+                }
+            }
+
+            for exclusion in &table.exclusions {
+                if !seen_constraint_names.insert(exclusion.name.as_str()) {
+                    errors.push(format!(
+                        "Constraint error: table '{}' has duplicate constraint name '{}'",
+                        table.name, exclusion.name
+                    ));
+                }
+                if crate::transpiler::ddl::checked_exclude_definition(&exclusion.definition)
+                    .is_none()
+                {
+                    errors.push(format!(
+                        "Exclusion error: {}.{} must be a single EXCLUDE clause",
+                        table.name, exclusion.name
+                    ));
+                }
+            }
+        }
+
+        for policy in &self.policies {
+            if let Err(error) = policy.validate_roles() {
+                errors.push(format!("Policy error: {}", error));
+            }
+        }
+
+        let mut seen_index_names = std::collections::BTreeSet::new();
+        for index in &self.indexes {
+            if !seen_index_names.insert(index.name.as_str()) {
+                errors.push(format!(
+                    "Index error: duplicate index name '{}'",
+                    index.name
+                ));
+            }
+
+            let Some(table) = self.tables.get(&index.table) else {
+                errors.push(format!(
+                    "Index error: {} references non-existent table '{}'",
+                    index.name, index.table
+                ));
+                continue;
+            };
+
+            if index.columns.is_empty() && index.expressions.is_empty() {
+                errors.push(format!(
+                    "Index error: {} must define at least one column or expression",
+                    index.name
+                ));
+            }
+            if index.nulls_not_distinct && !index.unique {
+                errors.push(format!(
+                    "Index error: {} uses NULLS NOT DISTINCT without UNIQUE",
+                    index.name
+                ));
+            }
+            if !index.columns.is_empty() && !index.expressions.is_empty() {
+                errors.push(format!(
+                    "Index error: {} cannot mix columns and expressions",
+                    index.name
+                ));
+            }
+
+            for column in &index.columns {
+                if column.trim().is_empty() {
+                    errors.push(format!("Index error: {} has empty column", index.name));
+                    continue;
+                }
+                let Some(column_name) = index_column_reference_name(column) else {
+                    continue;
+                };
+                if !table.columns.iter().any(|c| c.name == column_name) {
+                    errors.push(format!(
+                        "Index error: {} references non-existent column '{}.{}'",
+                        index.name, index.table, column_name
+                    ));
+                }
+            }
+
+            for expression in &index.expressions {
+                if expression.trim().is_empty() {
+                    errors.push(format!("Index error: {} has empty expression", index.name));
+                }
+            }
+
+            for param in &index.storage_params {
+                let valid = param.split_once('=').is_some_and(|(name, value)| {
+                    !name.trim().is_empty() && !value.trim().is_empty()
+                });
+                if !valid {
+                    errors.push(format!(
+                        "Index error: {} has invalid storage parameter '{}'",
+                        index.name, param
+                    ));
+                }
+            }
+
+            for include_column in &index.include {
+                let Some(column_name) = index_column_reference_name(include_column) else {
+                    errors.push(format!(
+                        "Index error: {} has invalid INCLUDE column '{}'",
+                        index.name, include_column
+                    ));
+                    continue;
+                };
+                if !table.columns.iter().any(|c| c.name == column_name) {
+                    errors.push(format!(
+                        "Index error: {} references non-existent INCLUDE column '{}.{}'",
+                        index.name, index.table, column_name
+                    ));
+                }
+            }
+
+            if let Some(where_clause) = &index.where_clause {
+                for referenced in check_expr_column_references(where_clause) {
+                    for referenced_column in check_reference_column_names(referenced) {
+                        if !table.columns.iter().any(|c| c.name == referenced_column) {
+                            errors.push(format!(
+                                "Index error: {} WHERE references non-existent column '{}.{}'",
+                                index.name, index.table, referenced_column
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if errors.is_empty() {

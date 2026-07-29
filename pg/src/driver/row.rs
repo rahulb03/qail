@@ -219,3 +219,114 @@ impl PgRow {
     }
 
     /// Get a column value as JSON string.
+    /// Handles both JSON (text) and JSONB (version byte prefix) formats.
+    pub fn get_json(&self, idx: usize) -> Option<String> {
+        let bytes = self.columns.get(idx)?.as_ref()?;
+
+        if bytes.is_empty() {
+            return Some(String::new());
+        }
+
+        // JSONB has version byte (1) as first byte
+        if bytes[0] == 1 && bytes.len() > 1 {
+            std::str::from_utf8(&bytes[1..]).ok().map(str::to_owned)
+        } else {
+            std::str::from_utf8(bytes).ok().map(str::to_owned)
+        }
+    }
+
+    /// Get a column value as timestamp string (ISO 8601 format).
+    pub fn get_timestamp(&self, idx: usize) -> Option<String> {
+        let bytes = self.columns.get(idx)?.as_ref()?;
+        std::str::from_utf8(bytes).ok().map(str::to_owned)
+    }
+
+    fn is_binary_column(&self, idx: usize) -> bool {
+        matches!(self.column_type_meta(idx), Ok((_, 1)))
+    }
+
+    /// Get a column value as text array.
+    ///
+    /// `None` for NULL, and for arrays a flat `Vec` cannot hold (NULL
+    /// elements, more than one dimension, explicit bounds); use
+    /// `try_get::<PgArray<String>>` for those.
+    pub fn get_text_array(&self, idx: usize) -> Option<Vec<String>> {
+        if self.is_binary_column(idx) {
+            return self.try_get::<Vec<String>>(idx).ok();
+        }
+        let bytes = self.columns.get(idx)?.as_ref()?;
+        let s = std::str::from_utf8(bytes).ok()?;
+        crate::protocol::types::try_decode_text_array(s).ok()
+    }
+
+    /// Get a column value as integer array. Same shape limits as
+    /// [`PgRow::get_text_array`]; use `try_get::<PgArray<i64>>` otherwise.
+    pub fn get_int_array(&self, idx: usize) -> Option<Vec<i64>> {
+        if self.is_binary_column(idx) {
+            return self.try_get::<Vec<i64>>(idx).ok();
+        }
+        let bytes = self.columns.get(idx)?.as_ref()?;
+        let s = std::str::from_utf8(bytes).ok()?;
+        crate::protocol::types::decode_int_array(s).ok()
+    }
+
+    // ==================== ERGONOMIC SHORTCUTS ====================
+    // These methods reduce boilerplate by providing sensible defaults
+
+    /// Get string, defaulting to empty string if NULL.
+    /// Ergonomic shortcut: `row.text(0)` instead of `row.get_string(0).unwrap_or_default()`
+    pub fn text(&self, idx: usize) -> String {
+        self.get_string(idx).unwrap_or_default()
+    }
+
+    /// Get string with custom default if NULL.
+    /// Example: `row.text_or(1, "Unknown")`
+    pub fn text_or(&self, idx: usize, default: &str) -> String {
+        self.get_string(idx).unwrap_or_else(|| default.to_string())
+    }
+
+    /// Get i64, defaulting to 0 if NULL.
+    /// Ergonomic shortcut: `row.int(4)` instead of `row.get_i64(4).unwrap_or(0)`
+    pub fn int(&self, idx: usize) -> i64 {
+        self.get_i64(idx).unwrap_or(0)
+    }
+
+    /// Get f64, defaulting to 0.0 if NULL.
+    pub fn float(&self, idx: usize) -> f64 {
+        self.get_f64(idx).unwrap_or(0.0)
+    }
+
+    /// Get bool, defaulting to false if NULL.
+    pub fn boolean(&self, idx: usize) -> bool {
+        self.get_bool(idx).unwrap_or(false)
+    }
+
+    /// Parse timestamp as DateTime<Utc>.
+    /// Handles PostgreSQL timestamp formats automatically.
+    #[cfg(feature = "chrono")]
+    pub fn datetime(&self, idx: usize) -> Option<chrono::DateTime<chrono::Utc>> {
+        if let Ok(dt) = self.try_get::<chrono::DateTime<chrono::Utc>>(idx) {
+            return Some(dt);
+        }
+
+        let s = self.get_timestamp(idx)?;
+        // Try parsing various PostgreSQL timestamp formats
+        chrono::DateTime::parse_from_rfc3339(&s.replace(' ', "T"))
+            .ok()
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .or_else(|| {
+                // Try PostgreSQL format: "2024-01-01 12:00:00.123456+00"
+                chrono::DateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S%.f%#z")
+                    .ok()
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+            })
+    }
+
+    /// Parse UUID column as uuid::Uuid type.
+    #[cfg(feature = "uuid")]
+    pub fn uuid_typed(&self, idx: usize) -> Option<uuid::Uuid> {
+        self.try_get::<uuid::Uuid>(idx).ok().or_else(|| {
+            self.get_uuid(idx)
+                .and_then(|s| uuid::Uuid::parse_str(&s).ok())
+        })
+    }

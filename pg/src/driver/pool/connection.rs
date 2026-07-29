@@ -225,3 +225,117 @@ impl PooledConnection {
                     host = %pool.config.host,
                     port = pool.config.port,
                     user = %pool.config.user,
+                    db = %pool.config.database,
+                    caller = %caller,
+                    error = %e,
+                    "pool_release_rolled_back: the server answered COMMIT with ROLLBACK; none of the transaction's writes were kept"
+                );
+            }
+        }
+    }
+
+    /// Reset and return the connection to the pool.
+    ///
+    /// This is the checked form of [`Self::release`]. It is useful for callers
+    /// that need to report reset failures rather than only logging them.
+    ///
+    /// On an RLS-bound connection it also errors when the server answers the
+    /// COMMIT with `ROLLBACK`: a statement in the transaction had failed, so
+    /// none of its writes were kept. The reset still ran whole, so the
+    /// connection goes back to the pool.
+    ///
+    /// Dropping this future while the COMMIT is in flight leaves the outcome
+    /// unknown: the server may still commit. The connection is destroyed and
+    /// its slot returned.
+    pub async fn release_checked(self) -> PgResult<()> {
+        match self.reset_for_release().await? {
+            Some(tags) => crate::driver::transaction::commit_outcome(&tags, "pool release COMMIT"),
+            None => Ok(()),
+        }
+    }
+
+    /// Run the release reset. On an RLS-bound connection that is the COMMIT,
+    /// and its command tags come back for `commit_outcome` to read; a raw
+    /// connection's ROLLBACK returns `None`. Reset failures are logged inside
+    /// `finish_with_reset`.
+    async fn reset_for_release(self) -> PgResult<Option<Vec<String>>> {
+        if !self.rls_dirty {
+            return self
+                .finish_with_reset(
+                    crate::driver::rls::pool_release_rollback_sql(),
+                    "pool release reset/ROLLBACK",
+                    "release_reset_failed",
+                )
+                .await
+                .map(|_| None);
+        }
+        // COMMIT the transaction opened by acquire_with_rls.
+        // Transaction-local set_config values auto-reset on COMMIT;
+        // the appended scrub clears session-scoped state (SET/SET ROLE,
+        // listens, advisory locks, temp tables) that COMMIT leaves behind.
+        self.finish_with_reset(
+            crate::driver::rls::pool_release_commit_sql(),
+            "pool release reset/COMMIT",
+            "release_reset_failed",
+        )
+        .await
+    }
+
+    /// Roll back the pool-managed transaction and return the connection to the pool.
+    ///
+    /// Use this for abandoned RLS-bound work, expired transaction sessions, or
+    /// request-level savepoint failures that must fail closed.
+    pub async fn rollback_and_release(self) -> PgResult<()> {
+        self.finish_with_reset(
+            crate::driver::rls::pool_release_rollback_sql(),
+            "pool release rollback/ROLLBACK",
+            "release_rollback_failed",
+        )
+        .await
+        .map(|_| ())
+    }
+
+    // ==================== TRANSACTION CONTROL ====================
+
+    /// Begin an explicit transaction on this pooled connection.
+    ///
+    /// Use this only on raw pooled connections. Connections acquired with
+    /// `acquire_with_rls()` already run inside the pool-managed RLS
+    /// transaction; use savepoints there instead.
+    ///
+    /// # Example
+    /// ```ignore
+    /// let mut conn = pool.acquire_raw().await?;
+    /// conn.begin().await?;
+    /// conn.execute(&insert1).await?;
+    /// conn.execute(&insert2).await?;
+    /// conn.commit().await?;
+    /// conn.release().await;
+    /// ```
+    pub async fn begin(&mut self) -> PgResult<()> {
+        self.reject_outer_transaction_control_in_rls("BEGIN")?;
+        self.conn_mut()?.begin_transaction().await
+    }
+
+    /// Commit the current transaction.
+    /// Makes all changes since `begin()` permanent.
+    pub async fn commit(&mut self) -> PgResult<()> {
+        self.reject_outer_transaction_control_in_rls("COMMIT")?;
+        self.conn_mut()?.commit().await
+    }
+
+    /// Rollback the current transaction.
+    /// Discards all changes since `begin()`.
+    pub async fn rollback(&mut self) -> PgResult<()> {
+        self.reject_outer_transaction_control_in_rls("ROLLBACK")?;
+        self.conn_mut()?.rollback().await
+    }
+
+    /// Create a named savepoint within the current transaction.
+    /// Use `rollback_to()` to return to this savepoint.
+    pub async fn savepoint(&mut self, name: &str) -> PgResult<()> {
+        self.conn_mut()?.savepoint(name).await
+    }
+
+    /// Rollback to a previously created savepoint.
+    /// Discards changes since the savepoint, but keeps the transaction open.

@@ -296,3 +296,102 @@ mod tests {
         );
         assert_ne!(
             crate::driver::EnterpriseAuthMechanism::GssApi,
+            crate::driver::EnterpriseAuthMechanism::Sspi
+        );
+        assert_ne!(
+            crate::driver::EnterpriseAuthMechanism::KerberosV5,
+            crate::driver::EnterpriseAuthMechanism::Sspi
+        );
+    }
+
+    #[test]
+    fn auth_channel_binding_default_is_prefer() {
+        let auth = crate::driver::AuthSettings::default();
+        assert_eq!(
+            auth.channel_binding,
+            crate::driver::ScramChannelBindingMode::Prefer
+        );
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // parse_database_url — query-string stripping
+    // ══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn parse_database_url_basic() {
+        let (host, port, user, db, pw) = crate::driver::PgDriver::parse_database_url(
+            "postgresql://admin:secret@localhost:5432/mydb",
+        )
+        .unwrap();
+        assert_eq!(host, "localhost");
+        assert_eq!(port, 5432);
+        assert_eq!(user, "admin");
+        assert_eq!(db, "mydb");
+        assert_eq!(pw, Some("secret".to_string()));
+    }
+
+    #[test]
+    fn parse_database_url_strips_query_params() {
+        let (_, _, _, db, _) = crate::driver::PgDriver::parse_database_url(
+            "postgresql://user:pass@host:5432/mydb?sslmode=require&auth_mode=scram_only",
+        )
+        .unwrap();
+        assert_eq!(db, "mydb", "query params must not leak into database name");
+    }
+
+    #[test]
+    fn parse_database_url_strips_single_query_param() {
+        let (_, _, _, db, _) = crate::driver::PgDriver::parse_database_url(
+            "postgres://u:p@h/testdb?gss_provider=linux_krb5",
+        )
+        .unwrap();
+        assert_eq!(db, "testdb");
+    }
+
+    #[test]
+    fn parse_database_url_no_query_still_works() {
+        let (_, _, _, db, _) =
+            crate::driver::PgDriver::parse_database_url("postgresql://user@host:5432/cleandb")
+                .unwrap();
+        assert_eq!(db, "cleandb");
+    }
+
+    #[test]
+    fn parse_database_url_defaults_user_when_auth_omitted() {
+        let (host, port, user, db, pw) =
+            crate::driver::PgDriver::parse_database_url("postgres://localhost/mydb").unwrap();
+
+        assert_eq!(host, "localhost");
+        assert_eq!(port, 5432);
+        assert_eq!(user, "postgres");
+        assert_eq!(db, "mydb");
+        assert_eq!(pw, None);
+    }
+
+    #[test]
+    fn parse_database_url_rejects_invalid_scheme_and_missing_host() {
+        assert!(crate::driver::PgDriver::parse_database_url("mysql://user@host/db").is_err());
+        assert!(crate::driver::PgDriver::parse_database_url("postgres://@host/db").is_err());
+        assert!(crate::driver::PgDriver::parse_database_url("postgres://user@:5432/db").is_err());
+        assert!(crate::driver::PgDriver::parse_database_url("postgres://user@host:0/db").is_err());
+        assert!(crate::driver::PgDriver::parse_database_url("postgres://user@host/").is_err());
+    }
+
+    #[test]
+    fn parse_database_url_decodes_utf8_and_bracketed_ipv6() {
+        let (host, port, user, db, pw) = crate::driver::PgDriver::parse_database_url(
+            "postgresql://caf%C3%A9:p%C3%A9ss@[::1]:5544/app_%E2%9C%93",
+        )
+        .unwrap();
+
+        assert_eq!(host, "[::1]");
+        assert_eq!(port, 5544);
+        assert_eq!(user, "café");
+        assert_eq!(db, "app_✓");
+        assert_eq!(pw, Some("péss".to_string()));
+    }
+
+    #[test]
+    fn parse_database_url_rejects_invalid_percent_encoded_utf8() {
+        let err = crate::driver::PgDriver::parse_database_url("postgres://user:%FF@localhost/app")
+            .expect_err("invalid percent-decoded UTF-8 must fail");
