@@ -674,3 +674,116 @@ pub(super) fn parse_pg_url(url: &str) -> PgResult<(String, u16, String, String, 
                 "Invalid PostgreSQL URL IPv6 host: unexpected characters after ']'".to_string(),
             ));
         };
+        (host.to_string(), port)
+    } else if host_port.contains(':') {
+        let mut parts = host_port.splitn(2, ':');
+        let h = parts.next().unwrap_or("localhost").to_string();
+        if h.is_empty() {
+            return Err(PgError::Connection(
+                "Invalid PostgreSQL URL host: missing host".to_string(),
+            ));
+        }
+        let port_str = parts.next().unwrap_or("");
+        if port_str.is_empty() {
+            return Err(PgError::Connection(
+                "Invalid PostgreSQL URL port: missing port after ':'".to_string(),
+            ));
+        }
+        let p = port_str.parse::<u16>().map_err(|_| {
+            PgError::Connection(format!(
+                "Invalid PostgreSQL URL port '{}': expected a number from 1 to 65535",
+                port_str
+            ))
+        })?;
+        if p == 0 {
+            return Err(PgError::Connection(
+                "Invalid PostgreSQL URL port '0': expected a number from 1 to 65535".to_string(),
+            ));
+        }
+        (h, p)
+    } else {
+        if host_port.is_empty() {
+            return Err(PgError::Connection(
+                "Invalid PostgreSQL URL host: missing host".to_string(),
+            ));
+        }
+        (host_port.to_string(), 5432u16)
+    };
+
+    let (user, password) = if let Some(creds) = credentials {
+        if creds.contains(':') {
+            let mut parts = creds.splitn(2, ':');
+            let u = percent_decode(parts.next().unwrap_or("postgres"))?;
+            if u.is_empty() {
+                return Err(PgError::Connection(
+                    "Invalid PostgreSQL URL user: missing user".to_string(),
+                ));
+            }
+            let p = parts.next().map(percent_decode).transpose()?;
+            (u, p)
+        } else {
+            let u = percent_decode(creds)?;
+            if u.is_empty() {
+                return Err(PgError::Connection(
+                    "Invalid PostgreSQL URL user: missing user".to_string(),
+                ));
+            }
+            (u, None)
+        }
+    } else {
+        ("postgres".to_string(), None)
+    };
+
+    Ok((host, port, user, database, password))
+}
+
+fn percent_decode(s: &str) -> PgResult<String> {
+    fn hex_value(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let bytes = s.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(PgError::Connection(
+                    "Invalid PostgreSQL URL percent-encoding: '%' must be followed by two hex digits"
+                        .to_string(),
+                ));
+            }
+            let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) else {
+                return Err(PgError::Connection(
+                    "Invalid PostgreSQL URL percent-encoding: '%' must be followed by two hex digits"
+                        .to_string(),
+                ));
+            };
+            decoded.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+
+    String::from_utf8(decoded).map_err(|_| {
+        PgError::Connection(
+            "Invalid PostgreSQL URL percent-encoding: decoded value is not UTF-8".to_string(),
+        )
+    })
+}
+
+pub(super) fn parse_bool_param(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}

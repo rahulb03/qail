@@ -582,3 +582,120 @@ async fn ensure_bench_payload(conn: &mut PgConnection) -> Result<(), Box<dyn std
     unlock_result?;
     Ok(())
 }
+
+async fn ensure_workload_ready(
+    cfg: &BenchDbConfig,
+    spec: WorkloadSpec,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !spec.requires_bench_payload {
+        return Ok(());
+    }
+
+    let mut conn = connect_bench_connection(cfg).await?;
+    ensure_bench_payload(&mut conn).await
+}
+
+async fn run_single_iteration_prepared(
+    conn: &mut PgConnection,
+    stmt: &PreparedStatement,
+    params: &[Vec<Option<Vec<u8>>>],
+    result_mode: ResultMode,
+) -> Result<BatchStats, Box<dyn std::error::Error>> {
+    let mut stats = BatchStats::default();
+
+    for p in params {
+        match result_mode {
+            ResultMode::CompleteOnly => {
+                conn.query_prepared_single_count(stmt, p).await?;
+                stats.completed += 1;
+            }
+            ResultMode::ScalarInt => {
+                conn.query_prepared_single_reuse_visit_first_column_bytes_with_result_format(
+                    stmt,
+                    p,
+                    PgEncoder::FORMAT_TEXT,
+                    |value| {
+                        consume_scalar_value(value, &mut stats);
+                        Ok(())
+                    },
+                )
+                .await?;
+                stats.completed += 1;
+            }
+            ResultMode::WideRows => {
+                conn.query_prepared_single_reuse_visit_bytes_rows_with_result_format(
+                    stmt,
+                    p,
+                    PgEncoder::FORMAT_TEXT,
+                    |row| {
+                        consume_wide_bytes_row(row, &mut stats);
+                        Ok(())
+                    },
+                )
+                .await?;
+                stats.completed += 1;
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
+async fn run_single_iteration_unprepared(
+    conn: &mut PgConnection,
+    sql: &str,
+    params: &[Vec<Option<Vec<u8>>>],
+    result_mode: ResultMode,
+) -> Result<BatchStats, Box<dyn std::error::Error>> {
+    let mut stats = BatchStats::default();
+
+    for p in params {
+        match result_mode {
+            ResultMode::CompleteOnly => {
+                conn.query_count(sql, p).await?;
+                stats.completed += 1;
+            }
+            ResultMode::ScalarInt => {
+                conn.query_visit_first_column_bytes_with_result_format(
+                    sql,
+                    p,
+                    PgEncoder::FORMAT_TEXT,
+                    |value| {
+                        consume_scalar_value(value, &mut stats);
+                        Ok(())
+                    },
+                )
+                .await?;
+                stats.completed += 1;
+            }
+            ResultMode::WideRows => {
+                conn.query_visit_bytes_rows_with_result_format(
+                    sql,
+                    p,
+                    PgEncoder::FORMAT_TEXT,
+                    |row| {
+                        consume_wide_bytes_row(row, &mut stats);
+                        Ok(())
+                    },
+                )
+                .await?;
+                stats.completed += 1;
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
+async fn run_single_iteration(
+    conn: &mut PgConnection,
+    sql: &str,
+    stmt: Option<&PreparedStatement>,
+    params: &[Vec<Option<Vec<u8>>>],
+    result_mode: ResultMode,
+    statement_mode: StatementMode,
+) -> Result<BatchStats, Box<dyn std::error::Error>> {
+    match statement_mode {
+        StatementMode::Prepared => {
+            run_single_iteration_prepared(
+                conn,
