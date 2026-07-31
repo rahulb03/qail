@@ -104,3 +104,109 @@ pub struct Qail {
     pub policy_def: Option<Box<crate::migrate::policy::RlsPolicy>>,
     /// `CREATE VIEW … WITH (security_invoker = true)`.
     ///
+    /// Postgres evaluates a plain view against its base tables with the VIEW
+    /// OWNER's privileges, so row-level security on those tables is checked as
+    /// the owner rather than the caller — a view over an RLS-protected table is
+    /// an RLS bypass unless this is set. Only meaningful for [`Action::CreateView`].
+    pub view_security_invoker: bool,
+    /// `CREATE VIEW … WITH (security_barrier = true)`: keeps caller-supplied
+    /// functions from seeing rows the view's own WHERE filters out.
+    /// Only meaningful for [`Action::CreateView`].
+    pub view_security_barrier: bool,
+    /// `CREATE VIEW … WITH LOCAL|CASCADED CHECK OPTION`.
+    /// Only meaningful for [`Action::CreateView`].
+    pub view_check_option: Option<crate::ast::ViewCheckOption>,
+}
+
+/// Common Table Expression (WITH clause) definition.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CTEDef {
+    /// Alias name used to reference this CTE elsewhere in the query.
+    pub name: String,
+    /// Whether this is a recursive CTE.
+    pub recursive: bool,
+    /// Explicit column list.
+    pub columns: Vec<String>,
+    /// The base query.
+    pub base_query: Box<Qail>,
+    /// Recursive part (UNION ALL).
+    pub recursive_query: Option<Box<Qail>>,
+    /// Source table for data-modifying CTEs.
+    pub source_table: Option<String>,
+    /// `AS [NOT] MATERIALIZED`; `None` leaves the choice to the planner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialization: Option<CteMaterialization>,
+    /// `SEARCH { DEPTH | BREADTH } FIRST BY ... SET ...` (recursive CTEs only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<CteSearch>,
+    /// `CYCLE ... SET ... USING ...` (recursive CTEs only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<CteCycle>,
+}
+
+/// CTE materialization hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CteMaterialization {
+    /// `AS MATERIALIZED`: evaluate once, as an optimization fence.
+    Materialized,
+    /// `AS NOT MATERIALIZED`: allow inlining into the outer query.
+    NotMaterialized,
+}
+
+/// Recursive CTE traversal order for `SEARCH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CteSearchOrder {
+    /// `SEARCH DEPTH FIRST`.
+    DepthFirst,
+    /// `SEARCH BREADTH FIRST`.
+    BreadthFirst,
+}
+
+/// `SEARCH { DEPTH | BREADTH } FIRST BY by... SET set_column`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CteSearch {
+    /// Traversal order.
+    pub order: CteSearchOrder,
+    /// CTE output columns that order the traversal.
+    pub by: Vec<String>,
+    /// Added sequence column to `ORDER BY` in the outer query.
+    pub set_column: String,
+}
+
+/// `CYCLE columns... SET set_column USING using_column`.
+///
+/// The mark column takes PostgreSQL's default boolean values; the
+/// `TO value DEFAULT value` form is not modeled.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CteCycle {
+    /// CTE output columns compared to detect a cycle.
+    pub columns: Vec<String>,
+    /// Added boolean column, true on the row that closes a cycle.
+    pub set_column: String,
+    /// Added path column that records visited rows.
+    pub using_column: String,
+}
+
+/// Renames for the PostgreSQL 18 `OLD` / `NEW` row aliases in RETURNING:
+/// `RETURNING WITH (OLD AS before, NEW AS after) ...`. Needed when the
+/// target table or a source is itself named `old` or `new`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReturningAliases {
+    /// Name for the `OLD` row (values before the write; NULL for INSERT).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// Name for the `NEW` row (values after the write; NULL for DELETE).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+impl ReturningAliases {
+    /// The ` WITH (OLD AS x, NEW AS y)` text that follows `RETURNING`, or
+    /// `None` when neither alias is set. Identifiers are emitted as given and
+    /// must be validated by the caller.
+    pub fn sql_parts(&self) -> Option<Vec<(&'static str, &str)>> {
+        let mut parts = Vec::new();
+        if let Some(before) = &self.before {
+            parts.push(("OLD", before.as_str()));
+        }
+        if let Some(after) = &self.after {

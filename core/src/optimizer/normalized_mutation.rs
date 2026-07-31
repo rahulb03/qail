@@ -456,3 +456,118 @@ mod tests {
                 kind: CageKind::Payload,
                 logical_op: LogicalOp::And,
                 conditions: vec![
+                    eq("id", Value::Int(1)),
+                    eq("email", Value::String("a@b.com".to_string())),
+                ],
+            }],
+            on_conflict: Some(OnConflict {
+                columns: vec!["id".to_string()],
+                constraint: None,
+                action: ConflictAction::DoNothing,
+                where_conditions: Vec::new(),
+            }),
+            returning: Some(vec![Expr::Star]),
+            ..Default::default()
+        };
+
+        let normalized = normalize_mutation(&qail).expect("insert should normalize");
+        assert_eq!(normalized.action, Action::Add);
+        assert_eq!(normalized.table, "users");
+        assert_eq!(normalized.payload.len(), 1);
+        assert!(normalized.filters.is_empty());
+        assert!(normalized.on_conflict.is_some());
+    }
+
+    #[test]
+    fn normalize_rejects_insert_with_multiple_payload_cages() {
+        let qail = Qail {
+            action: Action::Add,
+            table: "users".to_string(),
+            columns: vec![Expr::Named("id".to_string())],
+            cages: vec![
+                Cage {
+                    kind: CageKind::Payload,
+                    logical_op: LogicalOp::And,
+                    conditions: vec![eq("id", Value::Int(1))],
+                },
+                Cage {
+                    kind: CageKind::Payload,
+                    logical_op: LogicalOp::And,
+                    conditions: vec![eq("id", Value::Int(2))],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let err = normalize_mutation(&qail).expect_err("multiple payload cages must be rejected");
+        assert_eq!(
+            err,
+            NormalizeMutationError::InvalidShape("INSERT requires exactly one payload cage")
+        );
+    }
+
+    #[test]
+    fn normalize_supported_update_shape() {
+        let qail = Qail {
+            action: Action::Set,
+            table: "users".to_string(),
+            cages: vec![
+                Cage {
+                    kind: CageKind::Payload,
+                    logical_op: LogicalOp::And,
+                    conditions: vec![eq("name", Value::String("Alice".to_string()))],
+                },
+                Cage {
+                    kind: CageKind::Filter,
+                    logical_op: LogicalOp::And,
+                    conditions: vec![eq("id", Value::Int(7))],
+                },
+            ],
+            from_tables: vec!["teams".to_string()],
+            ..Default::default()
+        };
+
+        let normalized = normalize_mutation(&qail).expect("update should normalize");
+        assert_eq!(normalized.action, Action::Set);
+        assert_eq!(normalized.from_tables, vec!["teams".to_string()]);
+        assert_eq!(normalized.payload.len(), 1);
+        assert_eq!(normalized.filters.len(), 1);
+    }
+
+    #[test]
+    fn normalize_supported_delete_shape() {
+        let qail = Qail {
+            action: Action::Del,
+            table: "users".to_string(),
+            cages: vec![Cage {
+                kind: CageKind::Filter,
+                logical_op: LogicalOp::And,
+                conditions: vec![eq("id", Value::Int(9))],
+            }],
+            using_tables: vec!["teams".to_string()],
+            only_table: true,
+            ..Default::default()
+        };
+
+        let normalized = normalize_mutation(&qail).expect("delete should normalize");
+        assert_eq!(normalized.action, Action::Del);
+        assert_eq!(normalized.using_tables, vec!["teams".to_string()]);
+        assert!(normalized.payload.is_empty());
+        assert!(normalized.only_table);
+    }
+
+    #[test]
+    fn cleanup_merges_update_payload_and_filter_clauses() {
+        let qail = Qail {
+            action: Action::Set,
+            table: "users".to_string(),
+            cages: vec![
+                Cage {
+                    kind: CageKind::Payload,
+                    logical_op: LogicalOp::And,
+                    conditions: vec![eq("name", Value::String("Alice".to_string()))],
+                },
+                Cage {
+                    kind: CageKind::Payload,
+                    logical_op: LogicalOp::And,
+                    conditions: vec![eq("active", Value::Bool(true))],
