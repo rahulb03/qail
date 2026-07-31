@@ -456,3 +456,118 @@ fn check_expr(field: &str, expr: &Expr) -> Result<(), SanitizeError> {
         }
         Expr::Subscript { expr, index, alias } => {
             check_expr(&format!("{field}.subscript_expr"), expr)?;
+            check_expr(&format!("{field}.subscript_index"), index)?;
+            if let Some(a) = alias {
+                check_ident(&format!("{field}.alias"), a)?;
+            }
+            Ok(())
+        }
+        Expr::ArraySlice {
+            expr,
+            lower,
+            upper,
+            alias,
+        } => {
+            check_expr(&format!("{field}.slice_expr"), expr)?;
+            if let Some(lower) = lower {
+                check_expr(&format!("{field}.slice_lower"), lower)?;
+            }
+            if let Some(upper) = upper {
+                check_expr(&format!("{field}.slice_upper"), upper)?;
+            }
+            if let Some(a) = alias {
+                check_ident(&format!("{field}.alias"), a)?;
+            }
+            Ok(())
+        }
+        Expr::Collate {
+            expr,
+            collation,
+            alias,
+        } => {
+            check_expr(&format!("{field}.collate_expr"), expr)?;
+            check_ident(&format!("{field}.collation"), collation)?;
+            if let Some(a) = alias {
+                check_ident(&format!("{field}.alias"), a)?;
+            }
+            Ok(())
+        }
+        Expr::FieldAccess {
+            expr,
+            field: f,
+            alias,
+        } => {
+            check_expr(&format!("{field}.field_access_expr"), expr)?;
+            check_ident(&format!("{field}.field"), f)?;
+            if let Some(a) = alias {
+                check_ident(&format!("{field}.alias"), a)?;
+            }
+            Ok(())
+        }
+        Expr::Def { name, .. } => check_ident(field, name),
+        Expr::Mod { col, .. } => check_expr(field, col),
+    }
+}
+
+/// Check a `Value` for embedded subqueries.
+fn check_value(field: &str, value: &Value) -> Result<(), SanitizeError> {
+    match value {
+        Value::Column(column) => check_ident(&format!("{field}.column"), column),
+        Value::NamedParam(name) => check_named_param(&format!("{field}.named_param"), name),
+        Value::Function(function) => {
+            check_raw_function_value(&format!("{field}.function"), function)
+        }
+        Value::Subquery(q) => validate_ast(q),
+        Value::Array(vals) => {
+            for v in vals {
+                check_value(field, v)?;
+            }
+            Ok(())
+        }
+        Value::Expr(expr) => check_expr(field, expr),
+        _ => Ok(()),
+    }
+}
+
+/// Validate a `Qail` AST from an untrusted source.
+///
+/// Checks all identifier fields against the parser grammar (`[a-zA-Z0-9_.]`)
+/// and rejects dangerous procedural actions.
+///
+/// # Errors
+///
+/// Returns `SanitizeError` on the first violation found.
+pub fn validate_ast(cmd: &Qail) -> Result<(), SanitizeError> {
+    // ── Block dangerous actions from binary path ─────────────────────
+    match cmd.action {
+        Action::Call | Action::Do | Action::SessionSet | Action::SessionReset => {
+            return Err(SanitizeError {
+                field: "action".to_string(),
+                value: format!("{:?}", cmd.action),
+                reason: "procedural/session actions are not allowed via binary AST".to_string(),
+            });
+        }
+        _ => {}
+    }
+
+    // ── Table name ───────────────────────────────────────────────────
+    if !cmd.table.is_empty() {
+        if action_allows_table_alias(cmd.action) {
+            check_table_ref("table", &cmd.table)?;
+        } else {
+            check_ident("table", &cmd.table)?;
+        }
+    }
+
+    // ── Typed FROM source ────────────────────────────────────────────
+    if let Some(source) = &cmd.from_source {
+        if let Some(error) = crate::transpiler::dml::select::from_source_error(cmd, source) {
+            return Err(SanitizeError {
+                field: "from_source".to_string(),
+                value: source.alias().to_string(),
+                reason: error,
+            });
+        }
+        check_ident("from_source.alias", source.alias())?;
+        for column in source.column_alias_list() {
+            check_ident("from_source.column_alias", column)?;
