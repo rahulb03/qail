@@ -212,3 +212,110 @@ pub(crate) async fn update_handler(
         let overlay_state = match branch_overlay_row_state(&overlay_rows, &id) {
             Ok(state) => state,
             Err(e) => {
+                let _ = conn.rollback_and_release().await;
+                return Err(e);
+            }
+        };
+        match branch_overlay_write_needs_base_lookup(overlay_state, &id) {
+            Ok(true) => {
+                let mut exists_cmd = qail_core::ast::Qail::get(&table_name)
+                    .filter(&pk, Operator::Eq, QailValue::String(id.clone()))
+                    .limit(1);
+                if let Some((scope_column, tenant_id)) = tenant_scope.as_ref() {
+                    exists_cmd = exists_cmd.filter(
+                        scope_column,
+                        Operator::Eq,
+                        QailValue::String(tenant_id.clone()),
+                    );
+                }
+                if let Err(e) = state.policy_engine.apply_policies(&auth, &mut exists_cmd) {
+                    let _ = conn.rollback_and_release().await;
+                    return Err(ApiError::forbidden(e.to_string()));
+                }
+                state.optimize_qail_for_execution(&mut exists_cmd);
+                if let Err(e) =
+                    crate::access::check_access_policy(state.as_ref(), &auth, &exists_cmd)
+                {
+                    let _ = conn.rollback_and_release().await;
+                    return Err(e);
+                }
+                let rows = match conn.fetch_all_uncached(&exists_cmd).await {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        let _ = conn.rollback_and_release().await;
+                        return Err(ApiError::from_pg_driver_error(&e, Some(&table_name)));
+                    }
+                };
+                if rows.is_empty() {
+                    let _ = conn.rollback_and_release().await;
+                    return Err(ApiError::not_found(format!("row '{}'", id)));
+                }
+                base_row = rows.first().map(row_to_json);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let _ = conn.rollback_and_release().await;
+                return Err(e);
+            }
+        }
+
+        let row_data = match build_branch_update_overlay_row(
+            base_row,
+            obj,
+            &pk,
+            &id,
+            tenant_scope_column
+                .as_deref()
+                .unwrap_or(&state.config.tenant_column),
+            tenant_scope
+                .as_ref()
+                .map(|(_, tenant_id)| tenant_id.as_str()),
+        ) {
+            Ok(row_data) => row_data,
+            Err(e) => {
+                let _ = conn.rollback_and_release().await;
+                return Err(e);
+            }
+        };
+        let overlay_result = redirect_to_overlay(
+            &mut conn,
+            branch_name,
+            &table_name,
+            &id,
+            "update",
+            &row_data,
+        )
+        .await;
+        if let Err(e) = overlay_result {
+            let _ = conn.rollback_and_release().await;
+            return Err(e);
+        }
+        conn.release_checked()
+            .await
+            .map_err(|e| ApiError::from_pg_driver_error(&e, Some(&table_name)))?;
+        return Ok(Json(SingleResponse {
+            data: json!({"updated": true, "branch": branch_name}),
+        }));
+    }
+
+    let old_data = if let Some(ref old_cmd) = old_cmd {
+        let rows = match conn.fetch_all_uncached(old_cmd).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = conn.rollback_and_release().await;
+                return Err(ApiError::from_pg_driver_error(&e, Some(&table_name)));
+            }
+        };
+        rows.first().map(row_to_json)
+    } else {
+        None
+    };
+
+    let rows = match conn.fetch_all_uncached(&cmd).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            let _ = conn.rollback_and_release().await;
+            return Err(ApiError::from_pg_driver_error(&e, Some(&table_name)));
+        }
+    };
+

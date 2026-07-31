@@ -470,3 +470,121 @@ mod tests {
             }],
             ..Default::default()
         };
+
+        let normalized = normalize_select(&qail).expect("sort cage should normalize");
+
+        assert_eq!(
+            normalized.order_by,
+            vec![
+                OrderByItem {
+                    expr: Expr::Named("last_name".to_string()),
+                    order: SortOrder::Asc,
+                },
+                OrderByItem {
+                    expr: Expr::Named("first_name".to_string()),
+                    order: SortOrder::Asc,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_rejects_unsupported_features() {
+        let qail = Qail::get("users").distinct_on(["email"]);
+        let err = normalize_select(&qail).expect_err("DISTINCT ON should be rejected");
+        assert_eq!(err, NormalizeError::UnsupportedFeature("DISTINCT ON"));
+    }
+
+    #[test]
+    fn normalize_rejects_duplicate_limit() {
+        let qail = Qail::get("users").limit(10).limit(20);
+        let err = normalize_select(&qail).expect_err("duplicate LIMIT should be rejected");
+        assert_eq!(err, NormalizeError::DuplicateClause("LIMIT"));
+    }
+
+    #[test]
+    fn normalized_select_roundtrips_to_canonical_qail() {
+        let qail = Qail::get("users")
+            .column("id")
+            .column("email")
+            .filter("active", Operator::Eq, true)
+            .order_asc("email")
+            .limit(25);
+
+        let normalized = normalize_select(&qail).expect("supported select should normalize");
+        let roundtrip = normalized.to_qail();
+
+        assert_eq!(roundtrip.action, Action::Get);
+        assert_eq!(roundtrip.table, "users");
+        assert_eq!(
+            roundtrip.columns,
+            vec![Expr::Named("id".into()), Expr::Named("email".into())]
+        );
+        assert_eq!(
+            normalize_select(&roundtrip).expect("roundtrip should normalize"),
+            normalized
+        );
+    }
+
+    #[test]
+    fn normalize_preserves_implicit_join_conditions() {
+        let qail = Qail {
+            action: Action::Get,
+            table: "users".to_string(),
+            joins: vec![Join {
+                table: "posts".to_string(),
+                kind: JoinKind::Left,
+                on: None,
+                on_true: false,
+            }],
+            ..Default::default()
+        };
+
+        let normalized = normalize_select(&qail).expect("implicit joins should normalize");
+        assert_eq!(normalized.joins[0].on, None);
+
+        let cleaned = cleanup_select(&normalized);
+        assert_eq!(cleaned.joins[0].on, None);
+        assert_eq!(cleaned.to_qail().joins[0].on, None);
+    }
+
+    #[test]
+    fn equivalent_shape_ignores_condition_order_within_filter_clause() {
+        let left = Qail::get("users")
+            .filter("active", Operator::Eq, true)
+            .filter("role", Operator::Eq, "admin");
+
+        let right = Qail {
+            action: Action::Get,
+            table: "users".to_string(),
+            cages: vec![Cage {
+                kind: CageKind::Filter,
+                conditions: vec![
+                    Condition {
+                        left: Expr::Named("role".to_string()),
+                        op: Operator::Eq,
+                        value: Value::String("admin".to_string()),
+                        is_array_unnest: false,
+                    },
+                    Condition {
+                        left: Expr::Named("active".to_string()),
+                        op: Operator::Eq,
+                        value: Value::Bool(true),
+                        is_array_unnest: false,
+                    },
+                ],
+                logical_op: LogicalOp::And,
+            }],
+            ..Default::default()
+        };
+
+        let left = normalize_select(&left).expect("left query should normalize");
+        let right = normalize_select(&right).expect("right query should normalize");
+
+        assert!(left.equivalent_shape(&right));
+    }
+
+    #[test]
+    fn equivalent_shape_preserves_order_sensitive_parts() {
+        let left = normalize_select(
+            &Qail::get("users")

@@ -449,3 +449,116 @@ async fn unknown_copydata_tag_is_rejected_and_clears_active_state() {
         read_startup_message(&mut sock).await;
         sock.write_all(&auth_ok()).await.unwrap();
         sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, _payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+        sock.write_all(&copy_both_response_text_zero_cols())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        // Unknown replication CopyData subtag.
+        sock.write_all(&copy_data(b"xgarbage")).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn = connect_replication_mode(port).await;
+
+    conn.start_logical_replication("slot_a", "0/16B6C50", &[])
+        .await
+        .unwrap();
+
+    let err = conn.recv_replication_message().await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Unsupported replication CopyData tag"),
+        "unexpected error: {}",
+        err
+    );
+
+    // State must be cleared after protocol violation.
+    let err2 = conn
+        .send_standby_status_update(0, 0, 0, false)
+        .await
+        .unwrap_err();
+    assert!(
+        err2.to_string().contains("stream is not active"),
+        "unexpected post-violation error: {}",
+        err2
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn start_logical_replication_rejects_binary_copyboth_format() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, _payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+        sock.write_all(&copy_both_response_binary_zero_cols())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn = connect_replication_mode(port).await;
+
+    let err = conn
+        .start_logical_replication("slot_a", "0/16B6C50", &[])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unsupported CopyBothResponse format"),
+        "unexpected error: {}",
+        err
+    );
+
+    let err2 = conn.recv_replication_message().await.unwrap_err();
+    assert!(
+        err2.to_string().contains("stream is not active"),
+        "unexpected post-reject error: {}",
+        err2
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn start_logical_replication_rejects_nonempty_copyboth_columns() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, _payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+        sock.write_all(&copy_both_response_text_one_col())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn = connect_replication_mode(port).await;
+
+    let err = conn
+        .start_logical_replication("slot_a", "0/16B6C50", &[])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unexpected CopyBothResponse column formats"),
+        "unexpected error: {}",
