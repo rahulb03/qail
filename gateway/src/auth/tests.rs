@@ -357,3 +357,122 @@ fn redteam_jwt_empty_sub_field() {
     assert_eq!(auth.user_id, "");
     // FIXED: empty sub now correctly fails is_authenticated().
     // Previously this was a documented finding where "" != "anonymous" passed.
+    assert!(
+        !auth.is_authenticated(),
+        "Empty sub must not pass is_authenticated"
+    );
+}
+
+#[test]
+fn redteam_jwt_integer_tenant_id() {
+    // tenant_id: 42 (integer instead of string) — must not silently coerce
+    let secret = "test-secret-key-12345";
+    let exp = (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize;
+    let payload = serde_json::json!({
+        "sub": "user-1",
+        "exp": exp,
+        "tenant_id": 42,
+    });
+    let token = encode(
+        &Header::default(),
+        &payload,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .unwrap();
+    let config = JwtConfig {
+        secret: Some(secret.to_string()),
+        algorithm: Algorithm::HS256,
+        ..Default::default()
+    };
+    let result = validate_jwt(&token, &config);
+    // STRONG: serde rejects the entire JWT — integer tenant_id causes parse error
+    assert!(
+        result.is_err(),
+        "Integer tenant_id must cause JWT parse failure (not silent coercion)"
+    );
+}
+
+#[test]
+fn redteam_jwt_is_super_admin_claim_no_rls_bypass() {
+    // Attacker injects is_super_admin=true in JWT extra claims
+    let auth = AuthContext {
+        user_id: "attacker".to_string(),
+        role: "user".to_string(),
+        tenant_id: Some("tenant-x".to_string()),
+        claims: {
+            let mut m = HashMap::new();
+            m.insert("is_super_admin".to_string(), serde_json::json!(true));
+            m
+        },
+    };
+    let rls = auth.to_rls_context();
+    assert!(
+        !rls.bypasses_rls(),
+        "JWT is_super_admin claim must NOT grant RLS bypass"
+    );
+}
+
+#[test]
+fn redteam_jwt_operator_id_claim_is_not_tenant_id() {
+    // Legacy operator_id claim must not be treated as tenant_id.
+    let secret = "test-secret-key-12345";
+    let exp = (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize;
+    let payload = serde_json::json!({
+        "sub": "user-abc",
+        "exp": exp,
+        "operator_id": "op-123",
+    });
+    let token = encode(
+        &Header::default(),
+        &payload,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .unwrap();
+    let config = JwtConfig {
+        secret: Some(secret.to_string()),
+        algorithm: Algorithm::HS256,
+        ..Default::default()
+    };
+    let auth = validate_jwt(&token, &config).unwrap();
+    assert_eq!(
+        auth.tenant_id, None,
+        "Legacy operator_id claim must not resolve to tenant_id"
+    );
+    assert_eq!(
+        auth.claims.get("operator_id"),
+        Some(&serde_json::json!("op-123")),
+        "Unknown JWT claims remain available in extra claims"
+    );
+}
+
+#[tokio::test]
+async fn redteam_enrich_fills_missing_tenant() {
+    let mut auth = AuthContext {
+        user_id: "user-abc".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims: HashMap::new(),
+    };
+    let map = tokio::sync::RwLock::new({
+        let mut m = std::collections::HashMap::new();
+        m.insert("user-abc".to_string(), "tenant-xyz".to_string());
+        m
+    });
+    auth.enrich_with_tenant_map(&map).await;
+    assert_eq!(auth.tenant_id, Some("tenant-xyz".to_string()));
+}
+
+#[tokio::test]
+async fn redteam_enrich_does_not_overwrite_existing_tenant() {
+    let mut auth = AuthContext {
+        user_id: "user-abc".to_string(),
+        role: "user".to_string(),
+        tenant_id: Some("already-set".to_string()),
+        claims: HashMap::new(),
+    };
+    let map = tokio::sync::RwLock::new({
+        let mut m = std::collections::HashMap::new();
+        m.insert("user-abc".to_string(), "tenant-xyz".to_string());
+        m
+    });
+    auth.enrich_with_tenant_map(&map).await;

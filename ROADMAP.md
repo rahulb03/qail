@@ -123,3 +123,129 @@ The sections below are a historical milestone log of completed and deferred road
 - [x] Sequences, enums, extensions, comments
 
 ### Phase 3: Zero `fetch_raw` ✅ (v0.18.5)
+- [x] Functions introspection via `information_schema.routines` + `information_schema.parameters` + `pg_catalog.pg_proc`
+- [x] RLS Policies via `Qail::get("pg_policies")` with `qual`/`with_check` extraction
+- [x] `policy_parser` module in `qail-core` — reusable SQL→Expr parser
+- [x] **Result: zero raw SQL in `introspection.rs`** — every query is AST-native
+
+---
+
+## 5. Migration Engine ✅
+
+### Phase 1: Schema Diffing ✅ (v0.13.0)
+- [x] `diff_schemas()` — old vs new schema comparison
+- [x] `AlterOp` enum: AddColumn, DropColumn, AlterType, RenameColumn, etc.
+- [x] FK-ordered table creation (parent before child, reverse for drops)
+- [x] Intent-aware hints: `rename`, `transform`, `drop confirm`
+
+### Phase 2: CLI Commands ✅ (v0.14.12+)
+- [x] `qail migrate apply` — apply pending `.qail` migrations
+- [x] `qail migrate create <name>` — timestamped up/down file pairs
+- [x] `qail migrate status` — rich tabular output with version, applied_at, checksum
+- [x] `qail migrate reset <schema> <url>` — drop-all + re-apply
+- [x] `qail migrate up` / `qail migrate down` — forward/rollback
+- [x] `qail diff --live --url <db>` — schema drift detection
+
+### Phase 3: Enterprise Features ✅ (v0.14.7+)
+- [x] Shadow migrations — COPY streaming, safe promote
+- [x] Subdirectory migration discovery — `deltas/YYYYMMDDHHMMSS_name/up.qail`
+- [x] `.sql` file rejection with warning — enforces `.qail` barrier
+- [x] `MigrationClass` enum: Reversible, DataLosing, Irreversible
+- [x] Impact analyzer — `qail migrate analyze` scans codebase for affected queries
+
+---
+
+## 6. Multi-Driver Unified AST ✅
+
+### PostgreSQL (qail-pg) ✅
+- [x] Zero-copy wire protocol encoder — AST directly to PostgreSQL binary protocol
+- [x] Prepared statement caching (LRU, 1000 max) — ~5,000 q/s
+- [x] 10-connection pool: 1.3M queries/second
+- [x] SCRAM-SHA-256 authentication
+- [x] TLS/SSL support (rustls)
+- [x] COPY streaming for bulk import/export
+- [x] `QailRow` trait for struct mapping — `fetch_typed::<T>()`
+
+### Qdrant (qail-qdrant) ✅
+- [x] Zero-copy gRPC driver — 13% faster than official client
+- [x] HTTP/2 batch pipelining — 4x speedup
+- [x] Connection pooling with semaphore concurrency
+
+### Redis (qail-redis) — Removed
+- Removed in v0.20.0 — replaced by in-process Moka + LRU caching
+
+---
+
+## 7. CLI Toolchain ✅
+
+- [x] `qail init` — project scaffold (supports `--url`, `--deployment` for CI)
+- [x] `qail pull` — live DB → `schema.qail` (fully AST-native)
+- [x] `qail exec` — type-safe QAIL execution (`--json` for piping, `--tx` for transactions)
+- [x] `qail diff` — schema comparison + live drift detection
+- [x] `qail types` — `schema.qail` → Rust typed schema module
+- [x] `qail check` — validate `.qail` syntax
+- [x] `qail worker` — hybrid outbox daemon (PG → Qdrant sync)
+- [/] LSP server (`qail-lsp`) — basic scaffolding built, completion/hover/actions handlers in progress
+
+---
+
+## 8. Schema-as-Proof System ✅
+
+> *The schema becomes a type parameter. The compiler becomes the theorem prover.*
+
+### Phase 1: Column Existence Proof ✅
+- [x] `schema.qail` → codegen → `Table` trait with typed columns
+- [x] `TypedQail<T>` carries table type as phantom parameter
+- [x] Column references via `TypedColumn<T>` — type-safe at compile time
+- [x] No proc macros, no database connection at compile time
+
+### Phase 2: Type-Safe Filters ✅
+- [x] `ColumnValue<C>` trait — `typed_eq(age, "hello")` = compile error when `age: TypedColumn<i64>`
+- [x] `typed_filter()` ensures operand type matches column type
+
+### Phase 3: Join Validity Graph ✅
+- [x] FK relationship graph encoded via `RelatedTo<T>` trait
+- [x] N-way joins proven valid via `join_related()` requiring `T: RelatedTo<U>`
+- [x] Invalid joins = compile error
+
+### Phase 4: RLS Proof Witness ✅
+- [x] `RequiresRls` marker trait on tables with `tenant_id`
+- [x] `DirectBuild` marker trait on tables without — `.build()` available directly
+- [x] Queries without `.with_rls()` on `RequiresRls` tables = compile error (no `.build()` method)
+- [x] `RlsQuery<T>` wrapper — sealed proof witness, only produced by `TypedQail<T>::with_rls(ctx)`
+- [x] **Data leakage is a type error, not a security incident**
+
+---
+
+## 9. Native Versioning (Data Virtualization) ✅
+
+> *Row-level Copy-on-Write branching — overlay-based reads and writes without cloning tables.*
+
+### Phase 1: Branch Infrastructure ✅ (v0.18.6)
+- [x] `BranchContext` in `core/src/branch.rs` — branch identity struct
+- [x] `branch_sql.rs` — DDL for `_qail_branches` + `_qail_branch_rows`, session vars, CRUD SQL
+- [x] `PgPool::acquire_with_branch(ctx)` — session variable injection
+
+### Phase 2: Gateway Integration ✅ (v0.18.6)
+- [x] `X-Branch-ID` header extraction → `BranchContext`
+- [x] Branch CRUD API: `POST/GET/DELETE /api/_branch`, `POST /api/_branch/:name/merge`
+- [x] Auth guards on all branch endpoints
+
+### Phase 3: Copy-on-Write ✅ (v0.18.6)
+- [x] CoW Read: `apply_branch_overlay` merges overlay with main table (list + get-by-id)
+- [x] CoW Write: `redirect_to_overlay` intercepts INSERT/UPDATE/DELETE on active branch
+- [x] Transactional merge: overlay → main tables with BEGIN/COMMIT/ROLLBACK
+
+### Phase 4: CLI ✅ (v0.18.6)
+- [x] `qail branch create <name>` — insert into `_qail_branches`
+- [x] `qail branch list` — list all branches with status
+- [x] `qail branch delete <name>` — soft-delete
+- [x] `qail branch merge <name>` — apply overlay + mark merged
+
+---
+
+## 10. Infrastructure-Aware Compiler — Deferred
+
+> *Verify external resources at compile time.*
+
+- [ ] `schema.qail` extensions: `bucket`, `queue`, `topic`
