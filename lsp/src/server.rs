@@ -582,3 +582,120 @@ fn collect_text_document_usages(
         };
 
         usages.push(QailUsage {
+            file: file.to_string(),
+            line: start_line,
+            column: start_col,
+            table: cmd.table.clone(),
+            is_dynamic_table: false,
+            columns: collect_usage_columns(&cmd),
+            action: action_to_usage_tag(&cmd).to_string(),
+            related_tables: collect_usage_related_tables(&cmd),
+            is_cte_ref: false,
+            has_rls: false,
+            rls_policy_delegated: false,
+            has_explicit_tenant_scope: cmd_has_explicit_tenant_scope(&cmd),
+            file_uses_super_admin,
+            scope_errors: Vec::new(),
+        });
+        ranges.push((start_line, range));
+    }
+
+    if usages.is_empty()
+        && let Some((kind, query_text, start_line, start_col, end_line, end_col)) =
+            full_document_query_span(text)
+        && kind == EmbeddedQueryKind::Qail
+        && let Ok(cmd) = parse(query_text)
+    {
+        let range = Range {
+            start: Position {
+                line: start_line.saturating_sub(1) as u32,
+                character: start_col.saturating_sub(1) as u32,
+            },
+            end: Position {
+                line: end_line.saturating_sub(1) as u32,
+                character: end_col.saturating_sub(1) as u32,
+            },
+        };
+
+        usages.push(QailUsage {
+            file: file.to_string(),
+            line: start_line,
+            column: start_col,
+            table: cmd.table.clone(),
+            is_dynamic_table: false,
+            columns: collect_usage_columns(&cmd),
+            action: action_to_usage_tag(&cmd).to_string(),
+            related_tables: collect_usage_related_tables(&cmd),
+            is_cte_ref: false,
+            has_rls: false,
+            rls_policy_delegated: false,
+            has_explicit_tenant_scope: cmd_has_explicit_tenant_scope(&cmd),
+            file_uses_super_admin,
+            scope_errors: Vec::new(),
+        });
+        ranges.push((start_line, range));
+    }
+
+    (usages, ranges)
+}
+
+fn action_to_usage_tag(cmd: &Qail) -> &'static str {
+    match cmd.action {
+        qail_core::ast::Action::Get => "GET",
+        qail_core::ast::Action::Add => "ADD",
+        qail_core::ast::Action::Set => "SET",
+        qail_core::ast::Action::Del => "DEL",
+        qail_core::ast::Action::Put => "PUT",
+        qail_core::ast::Action::Merge => "MERGE",
+        _ => "GET",
+    }
+}
+
+fn collect_usage_columns(cmd: &Qail) -> Vec<String> {
+    let mut columns = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |name: &str| {
+        if name.trim().is_empty() {
+            return;
+        }
+        if seen.insert(name.to_string()) {
+            columns.push(name.to_string());
+        }
+    };
+
+    for expr in &cmd.columns {
+        collect_columns_from_expr(expr, &mut push);
+    }
+
+    for cage in &cmd.cages {
+        for cond in &cage.conditions {
+            collect_columns_from_condition(cond, &mut push);
+        }
+    }
+
+    for cond in &cmd.having {
+        collect_columns_from_condition(cond, &mut push);
+    }
+
+    for join in &cmd.joins {
+        if let Some(on) = &join.on {
+            for cond in on {
+                collect_columns_from_condition(cond, &mut push);
+            }
+        }
+    }
+
+    if let Some(returning) = &cmd.returning {
+        for expr in returning {
+            collect_columns_from_expr(expr, &mut push);
+        }
+    }
+
+    if let Some(merge) = &cmd.merge {
+        for cond in &merge.on {
+            collect_columns_from_condition(cond, &mut push);
+        }
+        for clause in &merge.clauses {
+            for cond in &clause.condition {
+                collect_columns_from_condition(cond, &mut push);
+            }

@@ -218,3 +218,114 @@ pub(super) fn parse_database_url(
                 }
             }
             "gss_provider" => gss_provider = Some(value.to_string()),
+            "gss_service" => {
+                if value.is_empty() {
+                    return Err(GatewayError::Config(
+                        "gss_service must not be empty".to_string(),
+                    ));
+                }
+                gss_service = value.to_string();
+            }
+            "gss_target" => {
+                if value.is_empty() {
+                    return Err(GatewayError::Config(
+                        "gss_target must not be empty".to_string(),
+                    ));
+                }
+                gss_target = Some(value.to_string());
+            }
+            "gss_connect_retries" => {
+                let retries = value.parse::<usize>().map_err(|_| {
+                    GatewayError::Config(format!("Invalid gss_connect_retries value: {}", value))
+                })?;
+                if retries > 20 {
+                    return Err(GatewayError::Config(
+                        "gss_connect_retries must be <= 20".to_string(),
+                    ));
+                }
+                config = config.gss_connect_retries(retries);
+            }
+            "gss_retry_base_ms" => {
+                let delay_ms = value.parse::<u64>().map_err(|_| {
+                    GatewayError::Config(format!("Invalid gss_retry_base_ms value: {}", value))
+                })?;
+                if delay_ms == 0 {
+                    return Err(GatewayError::Config(
+                        "gss_retry_base_ms must be greater than 0".to_string(),
+                    ));
+                }
+                config = config.gss_retry_base_delay(std::time::Duration::from_millis(delay_ms));
+            }
+            "gss_circuit_threshold" => {
+                let threshold = value.parse::<usize>().map_err(|_| {
+                    GatewayError::Config(format!("Invalid gss_circuit_threshold value: {}", value))
+                })?;
+                if threshold > 100 {
+                    return Err(GatewayError::Config(
+                        "gss_circuit_threshold must be <= 100".to_string(),
+                    ));
+                }
+                config = config.gss_circuit_breaker_threshold(threshold);
+            }
+            "gss_circuit_window_ms" => {
+                let window_ms = value.parse::<u64>().map_err(|_| {
+                    GatewayError::Config(format!("Invalid gss_circuit_window_ms value: {}", value))
+                })?;
+                if window_ms == 0 {
+                    return Err(GatewayError::Config(
+                        "gss_circuit_window_ms must be greater than 0".to_string(),
+                    ));
+                }
+                config =
+                    config.gss_circuit_breaker_window(std::time::Duration::from_millis(window_ms));
+            }
+            "gss_circuit_cooldown_ms" => {
+                let cooldown_ms = value.parse::<u64>().map_err(|_| {
+                    GatewayError::Config(format!(
+                        "Invalid gss_circuit_cooldown_ms value: {}",
+                        value
+                    ))
+                })?;
+                if cooldown_ms == 0 {
+                    return Err(GatewayError::Config(
+                        "gss_circuit_cooldown_ms must be greater than 0".to_string(),
+                    ));
+                }
+                config = config
+                    .gss_circuit_breaker_cooldown(std::time::Duration::from_millis(cooldown_ms));
+            }
+            _ => {}
+        }
+    }
+
+    if config.min_connections > config.max_connections {
+        return Err(GatewayError::Config(format!(
+            "min_connections ({}) must be <= max_connections ({})",
+            config.min_connections, config.max_connections
+        )));
+    }
+
+    match (sslcert_path.as_deref(), sslkey_path.as_deref()) {
+        (Some(cert_path), Some(key_path)) => {
+            let mtls = TlsConfig {
+                client_cert_pem: std::fs::read(cert_path).map_err(|e| {
+                    GatewayError::Config(format!("Failed to read sslcert '{}': {}", cert_path, e))
+                })?,
+                client_key_pem: std::fs::read(key_path).map_err(|e| {
+                    GatewayError::Config(format!("Failed to read sslkey '{}': {}", key_path, e))
+                })?,
+                ca_cert_pem: config.tls_ca_cert_pem.clone(),
+            };
+            config = config.mtls(mtls);
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(GatewayError::Config(
+                "Both sslcert and sslkey must be provided together".to_string(),
+            ));
+        }
+        (None, None) => {}
+    }
+
+    config = config.auth_settings(auth_settings);
+    apply_gss_provider(config, gss_provider, host, gss_service, gss_target)
+}

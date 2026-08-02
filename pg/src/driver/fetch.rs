@@ -821,3 +821,121 @@ impl PgDriver {
                     if error.is_none() {
                         error = Some(PgError::QueryServer(err.into()));
                     }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("driver query_ast", &other),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn driver_encoded_sql_str_rejects_invalid_utf8() {
+        let err = encoded_sql_str(&[0xff]).expect_err("invalid SQL UTF-8 must fail");
+        assert!(err.to_string().contains("encoded SQL is not UTF-8"));
+    }
+
+    #[cfg(unix)]
+    fn test_driver_with_peer() -> (PgDriver, tokio::net::UnixStream) {
+        use crate::driver::connection::StatementCache;
+        use crate::driver::stream::PgStream;
+        use bytes::BytesMut;
+        use std::collections::{HashMap, VecDeque};
+        use std::num::NonZeroUsize;
+        use tokio::net::UnixStream;
+
+        let (unix_stream, peer) = UnixStream::pair().expect("unix stream pair");
+        let conn = super::super::PgConnection {
+            stream: PgStream::Unix(unix_stream),
+            buffer: BytesMut::with_capacity(1024),
+            write_buf: BytesMut::with_capacity(1024),
+            sql_buf: BytesMut::with_capacity(256),
+            params_buf: Vec::new(),
+            prepared_statements: HashMap::new(),
+            stmt_cache: StatementCache::new(NonZeroUsize::new(2).expect("non-zero")),
+            column_info_cache: HashMap::new(),
+            process_id: 0,
+            cancel_key_bytes: Vec::new(),
+            requested_protocol_minor: super::super::PgConnection::default_protocol_minor(),
+            negotiated_protocol_minor: super::super::PgConnection::default_protocol_minor(),
+            notifications: VecDeque::new(),
+            replication_stream_active: false,
+            replication_mode_enabled: false,
+            last_replication_wal_end: None,
+            io_desynced: false,
+            pending_statement_closes: Vec::new(),
+            draining_statement_closes: false,
+        };
+        (PgDriver::new(conn), peer)
+    }
+
+    #[cfg(unix)]
+    fn push_backend_frame(driver: &mut PgDriver, msg_type: u8, payload: &[u8]) {
+        driver.connection.buffer.extend_from_slice(&[msg_type]);
+        driver
+            .connection
+            .buffer
+            .extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+        driver.connection.buffer.extend_from_slice(payload);
+    }
+
+    #[cfg(unix)]
+    fn error_response_payload(code: &str, message: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.push(b'S');
+        payload.extend_from_slice(b"ERROR\0");
+        payload.push(b'C');
+        payload.extend_from_slice(code.as_bytes());
+        payload.push(0);
+        payload.push(b'M');
+        payload.extend_from_slice(message.as_bytes());
+        payload.push(0);
+        payload.push(0);
+        payload
+    }
+
+    #[cfg(unix)]
+    fn push_command_complete(driver: &mut PgDriver, tag: &str) {
+        let mut payload = Vec::with_capacity(tag.len() + 1);
+        payload.extend_from_slice(tag.as_bytes());
+        payload.push(0);
+        push_backend_frame(driver, b'C', &payload);
+    }
+
+    #[cfg(unix)]
+    fn push_text_row_description(driver: &mut PgDriver, name: &str) {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1i16.to_be_bytes());
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&0i16.to_be_bytes());
+        payload.extend_from_slice(&crate::protocol::types::oid::TEXT.to_be_bytes());
+        payload.extend_from_slice(&(-1i16).to_be_bytes());
+        payload.extend_from_slice(&(-1i32).to_be_bytes());
+        payload.extend_from_slice(&0i16.to_be_bytes());
+        push_backend_frame(driver, b'T', &payload);
+    }
+
+    #[cfg(unix)]
+    fn push_single_column_data_row(driver: &mut PgDriver, data: &[u8]) {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1i16.to_be_bytes());
+        payload.extend_from_slice(&(data.len() as i32).to_be_bytes());
+        payload.extend_from_slice(data);
+        push_backend_frame(driver, b'D', &payload);
+    }
+
+    #[cfg(unix)]
+    fn prepared_ast_for_sql(sql: &str) -> PreparedAstQuery {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};

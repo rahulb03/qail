@@ -399,3 +399,137 @@ pub fn encode_conditions_to_filter(
         }
 
         // Convert operator and value to Qdrant filter clause
+        let clause = match (&cond.op, &cond.value) {
+            // Match (equality)
+            (Operator::Eq, Value::String(s)) => json!({
+                "key": key,
+                "match": { "value": s }
+            }),
+            (Operator::Eq, Value::Uuid(u)) => json!({
+                "key": key,
+                "match": { "value": u.to_string() }
+            }),
+            (Operator::Eq, Value::Int(n)) => json!({
+                "key": key,
+                "match": { "value": n }
+            }),
+            (Operator::Eq, Value::Bool(b)) => json!({
+                "key": key,
+                "match": { "value": b }
+            }),
+            (Operator::Ne, Value::String(s)) => {
+                must_not_clauses.push(json!({
+                    "key": key,
+                    "match": { "value": s }
+                }));
+                continue;
+            }
+            (Operator::Ne, Value::Uuid(u)) => {
+                must_not_clauses.push(json!({
+                    "key": key,
+                    "match": { "value": u.to_string() }
+                }));
+                continue;
+            }
+            (Operator::Ne, Value::Int(n)) => {
+                must_not_clauses.push(json!({
+                    "key": key,
+                    "match": { "value": n }
+                }));
+                continue;
+            }
+            (Operator::Ne, Value::Bool(b)) => {
+                must_not_clauses.push(json!({
+                    "key": key,
+                    "match": { "value": b }
+                }));
+                continue;
+            }
+
+            // Range operators
+            (Operator::Gt, Value::Int(n)) => json!({
+                "key": key,
+                "range": { "gt": n }
+            }),
+            (Operator::Gt, Value::Float(f)) if f.is_finite() => json!({
+                "key": key,
+                "range": { "gt": f }
+            }),
+            (Operator::Gte, Value::Int(n)) => json!({
+                "key": key,
+                "range": { "gte": n }
+            }),
+            (Operator::Gte, Value::Float(f)) if f.is_finite() => json!({
+                "key": key,
+                "range": { "gte": f }
+            }),
+            (Operator::Lt, Value::Int(n)) => json!({
+                "key": key,
+                "range": { "lt": n }
+            }),
+            (Operator::Lt, Value::Float(f)) if f.is_finite() => json!({
+                "key": key,
+                "range": { "lt": f }
+            }),
+            (Operator::Lte, Value::Int(n)) => json!({
+                "key": key,
+                "range": { "lte": n }
+            }),
+            (Operator::Lte, Value::Float(f)) if f.is_finite() => json!({
+                "key": key,
+                "range": { "lte": f }
+            }),
+
+            // In / NotIn (array membership)
+            (Operator::In, Value::Array(arr)) => {
+                let Some(values) = values_to_json(arr) else {
+                    return impossible_filter();
+                };
+                json!({
+                    "key": key,
+                    "match": { "any": values }
+                })
+            }
+            (Operator::NotIn, Value::Array(arr)) => {
+                let Some(values) = values_to_json(arr) else {
+                    return impossible_filter();
+                };
+                must_not_clauses.push(json!({
+                    "key": key,
+                    "match": { "any": values }
+                }));
+                continue;
+            }
+
+            // IsNull / IsNotNull
+            (Operator::IsNull, Value::Null | Value::NullUuid) => json!({
+                "is_null": { "key": key }
+            }),
+            (Operator::IsNotNull, Value::Null | Value::NullUuid) => {
+                must_not_clauses.push(json!({
+                    "is_null": { "key": key }
+                }));
+                continue;
+            }
+
+            // Text/keyword match with contains
+            (Operator::Contains | Operator::Like, Value::String(s)) if !s.trim().is_empty() => {
+                json!({
+                    "key": key,
+                    "match": { "text": s }
+                })
+            }
+            (Operator::NotLike, Value::String(s)) if !s.trim().is_empty() => {
+                must_not_clauses.push(json!({
+                    "key": key,
+                    "match": { "text": s }
+                }));
+                continue;
+            }
+
+            _ => return impossible_filter(),
+        };
+
+        clauses.push(clause);
+    }
+
