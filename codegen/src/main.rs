@@ -364,3 +364,125 @@ fn parse_named_fields(body: &str) -> Vec<StructField> {
         .filter_map(|entry| {
             let (doc, core) = split_doc_prefix(entry);
             if core.is_empty() {
+                return None;
+            }
+
+            let core = strip_visibility_prefix(core.trim());
+            let colon_idx = find_top_level_char(core, ':')?;
+            let name = core[..colon_idx].trim();
+            let ty = normalize_type(core[colon_idx + 1..].trim());
+
+            if name.is_empty() || ty.is_empty() {
+                None
+            } else {
+                Some(StructField {
+                    name: name.to_string(),
+                    doc,
+                    ty,
+                })
+            }
+        })
+        .collect()
+}
+
+fn split_doc_prefix(entry: &str) -> (String, String) {
+    let mut docs = Vec::new();
+    let mut body_lines = Vec::new();
+    let mut in_prefix = true;
+
+    for line in entry.lines() {
+        let trimmed = line.trim_start();
+        if in_prefix && trimmed.starts_with("///") {
+            docs.push(trimmed.trim_start_matches("///").trim().to_string());
+            continue;
+        }
+        if in_prefix && (trimmed.starts_with("#[") || trimmed.is_empty()) {
+            continue;
+        }
+        in_prefix = false;
+        body_lines.push(line);
+    }
+
+    (
+        join_doc_lines(&docs),
+        body_lines.join("\n").trim().to_string(),
+    )
+}
+
+fn strip_visibility_prefix(mut s: &str) -> &str {
+    s = s.trim_start();
+    if let Some(rest) = s.strip_prefix("pub ") {
+        return rest.trim_start();
+    }
+    if let Some(rest) = s.strip_prefix("pub(")
+        && let Some(close) = rest.find(')')
+    {
+        return rest[close + 1..].trim_start();
+    }
+    s
+}
+
+fn normalize_type(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(" < ", "<")
+        .replace("< ", "<")
+        .replace(" <", "<")
+        .replace(" > ", ">")
+        .replace("> ", ">")
+        .replace(" >", ">")
+        .replace(" :: ", "::")
+        .replace(":: ", "::")
+        .replace(" ::", "::")
+}
+
+fn split_top_level_entries(text: &str, delim: char) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut angle = 0i32;
+    let mut in_string = false;
+    let mut in_line_comment = false;
+    let mut block_comment_depth = 0usize;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if in_line_comment {
+            if bytes[i] == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if block_comment_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_comment_depth = block_comment_depth.saturating_sub(1);
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_string {
+            if bytes[i] == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+

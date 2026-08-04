@@ -1696,3 +1696,216 @@ impl PolicyEngine {
         }
 
         let applicable_policies = self.applicable_policies(auth, table, op)?;
+        let (filters, has_unrestricted_policy) =
+            self.policy_filters_for(auth, &applicable_policies, table, false)?;
+        if has_unrestricted_policy || filters.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        Ok(vec![Cage {
+            kind: CageKind::Filter,
+            conditions: filters,
+            logical_op: LogicalOp::Or,
+        }])
+    }
+
+    fn apply_value_subquery_policies(
+        &self,
+        auth: &AuthContext,
+        value: &mut Value,
+    ) -> Result<(), GatewayError> {
+        match value {
+            Value::Array(values) => {
+                for value in values {
+                    self.apply_value_subquery_policies(auth, value)?;
+                }
+            }
+            Value::Subquery(query) => self.apply_policies_inner(auth, query)?,
+            Value::Expr(expr) => self.apply_expr_subquery_policies(auth, expr)?,
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    fn apply_condition_subquery_policies(
+        &self,
+        auth: &AuthContext,
+        condition: &mut Condition,
+    ) -> Result<(), GatewayError> {
+        self.apply_expr_subquery_policies(auth, &mut condition.left)?;
+        self.apply_value_subquery_policies(auth, &mut condition.value)
+    }
+
+    fn apply_expr_subquery_policies(
+        &self,
+        auth: &AuthContext,
+        expr: &mut Expr,
+    ) -> Result<(), GatewayError> {
+        match expr {
+            Expr::Aggregate {
+                filter,
+                args,
+                order_by,
+                within_group,
+                ..
+            } => {
+                for expr in args {
+                    self.apply_expr_subquery_policies(auth, expr)?;
+                }
+                for condition in filter.iter_mut().flatten() {
+                    self.apply_condition_subquery_policies(auth, condition)?;
+                }
+                for cage in order_by.iter_mut().chain(within_group.iter_mut()) {
+                    for condition in &mut cage.conditions {
+                        self.apply_condition_subquery_policies(auth, condition)?;
+                    }
+                }
+            }
+            Expr::Cast { expr, .. } | Expr::Mod { col: expr, .. } | Expr::Collate { expr, .. } => {
+                self.apply_expr_subquery_policies(auth, expr)?;
+            }
+            Expr::Window {
+                params,
+                filter,
+                order,
+                ..
+            } => {
+                for expr in params {
+                    self.apply_expr_subquery_policies(auth, expr)?;
+                }
+                for condition in filter.iter_mut().flatten() {
+                    self.apply_condition_subquery_policies(auth, condition)?;
+                }
+                for cage in order {
+                    for condition in &mut cage.conditions {
+                        self.apply_condition_subquery_policies(auth, condition)?;
+                    }
+                }
+            }
+            Expr::Case {
+                when_clauses,
+                else_value,
+                ..
+            } => {
+                for (condition, then_expr) in when_clauses {
+                    self.apply_condition_subquery_policies(auth, condition)?;
+                    self.apply_expr_subquery_policies(auth, then_expr)?;
+                }
+                if let Some(expr) = else_value {
+                    self.apply_expr_subquery_policies(auth, expr)?;
+                }
+            }
+            Expr::FunctionCall { args, .. } => {
+                for expr in args {
+                    self.apply_expr_subquery_policies(auth, expr)?;
+                }
+            }
+            Expr::SpecialFunction { args, .. } => {
+                for (_, expr) in args {
+                    self.apply_expr_subquery_policies(auth, expr)?;
+                }
+            }
+            Expr::Binary { left, right, .. } => {
+                self.apply_expr_subquery_policies(auth, left)?;
+                self.apply_expr_subquery_policies(auth, right)?;
+            }
+            Expr::Literal(value) => self.apply_value_subquery_policies(auth, value)?,
+            Expr::ArrayConstructor { elements, .. } | Expr::RowConstructor { elements, .. } => {
+                for expr in elements {
+                    self.apply_expr_subquery_policies(auth, expr)?;
+                }
+            }
+            Expr::Subscript { expr, index, .. } => {
+                self.apply_expr_subquery_policies(auth, expr)?;
+                self.apply_expr_subquery_policies(auth, index)?;
+            }
+            Expr::ArraySlice {
+                expr, lower, upper, ..
+            } => {
+                self.apply_expr_subquery_policies(auth, expr)?;
+                for bound in [lower, upper].into_iter().flatten() {
+                    self.apply_expr_subquery_policies(auth, bound)?;
+                }
+            }
+            Expr::FieldAccess { expr, .. } | Expr::FunctionArg { value: expr, .. } => {
+                self.apply_expr_subquery_policies(auth, expr)?
+            }
+            Expr::Subquery { query, .. } | Expr::Exists { query, .. } => {
+                self.apply_policies_inner(auth, query)?;
+            }
+            Expr::Star
+            | Expr::Named(_)
+            | Expr::Aliased { .. }
+            | Expr::Def { .. }
+            | Expr::JsonAccess { .. }
+            | Expr::Default => {}
+        }
+
+        Ok(())
+    }
+
+    fn apply_embedded_subquery_policies(
+        &self,
+        auth: &AuthContext,
+        cmd: &mut Qail,
+    ) -> Result<(), GatewayError> {
+        for expr in &mut cmd.columns {
+            self.apply_expr_subquery_policies(auth, expr)?;
+        }
+        for expr in &mut cmd.distinct_on {
+            self.apply_expr_subquery_policies(auth, expr)?;
+        }
+        if let Some(returning) = &mut cmd.returning {
+            for expr in returning {
+                self.apply_expr_subquery_policies(auth, expr)?;
+            }
+        }
+        for cage in &mut cmd.cages {
+            for condition in &mut cage.conditions {
+                self.apply_condition_subquery_policies(auth, condition)?;
+            }
+        }
+        for condition in &mut cmd.having {
+            self.apply_condition_subquery_policies(auth, condition)?;
+        }
+        for join in &mut cmd.joins {
+            if let Some(conditions) = &mut join.on {
+                for condition in conditions {
+                    self.apply_condition_subquery_policies(auth, condition)?;
+                }
+            }
+        }
+        if let Some(on_conflict) = &mut cmd.on_conflict
+            && let qail_core::ast::ConflictAction::DoUpdate { assignments } =
+                &mut on_conflict.action
+        {
+            for (_, expr) in assignments {
+                self.apply_expr_subquery_policies(auth, expr)?;
+            }
+        }
+        if let Some(merge) = &mut cmd.merge {
+            if let MergeSource::Query { query, .. } = &mut merge.source {
+                self.apply_policies_inner(auth, query)?;
+            }
+            for condition in &mut merge.on {
+                self.apply_condition_subquery_policies(auth, condition)?;
+            }
+            for clause in &mut merge.clauses {
+                for condition in &mut clause.condition {
+                    self.apply_condition_subquery_policies(auth, condition)?;
+                }
+                match &mut clause.action {
+                    MergeAction::Update { assignments } => {
+                        for (_, expr) in assignments {
+                            self.apply_expr_subquery_policies(auth, expr)?;
+                        }
+                    }
+                    MergeAction::Insert { values, .. } => {
+                        for expr in values {
+                            self.apply_expr_subquery_policies(auth, expr)?;
+                        }
+                    }
+                    MergeAction::Delete | MergeAction::DoNothing => {}
+                }
+            }

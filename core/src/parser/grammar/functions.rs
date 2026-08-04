@@ -316,3 +316,109 @@ fn parse_filter_conditions(input: &str) -> IResult<&str, Vec<Condition>> {
                         .parse(input)?;
                 let (input, _) = multispace0(input)?;
                 let (input, _) = char(')').parse(input)?;
+                if values.is_empty() {
+                    return Err(nom::Err::Error(nom::error::Error::new(
+                        input,
+                        nom::error::ErrorKind::SeparatedList,
+                    )));
+                }
+                (input, Value::Array(values))
+            } else {
+                parse_value(input)?
+            }
+        } else if op.is_range() {
+            let (input, min_val) = parse_value(input)?;
+            let (input, _) = multispace1(input)?;
+            let (input, _) = tag_no_case("and").parse(input)?;
+            let (input, _) = multispace1(input)?;
+            let (input, max_val) = parse_value(input)?;
+            // Store as array with 2 elements [min, max]
+            (input, Value::Array(vec![min_val, max_val]))
+        } else {
+            // Try parsing as expression first (for now() - 24h type syntax)
+            parse_filter_value(input)?
+        };
+
+        conditions.push(Condition {
+            left: Expr::Named(col.to_string()),
+            op,
+            value,
+            is_array_unnest: false,
+        });
+
+        current_input = input;
+
+        let and_result: IResult<&str, _> = preceded(
+            (multispace0, tag_no_case("and"), multispace1),
+            peek(parse_identifier),
+        )
+        .parse(current_input);
+
+        if let Ok((_next_input, _)) = and_result {
+            // Skip the AND keyword and trailing whitespace
+            let (next_input, _) = multispace0(current_input)?;
+            let (next_input, _) = tag_no_case("and").parse(next_input)?;
+            let (next_input, _) = multispace1(next_input)?;
+            current_input = next_input;
+        } else {
+            break;
+        }
+    }
+
+    Ok((current_input, conditions))
+}
+
+/// Parse a value in FILTER condition that can be either a simple value or an expression
+/// like `now() - 24h`. Converts expressions to Value::Function with SQL representation.
+fn parse_filter_value(input: &str) -> IResult<&str, Value> {
+    // First try simple value (but NOT interval - we want full expression parsing for that)
+    // Try parsing just string, int, float, bool, null, params first
+    if let Ok((remaining, val)) = parse_value(input) {
+        // If it's an interval, we still want the proper SQL format
+        if let Value::Interval { amount, unit } = val {
+            return Ok((
+                remaining,
+                Value::Function(format!("INTERVAL '{} {}'", amount, unit)),
+            ));
+        }
+
+        // If it's a function or other complex value, we need expression parsing
+        if !matches!(val, Value::Function(_)) {
+            return Ok((remaining, val));
+        }
+    }
+
+    // Try parsing as a full expression (handles now() - 24h correctly)
+    // We parse as expression and then convert to SQL string representation
+    // Need to parse until we hit a boundary (AND, ))
+    let mut end_pos = 0;
+    let mut paren_depth = 0;
+
+    for (i, c) in input.char_indices() {
+        match c {
+            '(' => paren_depth += 1,
+            ')' => {
+                if paren_depth == 0 {
+                    end_pos = i;
+                    break;
+                }
+                paren_depth -= 1;
+            }
+            _ => {}
+        }
+
+        if paren_depth == 0 && i > 0 {
+            let remaining = &input[i..];
+            if remaining.len() >= 4 {
+                let potential_and = &remaining[..4].to_lowercase();
+                if potential_and.starts_with("and ")
+                    || potential_and.starts_with("and\t")
+                    || potential_and.starts_with("and\n")
+                {
+                    end_pos = i;
+                    break;
+                }
+            }
+        }
+    }
+

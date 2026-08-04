@@ -301,3 +301,104 @@ fn error_code_connection_errors_are_503() {
         "QDRANT_CONNECTION_ERROR",
         "BINARY_REQUIRES_ALLOW_LIST",
     ] {
+        let err = ApiError::with_code(code, "test");
+        assert_eq!(
+            err.status_code(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{} should be 503",
+            code
+        );
+    }
+}
+
+#[test]
+fn pool_backpressure_response_includes_retry_and_metadata_headers() {
+    let err = ApiError::with_code(
+        "POOL_BACKPRESSURE",
+        crate::db_backpressure::POOL_BACKPRESSURE_MSG_TENANT,
+    );
+    let response = err.into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get("x-qail-backpressure-scope")
+            .and_then(|v| v.to_str().ok()),
+        Some("tenant")
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get("x-qail-backpressure-reason")
+            .and_then(|v| v.to_str().ok()),
+        Some("tenant_waiters_exceeded")
+    );
+}
+
+#[test]
+fn pool_backpressure_unknown_message_falls_back_to_unknown_metadata() {
+    let err = ApiError::with_code("POOL_BACKPRESSURE", "Queue saturated");
+    let response = err.into_response();
+    assert_eq!(
+        response
+            .headers()
+            .get("x-qail-backpressure-scope")
+            .and_then(|v| v.to_str().ok()),
+        Some("unknown")
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get("x-qail-backpressure-reason")
+            .and_then(|v| v.to_str().ok()),
+        Some("queue_saturated")
+    );
+}
+
+#[test]
+fn error_code_batch_too_large_is_413() {
+    let err = ApiError::bad_request("BATCH_TOO_LARGE", "test");
+    assert_eq!(err.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[test]
+fn error_code_payload_too_large_is_413() {
+    let err = ApiError::bad_request("PAYLOAD_TOO_LARGE", "test");
+    assert_eq!(err.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[test]
+fn error_code_qdrant_disabled_is_501() {
+    let err = ApiError::bad_request("QDRANT_DISABLED", "test");
+    assert_eq!(err.status_code(), StatusCode::NOT_IMPLEMENTED);
+}
+
+#[test]
+fn error_code_internal_errors_are_500() {
+    for code in [
+        "INTERNAL_ERROR",
+        "TXN_ERROR",
+        "QDRANT_ERROR",
+        "TENANT_BOUNDARY_VIOLATION",
+    ] {
+        let err = ApiError::with_code(code, "test");
+        assert_eq!(
+            err.status_code(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{} should be 500",
+            code
+        );
+    }
+}
+
+#[test]
+fn error_code_unknown_falls_back_to_500() {
+    let err = ApiError::with_code("TOTALLY_UNKNOWN_CODE", "test");
+    assert_eq!(
