@@ -694,3 +694,119 @@ mod tests {
 
         let mut skipped = std::collections::BTreeSet::new();
         let scoped = schema_for_live_table_index_diff(schema, &mut skipped);
+
+        assert!(scoped.tables.contains_key("users"));
+        assert_eq!(scoped.indexes.len(), 1);
+        assert!(scoped.comments.is_empty());
+        assert!(scoped.enums.is_empty());
+        assert!(scoped.extensions.is_empty());
+        assert!(scoped.functions.is_empty());
+        assert!(scoped.grants.is_empty());
+        assert!(scoped.policies.is_empty());
+        assert!(scoped.resources.is_empty());
+        assert!(scoped.sequences.is_empty());
+        assert!(scoped.triggers.is_empty());
+        assert!(scoped.views.is_empty());
+        assert_eq!(
+            skipped.into_iter().collect::<Vec<_>>(),
+            vec![
+                "comments",
+                "enums",
+                "extensions",
+                "functions",
+                "grants",
+                "policies",
+                "resources",
+                "sequences",
+                "triggers",
+                "views",
+            ]
+        );
+    }
+
+    #[test]
+    fn rls_coverage_counts_scoped_queries_only_on_rls_tables() {
+        let schema = qail_core::build::Schema::parse(
+            r#"
+table orders rls {
+  id uuid primary_key
+}
+table audit_log {
+  id uuid primary_key
+}
+"#,
+        )
+        .expect("schema should parse");
+        let usages = vec![
+            usage("orders", true),
+            usage("orders", false),
+            usage("audit_log", true),
+        ];
+
+        let stats = rls_coverage_stats(&schema, &usages).expect("orders is RLS-enabled");
+        assert_eq!(
+            stats,
+            RlsCoverageStats {
+                scoped: 1,
+                total_on_rls_tables: 2,
+                percent: 50,
+            }
+        );
+    }
+
+    #[test]
+    fn rls_coverage_is_absent_when_no_queries_target_rls_tables() {
+        let schema = qail_core::build::Schema::parse(
+            r#"
+table audit_log {
+  id uuid primary_key
+}
+"#,
+        )
+        .expect("schema should parse");
+        let usages = vec![usage("audit_log", true)];
+
+        assert!(rls_coverage_stats(&schema, &usages).is_none());
+    }
+
+    #[test]
+    fn rls_coverage_counts_public_qualified_source_tables() {
+        let schema = qail_core::build::Schema::parse(
+            r#"
+table orders rls {
+  id uuid primary_key
+}
+"#,
+        )
+        .expect("schema should parse");
+        let usages = vec![usage("orders", true), usage("public.orders", false)];
+
+        let stats = rls_coverage_stats(&schema, &usages).expect("orders is RLS-enabled");
+        assert_eq!(
+            stats,
+            RlsCoverageStats {
+                scoped: 1,
+                total_on_rls_tables: 2,
+                percent: 50,
+            }
+        );
+    }
+
+    #[test]
+    fn check_schema_fails_when_source_query_has_schema_error() {
+        let dir = unique_temp_dir("source_schema_error");
+        let src_dir = dir.join("src");
+        fs::create_dir_all(&src_dir).expect("create source dir");
+        let schema_path = dir.join("schema.qail");
+        fs::write(
+            &schema_path,
+            "table users {\n  id uuid primary_key\n  email text\n}\n",
+        )
+        .expect("write schema");
+        fs::write(
+            src_dir.join("main.rs"),
+            r#"
+fn demo() {
+    let _query = Qail::get("usres").columns(["id", "email"]);
+}
+"#,

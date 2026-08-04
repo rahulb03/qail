@@ -4818,3 +4818,605 @@ mod tests {
                                 std::time::Duration::from_secs(7200),
                             )],
                         )],
+                        vec![WorkflowStep::log("Standard customer")],
+                    ),
+                    WorkflowStep::notify(ChannelKind::Email, "booking_confirmed", "customer.email"),
+                    WorkflowStep::transition("resolved"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-nested-branch-wait", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({
+                "tier": "vip",
+                "email": "guest@example.com"
+            }),
+        );
+
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+        assert_eq!(ctx.current_state, "active");
+
+        let notifs = executor.notifications.lock().unwrap();
+        assert!(
+            notifs.is_empty(),
+            "steps after a nested branch Wait must not execute"
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_resume_rejects_reordered_branch_definition() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("branch_reorder_source")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![WorkflowStep::branch(
+                    "customer.tier",
+                    vec![
+                        (
+                            "vip",
+                            vec![
+                                WorkflowStep::wait(
+                                    "approved",
+                                    std::time::Duration::from_secs(3600),
+                                ),
+                                WorkflowStep::notify(
+                                    ChannelKind::Email,
+                                    "vip_approved",
+                                    "customer.email",
+                                ),
+                            ],
+                        ),
+                        (
+                            "standard",
+                            vec![
+                                WorkflowStep::wait(
+                                    "approved",
+                                    std::time::Duration::from_secs(3600),
+                                ),
+                                WorkflowStep::notify(
+                                    ChannelKind::Email,
+                                    "standard_approved",
+                                    "customer.email",
+                                ),
+                            ],
+                        ),
+                    ],
+                    vec![],
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-branch-reorder", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({
+                "tier": "vip",
+                "email": "guest@example.com"
+            }),
+        );
+
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+
+        let drifted_wf = WorkflowDefinition::new("branch_reorder_source")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![WorkflowStep::branch(
+                    "customer.tier",
+                    vec![
+                        (
+                            "standard",
+                            vec![
+                                WorkflowStep::wait(
+                                    "approved",
+                                    std::time::Duration::from_secs(3600),
+                                ),
+                                WorkflowStep::notify(
+                                    ChannelKind::Email,
+                                    "standard_approved",
+                                    "customer.email",
+                                ),
+                            ],
+                        ),
+                        (
+                            "vip",
+                            vec![
+                                WorkflowStep::wait(
+                                    "approved",
+                                    std::time::Duration::from_secs(3600),
+                                ),
+                                WorkflowStep::notify(
+                                    ChannelKind::Email,
+                                    "vip_approved",
+                                    "customer.email",
+                                ),
+                            ],
+                        ),
+                    ],
+                    vec![],
+                )],
+            );
+
+        let err = resume_workflow(
+            &executor,
+            &drifted_wf,
+            "wf-branch-reorder",
+            serde_json::json!({"event": "approved"}),
+        )
+        .await
+        .expect_err("branch definition reorder must not silently resume wrong arm");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("Invalid workflow resume cursor"));
+                assert!(msg.contains("standard"));
+                assert!(msg.contains("vip"));
+            }
+            other => panic!("expected invalid cursor error, got {other:?}"),
+        }
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "drifted resume must fail before sending the wrong branch notification"
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_resume_rejects_default_branch_drift() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("branch_default_source")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![WorkflowStep::branch(
+                    "customer.tier",
+                    vec![(
+                        "vip",
+                        vec![WorkflowStep::notify(
+                            ChannelKind::Email,
+                            "vip",
+                            "customer.email",
+                        )],
+                    )],
+                    vec![
+                        WorkflowStep::wait("approved", std::time::Duration::from_secs(3600)),
+                        WorkflowStep::notify(ChannelKind::Email, "default", "customer.email"),
+                    ],
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-branch-default-drift", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({
+                "tier": "gold",
+                "email": "guest@example.com"
+            }),
+        );
+
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+
+        let drifted_wf = WorkflowDefinition::new("branch_default_source")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![WorkflowStep::branch(
+                    "customer.tier",
+                    vec![
+                        (
+                            "vip",
+                            vec![WorkflowStep::notify(
+                                ChannelKind::Email,
+                                "vip",
+                                "customer.email",
+                            )],
+                        ),
+                        (
+                            "gold",
+                            vec![WorkflowStep::notify(
+                                ChannelKind::Email,
+                                "gold",
+                                "customer.email",
+                            )],
+                        ),
+                    ],
+                    vec![
+                        WorkflowStep::wait("approved", std::time::Duration::from_secs(3600)),
+                        WorkflowStep::notify(ChannelKind::Email, "default", "customer.email"),
+                    ],
+                )],
+            );
+
+        let err = resume_workflow(
+            &executor,
+            &drifted_wf,
+            "wf-branch-default-drift",
+            serde_json::json!({"event": "approved"}),
+        )
+        .await
+        .expect_err("default branch cursor must reject new matching branch arms");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("default branch cursor"));
+                assert!(msg.contains("gold"));
+            }
+            other => panic!("expected invalid cursor error, got {other:?}"),
+        }
+        assert!(executor.notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_workflow_pauses_at_nested_for_each_wait() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("nested_for_each_wait")
+            .initial_state("active")
+            .transition(
+                "active",
+                "resolved",
+                vec![
+                    WorkflowStep::for_each(
+                        "operators",
+                        vec![
+                            WorkflowStep::wait(
+                                "operator_accept",
+                                std::time::Duration::from_secs(3600),
+                            ),
+                            WorkflowStep::notify(ChannelKind::WhatsApp, "after_wait", "item.phone"),
+                        ],
+                    ),
+                    WorkflowStep::transition("resolved"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-nested-for-each-wait", "active");
+        ctx.set(
+            "operators",
+            serde_json::json!([
+                {"name": "Captain A", "phone": "+628111"},
+                {"name": "Captain B", "phone": "+628222"}
+            ]),
+        );
+
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+        assert_eq!(ctx.current_state, "active");
+
+        let notifs = executor.notifications.lock().unwrap();
+        assert!(
+            notifs.is_empty(),
+            "steps after a nested for_each Wait must not execute"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_workflow_resumes_for_each_after_wait_without_replaying_items() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("for_each_resume")
+            .initial_state("active")
+            .transition(
+                "active",
+                "resolved",
+                vec![
+                    WorkflowStep::for_each(
+                        "operators",
+                        vec![
+                            WorkflowStep::notify(
+                                ChannelKind::WhatsApp,
+                                "before_wait",
+                                "item.phone",
+                            ),
+                            WorkflowStep::wait(
+                                "operator_accept",
+                                std::time::Duration::from_secs(3600),
+                            ),
+                            WorkflowStep::notify(ChannelKind::WhatsApp, "after_wait", "item.phone"),
+                        ],
+                    ),
+                    WorkflowStep::transition("resolved"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-for-each-resume", "active");
+        ctx.set(
+            "operators",
+            serde_json::json!([
+                {"name": "Captain A", "phone": "+628111"},
+                {"name": "Captain B", "phone": "+628222"}
+            ]),
+        );
+
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+        assert!(
+            ctx.cursor.is_some(),
+            "first pause should persist a resume cursor"
+        );
+
+        {
+            let notifs = executor.notifications.lock().unwrap();
+            assert_eq!(
+                notifs.as_slice(),
+                &[("+628111".to_string(), "before_wait".to_string())]
+            );
+        }
+
+        let result = resume_workflow(
+            &executor,
+            &wf,
+            "wf-for-each-resume",
+            serde_json::json!({"event": "operator_accept", "accepted": true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "active");
+
+        {
+            let notifs = executor.notifications.lock().unwrap();
+            assert_eq!(
+                notifs.as_slice(),
+                &[
+                    ("+628111".to_string(), "before_wait".to_string()),
+                    ("+628111".to_string(), "after_wait".to_string()),
+                    ("+628222".to_string(), "before_wait".to_string()),
+                ],
+                "resume must continue within the active item and must not replay item 0"
+            );
+        }
+
+        let result = resume_workflow(
+            &executor,
+            &wf,
+            "wf-for-each-resume",
+            serde_json::json!({"event": "operator_accept", "accepted": true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "resolved");
+
+        let notifs = executor.notifications.lock().unwrap();
+        assert_eq!(
+            notifs.as_slice(),
+            &[
+                ("+628111".to_string(), "before_wait".to_string()),
+                ("+628111".to_string(), "after_wait".to_string()),
+                ("+628222".to_string(), "before_wait".to_string()),
+                ("+628222".to_string(), "after_wait".to_string()),
+            ],
+            "each side effect should run exactly once per operator"
+        );
+
+        let saved = executor.saved_state.lock().unwrap();
+        let saved = saved.as_ref().expect("final state should be saved");
+        assert_eq!(saved.current_state, "resolved");
+        assert!(
+            saved.cursor.is_none(),
+            "completed workflow should not retain a resume cursor"
+        );
+    }
+
+    #[tokio::test]
+    async fn for_each_resume_rejects_reordered_items_before_notification() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("for_each_reorder_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "resolved",
+                vec![
+                    WorkflowStep::for_each(
+                        "operators",
+                        vec![
+                            WorkflowStep::wait(
+                                "operator_accept",
+                                std::time::Duration::from_secs(3600),
+                            ),
+                            WorkflowStep::notify(ChannelKind::WhatsApp, "accepted", "item.phone"),
+                        ],
+                    ),
+                    WorkflowStep::transition("resolved"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-for-each-reorder", "active");
+        ctx.set(
+            "operators",
+            serde_json::json!([
+                {"name": "Captain A", "phone": "+628111"},
+                {"name": "Captain B", "phone": "+628222"}
+            ]),
+        );
+
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+
+        {
+            let mut saved = executor.saved_state.lock().unwrap();
+            let saved = saved.as_mut().expect("paused state should be saved");
+            saved.set(
+                "operators",
+                serde_json::json!([
+                    {"name": "Captain B", "phone": "+628222"},
+                    {"name": "Captain A", "phone": "+628111"}
+                ]),
+            );
+        }
+
+        let err = resume_workflow(
+            &executor,
+            &wf,
+            "wf-for-each-reorder",
+            serde_json::json!({"event": "operator_accept"}),
+        )
+        .await
+        .expect_err("reordered operator list must not resume on the wrong item");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("Invalid workflow resume cursor"), "got: {msg}");
+                assert!(msg.contains("for_each cursor item"), "got: {msg}");
+                assert!(msg.contains("changed"), "got: {msg}");
+            }
+            other => panic!("expected invalid cursor error, got {other:?}"),
+        }
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "wrong operator must not receive the post-wait notification"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_for_each_cursor_is_rejected_before_notification() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("legacy_for_each_cursor_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "resolved",
+                vec![
+                    WorkflowStep::for_each(
+                        "operators",
+                        vec![
+                            WorkflowStep::wait(
+                                "operator_accept",
+                                std::time::Duration::from_secs(3600),
+                            ),
+                            WorkflowStep::notify(ChannelKind::WhatsApp, "accepted", "item.phone"),
+                        ],
+                    ),
+                    WorkflowStep::transition("resolved"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-legacy-for-each-cursor", "active");
+        ctx.set(
+            "operators",
+            serde_json::json!([
+                {"name": "Captain A", "phone": "+628111"},
+                {"name": "Captain B", "phone": "+628222"}
+            ]),
+        );
+        ctx.set_cursor(WorkflowCursor {
+            state: "active".to_string(),
+            frames: vec![
+                WorkflowCursorFrame::Steps { index: 0 },
+                WorkflowCursorFrame::ForEach {
+                    item_index: 1,
+                    index: 1,
+                },
+            ],
+            wait: Some(WorkflowPendingWait {
+                event: "operator_accept".to_string(),
+                deadline_at: Utc::now() + chrono::Duration::hours(1),
+                on_timeout: vec![],
+            }),
+        });
+        executor.save_state(&ctx).await.unwrap();
+
+        let err = resume_workflow(
+            &executor,
+            &wf,
+            "wf-legacy-for-each-cursor",
+            serde_json::json!({"event": "operator_accept"}),
+        )
+        .await
+        .expect_err("legacy for_each cursors must fail closed");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("Invalid workflow resume cursor"), "got: {msg}");
+                assert!(msg.contains("legacy for_each cursor"), "got: {msg}");
+            }
+            other => panic!("expected invalid cursor error, got {other:?}"),
+        }
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "legacy cursor must not resume onto an unverified loop item"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_nested_for_each_restores_outer_item_binding() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("nested_for_each_items")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::for_each(
+                        "operators",
+                        vec![
+                            WorkflowStep::for_each(
+                                "tasks",
+                                vec![WorkflowStep::notify(
+                                    ChannelKind::WhatsApp,
+                                    "task",
+                                    "item.phone",
+                                )],
+                            ),
+                            WorkflowStep::notify(ChannelKind::WhatsApp, "summary", "item.phone"),
+                        ],
+                    ),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-nested-items", "active");
+        ctx.set(
+            "operators",
+            serde_json::json!([
+                {"name": "Captain A", "phone": "+628111"},
+                {"name": "Captain B", "phone": "+628222"}
+            ]),
+        );
+        ctx.set(
+            "tasks",
+            serde_json::json!([
+                {"name": "Task 1", "phone": "+629999"}
+            ]),
+        );
+
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "done");
+
+        let notifs = executor.notifications.lock().unwrap();
+        assert_eq!(
+            notifs.as_slice(),
+            &[
+                ("+629999".to_string(), "task".to_string()),
+                ("+628111".to_string(), "summary".to_string()),
+                ("+629999".to_string(), "task".to_string()),
+                ("+628222".to_string(), "summary".to_string()),
+            ],
+            "inner ForEach must not delete the outer item binding"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_nested_for_each_wait_restores_item_binding_across_resume() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("nested_for_each_wait_items")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::for_each(
+                        "operators",
+                        vec![
