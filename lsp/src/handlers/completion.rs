@@ -317,3 +317,110 @@ fn rust_statement_start_before(content: &str, offset: usize) -> usize {
                 }
             }
             LexState::String { escaped } => {
+                if escaped {
+                    state = LexState::String { escaped: false };
+                } else if bytes[i] == b'\\' {
+                    state = LexState::String { escaped: true };
+                } else if bytes[i] == b'"' {
+                    state = LexState::Code;
+                }
+                i += 1;
+            }
+            LexState::Char { escaped } => {
+                if escaped {
+                    state = LexState::Char { escaped: false };
+                } else if bytes[i] == b'\\' {
+                    state = LexState::Char { escaped: true };
+                } else if bytes[i] == b'\'' {
+                    state = LexState::Code;
+                }
+                i += 1;
+            }
+            LexState::RawString { hashes } => {
+                if bytes[i] == b'"' && rust_raw_string_closes(bytes, i, hashes, limit) {
+                    state = LexState::Code;
+                    i += 1 + hashes;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    stmt_start
+}
+
+fn starts_with_bytes(haystack: &[u8], idx: usize, needle: &[u8]) -> bool {
+    haystack
+        .get(idx..idx.saturating_add(needle.len()))
+        .is_some_and(|s| s == needle)
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn rust_raw_string_start(bytes: &[u8], i: usize, limit: usize) -> Option<(usize, usize)> {
+    let raw_idx = if bytes.get(i) == Some(&b'r') {
+        i
+    } else if matches!(bytes.get(i), Some(b'b' | b'c')) && bytes.get(i + 1) == Some(&b'r') {
+        i + 1
+    } else {
+        return None;
+    };
+
+    let mut j = raw_idx + 1;
+    let mut hashes = 0;
+    while j < limit && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+
+    (j < limit && bytes[j] == b'"').then_some((j + 1, hashes))
+}
+
+fn rust_raw_string_closes(bytes: &[u8], quote_idx: usize, hashes: usize, limit: usize) -> bool {
+    quote_idx + 1 + hashes <= limit
+        && bytes[quote_idx + 1..quote_idx + 1 + hashes]
+            .iter()
+            .all(|b| *b == b'#')
+}
+
+fn rust_char_literal_end(bytes: &[u8], start: usize, limit: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'\'') {
+        return None;
+    }
+
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < limit {
+        match bytes[i] {
+            b'\n' | b'\r' if !escaped => return None,
+            b'\\' if !escaped => escaped = true,
+            b'\'' if !escaped => return (i > start + 1).then_some(i + 1),
+            _ => escaped = false,
+        }
+        i += 1;
+    }
+
+    None
+}
+
+fn push_qail_keyword_items(items: &mut Vec<CompletionItem>) {
+    for (keyword, doc) in QAIL_KEYWORDS {
+        items.push(CompletionItem {
+            label: keyword.to_string(),
+            kind: Some(CompletionItemKind::KEYWORD),
+            detail: Some(doc.to_string()),
+            insert_text: Some(format!("{} ", keyword)),
+            ..Default::default()
+        });
+    }
+}
+
+fn push_qail_operator_items(items: &mut Vec<CompletionItem>) {
+    for (op, doc) in QAIL_OPERATORS {
+        items.push(CompletionItem {
+            label: op.to_string(),
+            kind: Some(CompletionItemKind::OPERATOR),
+            detail: Some(doc.to_string()),
