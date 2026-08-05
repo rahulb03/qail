@@ -486,3 +486,126 @@ fn split_top_level_entries(text: &str, delim: char) -> Vec<&str> {
             continue;
         }
 
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_comment_depth = 1;
+            i += 2;
+            continue;
+        }
+
+        match bytes[i] {
+            b'"' => {
+                in_string = true;
+            }
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            b'{' => brace += 1,
+            b'}' => brace -= 1,
+            b'<' => angle += 1,
+            b'>' => angle -= 1,
+            _ => {}
+        }
+
+        if text.as_bytes()[i] == delim as u8
+            && paren == 0
+            && bracket == 0
+            && brace == 0
+            && angle == 0
+        {
+            out.push(&text[start..i]);
+            start = i + delim.len_utf8();
+        }
+
+        i += 1;
+    }
+
+    out.push(&text[start..]);
+    out
+}
+
+fn find_top_level_char(text: &str, target: char) -> Option<usize> {
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut angle = 0i32;
+    let mut in_string = false;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if in_string {
+            if bytes[i] == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match bytes[i] {
+            b'"' => in_string = true,
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            b'{' => brace += 1,
+            b'}' => brace -= 1,
+            b'<' => angle += 1,
+            b'>' => angle -= 1,
+            _ => {}
+        }
+
+        if bytes[i] == target as u8 && paren == 0 && bracket == 0 && brace == 0 && angle == 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_enclosed_content(text: &str, open: char, close: char) -> Option<(&str, usize)> {
+    let text = text.trim_start();
+    if !text.starts_with(open) {
+        return None;
+    }
+
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut in_line_comment = false;
+    let mut block_comment_depth = 0usize;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if in_line_comment {
+            if bytes[i] == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if block_comment_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_comment_depth = block_comment_depth.saturating_sub(1);
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }

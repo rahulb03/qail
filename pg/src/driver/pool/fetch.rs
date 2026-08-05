@@ -1025,3 +1025,118 @@ impl PooledConnection {
                         rollback_cache_miss_statement_registration(
                             conn, registers, sql_hash, &stmt_name,
                         );
+                        return return_with_desync(
+                            conn,
+                            PgError::Protocol(
+                                "Cache miss query reached ReadyForQuery without ParseComplete"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                    if registers && let Some(sql) = conn.prepared_statements.get(&stmt_name) {
+                        register_hot_statement_after_parse_success(
+                            &pool, sql_hash, &stmt_name, sql,
+                        );
+                    }
+                    return Ok(rows);
+                }
+                crate::protocol::BackendMessage::ErrorResponse(err) => {
+                    if error.is_none() {
+                        error = Some(PgError::QueryServer(err.into()));
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    if is_cache_miss && !flow.saw_parse_complete() {
+                        rollback_cache_miss_statement_registration(
+                            conn, registers, sql_hash, &stmt_name,
+                        );
+                    }
+                    return return_with_desync(
+                        conn,
+                        unexpected_backend_message("pool fetch_all_with_rls execute", &other),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{copy_export_table_sql, encoded_sql_str, return_with_desync};
+
+    #[cfg(unix)]
+    fn test_conn() -> crate::driver::PgConnection {
+        use crate::driver::connection::StatementCache;
+        use crate::driver::stream::PgStream;
+        use bytes::BytesMut;
+        use std::collections::{HashMap, VecDeque};
+        use std::num::NonZeroUsize;
+        use tokio::net::UnixStream;
+
+        let (unix_stream, _peer) = UnixStream::pair().expect("unix stream pair");
+        crate::driver::PgConnection {
+            stream: PgStream::Unix(unix_stream),
+            buffer: BytesMut::with_capacity(1024),
+            write_buf: BytesMut::with_capacity(1024),
+            sql_buf: BytesMut::with_capacity(256),
+            params_buf: Vec::new(),
+            prepared_statements: HashMap::new(),
+            stmt_cache: StatementCache::new(NonZeroUsize::new(2).expect("non-zero")),
+            column_info_cache: HashMap::new(),
+            process_id: 0,
+            cancel_key_bytes: Vec::new(),
+            requested_protocol_minor: crate::driver::PgConnection::default_protocol_minor(),
+            negotiated_protocol_minor: crate::driver::PgConnection::default_protocol_minor(),
+            notifications: VecDeque::new(),
+            replication_stream_active: false,
+            replication_mode_enabled: false,
+            last_replication_wal_end: None,
+            io_desynced: false,
+            pending_statement_closes: Vec::new(),
+            draining_statement_closes: false,
+        }
+    }
+
+    #[test]
+    fn pool_copy_export_table_sql_preserves_schema_qualified_table() {
+        let sql = copy_export_table_sql(
+            "tenant_a.users",
+            &["id".to_string(), "display\"name".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(
+            sql,
+            "COPY \"tenant_a\".\"users\" (\"id\", \"display\"\"name\") TO STDOUT"
+        );
+    }
+
+    #[test]
+    fn pool_copy_export_table_sql_rejects_nul_bytes() {
+        assert!(copy_export_table_sql("tenant\0.users", &["id".to_string()]).is_err());
+        assert!(copy_export_table_sql("users", &["id\0".to_string()]).is_err());
+    }
+
+    #[test]
+    fn pool_encoded_sql_str_rejects_invalid_utf8() {
+        let err = encoded_sql_str(&[0xff]).expect_err("invalid SQL UTF-8 must fail");
+        assert!(err.to_string().contains("encoded SQL is not UTF-8"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pool_return_with_desync_marks_protocol_error() {
+        let mut conn = test_conn();
+
+        let err = return_with_desync::<()>(
+            &mut conn,
+            crate::driver::PgError::Protocol("bad response ordering".to_string()),
+        )
+        .expect_err("protocol error must be returned");
+
+        assert!(err.to_string().contains("bad response ordering"));
+        assert!(conn.is_io_desynced());
+    }
+}

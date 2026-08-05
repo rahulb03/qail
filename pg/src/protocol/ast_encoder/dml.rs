@@ -1049,3 +1049,214 @@ fn validate_from_source(cmd: &Qail) -> Result<(), crate::protocol::EncodeError> 
         FromSource::Function { name, args, .. } => {
             validate_qualified_ident("from_source.function", name, false)?;
             validate_function_call_args("from_source", args)?;
+        }
+    }
+    Ok(())
+}
+
+/// `(subquery) AS alias (cols)` or `func(args) [WITH ORDINALITY] AS alias (cols)`,
+/// parameters numbered in text order with the rest of the statement.
+/// Callers run `validate_dml_command` (and so `validate_from_source`) first.
+fn encode_from_source(
+    source: &FromSource,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    match source {
+        FromSource::Subquery { query, .. } => {
+            buf.extend_from_slice(b"(");
+            encode_select(query, buf, params)?;
+            buf.extend_from_slice(b")");
+        }
+        FromSource::Function {
+            name,
+            args,
+            with_ordinality,
+            ..
+        } => {
+            buf.extend_from_slice(name.to_uppercase().as_bytes());
+            buf.extend_from_slice(b"(");
+            encode_call_args_with_params(args, buf, params)?;
+            buf.extend_from_slice(b")");
+            if *with_ordinality {
+                buf.extend_from_slice(b" WITH ORDINALITY");
+            }
+        }
+    }
+    buf.extend_from_slice(b" AS ");
+    push_identifier_ref(buf, source.alias(), false);
+    let columns = source.column_alias_list();
+    if !columns.is_empty() {
+        buf.extend_from_slice(b" (");
+        for (i, column) in columns.iter().enumerate() {
+            if i > 0 {
+                buf.extend_from_slice(b", ");
+            }
+            push_identifier_ref(buf, column, false);
+        }
+        buf.extend_from_slice(b")");
+    }
+    Ok(())
+}
+
+/// `RETURNING WITH (...)` needs a write action, a non-empty RETURNING list,
+/// and two distinct plain identifiers.
+fn validate_returning_aliases(cmd: &Qail) -> Result<(), crate::protocol::EncodeError> {
+    let Some(aliases) = &cmd.returning_aliases else {
+        return Ok(());
+    };
+    let Some(parts) = aliases.sql_parts() else {
+        return Ok(());
+    };
+    if !matches!(
+        cmd.action,
+        Action::Add | Action::Set | Action::Del | Action::Merge | Action::Upsert | Action::Put
+    ) {
+        return Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "RETURNING WITH aliases require a write action, got {}",
+            cmd.action
+        )));
+    }
+    if cmd.returning.as_ref().is_none_or(|cols| cols.is_empty()) {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "RETURNING WITH aliases require a non-empty RETURNING list".to_string(),
+        ));
+    }
+    for (_, alias) in &parts {
+        validate_ident_atom("returning_aliases", alias)?;
+    }
+    if let [(_, before), (_, after)] = parts.as_slice()
+        && before.eq_ignore_ascii_case(after)
+    {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "RETURNING WITH aliases must differ".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// `WITH (OLD AS x, NEW AS y) ` after `RETURNING `; nothing when unset.
+fn encode_returning_aliases(cmd: &Qail, buf: &mut BytesMut) {
+    let Some(parts) = cmd.returning_aliases.as_ref().and_then(|a| a.sql_parts()) else {
+        return;
+    };
+    buf.extend_from_slice(b"WITH (");
+    for (i, (keyword, alias)) in parts.iter().enumerate() {
+        if i > 0 {
+            buf.extend_from_slice(b", ");
+        }
+        buf.extend_from_slice(keyword.as_bytes());
+        buf.extend_from_slice(b" AS ");
+        push_identifier_ref(buf, alias, false);
+    }
+    buf.extend_from_slice(b") ");
+}
+
+/// Encode a SELECT statement directly to bytes.
+///
+/// # Arguments
+///
+/// * `cmd` — Qail AST command with `Action::Get`.
+/// * `buf` — Output buffer to append the SQL bytes to.
+/// * `params` — Accumulator for parameterized bind values.
+pub fn encode_select(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    validate_read_only_select_query(cmd)?;
+    encode_select_with_columns(cmd, &cmd.columns, buf, params, WithScope::Nested)
+}
+
+/// Encode a top-level SELECT statement.
+///
+/// Unlike [`encode_select`], which serves subquery slots, the statement's own
+/// WITH list may hold INSERT/UPDATE/DELETE bodies. Set operands and nested
+/// queries stay read-only.
+pub fn encode_select_statement(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    let message = "read-only SELECT query slot requires get/with action";
+    if !matches!(cmd.action, Action::Get | Action::With) {
+        return Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "{message}, got {}",
+            cmd.action
+        )));
+    }
+    for (_, set_query) in &cmd.set_ops {
+        validate_read_only_select_query_with_message(set_query, message)?;
+    }
+    if let Some(ref source_query) = cmd.source_query {
+        validate_read_only_select_query_with_message(source_query, message)?;
+    }
+    encode_select_with_columns(cmd, &cmd.columns, buf, params, WithScope::TopLevel)
+}
+
+/// Where a WITH list sits. PostgreSQL accepts data-modifying CTE bodies only
+/// in the WITH attached to the top-level statement (SQLSTATE 0A000 otherwise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WithScope {
+    TopLevel,
+    Nested,
+}
+
+fn validate_read_only_select_query(query: &Qail) -> Result<(), crate::protocol::EncodeError> {
+    validate_read_only_select_query_with_message(
+        query,
+        "read-only SELECT query slot requires get/with action",
+    )
+}
+
+fn validate_read_only_select_query_with_message(
+    query: &Qail,
+    message: &str,
+) -> Result<(), crate::protocol::EncodeError> {
+    if !matches!(query.action, Action::Get | Action::With) {
+        return Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "{message}, got {}",
+            query.action
+        )));
+    }
+
+    for cte in &query.ctes {
+        validate_read_only_select_query_with_message(&cte.base_query, message)?;
+        if let Some(ref recursive_query) = cte.recursive_query {
+            validate_read_only_select_query_with_message(recursive_query, message)?;
+        }
+    }
+    for (_, set_query) in &query.set_ops {
+        validate_read_only_select_query_with_message(set_query, message)?;
+    }
+    if let Some(ref source_query) = query.source_query {
+        validate_read_only_select_query_with_message(source_query, message)?;
+    }
+
+    Ok(())
+}
+
+/// Encode a COUNT statement using the original query shape with a COUNT(*)
+/// projection, without cloning the full AST.
+pub fn encode_count(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    let count_columns = [Expr::Aggregate {
+        col: "*".to_string(),
+        func: qail_core::ast::AggregateFunc::Count,
+        distinct: false,
+        filter: None,
+        alias: None,
+        args: Vec::new(),
+        order_by: Vec::new(),
+        within_group: Vec::new(),
+    }];
+    encode_select_with_columns(cmd, &count_columns, buf, params, WithScope::Nested)
+}
+
+fn encode_select_with_columns(
+    cmd: &Qail,
+    columns: &[Expr],
+    buf: &mut BytesMut,

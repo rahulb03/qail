@@ -860,3 +860,126 @@ impl GssEncStream {
                             format!("GSSENC packet too large: {} bytes", len),
                         )));
                     }
+
+                    self.read_state = ReadState::ReadingPayload {
+                        buf: vec![0u8; len],
+                        filled: 0,
+                    };
+                }
+                ReadState::ReadingPayload { buf, filled } => {
+                    while *filled < buf.len() {
+                        let mut rb = ReadBuf::new(&mut buf[*filled..]);
+                        match Pin::new(&mut self.tcp).poll_read(cx, &mut rb) {
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    self.read_state = ReadState::Idle;
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "GSSENC: EOF during wrapped payload read",
+                                    )));
+                                }
+                                *filled += n;
+                            }
+                            Poll::Ready(Err(e)) => {
+                                self.read_state = ReadState::Idle;
+                                return Poll::Ready(Err(e));
+                            }
+                            Poll::Pending => return Poll::Pending,
+                        }
+                    }
+
+                    // Full wrapped token received — unwrap.
+                    let wrapped = std::mem::take(buf);
+                    self.read_state = ReadState::Idle;
+                    self.read_buf = self.unwrap_token(&wrapped)?;
+                    self.read_pos = 0;
+                    return Poll::Ready(Ok(()));
+                }
+            }
+        }
+    }
+
+    /// Drive pending write to completion.
+    fn poll_flush_pending_write(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<usize>> {
+        let Some(pw) = self.pending_write.as_mut() else {
+            return Poll::Ready(Err(io::Error::other(
+                "GSSENC: flush called without pending write",
+            )));
+        };
+        while pw.written < pw.data.len() {
+            match Pin::new(&mut self.tcp).poll_write(cx, &pw.data[pw.written..]) {
+                Poll::Ready(Ok(n)) => {
+                    if n == 0 {
+                        self.pending_write = None;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "GSSENC: TCP write returned 0",
+                        )));
+                    }
+                    pw.written += n;
+                }
+                Poll::Ready(Err(e)) => {
+                    self.pending_write = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        let plaintext_len = pw.plaintext_len;
+        self.pending_write = None;
+        Poll::Ready(Ok(plaintext_len))
+    }
+}
+
+impl AsyncRead for GssEncStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        // Serve from decryption buffer if we have unconsumed plaintext.
+        if self.read_pos < self.read_buf.len() {
+            let available = &self.read_buf[self.read_pos..];
+            let to_copy = available.len().min(buf.remaining());
+            buf.put_slice(&available[..to_copy]);
+            self.read_pos += to_copy;
+            return Poll::Ready(Ok(()));
+        }
+
+        // Drive the state machine to read & unwrap a new packet.
+        let this = self.get_mut();
+        match this.poll_fill_read_buf(cx) {
+            Poll::Ready(Ok(())) => {
+                if this.read_buf.is_empty() {
+                    return Poll::Ready(Ok(())); // EOF
+                }
+                let available = &this.read_buf[this.read_pos..];
+                let to_copy = available.len().min(buf.remaining());
+                buf.put_slice(&available[..to_copy]);
+                this.read_pos += to_copy;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl AsyncWrite for GssEncStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+
+        // Resume pending write from a previous Pending.
+        if this.pending_write.is_some() {
+            return this.poll_flush_pending_write(cx);
+        }
+
+        // Chunk to PQ_GSS_MAX_PACKET size and wrap.
+        let to_wrap = &buf[..buf.len().min(PQ_GSS_MAX_PACKET)];
+        let packet = this.wrap(to_wrap)?;
+        let plaintext_len = to_wrap.len();
