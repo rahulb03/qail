@@ -329,3 +329,114 @@ macro_rules! require_db {
 fn signature_lookup_sql(schema: &str, function: &str) -> String {
     format!(
         "SELECT \
+            p.pronargs::int4 AS total_args, \
+            p.pronargdefaults::int4 AS default_args, \
+            (p.provariadic <> 0) AS is_variadic, \
+            COALESCE((\
+                SELECT jsonb_agg(NULLIF(BTRIM(arg_name), '') ORDER BY ord) \
+                FROM unnest((COALESCE(p.proargnames, ARRAY[]::text[]))[1:p.pronargs]) \
+                     WITH ORDINALITY AS names(arg_name, ord) \
+            ), '[]'::jsonb)::text AS arg_names_json, \
+            COALESCE((\
+                SELECT jsonb_agg((arg_oid)::regtype::text ORDER BY ord) \
+                FROM unnest(\
+                    CASE \
+                        WHEN p.pronargs = 0 THEN ARRAY[]::oid[] \
+                        ELSE string_to_array(BTRIM(p.proargtypes::text), ' ')::oid[] \
+                    END\
+                ) WITH ORDINALITY AS args(arg_oid, ord) \
+            ), '[]'::jsonb)::text AS arg_types_json, \
+            pg_catalog.pg_get_function_identity_arguments(p.oid) AS identity_args, \
+            pg_catalog.pg_get_function_result(p.oid) AS result_type \
+        FROM pg_catalog.pg_proc p \
+        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+        WHERE n.nspname = '{}' AND p.proname = '{}' \
+        ORDER BY p.oid",
+        schema, function
+    )
+}
+
+#[tokio::test]
+async fn sig_add_exact_match() {
+    require_db!();
+    let mut pg = connect().await;
+
+    let rows = query_text(&mut pg, &signature_lookup_sql("qail_test", "add")).await;
+    // May see >1 if sig_multiple_overloads ran first and left the 3-arg overload.
+    assert!(!rows.is_empty(), "expected ≥1 overload for qail_test.add");
+
+    // Find the 2-arg overload specifically.
+    let row = rows
+        .iter()
+        .find(|r| r["total_args"] == 2)
+        .expect("2-arg add overload");
+    assert_eq!(row["total_args"], 2);
+    assert_eq!(row["default_args"], 0);
+    assert_eq!(row["is_variadic"], false);
+
+    let arg_names: Vec<String> =
+        serde_json::from_str(row["arg_names_json"].as_str().unwrap()).unwrap();
+    assert_eq!(arg_names, vec!["a", "b"]);
+
+    let arg_types: Vec<String> =
+        serde_json::from_str(row["arg_types_json"].as_str().unwrap()).unwrap();
+    assert_eq!(arg_types, vec!["integer", "integer"]);
+}
+
+#[tokio::test]
+async fn sig_greet_with_defaults() {
+    require_db!();
+    let mut pg = connect().await;
+
+    let rows = query_text(&mut pg, &signature_lookup_sql("qail_test", "greet")).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["total_args"], 2);
+    assert_eq!(rows[0]["default_args"], 1, "greeting has a default");
+}
+
+#[tokio::test]
+async fn sig_variadic() {
+    require_db!();
+    let mut pg = connect().await;
+
+    let rows = query_text(&mut pg, &signature_lookup_sql("qail_test", "sum_all")).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["is_variadic"], true);
+    assert_eq!(rows[0]["total_args"], 1, "variadic counts as 1 arg");
+}
+
+#[tokio::test]
+async fn sig_nonexistent_function_returns_empty() {
+    require_db!();
+    let mut pg = connect().await;
+
+    let rows = query_text(
+        &mut pg,
+        &signature_lookup_sql("qail_test", "does_not_exist"),
+    )
+    .await;
+    assert!(
+        rows.is_empty(),
+        "non-existent function should return 0 rows"
+    );
+}
+
+#[tokio::test]
+async fn sig_multiple_overloads() {
+    require_db!();
+    let mut pg = connect().await;
+    let mut sql = connect_sql().await;
+
+    // Create a second overload of 'add' with 3 args (scoped within this test).
+    sql.execute_simple(
+        "CREATE OR REPLACE FUNCTION qail_test.add(a int, b int, c int) RETURNS int
+         LANGUAGE sql IMMUTABLE AS $$ SELECT a + b + c $$",
+    )
+    .await
+    .expect("create overloaded add");
+
+    let rows = query_text(&mut pg, &signature_lookup_sql("qail_test", "add")).await;
+    assert!(
+        rows.len() >= 2,
+        "should see ≥2 overloads for qail_test.add, got {}",
+        rows.len()

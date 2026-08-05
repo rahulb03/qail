@@ -317,3 +317,109 @@ impl std::str::FromStr for ColumnType {
             "decimal" | "numeric" | "dec" => Ok(Self::Decimal(None)),
             "jsonb" => Ok(Self::Jsonb),
             "json" => Ok(Self::Range("JSON".to_string())),
+            "timestamp" | "timestamp without time zone" => Ok(Self::Timestamp),
+            "timestamptz" | "timestamp with time zone" => Ok(Self::Timestamptz),
+            "time" | "time without time zone" => Ok(Self::Time),
+            "timetz" | "time with time zone" => Ok(Self::Range("TIMETZ".to_string())),
+            "bit" => Ok(Self::Range("BIT".to_string())),
+            "varbit" | "bit varying" => Ok(Self::Range("VARBIT".to_string())),
+            "date" => Ok(Self::Date),
+            "bytea" | "bytes" => Ok(Self::Bytea),
+            "interval" => Ok(Self::Interval),
+            "cidr" => Ok(Self::Cidr),
+            "inet" => Ok(Self::Inet),
+            "macaddr" => Ok(Self::MacAddr),
+            // Built-in range and multirange types (period columns of temporal keys).
+            "int4range" | "int8range" | "numrange" | "tsrange" | "tstzrange" | "daterange"
+            | "int4multirange" | "int8multirange" | "nummultirange" | "tsmultirange"
+            | "tstzmultirange" | "datemultirange" => Ok(Self::Range(lower.to_uppercase())),
+            _ => Err(()),
+        }
+    }
+}
+
+/// Typmod'd types kept as exact raw contracts (lowercase input → canonical
+/// uppercase spelling). Returns `None` for anything else.
+fn parse_exact_raw_type(lower: &str) -> Option<String> {
+    fn paren_number<'a>(s: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
+        let rest = s.strip_prefix(prefix)?.strip_prefix('(')?;
+        let (num, tail) = rest.split_once(')')?;
+        let num = num.trim();
+        (!num.is_empty() && num.chars().all(|c| c.is_ascii_digit())).then_some((num, tail))
+    }
+    fn precision(num: &str) -> Option<&str> {
+        num.parse::<u8>().ok().filter(|p| *p <= 6).map(|_| num)
+    }
+
+    if let Some((p, tail)) = paren_number(lower, "timestamp") {
+        let p = precision(p)?;
+        return match tail.trim() {
+            "" | "without time zone" => Some(format!("TIMESTAMP({p})")),
+            "with time zone" => Some(format!("TIMESTAMPTZ({p})")),
+            _ => None,
+        };
+    }
+    if let Some((p, "")) = paren_number(lower, "timestamptz") {
+        return Some(format!("TIMESTAMPTZ({})", precision(p)?));
+    }
+    if let Some((p, tail)) = paren_number(lower, "time") {
+        let p = precision(p)?;
+        return match tail.trim() {
+            "" | "without time zone" => Some(format!("TIME({p})")),
+            "with time zone" => Some(format!("TIMETZ({p})")),
+            _ => None,
+        };
+    }
+    if let Some((p, "")) = paren_number(lower, "timetz") {
+        return Some(format!("TIMETZ({})", precision(p)?));
+    }
+    if let Some((n, "")) = paren_number(lower, "bit") {
+        return n
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(|_| format!("BIT({n})"));
+    }
+    if let Some((n, "")) =
+        paren_number(lower, "varbit").or_else(|| paren_number(lower, "bit varying"))
+    {
+        return n
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(|_| format!("VARBIT({n})"));
+    }
+    if let Some((p, "")) = paren_number(lower, "interval") {
+        return Some(format!("INTERVAL({})", precision(p)?));
+    }
+    if let Some(fields) = lower.strip_prefix("interval ") {
+        const FIELDS: &[&str] = &[
+            "year to month",
+            "day to hour",
+            "day to minute",
+            "day to second",
+            "hour to minute",
+            "hour to second",
+            "minute to second",
+            "year",
+            "month",
+            "day",
+            "hour",
+            "minute",
+            "second",
+        ];
+        let fields = fields.trim();
+        let (fields, p) = match fields.strip_suffix(')').and_then(|f| f.rsplit_once('(')) {
+            Some((f, p)) => (f.trim(), Some(precision(p.trim())?)),
+            None => (fields, None),
+        };
+        if !FIELDS.contains(&fields) {
+            return None;
+        }
+        // Only SECOND-ending fields accept a precision.
+        if p.is_some() && !fields.ends_with("second") {
+            return None;
+        }
+        let mut out = format!("INTERVAL {}", fields.to_ascii_uppercase());
+        if let Some(p) = p {
+            out.push_str(&format!("({p})"));

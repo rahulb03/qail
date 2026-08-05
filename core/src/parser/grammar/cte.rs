@@ -346,3 +346,119 @@ pub fn split_top_level_union_all(body: &str) -> Result<(&str, &str), &'static st
                         // Check boundary after ALL
                         let after_all = j + 3;
                         if after_all >= len || !is_ident_char(bytes[after_all]) {
+                            // Found "UNION ALL" at top level
+                            if union_pos.is_some() {
+                                return Err("multiple top-level UNION ALL found");
+                            }
+                            union_pos = Some(i);
+                            union_end = Some(after_all);
+                            i = after_all;
+                            continue;
+                        }
+                    }
+
+                    // Bare UNION (without ALL) — reject
+                    let after_union = i + 5;
+                    if after_union >= len || !is_ident_char(bytes[after_union]) {
+                        return Err(
+                            "bare UNION (without ALL) found; only UNION ALL is supported in recursive CTEs",
+                        );
+                    }
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    match (union_pos, union_end) {
+        (Some(pos), Some(end)) => Ok((&body[..pos], &body[end..])),
+        _ => Err("no top-level UNION ALL found"),
+    }
+}
+
+/// Parse a QAIL query strictly: no raw-SQL fallback, must consume all input.
+pub fn parse_qail_strict(sql: &str) -> Result<Qail, &'static str> {
+    match super::parse_root(sql) {
+        Ok((remaining, cmd)) => {
+            if !remaining.trim().is_empty() {
+                return Err("partial parse — trailing input");
+            }
+            Ok(cmd)
+        }
+        Err(_) => Err("QAIL parse failed"),
+    }
+}
+
+/// Check if `ident` appears as a bare identifier (case-insensitive) in `input`,
+/// outside of quotes, comments, and dollar-quoted blocks.
+///
+/// Uses identifier boundaries: the character before and after the match must
+/// not be `[a-zA-Z0-9_]`.
+pub fn contains_ident_outside_quotes_comments(input: &str, ident: &str) -> bool {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let ident_len = ident.len();
+    let mut i = 0;
+
+    while i < len {
+        match bytes[i] {
+            // Skip quoted/comment contexts
+            b'\'' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        if i < len && bytes[i] == b'\'' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        if i < len && bytes[i] == b'"' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'$' if i + 1 < len && bytes[i + 1] == b'$' => {
+                i += 2;
+                while i + 1 < len {
+                    if bytes[i] == b'$' && bytes[i + 1] == b'$' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < len {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
