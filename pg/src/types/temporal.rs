@@ -450,3 +450,116 @@ fn parse_usec_fraction(s: &str) -> Result<i64, TypeError> {
     let padded = format!("{:0<6}", s);
     padded
         .parse::<i64>()
+        .map_err(|_| TypeError::InvalidData("Invalid microsecond fraction".to_string()))
+}
+
+fn parse_i32_part(s: &str, label: &str) -> Result<i32, TypeError> {
+    if s.is_empty() {
+        return Err(TypeError::InvalidData(format!("Invalid {}", label)));
+    }
+    s.parse()
+        .map_err(|_| TypeError::InvalidData(format!("Invalid {}", label)))
+}
+
+fn validate_ymd(year: i32, month: i32, day: i32) -> Result<(), TypeError> {
+    if !(1..=12).contains(&month) {
+        return Err(TypeError::InvalidData("Invalid month".to_string()));
+    }
+    let max_day = days_in_month(year, month);
+    if !(1..=max_day).contains(&day) {
+        return Err(TypeError::InvalidData("Invalid day".to_string()));
+    }
+    Ok(())
+}
+
+fn validate_time_components(
+    hour: i32,
+    minute: i32,
+    second: i32,
+    usec: i64,
+) -> Result<(), TypeError> {
+    if !(0..=23).contains(&hour) {
+        return Err(TypeError::InvalidData("Invalid hour".to_string()));
+    }
+    if !(0..=59).contains(&minute) {
+        return Err(TypeError::InvalidData("Invalid minute".to_string()));
+    }
+    if !(0..=59).contains(&second) {
+        return Err(TypeError::InvalidData("Invalid second".to_string()));
+    }
+    if !(0..=999_999).contains(&usec) {
+        return Err(TypeError::InvalidData("Invalid microsecond".to_string()));
+    }
+    Ok(())
+}
+
+/// PostgreSQL `time` spans 00:00:00 through 24:00:00 inclusive.
+fn validate_time_usec(usec: i64) -> Result<(), TypeError> {
+    if !(0..=USEC_PER_DAY).contains(&usec) {
+        return Err(TypeError::InvalidData(format!(
+            "Time out of range: {} microseconds",
+            usec
+        )));
+    }
+    Ok(())
+}
+
+fn days_in_month(year: i32, month: i32) -> i32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Calculate days since 2000-01-01.
+fn days_from_ymd_checked(year: i32, month: i32, day: i32) -> Result<i32, TypeError> {
+    validate_ymd(year, month, day)?;
+    let epoch_days = days_from_civil(2000, 1, 1);
+    let days = days_from_civil(year, month, day)
+        .checked_sub(epoch_days)
+        .ok_or_else(|| TypeError::InvalidData("Date out of range".to_string()))?;
+    i32::try_from(days).map_err(|_| TypeError::InvalidData("Date out of range".to_string()))
+}
+
+fn days_from_civil(year: i32, month: i32, day: i32) -> i64 {
+    let mut year = year as i64;
+    let month = month as i64;
+    let day = day as i64;
+    year -= (month <= 2) as i64;
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_adjusted = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * month_adjusted + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era
+}
+
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+/// Date type (days since 2000-01-01).
+///
+/// `infinity` / `-infinity` are [`Date::INFINITY`] / [`Date::NEG_INFINITY`],
+/// the same sentinels PostgreSQL sends in binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Date {
+    /// Days since PostgreSQL epoch (2000-01-01). Negative values represent dates before the epoch.
+    pub days: i32,
+}
+
+impl Date {
+    /// PostgreSQL `infinity` (`DATEVAL_NOEND`).
+    pub const INFINITY: Date = Date { days: i32::MAX };
+    /// PostgreSQL `-infinity` (`DATEVAL_NOBEGIN`).
+    pub const NEG_INFINITY: Date = Date { days: i32::MIN };
+
+    /// Whether this is neither `infinity` nor `-infinity`.
+    pub fn is_finite(&self) -> bool {
+        !self.is_infinity() && !self.is_neg_infinity()
+    }
+
+    /// Whether this is PostgreSQL `infinity`.

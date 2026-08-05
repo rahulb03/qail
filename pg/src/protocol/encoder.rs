@@ -234,3 +234,121 @@ impl PgEncoder {
         if Self::has_nul(name) || Self::has_nul(sql) {
             return Err(EncodeError::NullByte);
         }
+        if param_types.len() > i16::MAX as usize {
+            return Err(EncodeError::TooManyParameters(param_types.len()));
+        }
+
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(b"P");
+
+        let mut content = Vec::new();
+        content.extend_from_slice(name.as_bytes());
+        content.push(0);
+        content.extend_from_slice(sql.as_bytes());
+        content.push(0);
+        let param_count = Self::usize_to_i16(param_types.len())?;
+        content.extend_from_slice(&param_count.to_be_bytes());
+        for &oid in param_types {
+            content.extend_from_slice(&oid.to_be_bytes());
+        }
+
+        let len = Self::content_len_to_wire_len(content.len())?;
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(&content);
+        Ok(buf)
+    }
+
+    /// Encode a Parse message directly into an existing buffer.
+    pub fn try_encode_parse_to(
+        buf: &mut BytesMut,
+        name: &str,
+        sql: &str,
+        param_types: &[u32],
+    ) -> Result<(), EncodeError> {
+        if Self::has_nul(name) || Self::has_nul(sql) {
+            return Err(EncodeError::NullByte);
+        }
+        if param_types.len() > i16::MAX as usize {
+            return Err(EncodeError::TooManyParameters(param_types.len()));
+        }
+
+        let content_len = name
+            .len()
+            .checked_add(1)
+            .and_then(|v| v.checked_add(sql.len()))
+            .and_then(|v| v.checked_add(1))
+            .and_then(|v| v.checked_add(2))
+            .and_then(|v| v.checked_add(param_types.len().checked_mul(4)?))
+            .ok_or(EncodeError::MessageTooLarge(usize::MAX))?;
+        let wire_len = Self::content_len_to_wire_len(content_len)?;
+
+        buf.reserve(1 + 4 + content_len);
+        buf.extend_from_slice(b"P");
+        buf.extend_from_slice(&wire_len.to_be_bytes());
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(&[0]);
+        buf.extend_from_slice(sql.as_bytes());
+        buf.extend_from_slice(&[0]);
+        let param_count = Self::usize_to_i16(param_types.len())?;
+        buf.extend_from_slice(&param_count.to_be_bytes());
+        for &oid in param_types {
+            buf.extend_from_slice(&oid.to_be_bytes());
+        }
+        Ok(())
+    }
+
+    /// Encode a Bind message (bind parameters to a prepared statement).
+    /// Wire format:
+    /// - 'B' (1 byte) - message type
+    /// - length (4 bytes)
+    /// - portal name (null-terminated)
+    /// - statement name (null-terminated)
+    /// - format code section (2-4 bytes) - default path uses 0 (all text)
+    /// - parameter count (2 bytes)
+    /// - for each parameter: length (4 bytes, -1 for NULL), data
+    /// - result format count + codes
+    ///
+    /// # Arguments
+    ///
+    /// * `portal` — Destination portal name (empty string for unnamed).
+    /// * `statement` — Source prepared statement name (empty string for unnamed).
+    /// * `params` — Parameter values; `None` entries encode as SQL NULL.
+    pub fn encode_bind(
+        portal: &str,
+        statement: &str,
+        params: &[Option<Vec<u8>>],
+    ) -> Result<BytesMut, EncodeError> {
+        Self::encode_bind_with_result_format(portal, statement, params, Self::FORMAT_TEXT)
+    }
+
+    /// Encode a Bind message with explicit result-column format.
+    ///
+    /// `result_format` is PostgreSQL wire format code: `0 = text`, `1 = binary`.
+    /// For `0`, this encodes "result format count = 0" (server default text).
+    /// For non-zero codes, this encodes one explicit result format code.
+    pub fn encode_bind_with_result_format(
+        portal: &str,
+        statement: &str,
+        params: &[Option<Vec<u8>>],
+        result_format: i16,
+    ) -> Result<BytesMut, EncodeError> {
+        Self::encode_bind_with_formats(portal, statement, params, Self::FORMAT_TEXT, result_format)
+    }
+
+    /// Encode a Bind message with explicit parameter and result format codes.
+    ///
+    /// `param_format` / `result_format` are PostgreSQL wire format codes:
+    /// `0 = text`, `1 = binary`.
+    ///
+    /// For `param_format = 0`, this encodes "parameter format count = 0"
+    /// (server default text). For non-zero, this encodes one explicit format
+    /// code applied to all parameters.
+    pub fn encode_bind_with_formats(
+        portal: &str,
+        statement: &str,
+        params: &[Option<Vec<u8>>],
+        param_format: i16,
+        result_format: i16,
+    ) -> Result<BytesMut, EncodeError> {
+        Self::validate_format_codes(param_format, result_format)?;
+        if Self::has_nul(portal) || Self::has_nul(statement) {
