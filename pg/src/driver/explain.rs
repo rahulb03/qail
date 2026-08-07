@@ -306,3 +306,106 @@ pub fn check_estimate(estimate: &ExplainEstimate, config: &ExplainConfig) -> Exp
         }
     } else {
         ExplainDecision::Allow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_explain_json() {
+        let json = r#"[{"Plan": {"Node Type": "Seq Scan", "Total Cost": 1234.56, "Plan Rows": 5000, "Plan Width": 100}}]"#;
+        let est = parse_explain_json(json).unwrap();
+        assert!((est.total_cost - 1234.56).abs() < 0.01);
+        assert_eq!(est.plan_rows, 5000);
+    }
+
+    #[test]
+    fn test_parse_explain_json_nested_join() {
+        let json = r#"[{"Plan": {"Node Type": "Hash Join", "Total Cost": 250000.0, "Plan Rows": 2000000, "Plan Width": 200}}]"#;
+        let est = parse_explain_json(json).unwrap();
+        assert!((est.total_cost - 250000.0).abs() < 0.01);
+        assert_eq!(est.plan_rows, 2_000_000);
+    }
+
+    #[test]
+    fn test_parse_explain_json_invalid() {
+        assert!(parse_explain_json("not json").is_none());
+        assert!(parse_explain_json("{}").is_none());
+        assert!(parse_explain_json("[]").is_none());
+        assert!(
+            parse_explain_json(r#"[{"Plan": {"Total Cost": 1e999, "Plan Rows": 5000}}]"#).is_none()
+        );
+        assert!(
+            parse_explain_json(r#"[{"Plan": {"Total Cost": 100.0, "Plan Rows": -1}}]"#).is_none()
+        );
+    }
+
+    #[test]
+    fn test_check_estimate_allow() {
+        let config = ExplainConfig::default();
+        let est = ExplainEstimate {
+            total_cost: 100.0,
+            plan_rows: 500,
+        };
+        let decision = check_estimate(&est, &config);
+        assert!(!decision.is_rejected());
+    }
+
+    #[test]
+    fn test_check_estimate_reject_cost() {
+        let config = ExplainConfig::default();
+        let est = ExplainEstimate {
+            total_cost: 200_000.0,
+            plan_rows: 500,
+        };
+        let decision = check_estimate(&est, &config);
+        assert!(decision.is_rejected());
+        assert!(decision.rejection_message().unwrap().contains("200000"));
+    }
+
+    #[test]
+    fn test_check_estimate_reject_rows() {
+        let config = ExplainConfig::default();
+        let est = ExplainEstimate {
+            total_cost: 50.0,
+            plan_rows: 5_000_000,
+        };
+        let decision = check_estimate(&est, &config);
+        assert!(decision.is_rejected());
+    }
+
+    #[test]
+    fn test_check_estimate_rejects_non_finite_costs() {
+        let config = ExplainConfig {
+            max_total_cost: f64::NAN,
+            ..Default::default()
+        };
+        let est = ExplainEstimate {
+            total_cost: 50.0,
+            plan_rows: 500,
+        };
+        assert!(check_estimate(&est, &config).is_rejected());
+
+        let config = ExplainConfig::default();
+        let est = ExplainEstimate {
+            total_cost: f64::INFINITY,
+            plan_rows: 500,
+        };
+        assert!(check_estimate(&est, &config).is_rejected());
+    }
+
+    #[test]
+    fn test_cache_basic() {
+        let cache = ExplainCache::new(Duration::from_secs(60));
+        assert!(cache.is_empty());
+
+        cache.insert(
+            42,
+            ExplainEstimate {
+                total_cost: 100.0,
+                plan_rows: 50,
+            },
+        );
+        assert_eq!(cache.len(), 1);
