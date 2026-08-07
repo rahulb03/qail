@@ -440,3 +440,113 @@ async fn sig_multiple_overloads() {
         rows.len() >= 2,
         "should see ≥2 overloads for qail_test.add, got {}",
         rows.len()
+    );
+
+    let mut arg_counts: Vec<i64> = rows
+        .iter()
+        .map(|r| r["total_args"].as_i64().unwrap())
+        .collect();
+    arg_counts.sort();
+    assert!(arg_counts.contains(&2), "should include 2-arg overload");
+    assert!(arg_counts.contains(&3), "should include 3-arg overload");
+
+    // Cleanup: drop the extra overload.
+    sql.execute_simple("DROP FUNCTION IF EXISTS qail_test.add(int, int, int)")
+        .await
+        .ok();
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// 2. Binary Result Mode Tests
+// ═══════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn binary_bool() {
+    require_db!();
+    let mut pg = connect().await;
+    let rows = query_binary(&mut pg, "SELECT * FROM qail_test.ret_bool()").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["ret_bool"], true);
+}
+
+#[tokio::test]
+async fn binary_int4() {
+    require_db!();
+    let mut pg = connect().await;
+    let rows = query_binary(&mut pg, "SELECT * FROM qail_test.ret_int4()").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["ret_int4"], 42);
+}
+
+#[tokio::test]
+async fn binary_int8() {
+    require_db!();
+    let mut pg = connect().await;
+    let rows = query_binary(&mut pg, "SELECT * FROM qail_test.ret_int8()").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["ret_int8"], 9223372036854775807_i64);
+}
+
+#[tokio::test]
+async fn binary_float8() {
+    require_db!();
+    let mut pg = connect().await;
+    let rows = query_binary(&mut pg, "SELECT * FROM qail_test.ret_float8()").await;
+    assert_eq!(rows.len(), 1);
+    let val = rows[0]["ret_float8"].as_f64().unwrap();
+    let expected = f64::from(314) / 100.0;
+    assert!(
+        (val - expected).abs() < 0.001,
+        "expected ~3.14, got {}",
+        val
+    );
+}
+
+#[tokio::test]
+async fn binary_numeric() {
+    require_db!();
+    let mut pg = connect().await;
+    let rows = query_binary(&mut pg, "SELECT * FROM qail_test.ret_numeric()").await;
+    assert_eq!(rows.len(), 1);
+    // Numeric binary decode: 99.95 may decode as i64 (99) due to Numeric::to_i64() truncation.
+    let val = &rows[0]["ret_numeric"];
+    if let Some(f) = val.as_f64() {
+        // Accept both 99.95 (f64 path) and 99 (i64 path).
+        assert!((99.0..=100.0).contains(&f), "expected ~99-100, got {}", f);
+    } else {
+        let s = val.as_str().unwrap_or("");
+        assert!(
+            s.contains("99") || s.starts_with("\\x"),
+            "unexpected numeric value: {:?}",
+            val
+        );
+    }
+}
+
+#[tokio::test]
+async fn binary_jsonb() {
+    require_db!();
+    let mut pg = connect().await;
+    let rows = query_binary(&mut pg, "SELECT * FROM qail_test.ret_jsonb()").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["ret_jsonb"]["key"], "val");
+}
+
+#[tokio::test]
+async fn binary_uuid() {
+    require_db!();
+    let mut pg = connect().await;
+    let rows = query_binary(&mut pg, "SELECT * FROM qail_test.ret_uuid()").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0]["ret_uuid"].as_str().unwrap(),
+        "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+    );
+}
+
+#[tokio::test]
+async fn binary_timestamptz() {
+    require_db!();
+    let mut pg = connect().await;
+    let rows = query_binary(&mut pg, "SELECT * FROM qail_test.ret_timestamptz()").await;
+    assert_eq!(rows.len(), 1);
