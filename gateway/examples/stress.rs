@@ -404,3 +404,105 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── Phase 5: Burst (rate limiter test) ─────────────────────
     {
+        let burst_concurrency = config.concurrency * 10; // 500 at default
+        println!(
+            "\n💥 Phase 5: Burst ({} concurrent, 3s) — rate limiter test",
+            burst_concurrency
+        );
+        let m = Arc::new(PhaseMetrics::new());
+        run_phase(
+            "Burst (Rate Limiter)",
+            burst_concurrency,
+            Duration::from_secs(3),
+            &client,
+            &config.base_url,
+            &m,
+            |client, base, metrics, i| async move {
+                let tables = ["harbors", "vessels", "odysseys", "operators"];
+                let table = tables[(i as usize) % tables.len()];
+                let req = client.get(format!("{}/api/{}?limit=1", base, table));
+                do_request(&metrics, req).await;
+            },
+        )
+        .await;
+
+        let rejected = m.client_errors.load(Ordering::Relaxed);
+        let total = m.success.load(Ordering::Relaxed)
+            + rejected
+            + m.server_errors.load(Ordering::Relaxed)
+            + m.network_errors.load(Ordering::Relaxed);
+        if total > 0 {
+            println!(
+                "  Rate-limited: {} / {} ({:.1}%)",
+                rejected,
+                total,
+                rejected as f64 / total as f64 * 100.0
+            );
+        }
+    }
+
+    // ── Phase 6: Nested Reads ──────────────────────────────────
+    {
+        println!(
+            "\n🔗 Phase 6: Nested Reads ({} concurrent, {}s)",
+            config.concurrency,
+            config.duration.as_secs()
+        );
+        let m = Arc::new(PhaseMetrics::new());
+        run_phase(
+            "Nested Reads (parent/child)",
+            config.concurrency,
+            config.duration,
+            &client,
+            &config.base_url,
+            &m,
+            |client, base, metrics, i| async move {
+                // Use test operator UUIDs to test nested routes with actual joins
+                let operator_ids = [
+                    "00000000-0000-0000-0000-000000000001",
+                    "00000000-0000-0000-0000-000000000002",
+                    "00000000-0000-0000-0000-000000000003",
+                    "00000000-0000-0000-0000-000000000004",
+                    "00000000-0000-0000-0000-000000000005",
+                ];
+                let op_id = operator_ids[(i as usize) % operator_ids.len()];
+                // Alternate between vessels and odysseys nested under operators
+                let child = if i % 2 == 0 { "vessels" } else { "odysseys" };
+                let req = client.get(format!(
+                    "{}/api/operators/{}/{}?limit=10",
+                    base, op_id, child
+                ));
+                do_request(&metrics, req).await;
+            },
+        )
+        .await;
+    }
+
+    // ── Final Summary ──────────────────────────────────────────
+    println!();
+    println!("═══════════════════════════════════════════════════");
+    println!("  ✅ All phases complete");
+    println!("═══════════════════════════════════════════════════");
+
+    // Try to scrape cache stats from /metrics
+    if let Ok(resp) = client
+        .get(format!("{}/metrics", config.base_url))
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(body) = resp.text().await
+    {
+        println!();
+        println!("  📊 Prometheus Metrics (selection):");
+        for line in body.lines() {
+            if line.starts_with("qail_queries_total")
+                || line.starts_with("qail_pool_")
+                || line.starts_with("qail_query_duration")
+            {
+                println!("     {}", line);
+            }
+        }
+    }
+
+    Ok(())
+}

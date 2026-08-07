@@ -1214,3 +1214,409 @@ async fn inspect_postgres(url: &str) -> Result<(Schema, Vec<String>)> {
         let Some((table, column)) = &seq.owner else {
             continue;
         };
+        if seq.identity {
+            identity_options.insert((table.clone(), column.clone()), seq.non_default_options());
+            continue;
+        }
+        let column_type = column_catalog
+            .get(&(table.clone(), column.clone()))
+            .map(|c| c.formatted_type.as_str())
+            .unwrap_or_default();
+        if seq.is_plain_serial_for(column_type) {
+            plain_serial_sequences.insert(seq.name.clone(), (table.clone(), column.clone()));
+        }
+    }
+    let mut foreign_type_columns = Vec::new();
+
+    for row in rows {
+        let table_name = row.text(0);
+        if !base_tables.contains(&table_name) {
+            continue;
+        }
+        let col_name = row.text(1);
+        let udt_name = row.text(2);
+        let data_type = row.text(3);
+        let char_max_len = row.get_string(4);
+        let numeric_precision = row.get_string(5);
+        let numeric_scale = row.get_string(6);
+        let is_nullable_str = row.text(7);
+        let is_nullable = is_nullable_str == "YES";
+        let column_default_raw = row.get_string(8);
+        let is_identity = row.get_string(9).is_some_and(|s| s == "YES");
+        let identity_generation = row.get_string(10);
+        let is_generated = row.get_string(11);
+        let generation_expression = row.get_string(12);
+
+        let catalog = column_catalog
+            .get(&(table_name.clone(), col_name.clone()))
+            .ok_or_else(|| {
+                anyhow!(
+                    "Column {}.{} is missing from pg_attribute",
+                    table_name,
+                    col_name
+                )
+            })?;
+        if let Some(foreign) = &catalog.foreign_type {
+            foreign_type_columns.push(format!("{}.{} ({})", table_name, col_name, foreign));
+        }
+        let is_serial_default = column_default_raw
+            .as_deref()
+            .and_then(crate::pull_catalog::nextval_sequence_name)
+            .and_then(|seq| plain_serial_sequences.get(&seq))
+            .is_some_and(|(table, column)| *table == table_name && *column == col_name);
+        let mapped_type = map_pg_column_type(
+            &udt_name,
+            &data_type,
+            char_max_len.as_deref(),
+            numeric_precision.as_deref(),
+            numeric_scale.as_deref(),
+            is_serial_default,
+            &enum_names,
+        );
+        let (col_type, exact) =
+            crate::pull_catalog::exact_column_type(mapped_type, &catalog.formatted_type);
+        if !exact {
+            lossy.push(format!(
+                "column {}.{}: declared type {} is pulled as {}",
+                table_name,
+                col_name,
+                catalog.formatted_type,
+                col_type.to_pg_type()
+            ));
+        }
+
+        let mut col = Column::new(&col_name, col_type);
+        col.nullable = is_nullable;
+        col.generated = introspected_column_generation(
+            is_identity,
+            identity_generation.as_deref(),
+            is_generated.as_deref(),
+            generation_expression.as_deref(),
+            &catalog.attgenerated,
+        )
+        .map_err(|e| anyhow!("{}.{}: {}", table_name, col_name, e))?;
+        if is_identity
+            && let Some(options) = identity_options.get(&(table_name.clone(), col_name.clone()))
+        {
+            col.identity_options = options.clone();
+        }
+        if let Some(collation) = &catalog.collation {
+            if catalog.custom_collation {
+                lossy.push(format!(
+                    "column {}.{}: collation \"{}\" is not built in; schema.qail does not create it",
+                    table_name, col_name, collation
+                ));
+            }
+            col.collation = Some(collation.clone());
+        }
+
+        // Parse default value (skip nextval sequences — those are serial types)
+        if let Some(ref default_str) = column_default_raw {
+            let d = default_str.trim();
+            if !d.is_empty() {
+                // For serial/bigserial we intentionally omit explicit nextval()
+                // because type already implies sequence-backed default.
+                if col.generated.is_none()
+                    && !(d.starts_with("nextval(")
+                        && matches!(
+                            col.data_type,
+                            qail_core::migrate::ColumnType::Serial
+                                | qail_core::migrate::ColumnType::BigSerial
+                        ))
+                {
+                    // Keep default expression as-is to preserve casts/functions.
+                    col.default = Some(d.to_string());
+                }
+            }
+        }
+
+        let ordinal = parse_required_i32(
+            row.get_string(13),
+            "information_schema.columns.ordinal_position",
+        )?;
+        ordered_columns
+            .entry(table_name)
+            .or_default()
+            .push((ordinal, col));
+    }
+    let mut tables: std::collections::HashMap<String, Vec<Column>> = ordered_columns
+        .into_iter()
+        .map(|(table, mut columns)| {
+            columns.sort_by_key(|(ordinal, _)| *ordinal);
+            (table, columns.into_iter().map(|(_, col)| col).collect())
+        })
+        .collect();
+    if !foreign_type_columns.is_empty() {
+        return Err(anyhow!(
+            "Pull reads the public schema only, but these columns use types from other schemas: {}. \
+             schema.qail cannot qualify them; refusing to write a file that would bind them to other types.",
+            foreign_type_columns.join(", ")
+        ));
+    }
+
+    // ── 2. Primary Keys (AST-native) ────────────────────────────────────
+    let pk_cmd = Qail::get("information_schema.table_constraints")
+        .columns(["table_name", "constraint_name", "constraint_type"])
+        .filter("table_schema", Operator::Eq, "public")
+        .filter("constraint_type", Operator::Eq, "PRIMARY KEY");
+
+    let pk_rows = driver
+        .fetch_all(&pk_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query primary keys: {}", e))?;
+
+    let pk_constraint_names: std::collections::HashSet<String> = pk_rows
+        .iter()
+        .map(|r| r.text(1)) // constraint_name
+        .filter(|name| !temporal_key_names.contains(name))
+        .collect();
+
+    // ── 3. Key Column Usage (for PK + Unique + FK) (AST-native) ─────────
+    let kcu_cmd = Qail::get("information_schema.key_column_usage")
+        .columns([
+            "table_name",
+            "column_name",
+            "constraint_name",
+            "ordinal_position",
+        ])
+        .filter("table_schema", Operator::Eq, "public");
+
+    let kcu_rows = driver
+        .fetch_all(&kcu_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query key columns: {}", e))?;
+
+    let mut pk_columns: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    // Track constraint → columns for uniqueness and FK detection
+    let mut constraint_columns: std::collections::HashMap<String, Vec<IntrospectedKeyColumn>> =
+        std::collections::HashMap::new();
+    let mut qualified_constraint_columns: std::collections::HashMap<
+        IntrospectedConstraintIdentity,
+        Vec<IntrospectedKeyColumn>,
+    > = std::collections::HashMap::new();
+    for row in &kcu_rows {
+        let table = row.text(0);
+        let column = row.text(1);
+        let constraint = row.text(2);
+        let ordinal_position = parse_required_i32(
+            row.get_string(3),
+            "information_schema.key_column_usage.ordinal_position",
+        )?;
+
+        if pk_constraint_names.contains(&constraint) {
+            pk_columns.insert((table.clone(), column.clone()));
+        }
+        constraint_columns
+            .entry(constraint.clone())
+            .or_default()
+            .push(IntrospectedKeyColumn::new(
+                table.clone(),
+                column.clone(),
+                ordinal_position,
+            ));
+        qualified_constraint_columns
+            .entry(IntrospectedConstraintIdentity::new(
+                table.clone(),
+                constraint,
+            ))
+            .or_default()
+            .push(IntrospectedKeyColumn::new(table, column, ordinal_position));
+    }
+    sort_introspected_key_columns(&mut constraint_columns);
+    sort_qualified_introspected_key_columns(&mut qualified_constraint_columns);
+
+    // Mark primary key columns
+    for (table_name, columns) in tables.iter_mut() {
+        for col in columns.iter_mut() {
+            if pk_columns.contains(&(table_name.clone(), col.name.clone())) {
+                col.primary_key = true;
+            }
+        }
+    }
+
+    // ── 4. Unique Constraints (AST-native) ──────────────────────────────
+    let unique_cmd = Qail::get("information_schema.table_constraints")
+        .columns(["constraint_name", "table_name"])
+        .filter("table_schema", Operator::Eq, "public")
+        .filter("constraint_type", Operator::Eq, "UNIQUE");
+
+    let unique_rows = driver
+        .fetch_all(&unique_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query unique constraints: {}", e))?;
+
+    let mut unique_columns: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut unique_constraint_indexes = Vec::new();
+    for row in unique_rows {
+        let constraint_name = row.text(0);
+        let table_name = row.text(1);
+        if !base_tables.contains(&table_name) || temporal_key_names.contains(&constraint_name) {
+            continue;
+        }
+        // Look up which columns this constraint covers
+        if let Some(cols) = constraint_columns.get(&constraint_name)
+            && let Some(unique) =
+                resolve_introspected_unique_constraint(&constraint_name, &table_name, cols)
+        {
+            // A unique constraint's backing index carries its name.
+            let unique = unique_constraint_with_nulls_not_distinct(
+                &constraint_name,
+                unique,
+                nulls_not_distinct_indexes.contains(&constraint_name),
+            );
+            match unique {
+                IntrospectedUniqueConstraint::Single { table, column } => {
+                    unique_columns.insert((table, column));
+                }
+                IntrospectedUniqueConstraint::Multi(index) => {
+                    unique_constraint_indexes.push(*index)
+                }
+            }
+        }
+    }
+
+    for (table_name, columns) in tables.iter_mut() {
+        for col in columns.iter_mut() {
+            if unique_columns.contains(&(table_name.clone(), col.name.clone())) {
+                col.unique = true;
+            }
+        }
+    }
+
+    // ── 4b. CHECK Constraints (AST-native) ──────────────────────────────
+    let check_cmd = Qail::get("information_schema.check_constraints")
+        .columns(["constraint_name", "check_clause"])
+        .filter("constraint_schema", Operator::Eq, "public");
+
+    let check_rows = driver
+        .fetch_all(&check_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query check constraints: {}", e))?;
+
+    let check_table_cmd = Qail::get("information_schema.table_constraints")
+        .columns(["constraint_name", "table_name"])
+        .filter("table_schema", Operator::Eq, "public")
+        .filter("constraint_type", Operator::Eq, "CHECK");
+    let check_table_rows = driver
+        .fetch_all(&check_table_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query check constraint table mapping: {}", e))?;
+    let mut check_table_map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for row in check_table_rows {
+        check_table_map.insert(row.text(0), row.text(1));
+    }
+
+    // Get constraint-to-column mapping
+    let ccu_cmd = Qail::get("information_schema.constraint_column_usage")
+        .columns(["table_name", "column_name", "constraint_name"])
+        .filter("table_schema", Operator::Eq, "public");
+
+    let ccu_rows = driver
+        .fetch_all(&ccu_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query constraint column usage: {}", e))?;
+
+    let mut check_column_map: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    for row in &ccu_rows {
+        let table = row.text(0);
+        let column = row.text(1);
+        let constraint = row.text(2);
+        check_column_map.insert(constraint, (table, column));
+    }
+
+    for row in &check_rows {
+        let constraint_name = row.text(0);
+        let check_clause = row.text(1);
+
+        // Skip trivial auto-generated NOT NULL checks only.
+        if is_trivial_not_null_check(&check_clause) {
+            continue;
+        }
+
+        let mut applied = false;
+        if let Some((table_name, col_name)) = check_column_map.get(&constraint_name)
+            && let Some(columns) = tables.get_mut(table_name.as_str())
+            && let Some(expr) = parse_check_expr(&check_clause, col_name)
+        {
+            for col in columns.iter_mut() {
+                if col.name == *col_name {
+                    push_column_check(
+                        col,
+                        qail_core::migrate::CheckConstraint::new(
+                            expr.clone(),
+                            Some(constraint_name.clone()),
+                        ),
+                    );
+                    applied = true;
+                }
+            }
+        }
+
+        if !applied
+            && let Some(table_name) = check_table_map.get(&constraint_name)
+            && let Some(columns) = tables.get_mut(table_name.as_str())
+            && let Some(col) = columns
+                .iter_mut()
+                .find(|c| !column_has_check_name(c, &constraint_name))
+        {
+            push_column_check(
+                col,
+                qail_core::migrate::CheckConstraint::new(
+                    qail_core::migrate::schema::CheckExpr::Sql(check_clause),
+                    Some(constraint_name.clone()),
+                ),
+            );
+        }
+    }
+
+    apply_check_states(tables.iter_mut(), &constraint_catalog.check_states);
+
+    // Get FK constraint names and referenced constraints. Actions come from
+    // pg_constraint below because this view is keyed by bare constraint name.
+    let fk_ref_cmd = Qail::get("information_schema.referential_constraints")
+        .columns(["constraint_name", "unique_constraint_name"])
+        .filter("constraint_schema", Operator::Eq, "public");
+
+    let fk_ref_rows = driver
+        .fetch_all(&fk_ref_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query foreign key refs: {}", e))?;
+
+    // Map bare FK constraint name → candidate referenced constraints. PostgreSQL
+    // allows duplicate FK names on different tables, so source table identity is
+    // added from pg_constraint before resolving.
+    let mut fk_ref_candidates: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for row in fk_ref_rows {
+        let fk_constraint = row.text(0);
+        if let Some(unique_constraint) = row.get_string(1).filter(|value| !value.trim().is_empty())
+        {
+            fk_ref_candidates
+                .entry(fk_constraint)
+                .or_default()
+                .push(unique_constraint);
+        }
+    }
+    // ── 5b. Qualified FK source/reference tables + deferrability ─────────
+    let fk_catalog_cmd = Qail::get("pg_catalog.pg_constraint")
+        .table_alias("con")
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class src",
+            "src.oid",
+            "con.conrelid",
+        )
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class ref",
+            "ref.oid",
+            "con.confrelid",
+        )
+        .columns([
+            "con.conname",
+            "src.relname",
+            "ref.relname",

@@ -518,3 +518,108 @@ fn auth_replay_fingerprint_canonicalizes_nested_claim_objects() {
     let mut right_claims = std::collections::HashMap::new();
     right_claims.insert(
         "metadata".to_string(),
+        serde_json::json!({
+            "a": {
+                "m": [3, 2, 1],
+                "z": true
+            },
+            "b": 2
+        }),
+    );
+
+    let left = crate::auth::AuthContext {
+        user_id: "user-1".to_string(),
+        role: "admin".to_string(),
+        tenant_id: Some("tenant-a".to_string()),
+        claims: left_claims,
+    };
+    let right = crate::auth::AuthContext {
+        user_id: "user-1".to_string(),
+        role: "admin".to_string(),
+        tenant_id: Some("tenant-a".to_string()),
+        claims: right_claims,
+    };
+
+    assert_eq!(
+        auth_replay_fingerprint(&left),
+        auth_replay_fingerprint(&right)
+    );
+}
+
+#[test]
+fn request_fingerprint_changes_with_auth_replay_fingerprint() {
+    let uri = "/api/orders".parse::<Uri>().expect("valid uri");
+    let headers = HeaderMap::new();
+    let auth_a = "auth-a";
+    let auth_b = "auth-b";
+
+    let a = request_fingerprint_with_auth(
+        &Method::POST,
+        &uri,
+        &headers,
+        Some("application/json"),
+        b"{}",
+        auth_a,
+    );
+    let b = request_fingerprint_with_auth(
+        &Method::POST,
+        &uri,
+        &headers,
+        Some("application/json"),
+        b"{}",
+        auth_b,
+    );
+
+    assert_ne!(a, b);
+}
+
+#[test]
+fn should_capture_response_requires_success_status() {
+    let headers = HeaderMap::new();
+    assert!(!should_capture_response_for_idempotency(
+        StatusCode::BAD_REQUEST,
+        &headers,
+        1024
+    ));
+}
+
+#[test]
+fn should_capture_response_accepts_unknown_content_length() {
+    let headers = HeaderMap::new();
+    assert!(should_capture_response_for_idempotency(
+        StatusCode::OK,
+        &headers,
+        1024
+    ));
+}
+
+#[test]
+fn should_capture_response_enforces_body_limit() {
+    let mut headers = HeaderMap::new();
+    headers.insert("content-length", "2048".parse().unwrap());
+    assert!(!should_capture_response_for_idempotency(
+        StatusCode::OK,
+        &headers,
+        1024
+    ));
+    assert!(response_exceeds_idempotency_body_limit(&headers, 1024));
+}
+
+#[test]
+fn should_capture_response_accepts_bounded_success() {
+    let mut headers = HeaderMap::new();
+    headers.insert("content-length", "512".parse().unwrap());
+    assert!(should_capture_response_for_idempotency(
+        StatusCode::OK,
+        &headers,
+        1024
+    ));
+    assert!(!response_exceeds_idempotency_body_limit(&headers, 1024));
+}
+
+#[test]
+fn parse_content_length_rejects_invalid_value() {
+    let mut headers = HeaderMap::new();
+    headers.insert("content-length", "not-a-number".parse().unwrap());
+    assert_eq!(parse_content_length(&headers), None);
+}

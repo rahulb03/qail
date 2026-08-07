@@ -395,3 +395,103 @@ class QailClient {
     try {
       body = QailErrorBody.fromJson(jsonDecode(text) as Map<String, dynamic>);
     } catch (_) {
+      body = QailErrorBody(
+        code: 'HTTP_${response.statusCode}',
+        message: text,
+      );
+    }
+    return QailError(status: response.statusCode, body: body);
+  }
+
+  Future<String?> _resolveToken() async =>
+      config.token ?? await config.tokenProvider?.call();
+
+  Map<String, String> _resolveHeaders() => {
+        ...config.headers,
+        ...?config.headersProvider?.call(),
+      };
+}
+
+// ─── Transaction Session ────────────────────────────────────────────
+
+/// Handle for an active transaction session.
+class QailTxnSession {
+  QailTxnSession(this._client, this.txnId);
+
+  final QailClient _client;
+  final String txnId;
+
+  Map<String, String> get _txnHeader => {'X-Transaction-Id': txnId};
+
+  /// Execute a query within this transaction.
+  Future<QueryResponse<T>> query<T>(String dsl, [RowDecoder<T>? fromJson]) =>
+      _client.requestJson(
+        'POST',
+        '/txn/query',
+        body: dsl,
+        contentType: 'text/plain',
+        extraHeaders: _txnHeader,
+        decode: (json) => QueryResponse.fromJson(
+          json as Map<String, dynamic>,
+          fromJson ?? defaultRowDecoder<T>,
+        ),
+      );
+
+  /// Commit the transaction.
+  Future<TxnEndResponse> commit() => _client.requestJson(
+        'POST',
+        '/txn/commit',
+        extraHeaders: _txnHeader,
+        decode: (json) => TxnEndResponse.fromJson(json as Map<String, dynamic>),
+      );
+
+  /// Rollback the transaction.
+  Future<TxnEndResponse> rollback() => _client.requestJson(
+        'POST',
+        '/txn/rollback',
+        extraHeaders: _txnHeader,
+        decode: (json) => TxnEndResponse.fromJson(json as Map<String, dynamic>),
+      );
+
+  /// Create or release a savepoint within this transaction.
+  Future<SavepointResponse> savepoint(String action, String name) =>
+      _client.requestJson(
+        'POST',
+        '/txn/savepoint',
+        body: {'action': action, 'name': name},
+        extraHeaders: _txnHeader,
+        decode: (json) =>
+            SavepointResponse.fromJson(json as Map<String, dynamic>),
+      );
+}
+
+// ─── Subscription ───────────────────────────────────────────────────
+
+class _WebSocketSubscription implements QailSubscription {
+  _WebSocketSubscription(this._channel);
+
+  final String _channel;
+  bool _alive = true;
+  WebSocketChannel? _ws;
+
+  void _attach(WebSocketChannel ws) => _ws = ws;
+
+  void _markClosed() => _alive = false;
+
+  @override
+  bool get active => _alive && _ws != null;
+
+  @override
+  void unsubscribe() {
+    _alive = false;
+    final ws = _ws;
+    if (ws != null) {
+      try {
+        ws.sink.add(jsonEncode({'type': 'unsubscribe', 'channel': _channel}));
+      } catch (_) {
+        // Sink already closed.
+      }
+      ws.sink.close();
+    }
+  }
+}
