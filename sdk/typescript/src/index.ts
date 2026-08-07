@@ -307,3 +307,106 @@ export class QailClient {
         return {
             unsubscribe: () => {
                 alive = false;
+                if (ws && (ws.readyState === WS_CONNECTING || ws.readyState === WS_OPEN)) {
+                    if (ws.readyState === WS_OPEN) {
+                        ws.send(JSON.stringify({ type: 'unsubscribe', channel }));
+                    }
+                    ws.close();
+                }
+            },
+            get active() { return Boolean(alive && ws && ws.readyState === WS_OPEN); },
+        };
+    }
+
+    // ── Internal HTTP ───────────────────────────────────────────────
+
+    /** @internal — JSON response */
+    async request<R>(
+        method: string,
+        path: string,
+        body?: string,
+        contentType?: string,
+        extraHeaders?: Record<string, string>,
+    ): Promise<R> {
+        const headers: Record<string, string> = {
+            ...this.defaultHeaders,
+            'Content-Type': contentType ?? 'application/json',
+            ...extraHeaders,
+        };
+
+        const token = await this.resolveToken();
+        if (token) {
+            headers['Authorization'] = `Bearer ${token}`;
+        }
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), this.timeout);
+
+        try {
+            const res = await this._fetch(`${this.baseUrl}${path}`, {
+                method,
+                headers,
+                body: method === 'GET' ? undefined : body,
+                signal: controller.signal,
+            });
+
+            if (!res.ok) {
+                const text = await res.text();
+                let parsed: Record<string, string> = {};
+                try { parsed = JSON.parse(text); } catch { /* raw text */ }
+                throw new QailError(
+                    parsed.message ?? parsed.error ?? text,
+                    res.status,
+                    parsed.code ?? `HTTP_${res.status}`,
+                    parsed.details ?? parsed.detail,
+                    parsed.hint,
+                    parsed.table,
+                    parsed.column,
+                    parsed.request_id,
+                );
+            }
+
+            return await res.json() as R;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    /** @internal — text/plain response */
+    async requestText(
+        method: string,
+        path: string,
+    ): Promise<string> {
+        const headers: Record<string, string> = { ...this.defaultHeaders };
+
+        const token = await this.resolveToken();
+        if (token) {
+            headers['Authorization'] = `Bearer ${token}`;
+        }
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), this.timeout);
+
+        try {
+            const res = await this._fetch(`${this.baseUrl}${path}`, {
+                method,
+                headers,
+                signal: controller.signal,
+            });
+
+            if (!res.ok) {
+                const text = await res.text();
+                let parsed: Record<string, string> = {};
+                try { parsed = JSON.parse(text); } catch { /* raw text */ }
+                throw new QailError(
+                    parsed.message ?? parsed.error ?? text,
+                    res.status,
+                    parsed.code ?? `HTTP_${res.status}`,
+                );
+            }
+
+            return await res.text();
+        } finally {
+            clearTimeout(timer);
+        }
+    }
