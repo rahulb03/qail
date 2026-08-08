@@ -321,3 +321,111 @@ fn rust_embedded_qail_actual_with_rls_suppresses_rls_warning() {
         r#"
 table orders {
   id UUID
+  tenant_id UUID
+}
+"#,
+    )
+    .expect("schema should parse");
+    let src = r#"async fn demo(pool: &Pool, ctx: &RlsContext) {
+    let _rows = query("get orders fields id")
+        .with_rls(ctx)
+        .fetch_all(pool)
+        .await;
+}"#;
+
+    let diags = collect_semantic_qail_diagnostics(src, "file:///tmp/demo.rs", &schema);
+
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d.message.contains("has no .with_rls()")),
+        "real with_rls call should suppress RLS warning: {diags:?}"
+    );
+}
+
+#[test]
+fn file_uri_maps_to_path() {
+    let uri = "file:///tmp/qail/src/main.rs";
+    let path = uri_to_file_path(uri).expect("file uri should parse");
+    assert_eq!(path, PathBuf::from("/tmp/qail/src/main.rs"));
+}
+
+#[test]
+fn schema_probe_dirs_walks_upward() {
+    let dirs = schema_probe_dirs(Path::new("/tmp/qail/src/main.rs"));
+    assert_eq!(dirs.first(), Some(&PathBuf::from("/tmp/qail/src")));
+    assert!(dirs.contains(&PathBuf::from("/tmp/qail")));
+}
+
+#[test]
+fn schema_directory_source_loads_modules_and_reloads_on_module_change() {
+    let root = create_temp_dir("schema_dir");
+    let schema_dir = root.join("schema");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    fs::create_dir_all(&schema_dir).expect("mkdir schema");
+    fs::write(
+        root.join("qail.toml"),
+        "[project]\nschema_strict_manifest = false\n",
+    )
+    .expect("write qail.toml");
+    fs::write(schema_dir.join("_order.qail"), "users.qail\norders.qail\n").expect("write order");
+    fs::write(
+        schema_dir.join("users.qail"),
+        r#"
+table users {
+  id UUID
+}
+"#,
+    )
+    .expect("write users");
+    fs::write(
+        schema_dir.join("orders.qail"),
+        r#"
+table orders {
+  id UUID
+}
+"#,
+    )
+    .expect("write orders");
+
+    let uri = Url::from_file_path(root.join("src/main.rs"))
+        .expect("uri")
+        .to_string();
+    let (service, _socket) = LspService::new(QailLanguageServer::new);
+    let server = service.inner();
+
+    assert_eq!(server.try_load_schema_from_uri(&uri), Some(root.clone()));
+
+    let mtime_before = {
+        let schemas = server.schemas.read().expect("schema cache");
+        let cache = schemas.get(&root).expect("root cache");
+        assert_eq!(cache.schema_path, schema_dir);
+        assert!(
+            cache
+                .build_schema
+                .as_ref()
+                .is_some_and(|schema| schema.tables.contains_key("users")
+                    && schema.tables.contains_key("orders"))
+        );
+        assert!(cache.schema_watch_mtimes.iter().any(|(path, _)| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == "_order.qail")
+        }));
+        assert!(cache.schema_watch_mtimes.iter().any(|(path, _)| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == "qail.toml")
+        }));
+        latest_schema_mtime(&cache.schema_watch_mtimes)
+    };
+
+    std::thread::sleep(Duration::from_secs(1));
+    fs::write(
+        schema_dir.join("orders.qail"),
+        r#"
+table orders {
+  id UUID
+  tenant_id UUID
+}
+"#,

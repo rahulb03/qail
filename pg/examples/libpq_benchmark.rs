@@ -708,3 +708,122 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let libpq_qps = run_libpq_dsl_template_cached_benchmark(&cmds_batch)?;
             let qail_qps = run_qail_dsl_template_cached_benchmark(&cmds_batch).await?;
             println!("      libpq: {:>8.0} q/s", libpq_qps);
+            println!("      QAIL : {:>8.0} q/s", qail_qps);
+            literal_libpq_runs.push(libpq_qps);
+            literal_qail_runs.push(qail_qps);
+        } else {
+            let qail_qps = run_qail_dsl_template_cached_benchmark(&cmds_batch).await?;
+            let libpq_qps = run_libpq_dsl_template_cached_benchmark(&cmds_batch)?;
+            println!("      QAIL : {:>8.0} q/s", qail_qps);
+            println!("      libpq: {:>8.0} q/s", libpq_qps);
+            literal_qail_runs.push(qail_qps);
+            literal_libpq_runs.push(libpq_qps);
+        }
+    }
+    let literal_libpq_median = median(&literal_libpq_runs);
+    let literal_qail_median = median(&literal_qail_runs);
+    let literal_libpq_p95 = percentile(&literal_libpq_runs, 0.95);
+    let literal_qail_p95 = percentile(&literal_qail_runs, 0.95);
+    let strict_literal_delta = ((literal_qail_median / literal_libpq_median) - 1.0) * 100.0;
+    println!(
+        "    libpq median/p95: {:>8.0} / {:>8.0} q/s",
+        literal_libpq_median, literal_libpq_p95
+    );
+    println!(
+        "    QAIL  median/p95: {:>8.0} / {:>8.0} q/s",
+        literal_qail_median, literal_qail_p95
+    );
+    println!(
+        "    delta (QAIL vs libpq, median): {:+.1}%\n",
+        strict_literal_delta
+    );
+
+    println!("  Workload B: template-cached parameterized filter (1 bind param)");
+    let mut param_libpq_runs = Vec::with_capacity(strict_orders.len());
+    let mut param_qail_runs = Vec::with_capacity(strict_orders.len());
+    for (round, libpq_first) in strict_orders.iter().enumerate() {
+        let order = if *libpq_first {
+            "libpq -> QAIL"
+        } else {
+            "QAIL -> libpq"
+        };
+        println!("    Round {} ({})", round + 1, order);
+        if *libpq_first {
+            let libpq_qps = run_libpq_dsl_template_cached_benchmark(&cmds_batch_param)?;
+            let qail_qps = run_qail_dsl_template_cached_benchmark(&cmds_batch_param).await?;
+            println!("      libpq: {:>8.0} q/s", libpq_qps);
+            println!("      QAIL : {:>8.0} q/s", qail_qps);
+            param_libpq_runs.push(libpq_qps);
+            param_qail_runs.push(qail_qps);
+        } else {
+            let qail_qps = run_qail_dsl_template_cached_benchmark(&cmds_batch_param).await?;
+            let libpq_qps = run_libpq_dsl_template_cached_benchmark(&cmds_batch_param)?;
+            println!("      QAIL : {:>8.0} q/s", qail_qps);
+            println!("      libpq: {:>8.0} q/s", libpq_qps);
+            param_qail_runs.push(qail_qps);
+            param_libpq_runs.push(libpq_qps);
+        }
+    }
+    let param_libpq_median = median(&param_libpq_runs);
+    let param_qail_median = median(&param_qail_runs);
+    let param_libpq_p95 = percentile(&param_libpq_runs, 0.95);
+    let param_qail_p95 = percentile(&param_qail_runs, 0.95);
+    let strict_param_delta = ((param_qail_median / param_libpq_median) - 1.0) * 100.0;
+    println!(
+        "    libpq median/p95: {:>8.0} / {:>8.0} q/s",
+        param_libpq_median, param_libpq_p95
+    );
+    println!(
+        "    QAIL  median/p95: {:>8.0} / {:>8.0} q/s",
+        param_qail_median, param_qail_p95
+    );
+    println!(
+        "    delta (QAIL vs libpq, median): {:+.1}%\n",
+        strict_param_delta
+    );
+
+    let hot = profile_qail_ast_cached_client_hot(&cmds_batch, TRACE_CLIENT_ITERS)?;
+    println!("=== TRACE (QAIL AST cached client hot path) ===");
+    println!(
+        "  AST->SQL encode:       {:>8.0} ns/query",
+        hot.encode_sql_ns_per_q
+    );
+    println!(
+        "  stmt hash+lookup:      {:>8.0} ns/query",
+        hot.lookup_ns_per_q
+    );
+    println!(
+        "  bind+execute build:    {:>8.0} ns/query",
+        hot.bind_exec_ns_per_q
+    );
+    println!(
+        "  client total hot path: {:>8.0} ns/query (~{:>8.0} q/s max)\n",
+        hot.total_ns_per_q,
+        1_000_000_000.0 / hot.total_ns_per_q
+    );
+
+    println!("=== SUMMARY ===");
+    println!("Both drivers: wire-level pipelining, equivalent query pattern");
+    println!(
+        "QAIL DSL (encode-each-run) vs QAIL Prepared: {:+.1}%",
+        ((qail_dsl_qps / qail_prepared_qps) - 1.0) * 100.0
+    );
+    println!(
+        "QAIL DSL cached vs QAIL Prepared: {:+.1}%",
+        ((qail_dsl_cached_qps / qail_prepared_qps) - 1.0) * 100.0
+    );
+    println!(
+        "QAIL DSL pre-encoded vs QAIL Prepared: {:+.1}%",
+        ((qail_dsl_pre_qps / qail_prepared_qps) - 1.0) * 100.0
+    );
+    println!(
+        "STRICT literal (ABBA median) QAIL vs libpq: {:+.1}%",
+        strict_literal_delta
+    );
+    println!(
+        "STRICT parameterized (ABBA median) QAIL vs libpq: {:+.1}%",
+        strict_param_delta
+    );
+
+    Ok(())
+}

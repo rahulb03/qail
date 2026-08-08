@@ -410,3 +410,106 @@ export class QailClient {
             clearTimeout(timer);
         }
     }
+
+    private async resolveToken(): Promise<string | undefined> {
+        if (!this.tokenSource) return undefined;
+        const token = typeof this.tokenSource === 'function'
+            ? await this.tokenSource()
+            : this.tokenSource;
+        return token || undefined;
+    }
+
+    private buildWebSocketUrl(token?: string): string {
+        const wsBase = this.baseUrl.replace(/^https?/i, (scheme) => scheme.toLowerCase() === 'https' ? 'wss' : 'ws');
+        const url = new URL(`${wsBase}/ws`);
+        if (token && this.wsAuthMode === 'query') {
+            url.searchParams.set(this.wsTokenQueryParam, token);
+        }
+        return url.toString();
+    }
+}
+
+// ─── Transaction Session ────────────────────────────────────────────
+
+/** Handle for an active transaction session */
+export class QailTxnSession {
+    constructor(
+        private client: QailClient,
+        public readonly txnId: string,
+    ) { }
+
+    /** Execute a query within this transaction */
+    async query<T = Record<string, unknown>>(dsl: string): Promise<QueryResponse<T>> {
+        return this.client.request('POST', '/txn/query', dsl, 'text/plain', {
+            'X-Transaction-Id': this.txnId,
+        });
+    }
+
+    /** Commit the transaction */
+    async commit(): Promise<TxnEndResponse> {
+        return this.client.request('POST', '/txn/commit', undefined, undefined, {
+            'X-Transaction-Id': this.txnId,
+        });
+    }
+
+    /** Rollback the transaction */
+    async rollback(): Promise<TxnEndResponse> {
+        return this.client.request('POST', '/txn/rollback', undefined, undefined, {
+            'X-Transaction-Id': this.txnId,
+        });
+    }
+
+    /** Create or release a savepoint within this transaction */
+    async savepoint(action: string, name: string): Promise<SavepointResponse> {
+        return this.client.request('POST', '/txn/savepoint', JSON.stringify({ action, name }), undefined, {
+            'X-Transaction-Id': this.txnId,
+        });
+    }
+}
+
+// ─── Subscription ───────────────────────────────────────────────────
+
+export interface QailSubscription {
+    unsubscribe(): void;
+    readonly active: boolean;
+}
+
+// ─── Select Builder ─────────────────────────────────────────────────
+
+export class SelectBuilder<T = Record<string, unknown>> {
+    private _columns?: string;
+    private _filters: string[] = [];
+    private _sort: string[] = [];
+    private _limit?: number;
+    private _offset?: number;
+    private _expand: string[] = [];
+    private _distinct?: string;
+    private _search?: string;
+    private _searchColumns?: string;
+    private _stream = false;
+
+    constructor(
+        private client: QailClient,
+        private table: string,
+    ) { }
+
+    /** Select specific columns */
+    select(columns: (keyof T & string)[] | string[]): this {
+        this._columns = columns.join(',');
+        return this;
+    }
+
+    /** Add a filter condition */
+    where(column: keyof T & string, op: FilterOp, value: unknown): this {
+        const encoded = Array.isArray(value) ? value.join(',') : String(value);
+        this._filters.push(`${column}.${op}=${encodeURIComponent(encoded)}`);
+        return this;
+    }
+
+    /** Shorthand: where(column, 'eq', value) */
+    eq(column: keyof T & string, value: unknown): this {
+        return this.where(column, 'eq', value);
+    }
+
+    /** Sort ascending */
+    asc(column: keyof T & string): this {
