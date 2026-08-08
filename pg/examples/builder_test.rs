@@ -658,3 +658,113 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Test 32: concat()
     let q = Qail::get("harbors")
+        .column_expr(concat([col("name"), text(" - "), col("id").cast("text")]).alias("combined"))
+        .limit(1);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ concat() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ concat(): {}", e);
+        }
+    }
+
+    // ========================================================================
+    // TIME FUNCTIONS
+    // ========================================================================
+    println!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    println!("TIME FUNCTIONS");
+    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+    // Test 33: now()
+    let q = Qail::get("harbors")
+        .column_expr(now().with_alias("current_time"))
+        .limit(1);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ now() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ now(): {}", e);
+        }
+    }
+
+    // Test 34: now_minus()
+    let q = Qail::get("harbors")
+        .column_expr(now_minus("1 hour").with_alias("hour_ago"))
+        .limit(1);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ now_minus() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ now_minus(): {}", e);
+        }
+    }
+
+    // Test 35: now_plus()
+    let q = Qail::get("harbors")
+        .column_expr(now_plus("1 day").with_alias("tomorrow"))
+        .limit(1);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ now_plus() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ now_plus(): {}", e);
+        }
+    }
+
+    // ========================================================================
+    // CASE EXPRESSIONS
+    // ========================================================================
+    println!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    println!("CASE EXPRESSIONS");
+    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+    // Test 36: case_when()
+    let q = Qail::get("harbors")
+        .column("id")
+        .column_expr(
+            case_when(gt("id", 5), text("big"))
+                .otherwise(text("small"))
+                .alias("size"),
+        )
+        .limit(10);
+    match driver.fetch_all(&q).await {
+        Ok(r) => {
+            passed += 1;
+            println!("✅ case_when() - {} rows", r.len());
+        }
+        Err(e) => {
+            failed += 1;
+            println!("❌ case_when(): {}", e);
+        }
+    }
+
+    // ========================================================================
+    // SUMMARY
+    // ========================================================================
+    println!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    println!("SUMMARY");
+    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    println!("✅ Passed: {}", passed);
+    println!("❌ Failed: {}", failed);
+    println!("📊 Total:  {}", passed + failed);
+
+    if failed == 0 {
+        println!("\n🎉 ALL TESTS PASSED!");
+    } else {
+        println!("\n⚠️  Some tests failed. Please review.");
+    }
+
+    Ok(())
+}

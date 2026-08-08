@@ -425,3 +425,217 @@ pub(crate) async fn list_handler(
     // Column selection
     if let Some(ref select) = params.select {
         let mut cols =
+            crate::rest::filters::parse_select_columns(select).map_err(ApiError::parse_error)?;
+
+        // SECURITY: Ensure tenant column is always projected so verify_tenant_boundary()
+        // can check row ownership. Without this, a malicious client could bypass the
+        // tenant guard by omitting the tenant column from `select`.
+        if let Some(scope_column) = tenant_scope_column
+            && !cols.iter().any(|col| col == "*")
+            && !cols.iter().any(|col| col == scope_column)
+        {
+            cols.push(scope_column.to_string());
+            strip_tenant_scope_column = true;
+        }
+
+        if !cols.is_empty() {
+            cmd = cmd.columns(cols);
+        }
+    }
+
+    let default_sort_column = table.primary_key.as_deref().unwrap_or("id");
+
+    // Sorting (multi-column) — default to the schema primary key for deterministic pagination
+    if let Some(ref sort) = params.sort {
+        cmd = apply_sorting(cmd, sort).map_err(ApiError::parse_error)?;
+    } else if crate::rest::filters::is_safe_identifier(default_sort_column) {
+        cmd = cmd.order_asc(default_sort_column);
+    }
+
+    // Distinct
+    let (next_cmd, branch_distinct_columns) =
+        apply_list_distinct(cmd, params.distinct.as_deref(), has_branch)
+            .map_err(ApiError::parse_error)?;
+    cmd = next_cmd;
+
+    // Expand FK relations via LEFT JOIN
+    let mut has_joins = false;
+    let mut cache_tables = vec![table_name.clone()];
+    let mut nested_rels = Vec::new();
+    if let Some(ref expand) = params.expand {
+        let (relations, parsed_nested_rels) =
+            split_expand_relations(expand, state.config.max_expand_depth)?;
+        nested_rels = parsed_nested_rels;
+        for rel in relations {
+            // SECURITY: Block expand into blocked tables
+            check_table_not_blocked(&state, rel)?;
+
+            // Try: this table references `rel` (forward: orders?expand=users)
+            if let Some((fk_col, ref_col)) = state.schema.relation_for(&table_name, rel) {
+                let left = format!("{}.{}", table_name, fk_col);
+                let right = format!("{}.{}", rel, ref_col);
+                cmd = cmd.join(JoinKind::Left, rel, &left, &right);
+                if let Some((scope_column, tenant_id)) =
+                    crate::rest::tenant_scope_filter_for_table(state.as_ref(), &auth, rel)
+                    && let Some(join) = cmd.joins.last_mut()
+                {
+                    join.on
+                        .get_or_insert_with(Vec::new)
+                        .push(qail_core::ast::Condition {
+                            left: Expr::Named(format!("{}.{}", rel, scope_column)),
+                            op: Operator::Eq,
+                            value: QailValue::String(tenant_id),
+                            is_array_unnest: false,
+                        });
+                }
+                has_joins = true;
+                cache_tables.push(rel.to_string());
+                continue;
+            }
+            // Reverse relation (one-to-many) multiplies parent rows on flat JOIN.
+            // Force nested expansion to preserve parent-row semantics.
+            if state.schema.relation_for(rel, &table_name).is_some() {
+                return Err(ApiError::parse_error(format!(
+                    "Reverse relation '{}' expands one-to-many and can duplicate parent rows. Use 'nested:{}' instead.",
+                    rel, rel
+                )));
+            }
+            return Err(ApiError::parse_error(format!(
+                "No relation between '{}' and '{}'",
+                table_name, rel
+            )));
+        }
+    }
+
+    // When JOINs are present, table-qualify base table columns in SELECT
+    // to avoid ambiguous column errors (e.g., both tables have `tenant_id`)
+    if has_joins {
+        if cmd.columns.is_empty() || cmd.columns == vec![Expr::Named("*".into())] {
+            // SELECT * → qualify with table name: SELECT base_table.*
+            cmd.columns = vec![Expr::Named(format!("{}.*", table_name))];
+        } else {
+            // Qualify each unqualified column: col → base_table.col
+            cmd.columns = cmd
+                .columns
+                .into_iter()
+                .map(|expr| match expr {
+                    Expr::Named(ref name) if !name.contains('.') => {
+                        Expr::Named(format!("{}.{}", table_name, name))
+                    }
+                    other => other,
+                })
+                .collect();
+        }
+    }
+
+    if !nested_rels.is_empty() {
+        strip_nested_parent_key_columns = ensure_nested_parent_key_columns_projected(
+            &mut cmd,
+            &state.schema,
+            &table_name,
+            &nested_rels,
+        )?;
+    }
+
+    // Parse and apply filters from query string
+    let query_string = request.uri().query().unwrap_or("");
+    let filters = parse_filters_checked(query_string).map_err(ApiError::parse_error)?;
+    let branch_filters = if has_branch {
+        cmd = apply_filters(cmd, &filters);
+        Some(filters)
+    } else {
+        cmd = crate::rest::filters::apply_filters_owned(cmd, filters);
+        None
+    };
+    if let Some((scope_column, tenant_id)) = tenant_scope.as_ref() {
+        cmd = cmd.filter(
+            scope_column,
+            Operator::Eq,
+            QailValue::String(tenant_id.clone()),
+        );
+    }
+
+    // Cursor-based pagination: filter rows after the cursor value
+    if let Some(ref cursor) = params.cursor {
+        let (sort_col, sort_desc) =
+            primary_sort_for_cursor(params.sort.as_deref(), default_sort_column);
+        let cursor_val = parse_cursor_value(cursor).map_err(ApiError::parse_error)?;
+        if sort_desc {
+            cmd = cmd.lt(&sort_col, cursor_val);
+        } else {
+            cmd = cmd.gt(&sort_col, cursor_val);
+        }
+    }
+
+    // Full-text search
+    if let Some(ref term) = params.search {
+        let cols_input = params.search_columns.as_deref().unwrap_or("name");
+        let cols = crate::rest::filters::parse_identifier_csv(cols_input)
+            .map_err(ApiError::parse_error)?;
+        let search_cols = cols.join(",");
+        cmd = cmd.filter(
+            &search_cols,
+            Operator::TextSearch,
+            QailValue::String(term.clone()),
+        );
+    }
+
+    // Pagination. Branch overlay reads need a broader bounded base set so the
+    // overlay can be merged before applying the requested page window.
+    if has_branch {
+        cmd = cmd.limit(branch_base_fetch_limit(
+            offset,
+            limit,
+            state.config.max_result_rows,
+        )?);
+    } else {
+        cmd = cmd.limit(limit);
+        cmd = cmd.offset(offset);
+    }
+
+    // Apply RLS policies
+    let branch_policy_filter_start = cmd.cages.len();
+    state
+        .policy_engine
+        .apply_policies(&auth, &mut cmd)
+        .map_err(|e| ApiError::forbidden(e.to_string()))?;
+
+    // When JOINs are present, table-qualify unqualified filter columns
+    // to avoid ambiguous column errors (e.g., RLS `tenant_id` → `base_table.tenant_id`)
+    if has_joins {
+        crate::rest::filters::qualify_base_filter_columns_for_join(&mut cmd, &table_name);
+    }
+
+    if let Some(scope_column) = tenant_scope_column {
+        strip_tenant_scope_column |=
+            crate::tenant_guard::ensure_tenant_column_projected(&mut cmd, scope_column)
+                .map_err(|e| ApiError::bad_request("TENANT_GUARD_PROJECTION", e.to_string()))?;
+    }
+
+    let branch_policy_filter_cages = if has_branch {
+        branch_policy_filter_cages_from(&cmd, branch_policy_filter_start)
+    } else {
+        Vec::new()
+    };
+    let branch_projection = if has_branch {
+        branch_projection_columns_from_cmd(&cmd)?
+    } else {
+        None
+    };
+    if has_branch {
+        let Some(filters) = branch_filters.as_deref() else {
+            return Err(ApiError::internal("Branch replay filters missing"));
+        };
+        let pk_col = table.primary_key.as_deref().unwrap_or("id");
+        ensure_branch_replay_columns_projected(
+            &mut cmd,
+            BranchReplayProjectionInput {
+                filters,
+                policy_filter_cages: &branch_policy_filter_cages,
+                search: params.search.as_deref(),
+                search_columns: params.search_columns.as_deref(),
+                sort: params.sort.as_deref(),
+                default_sort_column,
+                distinct_columns: &branch_distinct_columns,
+                pk_column: pk_col,
+                table_name: &table_name,

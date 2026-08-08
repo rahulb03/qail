@@ -550,3 +550,114 @@ async fn binary_timestamptz() {
     let mut pg = connect().await;
     let rows = query_binary(&mut pg, "SELECT * FROM qail_test.ret_timestamptz()").await;
     assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0]["ret_timestamptz"].is_number(),
+        "expected numeric timestamp, got {:?}",
+        rows[0]["ret_timestamptz"]
+    );
+}
+
+#[tokio::test]
+async fn binary_text_returns_string() {
+    require_db!();
+    let mut pg = connect().await;
+    let rows = query_binary(&mut pg, "SELECT * FROM qail_test.ret_text()").await;
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0]["ret_text"].is_string(),
+        "text result should be a string, got {:?}",
+        rows[0]["ret_text"]
+    );
+}
+
+#[tokio::test]
+async fn binary_vs_text_parity() {
+    require_db!();
+    let mut pg = connect().await;
+    let sql = "SELECT * FROM qail_test.ret_int4()";
+    let text_rows = query_text(&mut pg, sql).await;
+    let binary_rows = query_binary(&mut pg, sql).await;
+    assert_eq!(text_rows[0]["ret_int4"], binary_rows[0]["ret_int4"]);
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// 3. RPC Contracts Endpoint Query Tests
+// ═══════════════════════════════════════════════════════════════════════
+
+fn contracts_query() -> String {
+    "SELECT \
+        n.nspname AS schema_name, \
+        p.proname AS function_name, \
+        p.pronargs::int4 AS total_args, \
+        p.pronargdefaults::int4 AS default_args, \
+        (p.provariadic <> 0) AS is_variadic, \
+        COALESCE((\
+            SELECT jsonb_agg(NULLIF(BTRIM(arg_name), '') ORDER BY ord) \
+            FROM unnest((COALESCE(p.proargnames, ARRAY[]::text[]))[1:p.pronargs]) \
+                 WITH ORDINALITY AS names(arg_name, ord) \
+        ), '[]'::jsonb)::text AS arg_names_json, \
+        COALESCE((\
+            SELECT jsonb_agg((arg_oid)::regtype::text ORDER BY ord) \
+            FROM unnest(\
+                CASE \
+                    WHEN p.pronargs = 0 THEN ARRAY[]::oid[] \
+                    ELSE string_to_array(BTRIM(p.proargtypes::text), ' ')::oid[] \
+                END\
+            ) WITH ORDINALITY AS args(arg_oid, ord) \
+        ), '[]'::jsonb)::text AS arg_types_json, \
+        pg_catalog.pg_get_function_identity_arguments(p.oid) AS identity_args, \
+        pg_catalog.pg_get_function_result(p.oid) AS result_type \
+    FROM pg_catalog.pg_proc p \
+    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+    WHERE n.nspname = 'qail_test' \
+    ORDER BY n.nspname, p.proname, p.oid \
+    LIMIT 100"
+        .to_string()
+}
+
+#[tokio::test]
+async fn contracts_returns_seeded_functions() {
+    require_db!();
+    let mut pg = connect().await;
+
+    let rows = query_text(&mut pg, &contracts_query()).await;
+    // Seeded: add, greet, sum_all, ret_bool, ret_int4, ret_int8, ret_float8,
+    // ret_numeric, ret_jsonb, ret_uuid, ret_timestamptz, ret_text, multi_ret
+    assert!(
+        rows.len() >= 13,
+        "expected ≥13 functions, got {}",
+        rows.len()
+    );
+
+    let add_row = rows
+        .iter()
+        .find(|r| r["function_name"].as_str() == Some("add"))
+        .expect("'add' not found");
+    assert_eq!(add_row["schema_name"].as_str(), Some("qail_test"));
+    assert_eq!(add_row["total_args"], 2);
+
+    let multi = rows
+        .iter()
+        .find(|r| r["function_name"].as_str() == Some("multi_ret"))
+        .expect("'multi_ret' not found");
+    let result_type = multi["result_type"].as_str().unwrap_or("");
+    assert!(
+        result_type.contains("TABLE") || result_type.contains("record"),
+        "expected TABLE/record, got '{}'",
+        result_type
+    );
+}
+
+#[tokio::test]
+async fn contracts_variadic_flag() {
+    require_db!();
+    let mut pg = connect().await;
+    let rows = query_text(&mut pg, &contracts_query()).await;
+
+    let sum_all = rows
+        .iter()
+        .find(|r| r["function_name"].as_str() == Some("sum_all"))
+        .expect("'sum_all' not found");
+    assert_eq!(sum_all["is_variadic"], true);
+
+    let add = rows
