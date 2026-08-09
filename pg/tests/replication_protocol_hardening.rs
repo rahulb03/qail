@@ -562,3 +562,116 @@ async fn start_logical_replication_rejects_nonempty_copyboth_columns() {
         err.to_string()
             .contains("unexpected CopyBothResponse column formats"),
         "unexpected error: {}",
+        err
+    );
+
+    let err2 = conn.recv_replication_message().await.unwrap_err();
+    assert!(
+        err2.to_string().contains("stream is not active"),
+        "unexpected post-reject error: {}",
+        err2
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn start_logical_replication_requires_replication_mode() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn = connect_plain(port).await;
+
+    let err = conn
+        .start_logical_replication("slot_a", "0/16B6C50", &[])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("replication=database"),
+        "unexpected error: {}",
+        err
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn recv_replication_message_requires_replication_mode() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn = connect_plain(port).await;
+    let err = conn.recv_replication_message().await.unwrap_err();
+    assert!(
+        err.to_string().contains("replication=database"),
+        "unexpected error: {}",
+        err
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn send_standby_status_update_requires_replication_mode() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn = connect_plain(port).await;
+    let err = conn
+        .send_standby_status_update(0, 0, 0, false)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("replication=database"),
+        "unexpected error: {}",
+        err
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn identify_system_requires_replication_mode() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn = connect_plain(port).await;
+    let err = conn.identify_system().await.unwrap_err();
+    assert!(
+        err.to_string().contains("replication=database"),
+        "unexpected error: {}",
+        err
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]

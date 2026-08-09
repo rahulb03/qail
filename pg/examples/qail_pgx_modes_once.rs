@@ -699,3 +699,119 @@ async fn run_single_iteration(
         StatementMode::Prepared => {
             run_single_iteration_prepared(
                 conn,
+                stmt.ok_or_else(|| "missing prepared statement for prepared mode".to_string())?,
+                params,
+                result_mode,
+            )
+            .await
+        }
+        StatementMode::Unprepared => {
+            run_single_iteration_unprepared(conn, sql, params, result_mode).await
+        }
+    }
+}
+
+async fn run_latency_mode(
+    cfg: &BenchDbConfig,
+    spec: WorkloadSpec,
+    statement_mode: StatementMode,
+    params: &[Vec<Option<Vec<u8>>>],
+) -> Result<LatencyResult, Box<dyn std::error::Error>> {
+    let mut conn = connect_bench_connection(cfg).await?;
+    let stmt = match statement_mode {
+        StatementMode::Prepared => Some(conn.prepare(spec.sql).await?),
+        StatementMode::Unprepared => None,
+    };
+
+    let warmup_count = spec.latency_samples.min(20);
+    for param in params.iter().cycle().take(warmup_count) {
+        let stats = run_single_iteration(
+            &mut conn,
+            spec.sql,
+            stmt.as_ref(),
+            std::slice::from_ref(param),
+            spec.result_mode,
+            statement_mode,
+        )
+        .await?;
+        if stats.completed != 1 {
+            return Err(format!(
+                "latency warmup completed {} queries, expected 1",
+                stats.completed
+            )
+            .into());
+        }
+    }
+
+    let mut samples = Vec::with_capacity(spec.latency_samples);
+    let mut total = Duration::ZERO;
+    for param in params.iter().cycle().take(spec.latency_samples) {
+        let start = Instant::now();
+        let stats = run_single_iteration(
+            &mut conn,
+            spec.sql,
+            stmt.as_ref(),
+            std::slice::from_ref(param),
+            spec.result_mode,
+            statement_mode,
+        )
+        .await?;
+        let elapsed = start.elapsed();
+        if stats.completed != 1 {
+            return Err(format!(
+                "latency sample completed {} queries, expected 1",
+                stats.completed
+            )
+            .into());
+        }
+        total += elapsed;
+        samples.push(elapsed);
+    }
+
+    samples.sort_unstable();
+    let len = samples.len();
+    let p50 = samples[len / 2];
+    let p95 = samples[((len as f64 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(len - 1)];
+    let p99 = samples[((len as f64 * 0.99).ceil() as usize)
+        .saturating_sub(1)
+        .min(len - 1)];
+
+    Ok(LatencyResult {
+        avg_ms: total.as_secs_f64() * 1000.0 / len as f64,
+        p50_ms: p50.as_secs_f64() * 1000.0,
+        p95_ms: p95.as_secs_f64() * 1000.0,
+        p99_ms: p99.as_secs_f64() * 1000.0,
+    })
+}
+
+async fn run_pipeline_iteration_prepared(
+    conn: &mut PgConnection,
+    stmt: &PreparedStatement,
+    params: &[Vec<Option<Vec<u8>>>],
+    result_mode: ResultMode,
+) -> Result<BatchStats, Box<dyn std::error::Error>> {
+    match result_mode {
+        ResultMode::CompleteOnly => Ok(BatchStats {
+            completed: conn.pipeline_execute_prepared_count(stmt, params).await?,
+            ..BatchStats::default()
+        }),
+        ResultMode::ScalarInt => {
+            let mut stats = BatchStats::default();
+            stats.completed = conn
+                .pipeline_execute_prepared_visit_first_column_bytes(stmt, params, |value| {
+                    consume_scalar_value(value, &mut stats);
+                    Ok(())
+                })
+                .await?;
+            if stats.completed != params.len() {
+                return Err(format!(
+                    "pipeline completed {} queries, expected {}",
+                    stats.completed,
+                    params.len()
+                )
+                .into());
+            }
+            Ok(stats)
+        }

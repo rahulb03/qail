@@ -310,3 +310,107 @@ fn mutated_inserts() -> Vec<(&'static str, Qail)> {
     cases.push(("replaced stamp with source column", cmd));
     let mut cmd = scoped.clone();
     cmd.source_query.as_mut().unwrap().columns[1] = Expr::Literal(Value::String("tenant-b".into()));
+    cases.push(("forged projection", cmd));
+    let mut cmd = scoped.clone();
+    cmd.columns.swap(0, 1);
+    cases.push(("swapped target columns", cmd));
+    let mut cmd = scoped.clone();
+    cmd.source_query = Some(Box::new(Qail::get(SOURCE).columns(["id", "tenant_id"])));
+    cases.push(("replaced source", cmd));
+    let mut cmd = scoped.clone();
+    cmd.source_query.as_mut().unwrap().set_ops.push((
+        qail_core::ast::SetOp::Union,
+        Box::new(Qail::get(SOURCE).columns(["id", "tenant_id"])),
+    ));
+    cases.push(("added set branch", cmd));
+    let mut cmd = scoped.clone();
+    cmd.source_query = None;
+    cmd.columns.clear();
+    cmd.default_values = true;
+    cases.push(("removed source for defaults", cmd));
+    let mut cmd = scoped.clone();
+    cmd.source_query = None;
+    cmd.columns.clear();
+    cmd = cmd
+        .columns(["tenant_id", "id"])
+        .set_value("id", "tenant-b")
+        .set_value("tenant_id", "tenant-a");
+    cases.push(("converted to misaligned named values", cmd));
+    cases.push(("late USER override", scoped.clone().overriding_user_value()));
+    cases.push((
+        "late tenant conflict assignment",
+        scoped.clone().on_conflict_update(
+            &["id"],
+            &[("tenant_id", Expr::Literal(Value::String("tenant-b".into())))],
+        ),
+    ));
+    let mut cmd = scoped
+        .clone()
+        .on_conflict_update(&["id"], &[("id", Expr::Named("EXCLUDED.id".into()))]);
+    cmd.on_conflict.as_mut().unwrap().where_conditions.clear();
+    cases.push(("removed conflict guard", cmd));
+    let mut cmd = scoped.clone();
+    cmd.source_query.as_mut().unwrap().table = format!("pg_temp.{SOURCE}");
+    cmd.source_query.as_mut().unwrap().cages.clear();
+    cases.push(("qualified source bypass", cmd));
+    let mut cmd = scoped.clone();
+    cmd.source_query.as_mut().unwrap().table = "unregistered_source".into();
+    cases.push(("unregistered source", cmd));
+    let subquery = Expr::Subquery {
+        query: Box::new(Qail::get(SOURCE).columns(["id"]).limit(1)),
+        alias: None,
+    };
+    let mut cmd = scoped.clone();
+    cmd.returning = Some(vec![subquery.clone()]);
+    cases.push(("late RETURNING subquery", cmd));
+    cases.push((
+        "late conflict subquery",
+        scoped
+            .clone()
+            .on_conflict_update(&["id"], &[("id", subquery)]),
+    ));
+    let mut cmd = scoped.clone();
+    cmd.action = qail_core::ast::Action::Get;
+    cases.push(("changed statement action", cmd));
+    let mut cmd = scoped;
+    cmd.table = format!("pg_temp.{TARGET}");
+    cases.push(("retargeted scope", cmd));
+    cases
+}
+
+#[test]
+fn insert_select_scope_rejects_mutation_at_both_renderers() {
+    setup();
+    let mut accepted = Vec::new();
+    for (name, cmd) in mutated_inserts() {
+        if AstEncoder::encode_cmd_sql(&cmd).is_ok() {
+            accepted.push(format!("native: {name}"));
+        }
+        if !cmd.to_sql().contains("INVALID APPLIED INSERT SCOPE") {
+            accepted.push(format!("preview: {name}"));
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "scope mutations accepted: {accepted:?}"
+    );
+}
+
+#[test]
+fn insert_select_scope_checks_registry_dimensions_and_nested_commands() {
+    setup();
+    let ctx = RlsContext::tenant("tenant-a").with_user("user-a");
+    for target in [
+        "unregistered_target",
+        "qail_scope_owner_only",
+        "qail_scope_ambiguous",
+    ] {
+        assert!(
+            insert(target, &["id"], &["id"]).with_rls(&ctx).is_err(),
+            "{target}"
+        );
+    }
+    let mut incomplete = insert(TARGET, &["id"], &["id"]);
+    incomplete.source_query.as_mut().unwrap().table = OWNER_SOURCE.into();
+    assert!(incomplete.with_rls(&ctx).is_err());
+    let mut different_column = insert(TARGET, &["id"], &["id"]);

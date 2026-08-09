@@ -553,3 +553,114 @@ fn read_column_policy_checks_window_filter_columns() {
 
     // Window projections are refused outright under a column rule; ORDER BY
     // reaches the column walk.
+    let window = crate::parser::parse(
+        "get orders fields sum(amount) filter (where private_note = 'x') over () as total",
+    )
+    .unwrap()
+    .columns
+    .remove(0);
+    assert!(matches!(
+        window,
+        Expr::Window {
+            filter: Some(_),
+            ..
+        }
+    ));
+    let cmd = Qail::get("orders")
+        .columns(["id"])
+        .order_by_expr(window, crate::ast::SortOrder::Asc);
+
+    assert_eq!(
+        policy
+            .check_command(&AccessContext::anonymous(), &cmd)
+            .expect_err("window FILTER denied column should fail")
+            .kind,
+        AccessErrorKind::ColumnDenied {
+            column: "private_note".to_string()
+        }
+    );
+}
+
+#[test]
+fn returning_uses_read_column_policy_even_on_writes() {
+    let policy = AccessPolicy::new().with_table(
+        "users",
+        TableAccessPolicy::new()
+            .allow_operations([AccessOperation::Update])
+            .write_columns(ColumnRule::only(["email"]))
+            .read_columns(ColumnRule::only(["id", "email"])),
+    );
+
+    let cmd = Qail::set("users")
+        .set_value("email", "a@example.com")
+        .returning(["password_hash"]);
+    assert_eq!(
+        policy
+            .check_command(&AccessContext::anonymous(), &cmd)
+            .expect_err("RETURNING denied read column should fail")
+            .kind,
+        AccessErrorKind::ColumnDenied {
+            column: "password_hash".to_string()
+        }
+    );
+}
+
+#[test]
+fn subqueries_are_checked_recursively() {
+    let policy = read_policy("orders");
+    let mut cmd = Qail::get("users").columns_expr([Expr::Subquery {
+        query: Box::new(Qail::get("orders").columns(["id"])),
+        alias: None,
+    }]);
+
+    let err = policy
+        .check_command(&AccessContext::anonymous(), &cmd)
+        .expect_err("outer table still needs a policy");
+    assert_eq!(err.table, "users");
+
+    cmd.table = "orders".to_string();
+    policy
+        .check_command(&AccessContext::anonymous(), &cmd)
+        .expect("outer and subquery table policies should pass");
+}
+
+#[test]
+fn correlated_subqueries_enforce_outer_read_column_policy() {
+    let policy = AccessPolicy::new()
+        .with_table(
+            "users",
+            TableAccessPolicy::new()
+                .allow_operations([AccessOperation::Read])
+                .read_columns(ColumnRule::only(["id"])),
+        )
+        .with_table(
+            "orders",
+            TableAccessPolicy::new()
+                .allow_operations([AccessOperation::Read])
+                .read_columns(ColumnRule::only(["id", "user_id"])),
+        );
+
+    let cmd = Qail::get("users").columns(["id"]).filter(
+        "id",
+        Operator::Exists,
+        Value::Subquery(Box::new(Qail::get("orders").columns(["id"]).filter(
+            "orders.user_id",
+            Operator::Eq,
+            Value::Column("users.password_hash".to_string()),
+        ))),
+    );
+
+    assert_eq!(
+        policy
+            .check_command(&AccessContext::anonymous(), &cmd)
+            .expect_err("correlated outer refs must obey the outer table read policy")
+            .kind,
+        AccessErrorKind::ColumnDenied {
+            column: "password_hash".to_string()
+        }
+    );
+}
+
+#[test]
+fn inner_unqualified_subquery_columns_do_not_match_outer_policy() {
+    let policy = AccessPolicy::new()
