@@ -1389,3 +1389,234 @@ pub fn encode_alter_drop_constraint(
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .ok_or_else(|| {
+            crate::protocol::EncodeError::InvalidAst(
+                "ALTER DROP CONSTRAINT requires a constraint name".to_string(),
+            )
+        })?;
+
+    buf.extend_from_slice(b"ALTER TABLE ");
+    push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" DROP CONSTRAINT ");
+    push_identifier(buf, name);
+    Ok(())
+}
+
+/// Encode ALTER TABLE DROP COLUMN statement.
+pub fn encode_alter_drop_column(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), super::super::EncodeError> {
+    if cmd.columns.is_empty() {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "ALTER DROP requires at least one column".to_string(),
+        ));
+    }
+
+    let mut names = Vec::with_capacity(cmd.columns.len());
+    for col in &cmd.columns {
+        let col_name = match col {
+            Expr::Named(n) => n.as_str(),
+            Expr::Def { name, .. } => name.as_str(),
+            _ => {
+                return Err(crate::protocol::EncodeError::InvalidAst(
+                    "ALTER DROP columns must be named expressions or definitions".to_string(),
+                ));
+            }
+        };
+        names.push(col_name);
+    }
+
+    buf.extend_from_slice(b"ALTER TABLE ");
+    push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" ");
+    for (i, col_name) in names.iter().enumerate() {
+        if i > 0 {
+            buf.extend_from_slice(b", ");
+        }
+        buf.extend_from_slice(b"DROP COLUMN ");
+        push_identifier(buf, col_name);
+    }
+    Ok(())
+}
+
+/// Encode ALTER TABLE ALTER COLUMN TYPE statement.
+pub fn encode_alter_column_type(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), super::super::EncodeError> {
+    if cmd.columns.is_empty() {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "ALTER TYPE requires at least one column definition".to_string(),
+        ));
+    }
+
+    let mut defs = Vec::with_capacity(cmd.columns.len());
+    for col in &cmd.columns {
+        let Expr::Def {
+            name, data_type, ..
+        } = col
+        else {
+            return Err(crate::protocol::EncodeError::InvalidAst(
+                "ALTER TYPE columns must be column definitions".to_string(),
+            ));
+        };
+        defs.push((name.as_str(), data_type.as_str()));
+    }
+
+    buf.extend_from_slice(b"ALTER TABLE ");
+    push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" ");
+    for (i, (name, data_type)) in defs.iter().enumerate() {
+        if i > 0 {
+            buf.extend_from_slice(b", ");
+        }
+        buf.extend_from_slice(b"ALTER COLUMN ");
+        push_identifier(buf, name);
+        buf.extend_from_slice(b" TYPE ");
+        buf.extend_from_slice(data_type_to_sql(data_type).as_bytes());
+    }
+    Ok(())
+}
+
+/// Encode ALTER TABLE RENAME COLUMN statement.
+/// The `Mod` action stores renames as `Expr::Named("old_name -> new_name")`.
+pub fn encode_rename_column(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), super::super::EncodeError> {
+    let mut rename = None;
+    for col in &cmd.columns {
+        match col {
+            Expr::Named(rename_str) => {
+                let Some((old, new)) = rename_str.split_once(" -> ") else {
+                    return Err(crate::protocol::EncodeError::InvalidAst(
+                        "rename column expressions must use `old -> new`".to_string(),
+                    ));
+                };
+                let old = old.trim();
+                let new = new.trim();
+                if old.is_empty() || new.is_empty() || rename.replace((old, new)).is_some() {
+                    return Err(crate::protocol::EncodeError::InvalidAst(
+                        "rename column requires exactly one non-empty `old -> new` expression"
+                            .to_string(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(crate::protocol::EncodeError::InvalidAst(
+                    "rename column expressions must be named expressions".to_string(),
+                ));
+            }
+        }
+    }
+
+    let Some((old, new)) = rename else {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "rename column requires exactly one `old -> new` expression".to_string(),
+        ));
+    };
+
+    buf.extend_from_slice(b"ALTER TABLE ");
+    push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" RENAME COLUMN ");
+    push_identifier(buf, old);
+    buf.extend_from_slice(b" TO ");
+    push_identifier(buf, new);
+    Ok(())
+}
+
+/// Encode CREATE VIEW statement.
+/// CREATE VIEW name AS SELECT ...
+pub fn encode_create_view(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), super::super::EncodeError> {
+    buf.extend_from_slice(b"CREATE VIEW ");
+    push_identifier(buf, &cmd.table);
+    // Same options the transpiler preview renders; dropping them here would
+    // create an owner-rights / non-barrier / unchecked view on execution.
+    buf.extend_from_slice(
+        qail_core::ast::view_with_clause(cmd.view_security_invoker, cmd.view_security_barrier)
+            .as_bytes(),
+    );
+    buf.extend_from_slice(b" AS ");
+
+    // The source_query contains the SELECT statement for the view
+    if let Some(ref source) = cmd.source_query {
+        super::dml::encode_select(source, buf, params)?;
+    } else if let Some(query) = &cmd.payload {
+        let query = checked_sql_expr_fragment(query, "view query")?;
+        buf.extend_from_slice(query.as_bytes());
+    } else {
+        return Err(super::super::EncodeError::UnsupportedAction(
+            Action::CreateView,
+        ));
+    }
+    buf.extend_from_slice(
+        qail_core::ast::view_check_option_clause(cmd.view_check_option).as_bytes(),
+    );
+    Ok(())
+}
+
+/// Encode DROP VIEW statement.
+pub fn encode_drop_view(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"DROP VIEW IF EXISTS ");
+    push_identifier(buf, &cmd.table);
+}
+
+/// Encode CREATE MATERIALIZED VIEW statement.
+pub fn encode_create_materialized_view(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), super::super::EncodeError> {
+    if cmd.view_security_barrier || cmd.view_check_option.is_some() {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "security_barrier and CHECK OPTION apply to plain views only".to_string(),
+        ));
+    }
+    buf.extend_from_slice(b"CREATE MATERIALIZED VIEW ");
+    push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" AS ");
+
+    if let Some(ref source) = cmd.source_query {
+        super::dml::encode_select(source, buf, params)?;
+    } else if let Some(query) = &cmd.payload {
+        let query = checked_sql_expr_fragment(query, "materialized view query")?;
+        buf.extend_from_slice(query.as_bytes());
+    } else {
+        return Err(super::super::EncodeError::UnsupportedAction(
+            Action::CreateMaterializedView,
+        ));
+    }
+    Ok(())
+}
+
+/// Encode REFRESH MATERIALIZED VIEW statement.
+pub fn encode_refresh_materialized_view(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"REFRESH MATERIALIZED VIEW ");
+    push_identifier(buf, &cmd.table);
+}
+
+/// Encode DROP MATERIALIZED VIEW statement.
+pub fn encode_drop_materialized_view(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"DROP MATERIALIZED VIEW IF EXISTS ");
+    push_identifier(buf, &cmd.table);
+}
+
+fn single_named_column<'a>(
+    cmd: &'a Qail,
+    action: &str,
+) -> Result<&'a str, super::super::EncodeError> {
+    let [Expr::Named(col)] = cmd.columns.as_slice() else {
+        return Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "{action} requires exactly one named column"
+        )));
+    };
+    if col.trim().is_empty() {
+        return Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "{action} column cannot be empty"
+        )));
+    }
+    Ok(col)

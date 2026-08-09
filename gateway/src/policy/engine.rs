@@ -1909,3 +1909,215 @@ impl PolicyEngine {
                     MergeAction::Delete | MergeAction::DoNothing => {}
                 }
             }
+        }
+
+        Ok(())
+    }
+
+    fn apply_policies_inner(&self, auth: &AuthContext, cmd: &mut Qail) -> Result<(), GatewayError> {
+        for cte in &mut cmd.ctes {
+            self.apply_policies_inner(auth, &mut cte.base_query)?;
+            if let Some(ref mut recursive_query) = cte.recursive_query {
+                self.apply_policies_inner(auth, recursive_query)?;
+            }
+        }
+        for (_, set_query) in &mut cmd.set_ops {
+            self.apply_policies_inner(auth, set_query)?;
+        }
+        if let Some(ref mut source_query) = cmd.source_query {
+            self.apply_policies_inner(auth, source_query)?;
+        }
+        match &mut cmd.from_source {
+            Some(FromSource::Subquery { query, .. }) => {
+                self.apply_policies_inner(auth, query)?;
+            }
+            Some(FromSource::Function { args, .. }) => {
+                for arg in args {
+                    self.apply_expr_subquery_policies(auth, arg)?;
+                }
+            }
+            None => {}
+        }
+
+        self.apply_embedded_subquery_policies(auth, cmd)?;
+
+        let cte_names: Vec<String> = cmd.ctes.iter().map(|cte| cte.name.clone()).collect();
+        self.apply_join_policies(auth, cmd, &cte_names)?;
+
+        if self.policies.is_empty() {
+            return Ok(());
+        }
+        self.enforce_merge_source_table_policies(auth, cmd, &cte_names)?;
+
+        if command_reads_cte_alias(cmd) {
+            return Ok(());
+        }
+
+        let required_ops = Self::required_operations_for_command(cmd)?;
+        let Some(op) = required_ops.last().copied() else {
+            return Err(GatewayError::AccessDenied(format!(
+                "Action {:?} has no policy operations",
+                cmd.action
+            )));
+        };
+        let (base_table, base_qualifier) = Self::table_ref_name_and_qualifier(&cmd.table);
+        for required_op in &required_ops {
+            self.applicable_policies(auth, &base_table, *required_op)?;
+        }
+        let applicable_policies = self.applicable_policies(auth, &base_table, op)?;
+        let (filters_to_inject, has_unrestricted_policy) = self.policy_filters_for(
+            auth,
+            &applicable_policies,
+            &base_qualifier,
+            !cmd.joins.is_empty(),
+        )?;
+
+        if required_ops.contains(&OperationType::Read) {
+            Self::enforce_read_expression_column_policies(
+                cmd,
+                &applicable_policies,
+                &base_table,
+                &base_qualifier,
+            )?;
+        }
+
+        if cmd.action == Action::Merge {
+            self.enforce_merge_policy_filters(auth, &base_table, &required_ops)?;
+            for required_op in &required_ops {
+                let policies = self.applicable_policies(auth, &base_table, *required_op)?;
+                Self::enforce_merge_column_policies(cmd, &policies, *required_op)?;
+                Self::enforce_write_expression_column_policies(
+                    cmd,
+                    &policies,
+                    *required_op,
+                    &base_table,
+                    &base_qualifier,
+                )?;
+                Self::enforce_returning_column_policies(cmd, &policies)?;
+            }
+        } else if cmd.action == Action::Upsert {
+            let create_policies =
+                self.applicable_policies(auth, &base_table, OperationType::Create)?;
+            Self::enforce_write_column_policies(cmd, &create_policies, OperationType::Create)?;
+            Self::enforce_write_expression_column_policies(
+                cmd,
+                &create_policies,
+                OperationType::Create,
+                &base_table,
+                &base_qualifier,
+            )?;
+            Self::enforce_returning_column_policies(cmd, &create_policies)?;
+            let update_policies =
+                self.applicable_policies(auth, &base_table, OperationType::Update)?;
+            Self::enforce_write_column_policies(cmd, &update_policies, OperationType::Update)?;
+            Self::enforce_write_expression_column_policies(
+                cmd,
+                &update_policies,
+                OperationType::Update,
+                &base_table,
+                &base_qualifier,
+            )?;
+            Self::enforce_returning_column_policies(cmd, &update_policies)?;
+        } else if matches!(
+            cmd.action,
+            Action::Add | Action::Set | Action::Put | Action::Over
+        ) {
+            Self::enforce_write_column_policies(cmd, &applicable_policies, op)?;
+            Self::enforce_write_expression_column_policies(
+                cmd,
+                &applicable_policies,
+                op,
+                &base_table,
+                &base_qualifier,
+            )?;
+            Self::enforce_returning_column_policies(cmd, &applicable_policies)?;
+        }
+
+        if cmd.action == Action::Add && !has_unrestricted_policy {
+            if filters_to_inject.len() > 1 {
+                return Err(GatewayError::AccessDenied(format!(
+                    "Multiple filtered create policies cannot be safely enforced on INSERT for table '{}'",
+                    base_table
+                )));
+            }
+            for condition in &filters_to_inject {
+                Self::apply_create_policy_constraint(cmd, condition)?;
+            }
+        }
+
+        if cmd.action != Action::Merge && !has_unrestricted_policy && !filters_to_inject.is_empty()
+        {
+            cmd.cages.push(Cage {
+                kind: CageKind::Filter,
+                conditions: filters_to_inject,
+                logical_op: LogicalOp::Or, // Combine multiple policies with OR (Permissive)
+            });
+            tracing::debug!(
+                "Applied {} policy filters with OR logic",
+                applicable_policies.len()
+            );
+        }
+
+        if Self::on_conflict_do_update(cmd) {
+            let update_policies =
+                self.applicable_policies(auth, &base_table, OperationType::Update)?;
+            Self::enforce_conflict_update_column_policies(cmd, &update_policies)?;
+            Self::enforce_write_expression_column_policies(
+                cmd,
+                &update_policies,
+                OperationType::Update,
+                &base_table,
+                &base_qualifier,
+            )?;
+            Self::enforce_returning_column_policies(cmd, &update_policies)?;
+            let (update_filters, update_unrestricted) = self.policy_filters_for(
+                auth,
+                &update_policies,
+                &base_qualifier,
+                !cmd.joins.is_empty(),
+            )?;
+            if !update_unrestricted && !update_filters.is_empty() {
+                cmd.cages.push(Cage {
+                    kind: CageKind::Filter,
+                    conditions: update_filters,
+                    logical_op: LogicalOp::Or,
+                });
+            }
+        }
+
+        let projection_restricted_action = Self::projection_restricted_action(cmd.action);
+
+        // Apply column-level permissions for projection-bearing reads.
+        for policy in &applicable_policies {
+            if !projection_restricted_action {
+                continue;
+            }
+
+            // Whitelist: restrict to allowed columns only
+            if !policy.allowed_columns.is_empty() {
+                self.apply_column_whitelist(cmd, &policy.allowed_columns)?;
+                tracing::debug!(
+                    "Policy '{}' restricts columns to: {:?}",
+                    policy.name,
+                    policy.allowed_columns
+                );
+            }
+
+            // Blacklist: strip denied columns
+            if !policy.denied_columns.is_empty() {
+                self.apply_column_blacklist(cmd, &policy.denied_columns)?;
+                tracing::debug!(
+                    "Policy '{}' denies columns: {:?}",
+                    policy.name,
+                    policy.denied_columns
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Expand filter template with auth context values.
+    ///
+    /// SECURITY: All string values are SQL-escaped (single quotes doubled)
+    /// before interpolation to prevent injection via crafted JWT claims.

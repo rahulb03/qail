@@ -585,3 +585,120 @@ fn build_select_inner(
             && !cage.conditions.is_empty()
         {
             let qualify_conds: Vec<String> = cage
+                .conditions
+                .iter()
+                .map(|c| c.to_sql(generator.as_ref(), Some(cmd)))
+                .collect();
+            sql.push_str(" QUALIFY ");
+            sql.push_str(&qualify_conds.join(" AND "));
+        }
+    }
+
+    sql.push_str(&generator.limit_offset(limit, offset));
+    append_fetch_clause(&mut sql, cmd.fetch);
+
+    if !cmd.set_ops.is_empty() && set_operand_has_branch_clauses(cmd) {
+        sql = wrap_set_operand_sql(sql, dialect);
+    }
+
+    // SET OPERATIONS (UNION, INTERSECT, EXCEPT)
+    for (set_op, other_cmd) in &cmd.set_ops {
+        sql.push_str(&format!(
+            " {} {}",
+            set_op.sql_keyword(),
+            build_set_operand(other_cmd, dialect)
+        ));
+    }
+
+    // FOR UPDATE/SHARE (row locking)
+    sql.push_str(&lock_clause_sql(cmd, generator.as_ref()));
+
+    sql
+}
+
+fn lock_clause_sql(cmd: &Qail, generator: &dyn SqlGenerator) -> String {
+    let Some(lock) = &cmd.lock_mode else {
+        return if cmd.skip_locked || cmd.lock_nowait || !cmd.lock_of.is_empty() {
+            " /* ERROR: NOWAIT, SKIP LOCKED and OF require a row lock mode */".to_string()
+        } else {
+            String::new()
+        };
+    };
+    if cmd.skip_locked && cmd.lock_nowait {
+        return " /* ERROR: NOWAIT and SKIP LOCKED are mutually exclusive */".to_string();
+    }
+    let mut sql = match lock {
+        LockMode::Update => " FOR UPDATE",
+        LockMode::NoKeyUpdate => " FOR NO KEY UPDATE",
+        LockMode::Share => " FOR SHARE",
+        LockMode::KeyShare => " FOR KEY SHARE",
+    }
+    .to_string();
+    if !cmd.lock_of.is_empty() {
+        // PostgreSQL rejects qualified names here; OF takes FROM names or aliases.
+        if cmd
+            .lock_of
+            .iter()
+            .any(|name| name.is_empty() || name.contains('.') || name.contains('\0'))
+        {
+            return " /* ERROR: Invalid row lock OF name */".to_string();
+        }
+        let names: Vec<String> = cmd
+            .lock_of
+            .iter()
+            .map(|name| generator.quote_identifier(name))
+            .collect();
+        sql.push_str(" OF ");
+        sql.push_str(&names.join(", "));
+    }
+    if cmd.lock_nowait {
+        sql.push_str(" NOWAIT");
+    } else if cmd.skip_locked {
+        sql.push_str(" SKIP LOCKED");
+    }
+    sql
+}
+
+pub(super) fn build_set_operand(cmd: &Qail, dialect: Dialect) -> String {
+    let sql = build_select(cmd, dialect);
+    if set_operand_needs_wrapper(cmd) {
+        wrap_set_operand_sql(sql, dialect)
+    } else {
+        sql
+    }
+}
+
+fn set_operand_needs_wrapper(cmd: &Qail) -> bool {
+    !cmd.set_ops.is_empty() || set_operand_has_branch_clauses(cmd)
+}
+
+fn set_operand_has_branch_clauses(cmd: &Qail) -> bool {
+    cmd.fetch.is_some()
+        || cmd.cages.iter().any(|cage| {
+            matches!(
+                cage.kind,
+                CageKind::Sort(_) | CageKind::Limit(_) | CageKind::Offset(_)
+            )
+        })
+}
+
+fn wrap_set_operand_sql(sql: String, dialect: Dialect) -> String {
+    match dialect {
+        Dialect::Postgres => format!("({sql})"),
+    }
+}
+
+/// ` GROUP BY ...` from [`Qail::group_by_clause`], or an empty string.
+fn build_group_by_clause(
+    cmd: &Qail,
+    columns: &[Expr],
+    generator: &dyn crate::transpiler::SqlGenerator,
+) -> String {
+    let render_keys = |keys: &[std::borrow::Cow<'_, Expr>]| {
+        keys.iter()
+            .map(|key| match key.as_ref() {
+                Expr::Named(name) => render_named_reference(name, generator, cmd),
+                other => render_expr_for_orderby(other, generator, cmd),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
