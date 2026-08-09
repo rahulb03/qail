@@ -398,3 +398,103 @@ fn write_pg_array_element(
         return Ok(());
     }
 
+    match value {
+        Value::Null => out.extend_from_slice(b"NULL"),
+        Value::Bool(b) => out.extend_from_slice(if *b { b"t" } else { b"f" }),
+        Value::Number(n) => out.extend_from_slice(n.to_string().as_bytes()),
+        Value::String(s) => write_pg_quoted_array_string(out, s)?,
+        Value::Array(items) => {
+            let nested_element_type = element_type.strip_suffix("[]").unwrap_or(element_type);
+            write_pg_array_items(out, items, nested_element_type)?;
+        }
+        Value::Object(_) => {
+            return Err(ApiError::parse_error(format!(
+                "RPC argument is not compatible with PostgreSQL array type '{}'",
+                element_type
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn write_pg_quoted_array_string(out: &mut Vec<u8>, value: &str) -> Result<(), ApiError> {
+    if value.as_bytes().contains(&0) {
+        return Err(ApiError::parse_error(
+            "RPC string arguments cannot contain NULL bytes",
+        ));
+    }
+
+    out.push(b'"');
+    for byte in value.bytes() {
+        if byte == b'"' || byte == b'\\' {
+            out.push(b'\\');
+        }
+        out.push(byte);
+    }
+    out.push(b'"');
+    Ok(())
+}
+
+fn signature_named_arg_info<'a>(
+    signature: &'a RpcCallableSignature,
+    arg_name: &str,
+) -> Option<(&'a str, u32)> {
+    signature
+        .arg_names
+        .iter()
+        .zip(signature.arg_types.iter().zip(&signature.arg_type_oids))
+        .find_map(|(name, (ty, oid))| {
+            name.as_deref()
+                .filter(|candidate| candidate.eq_ignore_ascii_case(arg_name))
+                .map(|_| (ty.as_str(), *oid))
+        })
+}
+
+fn signature_positional_arg_info(
+    signature: &RpcCallableSignature,
+    idx: usize,
+) -> Option<(&str, u32)> {
+    if signature.variadic && idx >= signature.total_args.saturating_sub(1) {
+        let oid = signature
+            .variadic_element_oid
+            .or_else(|| signature.arg_type_oids.last().copied())
+            .filter(|oid| *oid != 0)?;
+        return signature
+            .arg_types
+            .last()
+            .map(|type_name| (variadic_element_type(type_name), oid));
+    }
+
+    signature
+        .arg_types
+        .get(idx)
+        .zip(signature.arg_type_oids.get(idx))
+        .map(|(type_name, oid)| (type_name.as_str(), *oid))
+}
+
+fn variadic_element_type(type_name: &str) -> &str {
+    type_name.strip_suffix("[]").unwrap_or(type_name)
+}
+
+fn is_json_rpc_type(type_name: &str) -> bool {
+    matches!(
+        type_name.trim().to_ascii_lowercase().as_str(),
+        "json" | "jsonb"
+    )
+}
+
+pub(in super::super) fn enforce_rpc_name_contract(
+    require_schema_qualified: bool,
+    allow_list: Option<&HashSet<String>>,
+    function_name: &RpcFunctionName,
+) -> Result<(), ApiError> {
+    if require_schema_qualified && !function_name.is_schema_qualified() {
+        return Err(ApiError::parse_error(
+            "RPC function must be schema-qualified (schema.function)",
+        ));
+    }
+
+    if let Some(allow_list) = allow_list {
+        let key = function_name.canonical();
+        if !allow_list.contains(&key) {
+            crate::metrics::record_rpc_allowlist_rejection();
