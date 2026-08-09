@@ -109,3 +109,115 @@ print_runner_summary() {
   eval "run_count=\${#${array_name}[@]}"
   if [[ "${run_count}" -eq 0 ]]; then
     printf "    %-9s median/p95: %8s / %8s q/s\n" "${label}" "n/a" "n/a"
+    return
+  fi
+  eval "runs=(\"\${${array_name}[@]}\")"
+
+  local median p95
+  median="$(calc_median "${runs[@]}")"
+  p95="$(calc_percentile 0.95 "${runs[@]}")"
+  printf "    %-9s median/p95: %8.0f / %8.0f q/s\n" "${label}" "${median}" "${p95}"
+}
+
+print_delta_summary() {
+  local label="$1"
+  local lhs="${2:-}"
+  local rhs="${3:-}"
+  if [[ -z "${lhs}" || -z "${rhs}" ]]; then
+    printf "    %s: n/a\n" "${label}"
+    return
+  fi
+  local delta
+  delta="$(calc_delta "${lhs}" "${rhs}")"
+  printf "    %s: %+0.2f%%\n" "${label}" "${delta}"
+}
+
+print_latency_summary() {
+  local label="$1"
+  local p50_name="$2"
+  local p95_name="$3"
+  local p99_name="$4"
+
+  local p50_count p95_count p99_count
+  eval "p50_count=\${#${p50_name}[@]}"
+  eval "p95_count=\${#${p95_name}[@]}"
+  eval "p99_count=\${#${p99_name}[@]}"
+  if [[ "${p50_count}" -eq 0 || "${p95_count}" -eq 0 || "${p99_count}" -eq 0 ]]; then
+    printf "    %-9s p50/p95/p99: %8s / %8s / %8s ms\n" "${label}" "n/a" "n/a" "n/a"
+    return
+  fi
+
+  local p50_runs=() p95_runs=() p99_runs=()
+  eval "p50_runs=(\"\${${p50_name}[@]}\")"
+  eval "p95_runs=(\"\${${p95_name}[@]}\")"
+  eval "p99_runs=(\"\${${p99_name}[@]}\")"
+
+  local p50_med p95_med p99_med
+  p50_med="$(calc_median "${p50_runs[@]}")"
+  p95_med="$(calc_median "${p95_runs[@]}")"
+  p99_med="$(calc_median "${p99_runs[@]}")"
+  printf "    %-9s p50/p95/p99: %8.3f / %8.3f / %8.3f ms\n" "${label}" "${p50_med}" "${p95_med}" "${p99_med}"
+}
+
+echo "🏁 PGX SQL vs QAIL Native DSL"
+echo "============================="
+echo "rounds=${ROUNDS}"
+echo "runners=${RUNNERS}"
+echo "modes=${MODES}"
+echo "workloads=${WORKLOADS}"
+if [[ -n "${DATABASE_URL:-${QAIL_BENCH_DATABASE_URL:-}}" ]]; then
+  echo "db_target=env-configured"
+else
+  echo "db_target=local defaults"
+fi
+echo
+
+echo "Building QAIL native DSL runner..."
+(
+  cd "${REPO_ROOT}"
+  cargo build --release -p qail-pg --example qail_native_pgx_once >/dev/null
+)
+
+echo "Building PGX SQL runner..."
+(
+  cd "${REPO_ROOT}/pg/examples"
+  GOCACHE=/tmp/go-build-cache GOFLAGS=-mod=readonly go build -o /tmp/pgx_native_once ./pgx_native_benchmark.go
+)
+
+echo
+for workload in ${WORKLOADS}; do
+  case "${workload}" in
+    point) workload_label="Workload: point lookup (1 row)" ;;
+    wide_rows) workload_label="Workload: wide rows (128-512 rows/query, mixed types)" ;;
+    large_rows) workload_label="Workload: large rows (10k-16k rows/query, table-backed)" ;;
+    many_params) workload_label="Workload: many params (32 predicates/query, scalar result)" ;;
+    aggregate) workload_label="Workload: aggregate (server-heavier grouped scalar result)" ;;
+    *) workload_label="Workload: ${workload}" ;;
+  esac
+  echo "${workload_label}"
+
+  for mode in ${MODES}; do
+    case "${mode}" in
+      single) label="  Mode 1: repeated single-query execution" ;;
+      pipeline) label="  Mode 2: pipelined / batched execution" ;;
+      pool10) label="  Mode 3: pooled execution (10 open conns)" ;;
+      latency) label="  Mode 4: single-query latency" ;;
+      *) label="  ${mode}" ;;
+    esac
+    echo "${label}"
+
+    active_runners=()
+    for runner in ${RUNNERS}; do
+      active_runners+=("${runner}")
+    done
+    if [[ "${#active_runners[@]}" -eq 0 ]]; then
+      echo "    no active runners for this slice"
+      echo
+      continue
+    fi
+
+    qail_rs_runs=()
+    pgx_runs=()
+    qail_rs_p50_runs=()
+    qail_rs_p95_runs=()
+    qail_rs_p99_runs=()

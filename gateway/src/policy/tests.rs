@@ -1760,3 +1760,223 @@ fn test_update_column_blacklist_rejects_returning_wildcard() {
 
 #[test]
 fn test_qdrant_upsert_create_column_blacklist_rejects_payload_column() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "embeddings_create".to_string(),
+        table: "embeddings".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Create],
+        allowed_columns: vec![],
+        denied_columns: vec!["moderation_state".into()],
+    });
+    engine.add_policy(PolicyDef {
+        name: "embeddings_update".to_string(),
+        table: "embeddings".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Update],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "support".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::upsert("embeddings")
+        .set_value("id", 7)
+        .set_value("vector", Value::Vector(vec![0.1, 0.2]))
+        .set_value("moderation_state", "approved");
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("denies Create on column 'moderation_state'")
+    );
+}
+
+#[test]
+fn test_qdrant_upsert_update_column_blacklist_rejects_payload_column() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "embeddings_create".to_string(),
+        table: "embeddings".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Create],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+    engine.add_policy(PolicyDef {
+        name: "embeddings_update".to_string(),
+        table: "embeddings".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Update],
+        allowed_columns: vec![],
+        denied_columns: vec!["moderation_state".into()],
+    });
+
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "support".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::upsert("embeddings")
+        .set_value("id", 7)
+        .set_value("vector", Value::Vector(vec![0.1, 0.2]))
+        .set_value("moderation_state", "approved");
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("denies Update on column 'moderation_state'")
+    );
+}
+
+#[test]
+fn test_qdrant_search_column_whitelist_restricts_projection() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "embeddings_read".to_string(),
+        table: "embeddings".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec!["id".into(), "title".into()],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "support".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::search("embeddings")
+        .vector(vec![0.1, 0.2])
+        .with_vectors();
+    engine.apply_policies(&auth, &mut cmd).unwrap();
+
+    assert_eq!(
+        cmd.columns,
+        vec![
+            Expr::Named("id".to_string()),
+            Expr::Named("title".to_string())
+        ]
+    );
+}
+
+#[test]
+fn test_qdrant_scroll_column_blacklist_filters_explicit_projection() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "embeddings_read".to_string(),
+        table: "embeddings".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec!["secret".into(), "vector".into()],
+    });
+
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "support".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::scroll("embeddings").columns(["id", "title", "secret", "vector"]);
+    engine.apply_policies(&auth, &mut cmd).unwrap();
+
+    assert_eq!(
+        cmd.columns,
+        vec![
+            Expr::Named("id".to_string()),
+            Expr::Named("title".to_string())
+        ]
+    );
+}
+
+#[test]
+fn test_insert_select_column_blacklist_requires_safe_target_columns() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "users_create".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Create],
+        allowed_columns: vec![],
+        denied_columns: vec!["is_admin".into()],
+    });
+    engine.add_policy(PolicyDef {
+        name: "staging_users_read".to_string(),
+        table: "staging_users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "support".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::add("users").columns(["email", "is_admin"]);
+    cmd.source_query = Some(Box::new(
+        Qail::get("staging_users").columns(["email", "is_admin"]),
+    ));
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("denies Create on column 'is_admin'")
+    );
+}
+
+#[test]
+fn test_on_conflict_update_column_blacklist_rejects_assignment() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "users_create".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Create],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+    engine.add_policy(PolicyDef {
+        name: "users_update".to_string(),
+        table: "users".to_string(),
+        filter: Some("tenant_id = $tenant_id".to_string()),
+        role: None,
+        operations: vec![OperationType::Update],
+        allowed_columns: vec![],
+        denied_columns: vec!["is_admin".into()],
+    });
+
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "support".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::add("users")
+        .set_value("id", "user-1")
+        .set_value("is_admin", true)
+        .on_conflict_update(
