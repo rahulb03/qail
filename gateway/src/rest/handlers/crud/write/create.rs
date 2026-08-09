@@ -337,3 +337,116 @@ pub(crate) async fn create_handler(
 
     // Parse JSON body
     let body = axum::body::to_bytes(request.into_body(), state.config.max_request_body_bytes)
+        .await
+        .map_err(|e| ApiError::parse_error(e.to_string()))?;
+    let body: Value =
+        crate::json_input::decode_value(&body, crate::json_input::JsonInputLimits::default())
+            .map_err(|e| ApiError::parse_error(e.to_string()))?;
+
+    // Detect batch vs single.
+    let (is_batch, objects): (bool, Vec<serde_json::Map<String, Value>>) = match body {
+        Value::Array(values) => {
+            let objects = values
+                .into_iter()
+                .map(|value| match value {
+                    Value::Object(obj) => Ok(obj),
+                    _ => Err(ApiError::parse_error("Batch items must be JSON objects")),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            (true, objects)
+        }
+        Value::Object(obj) => (false, vec![obj]),
+        _ => return Err(ApiError::parse_error("Expected JSON object or array")),
+    };
+
+    if objects.is_empty() {
+        return Err(ApiError::parse_error("Empty request body"));
+    }
+    if is_batch {
+        validate_create_batch_size(objects.len(), state.config.max_batch_queries)?;
+    }
+
+    // Validate required columns for each object
+    for (i, obj) in objects.iter().enumerate() {
+        for col_name in &required {
+            if !obj.contains_key(col_name) {
+                return Err(ApiError::parse_error(format!(
+                    "Missing required field '{}' in item {}",
+                    col_name, i
+                )));
+            }
+        }
+    }
+    // SECURITY: Fail closed on invalid JSON keys instead of silently skipping.
+    // Skipping can produce unintended default-row inserts.
+    for obj in &objects {
+        super::validate_mutation_payload_keys(obj, "create")?;
+    }
+
+    let normalized_objects: Vec<serde_json::Map<String, Value>> = objects
+        .into_iter()
+        .map(|obj| match tenant_scope.as_ref() {
+            Some((scope_column, tenant_id)) => {
+                normalize_create_object_for_tenant(obj, scope_column, Some(tenant_id))
+            }
+            None => Ok(obj),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let on_conflict_action =
+        parse_on_conflict_action(mutation_params.on_conflict_action.as_deref())?;
+    let explicit_conflict_cols =
+        parse_explicit_on_conflict_param(mutation_params.on_conflict.as_deref())?;
+    if let Some(returning) = mutation_params.returning.as_deref() {
+        parse_select_columns(returning).map_err(ApiError::parse_error)?;
+    }
+
+    // SECURITY: Check branch admin gate BEFORE acquiring connection
+    let branch_ctx = extract_branch_from_headers(&headers)?;
+    if branch_ctx.branch_name().is_some() && !auth.can_use_branching() {
+        return Err(ApiError::forbidden(
+            "Platform administrator role required for branch overlay writes",
+        ));
+    }
+
+    // Acquire connection
+    let mut conn = state
+        .acquire_with_auth_rls_guarded(&auth, Some(&table_name))
+        .await?;
+
+    // Branch CoW Write: redirect inserts to overlay table
+    if let Some(branch_name) = branch_ctx.branch_name() {
+        let mut all_results: Vec<Value> = Vec::with_capacity(normalized_objects.len());
+        for obj in normalized_objects {
+            let pk_col = table.primary_key.as_deref().unwrap_or("id");
+            let row_pk = match branch_insert_overlay_key(&obj, pk_col) {
+                Ok(row_pk) => row_pk,
+                Err(e) => {
+                    let _ = conn.rollback_and_release().await;
+                    return Err(e);
+                }
+            };
+            let row_data = Value::Object(obj);
+
+            let overlay_result = redirect_to_overlay(
+                &mut conn,
+                branch_name,
+                &table_name,
+                &row_pk,
+                "insert",
+                &row_data,
+            )
+            .await;
+            if let Err(e) = overlay_result {
+                let _ = conn.rollback_and_release().await;
+                return Err(e);
+            }
+            all_results.push(row_data);
+        }
+
+        conn.release_checked()
+            .await
+            .map_err(|e| ApiError::from_pg_driver_error(&e, Some(&table_name)))?;
+
+        if is_batch {
+            return Ok((

@@ -542,3 +542,139 @@ table sessions {
     user_id uuid not_null references users(id)
 }
 "#;
+
+        let cmds = parse_qail_to_commands_strict(input)
+            .expect("delta schema may reference an existing table outside the file");
+        let sql = commands_to_sql(&cmds);
+        assert!(
+            sql.contains("REFERENCES users(id)"),
+            "external FK should be preserved in compiled SQL: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_supports_policies() {
+        let input = r#"
+table users (
+    id uuid primary_key,
+    tenant_id uuid not null
+) enable_rls
+
+policy users_isolation on users
+    for all
+    using (tenant_id = current_setting('app.current_tenant_id')::uuid)
+"#;
+
+        let cmds = parse_qail_to_commands_strict(input).expect("policies should compile");
+        let policy_cmd = cmds
+            .iter()
+            .find(|c| matches!(c.action, qail_core::ast::Action::CreatePolicy))
+            .expect("expected CREATE POLICY command");
+        let policy = policy_cmd
+            .policy_def
+            .as_ref()
+            .expect("policy_def should be present");
+        assert_eq!(policy.name, "users_isolation");
+        assert_eq!(policy.table, "users");
+        assert_eq!(policy.target, qail_core::migrate::policy::PolicyTarget::All);
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_rejects_resources_with_guidance() {
+        let input = r#"
+bucket avatars {
+  provider s3
+  region "ap-southeast-1"
+}
+"#;
+
+        let err =
+            parse_qail_to_commands_strict(input).expect_err("resources must be rejected in apply");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("infrastructure resources"),
+            "error should mention infra resources, got: {}",
+            msg
+        );
+        assert!(
+            msg.contains("bucket avatars"),
+            "error should include resource identity, got: {}",
+            msg
+        );
+        assert!(
+            msg.contains("database-only"),
+            "error should include migration guidance, got: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_supports_drop_hints() {
+        let input = r#"
+drop index idx_qail_queue_ref
+drop index idx_qail_queue_poll
+drop table _qail_queue
+"#;
+
+        let cmds = parse_qail_to_commands_strict(input).expect("drop hints should compile");
+        assert_eq!(cmds.len(), 3);
+        assert!(matches!(cmds[0].action, qail_core::ast::Action::DropIndex));
+        assert_eq!(cmds[0].table, "idx_qail_queue_ref");
+        assert!(matches!(cmds[1].action, qail_core::ast::Action::DropIndex));
+        assert_eq!(cmds[1].table, "idx_qail_queue_poll");
+        assert!(matches!(cmds[2].action, qail_core::ast::Action::Drop));
+        assert_eq!(cmds[2].table, "_qail_queue");
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_normalizes_drop_if_exists_hints() {
+        let input = r#"
+drop index if exists idx_qail_queue_ref
+drop table if exists _qail_queue
+"#;
+
+        let cmds =
+            parse_qail_to_commands_strict(input).expect("drop if exists hints should compile");
+        assert_eq!(cmds.len(), 2);
+        assert!(matches!(cmds[0].action, qail_core::ast::Action::DropIndex));
+        assert_eq!(cmds[0].table, "idx_qail_queue_ref");
+        assert!(matches!(cmds[1].action, qail_core::ast::Action::Drop));
+        assert_eq!(cmds[1].table, "_qail_queue");
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_supports_rename_hints() {
+        let input = "rename users.old_name -> users.new_name";
+        let cmds = parse_qail_to_commands_strict(input).expect("rename hints should compile");
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(cmds[0].action, qail_core::ast::Action::Mod));
+        assert_eq!(cmds[0].table, "users");
+        assert!(
+            cmds[0].columns.iter().any(
+                |c| matches!(c, qail_core::ast::Expr::Named(n) if n == "old_name -> new_name")
+            ),
+            "rename command should encode 'old_name -> new_name'"
+        );
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_rejects_cross_table_rename_hints() {
+        let input = "rename users.name -> profiles.name";
+        let err = parse_qail_to_commands_strict(input).expect_err("cross-table rename must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("same-table"),
+            "error should mention same-table constraint, got: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_rejects_trigger_function_args() {
+        let input = r#"
+table inv {
+  id int primary_key
+}
+trigger t_closure on inv after update execute capture('closure')
+"#;
+        let err = parse_qail_to_commands_strict(input)

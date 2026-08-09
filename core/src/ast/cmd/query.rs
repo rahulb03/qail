@@ -553,3 +553,114 @@ impl Qail {
         let coalesce_expr =
             coalesce([Expr::Literal(value.into()), Expr::Named(col_name.clone())]).build();
 
+        let payload_cage = self
+            .cages
+            .iter_mut()
+            .find(|c| matches!(c.kind, CageKind::Payload));
+
+        let condition = Condition {
+            left: Expr::Named(col_name),
+            op: Operator::Eq,
+            value: Value::Expr(Box::new(coalesce_expr)),
+            is_array_unnest: false,
+        };
+
+        if let Some(cage) = payload_cage {
+            // Collapse only IDEMPOTENT duplicates: the exact same column,
+            // operator, value, and array flag. `.with_rls(ctx)` called
+            // before the payload is built auto-sets the tenant column; an
+            // explicit `.set_value("tenant_id", <same ctx tenant>)` after
+            // it must not fail the INSERT with "assigns column more than
+            // once" (production usage metering, 2026-08-24). A CONFLICTING
+            // duplicate is preserved on purpose so the existing encoder
+            // error still fires — a later set_value must never be able to
+            // silently override an injected RLS scope value.
+            let idempotent = cage.conditions.iter().any(|cond| {
+                matches!((&cond.left, &condition.left),
+                    (Expr::Named(a), Expr::Named(b)) if a == b)
+                    && cond.op == condition.op
+                    && cond.value == condition.value
+                    && cond.is_array_unnest == condition.is_array_unnest
+            });
+            if !idempotent {
+                cage.conditions.push(condition);
+            }
+        } else {
+            self.cages.push(Cage {
+                kind: CageKind::Payload,
+                conditions: vec![condition],
+                logical_op: LogicalOp::And,
+            });
+        }
+        self
+    }
+
+    /// Set column to COALESCE(new_value, existing_column) only if value is Some.
+    ///
+    /// Combines set_coalesce() with optional handling - if None, still adds
+    /// the COALESCE with NULL as the first argument (so existing value is kept).
+    pub fn set_coalesce_opt<T>(self, column: impl AsRef<str>, value: Option<T>) -> Self
+    where
+        T: Into<Value>,
+    {
+        match value {
+            Some(v) => self.set_coalesce(column, v),
+            None => self, // Skip - existing value will be kept
+        }
+    }
+
+    /// UPDATE assignment to a structured target: an array element or a
+    /// composite field of a column.
+    ///
+    /// The target is an [`Expr::Subscript`] / [`Expr::FieldAccess`] chain over
+    /// an unqualified [`Expr::Named`] column; subscripts take an integer
+    /// literal or a column. Use [`Qail::set_value`] for a whole column.
+    ///
+    /// # Example
+    /// ```ignore
+    /// // UPDATE people SET names[1] = 'Ada' WHERE id = 7
+    /// Qail::set("people")
+    ///     .set_target(
+    ///         Expr::Subscript {
+    ///             expr: Box::new(Expr::Named("names".into())),
+    ///             index: Box::new(Expr::Literal(Value::Int(1))),
+    ///             alias: None,
+    ///         },
+    ///         "Ada",
+    ///     )
+    ///     .eq("id", 7)
+    /// ```
+    pub fn set_target(mut self, target: Expr, value: impl Into<Value>) -> Self {
+        let condition = Condition {
+            left: target,
+            op: Operator::Eq,
+            value: value.into(),
+            is_array_unnest: false,
+        };
+        if let Some(cage) = self
+            .cages
+            .iter_mut()
+            .find(|c| matches!(c.kind, CageKind::Payload))
+        {
+            cage.conditions.push(condition);
+        } else {
+            self.cages.push(Cage {
+                kind: CageKind::Payload,
+                conditions: vec![condition],
+                logical_op: LogicalOp::And,
+            });
+        }
+        self
+    }
+
+    /// Add ON CONFLICT DO UPDATE clause for UPSERT operations.
+    /// Retains existing update predicates and scope applied by `with_rls()`.
+    ///
+    /// # Example
+    /// ```ignore
+    /// Qail::add("users")
+    ///     .set_value("id", 1)
+    ///     .set_value("name", "Alice")
+    ///     .on_conflict_update(&["id"], &[("name", Expr::Named("EXCLUDED.name".into()))])
+    /// ```
+    pub fn on_conflict_update<S>(mut self, conflict_cols: &[S], updates: &[(S, Expr)]) -> Self

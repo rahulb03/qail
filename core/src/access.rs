@@ -227,3 +227,118 @@ impl AccessPolicy {
         cmd: &Qail,
         cte_names: &BTreeSet<String>,
     ) -> Result<(), AccessError> {
+        for join in &cmd.joins {
+            let table = normalize_table_ref(&join.table);
+            if table.is_empty() || cte_names.contains(&table) {
+                continue;
+            }
+            self.check_table_operation(ctx, &table, AccessOperation::Read)?;
+            if self
+                .table_policy(&table)
+                .is_some_and(|policy| policy.read_columns.is_restrictive())
+            {
+                return Err(AccessError::new(
+                    table,
+                    Some(AccessOperation::Read),
+                    AccessErrorKind::JoinedTableColumnPolicyUnsupported,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_auxiliary_read_access(
+        &self,
+        ctx: &AccessContext,
+        cmd: &Qail,
+        cte_names: &BTreeSet<String>,
+    ) -> Result<(), AccessError> {
+        for table_ref in cmd.from_tables.iter().chain(&cmd.using_tables) {
+            let table = normalize_table_ref(table_ref);
+            if table.is_empty() || cte_names.contains(&table) {
+                continue;
+            }
+            self.check_table_operation(ctx, &table, AccessOperation::Read)?;
+            if self
+                .table_policy(&table)
+                .is_some_and(|policy| policy.read_columns.is_restrictive())
+            {
+                return Err(AccessError::new(
+                    table,
+                    Some(AccessOperation::Read),
+                    AccessErrorKind::AuxiliaryTableColumnPolicyUnsupported,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_condition_read_columns(&self, table: &str, cmd: &Qail) -> Result<(), AccessError> {
+        let rule = self
+            .table_policy(table)
+            .map(|policy| &policy.read_columns)
+            .unwrap_or(&ColumnRule::Any);
+        if !rule.is_restrictive() {
+            return Ok(());
+        }
+
+        let target_refs = target_refs_for_command(cmd, table);
+        self.check_distinct_on_columns(table, rule, &target_refs, cmd)?;
+        self.check_grouping_set_columns(table, rule, &target_refs, cmd)?;
+        for cage in &cmd.cages {
+            if matches!(cage.kind, CageKind::Payload) {
+                for condition in &cage.conditions {
+                    self.check_value_column_refs(
+                        table,
+                        rule,
+                        &target_refs,
+                        &condition.value,
+                        "write payload value",
+                    )?;
+                }
+                continue;
+            }
+            for condition in &cage.conditions {
+                self.check_condition_column_refs(
+                    table,
+                    rule,
+                    &target_refs,
+                    condition,
+                    "condition",
+                )?;
+            }
+        }
+        for condition in &cmd.having {
+            self.check_condition_column_refs(
+                table,
+                rule,
+                &target_refs,
+                condition,
+                "having condition",
+            )?;
+        }
+        if let Some(on_conflict) = &cmd.on_conflict
+            && let ConflictAction::DoUpdate { assignments } = &on_conflict.action
+        {
+            for (_, expr) in assignments {
+                self.check_expr_column_refs(
+                    table,
+                    rule,
+                    &target_refs,
+                    expr,
+                    "conflict update value",
+                )?;
+            }
+        }
+        for join in &cmd.joins {
+            if let Some(conditions) = &join.on {
+                for condition in conditions {
+                    self.check_condition_column_refs(
+                        table,
+                        rule,
+                        &target_refs,
+                        condition,
+                        "join condition",
+                    )?;
+                }
+            }
