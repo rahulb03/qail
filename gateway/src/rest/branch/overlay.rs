@@ -454,3 +454,117 @@ mod tests {
             &mut data_map,
             &mut to_delete,
             "order-1",
+            json!({"id": "order-1", "status": "branch"}),
+            "id",
+        )
+        .unwrap();
+
+        assert!(to_delete.contains(&0));
+        assert_eq!(rows[1], json!({"id": "order-1", "status": "branch"}));
+    }
+
+    #[test]
+    fn apply_branch_overlay_rows_replays_valid_rows() {
+        let overlay_rows = vec![
+            overlay_row(
+                Some("order-1"),
+                Some("update"),
+                Some(r#"{"status":"submitted"}"#),
+            ),
+            overlay_row(
+                Some("order-2"),
+                Some("insert"),
+                Some(r#"{"id":"order-2","status":"draft"}"#),
+            ),
+        ];
+        let mut rows = vec![json!({"id": "order-1", "status": "draft"})];
+
+        apply_branch_overlay_rows(&overlay_rows, &mut rows, "id").unwrap();
+
+        assert_eq!(
+            rows,
+            vec![
+                json!({"id": "order-1", "status": "submitted"}),
+                json!({"id": "order-2", "status": "draft"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_branch_overlay_to_single_row_replays_valid_rows() {
+        let overlay_rows = vec![
+            overlay_row(
+                Some("order-2"),
+                Some("insert"),
+                Some(r#"{"status":"other"}"#),
+            ),
+            overlay_row(
+                Some("order-1"),
+                Some("update"),
+                Some(r#"{"status":"branch"}"#),
+            ),
+        ];
+        let data = Some(json!({
+            "id": "order-1",
+            "status": "main",
+            "region": "west"
+        }));
+
+        let row = apply_branch_overlay_to_single_row(&overlay_rows, data, "id", "order-1")
+            .expect("overlay replay should succeed");
+
+        assert_eq!(
+            row,
+            Some(json!({"id": "order-1", "status": "branch", "region": "west"}))
+        );
+    }
+
+    #[test]
+    fn apply_branch_overlay_to_single_row_filters_other_overlay_inserts() {
+        let overlay_rows = vec![overlay_row(
+            Some("order-2"),
+            Some("insert"),
+            Some(r#"{"status":"other"}"#),
+        )];
+
+        let row = apply_branch_overlay_to_single_row(&overlay_rows, None, "id", "order-1")
+            .expect("overlay replay should succeed");
+
+        assert_eq!(row, None);
+    }
+
+    #[test]
+    fn apply_branch_overlay_to_single_row_fails_closed_on_malformed_replay() {
+        let overlay_rows = vec![overlay_row(
+            Some("order-2"),
+            Some("insert"),
+            Some("{bad-json"),
+        )];
+        let data = Some(json!({"id": "order-1", "status": "main"}));
+
+        let err =
+            apply_branch_overlay_to_single_row(&overlay_rows, data, "id", "order-1").unwrap_err();
+
+        assert_internal_error(err);
+    }
+
+    #[test]
+    fn apply_branch_overlay_rows_rejects_malformed_row_data() {
+        let overlay_rows = vec![overlay_row(
+            Some("order-1"),
+            Some("insert"),
+            Some("{bad-json"),
+        )];
+        let mut rows = Vec::new();
+
+        let err = apply_branch_overlay_rows(&overlay_rows, &mut rows, "id").unwrap_err();
+        assert_internal_error(err);
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn apply_branch_overlay_rows_rejects_non_object_row_data() {
+        let overlay_rows = vec![overlay_row(
+            Some("order-1"),
+            Some("insert"),
+            Some(r#""scalar""#),

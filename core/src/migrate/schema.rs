@@ -1569,3 +1569,395 @@ impl Schema {
         }
 
         if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// PostgreSQL accepts an ON DELETE column list only for SET NULL / SET DEFAULT,
+/// and only naming the constraint's own referencing columns.
+fn fk_on_delete_columns_error(
+    on_delete: &FkAction,
+    options: &ForeignKeyOptions,
+    fk_columns: &[String],
+) -> Option<String> {
+    if options.on_delete_columns.is_empty() {
+        return None;
+    }
+    if !matches!(on_delete, FkAction::SetNull | FkAction::SetDefault) {
+        return Some("lists ON DELETE columns without SET NULL or SET DEFAULT".to_string());
+    }
+    options
+        .on_delete_columns
+        .iter()
+        .find(|col| !fk_columns.contains(col))
+        .map(|col| format!("lists ON DELETE column '{}' outside the foreign key", col))
+}
+
+fn check_expr_column_references(expr: &CheckExpr) -> Vec<&str> {
+    let mut refs = Vec::new();
+    collect_check_expr_column_references(expr, &mut refs);
+    refs.sort_unstable();
+    refs.dedup();
+    refs
+}
+
+fn collect_check_expr_column_references<'a>(expr: &'a CheckExpr, refs: &mut Vec<&'a str>) {
+    match expr {
+        CheckExpr::GreaterThan { column, .. }
+        | CheckExpr::GreaterOrEqual { column, .. }
+        | CheckExpr::LessThan { column, .. }
+        | CheckExpr::LessOrEqual { column, .. }
+        | CheckExpr::Between { column, .. }
+        | CheckExpr::In { column, .. }
+        | CheckExpr::InIntegers { column, .. }
+        | CheckExpr::TextCompare { column, .. }
+        | CheckExpr::LowerTrimEquals { column }
+        | CheckExpr::Regex { column, .. }
+        | CheckExpr::MaxLength { column, .. }
+        | CheckExpr::MinLength { column, .. }
+        | CheckExpr::NotNull { column } => refs.push(column),
+        CheckExpr::CompareColumns {
+            left_column,
+            right_column,
+            ..
+        } => {
+            refs.push(left_column);
+            refs.push(right_column);
+        }
+        CheckExpr::CompareColumnToCoalesce {
+            left_column,
+            coalesce_column,
+            ..
+        } => {
+            refs.push(left_column);
+            refs.push(coalesce_column);
+        }
+        CheckExpr::And(left, right) | CheckExpr::Or(left, right) => {
+            collect_check_expr_column_references(left, refs);
+            collect_check_expr_column_references(right, refs);
+        }
+        CheckExpr::Not(inner) => collect_check_expr_column_references(inner, refs),
+        CheckExpr::Sql(sql) => {
+            if let Some(column) = null_test_column(sql) {
+                refs.push(column);
+            }
+        }
+    }
+}
+
+/// The column of a raw `x IS NULL` / `x IS NOT NULL` operand. Other raw SQL
+/// names no column here: its words may be functions, fields or keywords.
+fn null_test_column(sql: &str) -> Option<&str> {
+    let trimmed = sql.trim();
+    // ASCII lowercasing keeps byte offsets, so the head length indexes `trimmed`.
+    let lower = trimmed.to_ascii_lowercase();
+    let head = lower
+        .strip_suffix(" is not null")
+        .or_else(|| lower.strip_suffix(" is null"))?;
+    let column = trimmed[..head.len()].trim();
+    is_plain_check_reference(column).then_some(column)
+}
+
+fn check_expr_reference_name(reference: &str) -> String {
+    let trimmed = reference.trim();
+    let unqualified = trimmed.rsplit('.').next().unwrap_or(trimmed);
+    unquote_identifier(unqualified)
+}
+
+/// The column names one CHECK reference stands for. The parser also stores
+/// literals where a column belongs: `x = false` keeps `false` as the right
+/// column. A plain name is checked as before; a literal names no column; an
+/// expression (a column slot holding more than a name) names its identifiers.
+fn check_reference_column_names(reference: &str) -> Vec<String> {
+    let trimmed = reference.trim();
+    if !is_plain_check_reference(trimmed) {
+        return check_expression_identifiers(trimmed);
+    }
+    if !trimmed.contains('"')
+        && matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "true" | "false" | "null"
+        )
+    {
+        return Vec::new();
+    }
+    vec![check_expr_reference_name(trimmed)]
+}
+
+fn is_plain_check_reference(reference: &str) -> bool {
+    !reference.is_empty()
+        && reference.split('.').all(|part| {
+            (part.len() >= 2 && part.starts_with('"') && part.ends_with('"'))
+                || is_check_identifier_word(part)
+        })
+}
+
+fn is_check_identifier_word(word: &str) -> bool {
+    let mut chars = word.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Identifiers in a CHECK sub-expression that name columns: every word except
+/// keywords, function names (before `(`), qualifiers (before `.`), cast types
+/// (`::text`, `::timestamp with time zone`) and typed-literal prefixes
+/// (`date '…'`). Quoted strings and numbers are skipped.
+fn check_expression_identifiers(expression: &str) -> Vec<String> {
+    const KEYWORDS: &[&str] = &[
+        "all",
+        "and",
+        "any",
+        "array",
+        "at",
+        "between",
+        "case",
+        "collate",
+        "current_date",
+        "current_time",
+        "current_timestamp",
+        "current_user",
+        "distinct",
+        "else",
+        "end",
+        "escape",
+        "exists",
+        "false",
+        "from",
+        "ilike",
+        "in",
+        "is",
+        "isnull",
+        "like",
+        "localtime",
+        "localtimestamp",
+        "not",
+        "notnull",
+        "null",
+        "or",
+        "session_user",
+        "similar",
+        "some",
+        "symmetric",
+        "then",
+        "to",
+        "true",
+        "unknown",
+        "when",
+    ];
+    // Words that continue a cast type after its first word.
+    const CAST_TYPE_WORDS: &[&str] = &[
+        "character",
+        "double",
+        "precision",
+        "time",
+        "varying",
+        "with",
+        "without",
+        "zone",
+    ];
+
+    let chars: Vec<char> = expression.chars().collect();
+    let mut names: Vec<String> = Vec::new();
+    let mut in_cast = false;
+    let mut cast_first_word = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == ':' && chars.get(i + 1) == Some(&':') {
+            in_cast = true;
+            cast_first_word = true;
+            i += 2;
+            continue;
+        }
+        if c == '\'' {
+            i = skip_check_quoted(&chars, i);
+            in_cast = false;
+            continue;
+        }
+        let (word, quoted) = if c == '"' {
+            let end = skip_check_quoted(&chars, i);
+            let inner: String = chars[i + 1..end.saturating_sub(1).max(i + 1)]
+                .iter()
+                .collect();
+            i = end;
+            (inner.replace("\"\"", "\""), true)
+        } else if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+            {
+                i += 1;
+            }
+            (chars[start..i].iter().collect::<String>(), false)
+        } else {
+            if c.is_ascii_digit() {
+                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '.') {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            in_cast = false;
+            continue;
+        };
+
+        let lower = word.to_lowercase();
+        if in_cast {
+            if cast_first_word || CAST_TYPE_WORDS.contains(&lower.as_str()) {
+                cast_first_word = false;
+                continue;
+            }
+            in_cast = false;
+        }
+        let next = chars[i..].iter().find(|c| !c.is_whitespace());
+        if next == Some(&'(') || (!quoted && next == Some(&'\'')) || chars.get(i) == Some(&'.') {
+            continue;
+        }
+        if !quoted && KEYWORDS.contains(&lower.as_str()) {
+            continue;
+        }
+        if !names.contains(&word) {
+            names.push(word);
+        }
+    }
+    names
+}
+
+/// The index just past the quoted token that opens at `start`; a doubled
+/// quote inside it is an escaped quote.
+fn skip_check_quoted(chars: &[char], start: usize) -> usize {
+    let quote = chars[start];
+    let mut i = start + 1;
+    while i < chars.len() {
+        if chars[i] == quote {
+            if chars.get(i + 1) == Some(&quote) {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
+fn schema_has_unique_key(schema: &Schema, table_name: &str, columns: &[String]) -> bool {
+    if columns.is_empty() {
+        return false;
+    }
+
+    let Some(table) = schema.tables.get(table_name) else {
+        return false;
+    };
+
+    if columns.len() == 1
+        && table
+            .columns
+            .iter()
+            .any(|column| column.name == columns[0] && (column.primary_key || column.unique))
+    {
+        return true;
+    }
+
+    // A temporal FK (`PERIOD`) references a temporal key in key order.
+    if table.temporal_keys.iter().any(|key| {
+        key.columns
+            .iter()
+            .chain(std::iter::once(&key.period))
+            .eq(columns.iter())
+    }) {
+        return true;
+    }
+
+    schema.indexes.iter().any(|index| {
+        index.table == table_name
+            && index.unique
+            && index.where_clause.is_none()
+            && index.expressions.is_empty()
+            && index.columns.len() == columns.len()
+            && index
+                .columns
+                .iter()
+                .filter_map(|column| index_column_reference_name(column))
+                .eq(columns.iter().cloned())
+    })
+}
+
+fn index_column_reference_name(fragment: &str) -> Option<String> {
+    let fragment = fragment.trim();
+    if fragment.is_empty() || fragment.contains('(') || fragment.contains("->") {
+        return None;
+    }
+
+    let token = first_index_column_token(fragment)?;
+    let unqualified = token.rsplit('.').next().unwrap_or(token);
+    Some(unquote_identifier(unqualified))
+}
+
+fn first_index_column_token(fragment: &str) -> Option<&str> {
+    let fragment = fragment.trim_start();
+    if fragment.starts_with('"') {
+        let mut escaped = false;
+        for (idx, ch) in fragment.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '"' {
+                if fragment[idx + ch.len_utf8()..].starts_with('"') {
+                    escaped = true;
+                    continue;
+                }
+                return Some(&fragment[..=idx]);
+            }
+        }
+        return None;
+    }
+
+    let end = fragment
+        .find(|ch: char| ch.is_whitespace() || ch == '-' || ch == '>')
+        .unwrap_or(fragment.len());
+    (end > 0).then_some(&fragment[..end])
+}
+
+fn unquote_identifier(identifier: &str) -> String {
+    identifier
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .map(|s| s.replace("\"\"", "\""))
+        .unwrap_or_else(|| identifier.to_string())
+}
+
+impl Table {
+    /// Create a new empty table.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            columns: Vec::new(),
+            multi_column_fks: Vec::new(),
+            exclusions: Vec::new(),
+            enable_rls: false,
+            force_rls: false,
+            temporal_keys: Vec::new(),
+            owner_column: None,
+        }
+    }
+
+    /// Declare the owner column (builder pattern).
+    pub fn owner(mut self, column: impl Into<String>) -> Self {
+        self.owner_column = Some(column.into());
+        self
+    }
+
+    /// Add a column (builder pattern).
+    pub fn column(mut self, col: Column) -> Self {
+        self.columns.push(col);
+        self
+    }

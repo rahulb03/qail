@@ -655,3 +655,112 @@ fn checked_sql_type_fragment(fragment: &str) -> Option<String> {
         || fragment.contains("*/")
         || !fragment.bytes().all(|b| {
             b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'.' | b' ' | b'(' | b')' | b',' | b'[' | b']' | b'%' | b'+' | b'-'
+                )
+        })
+    {
+        None
+    } else {
+        Some(fragment.to_string())
+    }
+}
+
+fn contains_unquoted_statement_delimiter(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0 {
+            return true;
+        }
+
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b';' => return true,
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => return true,
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    false
+}
+
+fn validate_merge_shape(merge: &Merge) -> Option<String> {
+    if let Some(alias) = &merge.target_alias
+        && !is_bare_identifier(alias)
+    {
+        return Some("MERGE target alias must be a bare identifier".to_string());
+    }
+
+    match &merge.source {
+        MergeSource::Table { name, .. } if name.trim().is_empty() => {
+            return Some("MERGE requires a USING source table or query".to_string());
+        }
+        MergeSource::Table {
+            alias: Some(alias), ..
+        }
+        | MergeSource::Query {
+            alias: Some(alias), ..
+        } if !is_bare_identifier(alias) => {
+            return Some("MERGE source alias must be a bare identifier".to_string());
+        }
+        MergeSource::Query { query, .. } => {
+            if let Some(error) = validate_merge_source_query(query) {
+                return Some(error);
+            }
+        }
+        _ => {}
+    }
+
+    for clause in &merge.clauses {
+        match (&clause.match_kind, &clause.action) {
+            (MergeMatchKind::Matched, MergeAction::Insert { .. }) => {
+                return Some("WHEN MATCHED cannot INSERT".to_string());
+            }
+            (MergeMatchKind::NotMatchedByTarget, MergeAction::Update { .. })
+            | (MergeMatchKind::NotMatchedByTarget, MergeAction::Delete) => {
+                return Some(
+                    "WHEN NOT MATCHED BY TARGET can only INSERT or DO NOTHING".to_string(),
+                );
+            }
+            (MergeMatchKind::NotMatchedBySource, MergeAction::Insert { .. }) => {
+                return Some("WHEN NOT MATCHED BY SOURCE cannot INSERT".to_string());
+            }
+            (_, MergeAction::Update { assignments }) if assignments.is_empty() => {
+                return Some("MERGE UPDATE requires at least one assignment".to_string());
+            }
+            (_, MergeAction::Update { assignments }) => {
+                if let Some(error) = validate_merge_write_targets(
+                    assignments.iter().map(|(column, _)| column.as_str()),
