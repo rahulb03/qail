@@ -903,3 +903,154 @@ pub fn build_create_index(cmd: &Qail, dialect: Dialect) -> String {
         Some(idx) => {
             if idx.columns.is_empty() {
                 return "/* ERROR: CREATE INDEX requires at least one column */".to_string();
+            }
+            let unique = if idx.unique { "UNIQUE " } else { "" };
+            let concurrently = if idx.concurrently {
+                "CONCURRENTLY "
+            } else {
+                ""
+            };
+            let mut cols = Vec::with_capacity(idx.columns.len());
+            for column in &idx.columns {
+                let Ok(column) = index_column_to_sql(column, generator.as_ref()) else {
+                    return "/* ERROR: Invalid index column */".to_string();
+                };
+                cols.push(column);
+            }
+            let cols = cols.join(", ");
+            let mut sql = format!(
+                "CREATE {}INDEX {}{} ON {}",
+                unique,
+                concurrently,
+                generator.quote_identifier(&idx.name),
+                generator.quote_identifier(&idx.table)
+            );
+            if let Some(method) = &idx.index_type
+                && !method.trim().is_empty()
+            {
+                let Some(method) = index_method_to_sql(method) else {
+                    return "/* ERROR: Invalid index method */".to_string();
+                };
+                sql.push_str(" USING ");
+                sql.push_str(method);
+            }
+            sql.push_str(" (");
+            sql.push_str(&cols);
+            sql.push(')');
+            if !idx.include.is_empty() {
+                let mut include_cols = Vec::with_capacity(idx.include.len());
+                for column in &idx.include {
+                    let Ok(column) = index_include_column_to_sql(column, generator.as_ref()) else {
+                        return "/* ERROR: Invalid index include column */".to_string();
+                    };
+                    include_cols.push(column);
+                }
+                sql.push_str(" INCLUDE (");
+                sql.push_str(&include_cols.join(", "));
+                sql.push(')');
+            }
+            // PostgreSQL's order: INCLUDE, NULLS NOT DISTINCT, WITH (...), WHERE.
+            if idx.nulls_not_distinct {
+                if !idx.unique {
+                    return "/* ERROR: NULLS NOT DISTINCT requires a UNIQUE index */".to_string();
+                }
+                sql.push_str(" NULLS NOT DISTINCT");
+            }
+            match index_storage_params_sql(&idx.storage_params) {
+                Ok(with) => sql.push_str(&with),
+                Err(_) => return "/* ERROR: Invalid index storage parameter */".to_string(),
+            }
+            if let Some(where_clause) = &idx.where_clause {
+                if where_clause.trim().is_empty()
+                    || where_clause.contains('\0')
+                    || contains_unquoted_statement_delimiter(where_clause)
+                {
+                    return "/* ERROR: Invalid index predicate */".to_string();
+                }
+                sql.push_str(" WHERE ");
+                sql.push_str(where_clause.trim());
+            }
+            sql
+        }
+        None => "/* ERROR: CREATE INDEX requires an index definition */".to_string(),
+    }
+}
+
+fn index_include_column_to_sql(
+    column: &str,
+    generator: &dyn SqlGenerator,
+) -> Result<String, String> {
+    let column = column.trim();
+    if column.is_empty()
+        || column.contains('\0')
+        || contains_unquoted_statement_delimiter(column)
+        || !is_simple_identifier(column)
+    {
+        return Err("/* ERROR: Invalid index include column */".to_string());
+    }
+    Ok(generator.quote_identifier(column))
+}
+
+fn map_type(t: &str) -> &str {
+    match t {
+        "str" | "text" | "string" => "VARCHAR(255)",
+        "int" | "i32" => "INT",
+        "bigint" | "i64" => "BIGINT",
+        "uuid" => "UUID",
+        "bool" | "boolean" => "BOOLEAN",
+        "dec" | "decimal" => "DECIMAL",
+        "float" | "f64" => "DOUBLE PRECISION",
+        "serial" => "SERIAL",
+        "timestamp" | "time" => "TIMESTAMP",
+        "json" | "jsonb" => "JSONB",
+        _ => t,
+    }
+}
+
+fn is_safe_sql_type_fragment(fragment: &str) -> bool {
+    let fragment = fragment.trim();
+    !fragment.is_empty()
+        && !fragment.contains('\0')
+        && !fragment.contains(';')
+        && !fragment.contains('\'')
+        && !fragment.contains('"')
+        && !fragment.contains("--")
+        && !fragment.contains("/*")
+        && !fragment.contains("*/")
+        && fragment.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'.' | b' ' | b'(' | b')' | b',' | b'[' | b']' | b'%' | b'+' | b'-'
+                )
+        })
+}
+
+fn sql_type_fragment_to_sql(fragment: &str, fallback: &str) -> String {
+    let fragment = fragment.trim();
+    if is_safe_sql_type_fragment(fragment) {
+        fragment.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+fn data_type_to_sql(t: &str) -> String {
+    let mapped = map_type(t);
+    if mapped != t {
+        mapped.to_string()
+    } else {
+        sql_type_fragment_to_sql(t, "TEXT")
+    }
+}
+
+fn is_simple_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+/// Generate ALTER COLUMN SQL (drop or rename column).
+pub fn build_alter_column(cmd: &Qail, dialect: Dialect) -> String {
+    let generator = dialect.generator();
+    let table = generator.quote_identifier(&cmd.table);

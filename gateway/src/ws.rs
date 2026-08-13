@@ -242,3 +242,126 @@ pub(super) fn build_manual_notify_channel(
     qail_core::rls::channel::scoped_channel_in(scope, id, channel_fragment)
 }
 
+pub(super) fn build_live_query_notify_channel(
+    tenant_id: Option<&str>,
+    table: &str,
+) -> Result<String, String> {
+    qail_core::rls::channel::live_query_channel(tenant_id, table)
+}
+
+async fn dispatch_live_query_update(
+    tx: &mpsc::Sender<WsServerMessage>,
+    table: &str,
+    rows: Vec<serde_json::Value>,
+    count: usize,
+    seq: u64,
+) -> bool {
+    tx.send(WsServerMessage::LiveQueryUpdate {
+        table: table.to_string(),
+        rows,
+        count,
+        seq,
+    })
+    .await
+    .is_ok()
+}
+
+#[cfg(test)]
+fn finalize_live_query_listen(
+    listen_ok: bool,
+    subscribed_channels: &mut Vec<String>,
+    notify_channel: &str,
+) -> Option<WsServerMessage> {
+    if listen_ok {
+        if !subscribed_channels.iter().any(|c| c == notify_channel) {
+            subscribed_channels.push(notify_channel.to_string());
+        }
+        None
+    } else {
+        Some(WsServerMessage::Error {
+            message: WS_ERR_LIVE_QUERY_SUB_FAILED.to_string(),
+        })
+    }
+}
+
+fn prune_finished_live_query_tasks(
+    live_query_tasks: &mut std::collections::HashMap<String, tokio::task::JoinHandle<()>>,
+) {
+    live_query_tasks.retain(|table, handle| {
+        let keep = !handle.is_finished();
+        if !keep {
+            tracing::debug!(
+                table = %table,
+                "Pruning finished LiveQuery poller from tracking map"
+            );
+        }
+        keep
+    });
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+fn finalize_stop_live_query_unlisten(
+    unlisten_ok: bool,
+    subscribed_channels: &mut Vec<String>,
+    notify_channel: &str,
+) -> WsServerMessage {
+    // Keep local tracking consistent even if backend UNLISTEN fails.
+    subscribed_channels.retain(|c| c != notify_channel);
+    if unlisten_ok {
+        WsServerMessage::Unsubscribed {
+            channel: notify_channel.to_string(),
+        }
+    } else {
+        WsServerMessage::Error {
+            message: WS_ERR_LIVE_QUERY_UNSUB_FAILED.to_string(),
+        }
+    }
+}
+
+/// Axum handler that upgrades an HTTP request to a WebSocket connection.
+pub async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> impl IntoResponse {
+    let auth_headers = auth_headers_for_ws(&headers, &uri, state.config.ws_allow_query_token);
+    let auth = extract_auth_for_state(auth_headers.as_ref(), state.as_ref()).await;
+
+    // SECURITY (P0-3): Enforce authentication policy on WS upgrade.
+    if let Err(e) = ensure_request_auth(
+        &auth,
+        state.config.require_auth || state.config.production_strict,
+    ) {
+        return e.into_response();
+    }
+    // SECURITY: Validate Origin header against CORS allowed origins.
+    // Prevents cross-site WebSocket hijacking from malicious pages.
+    if !state.config.cors_allowed_origins.is_empty() {
+        let origin_ok = headers
+            .get("origin")
+            .and_then(|v| v.to_str().ok())
+            .map(|origin| {
+                state
+                    .config
+                    .cors_allowed_origins
+                    .iter()
+                    .any(|allowed| allowed == origin)
+            })
+            .unwrap_or(false);
+        if !origin_ok {
+            return crate::middleware::ApiError::forbidden(
+                "WebSocket Origin not in allowed origins",
+            )
+            .into_response();
+        }
+    }
+
+    tracing::info!("WebSocket connection from user: {}", auth.user_id);
+
+    ws.on_upgrade(move |socket| session::handle_socket(socket, state, auth))
+        .into_response()
+}

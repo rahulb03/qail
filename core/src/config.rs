@@ -683,3 +683,117 @@ fn opt_bool(table: &toml::Table, section: &str, key: &str) -> ConfigResult<Optio
 
 fn opt_usize(table: &toml::Table, section: &str, key: &str) -> ConfigResult<Option<usize>> {
     match table.get(key) {
+        None => Ok(None),
+        Some(value) => {
+            let raw = value.as_integer().ok_or_else(|| {
+                ConfigError::Invalid(format!("{section}.{key} must be a non-negative integer"))
+            })?;
+            let converted = usize::try_from(raw).map_err(|_| {
+                ConfigError::Invalid(format!("{section}.{key} must be a non-negative integer"))
+            })?;
+            Ok(Some(converted))
+        }
+    }
+}
+
+fn opt_u64(table: &toml::Table, section: &str, key: &str) -> ConfigResult<Option<u64>> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(value) => {
+            let raw = value.as_integer().ok_or_else(|| {
+                ConfigError::Invalid(format!("{section}.{key} must be a non-negative integer"))
+            })?;
+            let converted = u64::try_from(raw).map_err(|_| {
+                ConfigError::Invalid(format!("{section}.{key} must be a non-negative integer"))
+            })?;
+            Ok(Some(converted))
+        }
+    }
+}
+
+fn opt_string_vec(
+    table: &toml::Table,
+    section: &str,
+    key: &str,
+) -> ConfigResult<Option<Vec<String>>> {
+    let Some(value) = table.get(key) else {
+        return Ok(None);
+    };
+
+    let arr = value
+        .as_array()
+        .ok_or_else(|| ConfigError::Invalid(format!("{section}.{key} must be an array")))?;
+
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(s) = item.as_str() else {
+            return Err(ConfigError::Invalid(format!(
+                "{section}.{key}[{idx}] must be a string"
+            )));
+        };
+        out.push(s.to_string());
+    }
+
+    Ok(Some(out))
+}
+
+// ────────────────────────────────────────────────────────────
+// Env expansion
+// ────────────────────────────────────────────────────────────
+
+/// Expand `${VAR}` and `${VAR:-default}` patterns in a string.
+///
+/// - `${VAR}` — required, errors if not set
+/// - `${VAR:-default}` — optional, uses `default` if not set
+/// - `$$` — literal `$`
+pub fn expand_env(input: &str) -> ConfigResult<String> {
+    let mut result = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '$' {
+            match chars.peek() {
+                Some('$') => {
+                    // Escaped: $$ → $
+                    chars.next();
+                    result.push('$');
+                }
+                Some('{') => {
+                    chars.next(); // consume '{'
+                    let mut var_expr = String::new();
+                    let mut depth = 1;
+
+                    for c in chars.by_ref() {
+                        if c == '{' {
+                            depth += 1;
+                        } else if c == '}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        var_expr.push(c);
+                    }
+
+                    // Parse VAR:-default
+                    let (var_name, default_val) = if let Some(idx) = var_expr.find(":-") {
+                        (&var_expr[..idx], Some(&var_expr[idx + 2..]))
+                    } else {
+                        (var_expr.as_str(), None)
+                    };
+
+                    match std::env::var(var_name) {
+                        Ok(val) => result.push_str(&val),
+                        Err(_) => {
+                            if let Some(default) = default_val {
+                                result.push_str(default);
+                            } else {
+                                return Err(ConfigError::MissingEnvVar(var_name.to_string()));
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    // Plain `$` not followed by `{` or `$`, keep as-is
+                    result.push('$');
+                }

@@ -4119,3 +4119,415 @@ mod tests {
     fn test_parse_sql_reference_insert_values_is_not_alias() {
         let sql = "INSERT INTO users VALUES ($1, $2) RETURNING id";
         let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Insert);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["id"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_insert_overriding_is_not_alias() {
+        let sql = "INSERT INTO users OVERRIDING SYSTEM VALUE VALUES ($1, $2) RETURNING id";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Insert);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["id"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_insert_select_source_table() {
+        let sql = "INSERT INTO archived_orders (id, total) SELECT id, total FROM orders WHERE status = $1";
+        let refs = parse_sql_references(sql);
+
+        let orders = refs
+            .iter()
+            .find(|(_, table, _)| table == "orders")
+            .expect("orders reference");
+        assert_eq!(orders.2, vec!["id", "total", "status"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_update_columns() {
+        let sql =
+            "UPDATE users SET email = $1, status = 'active' WHERE id = $2 RETURNING updated_at";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Update);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "status", "id", "updated_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_update_returning_alias_is_not_column() {
+        let sql = "UPDATE users SET email = $1 WHERE id = $2 RETURNING updated_at AS changed_at";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Update);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "id", "updated_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_update_returning_alias_without_as_is_not_column() {
+        let sql = "UPDATE users SET email = $1 WHERE id = $2 RETURNING updated_at changed_at";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Update);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "id", "updated_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_update_returning_old_new_aliases_are_target_columns() {
+        let default_alias_sql =
+            "UPDATE users SET status = $1 WHERE id = $2 RETURNING old.email, new.updated_at";
+        let explicit_alias_sql = "UPDATE users SET status = $1 WHERE id = $2 RETURNING WITH (OLD AS o, NEW AS n) o.email AS old_email, n.updated_at AS new_updated_at";
+
+        let (_, _, default_cols) = parse_sql_reference(default_alias_sql).expect("sql parse");
+        let (_, _, explicit_cols) = parse_sql_reference(explicit_alias_sql).expect("sql parse");
+
+        assert_eq!(default_cols, vec!["status", "id", "email", "updated_at"]);
+        assert_eq!(explicit_cols, vec!["status", "id", "email", "updated_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_update_only_table() {
+        let sql = "UPDATE ONLY users SET email = $1 WHERE id = $2";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Update);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "id"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_update_from_source_table() {
+        let sql = "UPDATE orders o SET status = p.status FROM payments p WHERE o.payment_id = p.id AND p.state = $1";
+        let refs = parse_sql_references(sql);
+
+        let orders = refs
+            .iter()
+            .find(|(_, table, _)| table == "orders")
+            .expect("orders reference");
+        assert_eq!(orders.2, vec!["status", "payment_id"]);
+
+        let payments = refs
+            .iter()
+            .find(|(_, table, _)| table == "payments")
+            .expect("payments reference");
+        assert_eq!(payments.2, vec!["status", "id", "state"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_update_from_unqualified_source_columns() {
+        let sql =
+            "UPDATE orders SET status = state FROM payments WHERE orders.payment_id = payments.id";
+        let refs = parse_sql_references(sql);
+
+        let payments = refs
+            .iter()
+            .find(|(_, table, _)| table == "payments")
+            .expect("payments reference");
+        assert_eq!(payments.2, vec!["id", "state"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_delete_columns() {
+        let sql = "DELETE FROM users WHERE email = $1 RETURNING deleted_at";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Delete);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "deleted_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_delete_returning_alias_is_not_column() {
+        let sql = "DELETE FROM users WHERE email = $1 RETURNING deleted_at AS removed_at";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Delete);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "deleted_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_delete_returning_alias_without_as_is_not_column() {
+        let sql = "DELETE FROM users WHERE email = $1 RETURNING deleted_at removed_at";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Delete);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "deleted_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_delete_only_table() {
+        let sql = "DELETE FROM ONLY users WHERE email = $1";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind, SqlStmtKind::Delete);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_delete_using_source_table() {
+        let sql =
+            "DELETE FROM sessions s USING users u WHERE s.user_id = u.id AND u.disabled = true";
+        let refs = parse_sql_references(sql);
+
+        let sessions = refs
+            .iter()
+            .find(|(_, table, _)| table == "sessions")
+            .expect("sessions reference");
+        assert_eq!(sessions.2, vec!["user_id"]);
+
+        let users = refs
+            .iter()
+            .find(|(_, table, _)| table == "users")
+            .expect("users reference");
+        assert_eq!(users.2, vec!["id", "disabled"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_delete_using_unqualified_source_columns() {
+        let sql =
+            "DELETE FROM sessions USING users WHERE sessions.user_id = id AND disabled = true";
+        let refs = parse_sql_references(sql);
+
+        let users = refs
+            .iter()
+            .find(|(_, table, _)| table == "users")
+            .expect("users reference");
+        assert_eq!(users.2, vec!["id", "disabled"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_merge() {
+        let sql = "MERGE INTO orders USING staging_orders ON orders.id = staging_orders.id WHEN MATCHED THEN UPDATE SET status = staging_orders.status";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind.as_str(), "MERGE");
+        assert_eq!(table, "orders");
+        assert_eq!(cols, vec!["id", "status"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_merge_returning_alias_columns() {
+        let sql = "MERGE INTO orders o USING staging_orders s ON o.id = s.id WHEN MATCHED THEN UPDATE SET status = s.status RETURNING created_at AS merged_at";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind.as_str(), "MERGE");
+        assert_eq!(table, "orders");
+        assert_eq!(cols, vec!["id", "status", "created_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_merge_returning_alias_without_as_columns() {
+        let sql = "MERGE INTO orders o USING staging_orders s ON o.id = s.id WHEN MATCHED THEN UPDATE SET status = s.status RETURNING created_at merged_at";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+        assert_eq!(kind.as_str(), "MERGE");
+        assert_eq!(table, "orders");
+        assert_eq!(cols, vec!["id", "status", "created_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_merge_source_table() {
+        let sql = "MERGE INTO orders o USING staging_orders s ON o.id = s.id WHEN MATCHED THEN UPDATE SET status = s.status WHEN NOT MATCHED THEN INSERT (id, status) VALUES (s.id, s.status)";
+        let refs = parse_sql_references(sql);
+
+        let staging_orders = refs
+            .iter()
+            .find(|(_, table, _)| table == "staging_orders")
+            .expect("staging orders reference");
+        assert_eq!(staging_orders.2, vec!["id", "status"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_truncate_table() {
+        let sql = "TRUNCATE TABLE ONLY users";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+
+        assert_eq!(kind, SqlStmtKind::Truncate);
+        assert_eq!(table, "users");
+        assert!(cols.is_empty(), "{cols:?}");
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_multi_table_truncate() {
+        let sql = "TRUNCATE TABLE users, orders CASCADE";
+        let refs = parse_sql_references(sql);
+
+        assert!(
+            refs.iter()
+                .any(|(kind, table, _)| *kind == SqlStmtKind::Truncate && table == "users"),
+            "{refs:?}"
+        );
+        assert!(
+            refs.iter()
+                .any(|(kind, table, _)| *kind == SqlStmtKind::Truncate && table == "orders"),
+            "{refs:?}"
+        );
+    }
+
+    #[test]
+    fn test_parse_sql_reference_copy_table_columns() {
+        let sql = "COPY users (email, status) FROM STDIN";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+
+        assert_eq!(kind, SqlStmtKind::Copy);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "status"]);
+    }
+
+    #[test]
+    fn test_parse_sql_reference_lock_table() {
+        let sql = "LOCK TABLE users IN ACCESS EXCLUSIVE MODE";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+
+        assert_eq!(kind, SqlStmtKind::Lock);
+        assert_eq!(table, "users");
+        assert!(cols.is_empty(), "{cols:?}");
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_multi_table_lock() {
+        let refs = parse_sql_references("LOCK TABLE users, orders IN SHARE MODE");
+
+        assert!(has_table_ref(&refs, "users"), "{refs:?}");
+        assert!(has_table_ref(&refs, "orders"), "{refs:?}");
+    }
+
+    #[test]
+    fn test_parse_sql_reference_copy_where_columns() {
+        let sql = "COPY users (email) FROM STDIN WHERE active = true AND tenant_id = $1";
+        let (kind, table, cols) = parse_sql_reference(sql).expect("sql parse");
+
+        assert_eq!(kind, SqlStmtKind::Copy);
+        assert_eq!(table, "users");
+        assert_eq!(cols, vec!["email", "active", "tenant_id"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_create_index_columns() {
+        let sql = "CREATE INDEX users_email_idx ON users (email, created_at DESC)";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(ref_columns(&refs, "users"), vec!["email", "created_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_create_index_expression_columns() {
+        let sql = "CREATE INDEX users_lower_email_idx ON users ((lower(email)))";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(ref_columns(&refs, "users"), vec!["email"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_create_index_include_and_predicate_columns() {
+        let sql = "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS users_active_idx ON ONLY users USING btree (email) INCLUDE (created_at) WHERE active = true AND deleted_at IS NULL";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(
+            ref_columns(&refs, "users"),
+            vec!["email", "created_at", "active", "deleted_at"]
+        );
+    }
+
+    #[test]
+    fn test_parse_sql_references_create_index_skips_operator_class_names() {
+        let opclass_refs = parse_sql_references(
+            "CREATE INDEX users_payload_idx ON users USING gin (payload jsonb_path_ops)",
+        );
+        let expression_refs = parse_sql_references(
+            "CREATE INDEX users_email_idx ON users (lower(email) text_pattern_ops, created_at DESC NULLS LAST)",
+        );
+
+        assert_eq!(ref_columns(&opclass_refs, "users"), vec!["payload"]);
+        assert_eq!(
+            ref_columns(&expression_refs, "users"),
+            vec!["email", "created_at"]
+        );
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_create_view_source_query() {
+        let sql = "CREATE OR REPLACE VIEW active_users AS SELECT id, email FROM users WHERE active = true";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(ref_columns(&refs, "users"), vec!["id", "email", "active"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_create_materialized_view_source_query() {
+        let sql = "CREATE MATERIALIZED VIEW order_totals AS SELECT user_id, total FROM orders WHERE status = 'paid'";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(
+            ref_columns(&refs, "orders"),
+            vec!["user_id", "total", "status"]
+        );
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_create_table_as_source_query() {
+        let sql = "CREATE TABLE archived_orders AS SELECT id, total FROM orders WHERE status = 'archived'";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(ref_columns(&refs, "orders"), vec!["id", "total", "status"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_create_policy_columns() {
+        let sql = "CREATE POLICY tenant_users ON users USING (tenant_id = current_setting('app.tenant_id')::uuid) WITH CHECK (tenant_id = current_setting('app.tenant_id')::uuid AND active = true)";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(ref_columns(&refs, "users"), vec!["tenant_id", "active"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_create_trigger_columns() {
+        let sql = "CREATE TRIGGER order_status_changed BEFORE UPDATE OF status, total ON orders FOR EACH ROW WHEN (OLD.status IS DISTINCT FROM NEW.status AND NEW.total > 0) EXECUTE FUNCTION audit_order()";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(ref_columns(&refs, "orders"), vec!["status", "total"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_create_rule_target_and_action() {
+        let sql = "CREATE RULE active_user_update AS ON UPDATE TO active_users WHERE old.active DO ALSO UPDATE users SET email = new.email WHERE users.id = old.id";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(ref_columns(&refs, "active_users"), vec!["active"]);
+        assert_eq!(ref_columns(&refs, "users"), vec!["email", "id"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_create_publication_tables() {
+        let sql = "CREATE PUBLICATION tenant_pub FOR TABLE users (email, status) WHERE (active), orders WHERE (total > 0 AND status = 'paid')";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(
+            ref_columns(&refs, "users"),
+            vec!["email", "status", "active"]
+        );
+        assert_eq!(ref_columns(&refs, "orders"), vec!["total", "status"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_create_statistics_columns() {
+        let sql = "CREATE STATISTICS users_stats ON lower(email), status, tenant_id FROM users";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(
+            ref_columns(&refs, "users"),
+            vec!["email", "status", "tenant_id"]
+        );
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_create_table_like_and_inline_references() {
+        let sql = "CREATE TABLE invoices (LIKE invoice_template INCLUDING ALL, org_id uuid REFERENCES orgs(id), user_id uuid REFERENCES users(id))";
+        let refs = parse_sql_references(sql);
+        let check_refs =
+            parse_sql_references("CREATE TABLE users (name text CHECK (name LIKE pattern))");
+
+        assert!(has_table_ref(&refs, "invoice_template"), "{refs:?}");
+        assert_eq!(ref_columns(&refs, "orgs"), vec!["id"]);
+        assert_eq!(ref_columns(&refs, "users"), vec!["id"]);
+        assert!(check_refs.is_empty(), "{check_refs:?}");
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_alter_table_column_operations() {
