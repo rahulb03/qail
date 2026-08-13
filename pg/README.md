@@ -120,3 +120,125 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cmd = Qail::get("users")
         .columns(["id", "name", "email"])
         .eq("active", true)
+        .order_by("created_at", Desc)
+        .with_rls(&ctx)?
+        .limit(10);
+
+    let rows = driver.fetch_all(&cmd).await?;
+    
+    for row in rows {
+        let name: String = row.get("name");
+        println!("User: {}", name);
+    }
+
+    Ok(())
+}
+```
+
+## High-Performance Batch Operations
+
+```rust
+// Execute 10,000 queries in a single network round-trip
+// pipeline_execute_count() uses AstPipelineMode::Auto by default
+let cmds: Vec<Qail> = (0..10_000)
+    .map(|i| Qail::add("events")
+        .set_value("user_id", i)
+        .set_value("event_type", "login")
+    ).collect();
+
+let count = driver.pipeline_execute_count(&cmds).await?;
+println!("Inserted {} rows", count);
+
+// Override strategy explicitly when needed
+let count_cached = driver
+    .pipeline_execute_count_with_mode(&cmds, qail_pg::AstPipelineMode::Cached)
+    .await?;
+```
+
+## COPY Protocol (Bulk Insert)
+
+```rust
+use qail_pg::protocol::CopyEncoder;
+
+// Build COPY data
+let mut encoder = CopyEncoder::new();
+for i in 0..1_000_000 {
+    encoder.begin_row();
+    encoder.write_i64(i);
+    encoder.write_str(&format!("user_{}", i));
+    encoder.end_row();
+}
+
+// Execute COPY
+driver.copy_bulk_bytes("users", &["id", "name"], encoder.finish()).await?;
+```
+
+## Connection Pooling
+
+```rust
+use qail_pg::PgPool;
+
+// Create a pool with 10 connections
+let pool = PgPool::new(
+    "localhost", 5432, "postgres", "mydb", Some("password"), 10
+).await?;
+
+// Acquire a connection
+let mut conn = pool.acquire().await?;
+let rows = conn.fetch_all(&cmd).await?;
+```
+
+## SSL/TLS Support
+
+qail-pg uses `tokio-rustls` for TLS connections:
+
+```rust
+// SSL is auto-negotiated during connection
+let driver = PgDriver::connect_with_password(
+    "pg.example.com", 5432, "user", "db", "pass"
+).await?;
+```
+
+## Ergonomic Expression Builders
+
+qail-pg works seamlessly with qail-core's ergonomic builders:
+
+```rust
+use qail_core::ast::builders::*;
+
+// COUNT(*) FILTER (WHERE condition)
+count_filter(vec![eq("status", "active")]).alias("active_count")
+
+// NOW() - INTERVAL '24 hours'
+now_minus("24 hours")
+
+// CASE WHEN ... ELSE ... END
+case_when(gt("score", 80), text("pass"))
+    .otherwise(text("fail"))
+    .alias("result")
+
+// Type casting
+cast(col("amount"), "float8")
+```
+
+## Type Support
+
+| PostgreSQL Type | Rust Type |
+|-----------------|-----------|
+| `text`, `varchar` | `String` |
+| `int4`, `int8` | `i32`, `i64` |
+| `float8` | `f64` |
+| `bool` | `bool` |
+| `uuid` | `uuid::Uuid` |
+| `jsonb` | `serde_json::Value` |
+| `timestamp` | `chrono::DateTime<Utc>` |
+| `date` | `chrono::NaiveDate` |
+| `numeric` | `rust_decimal::Decimal` |
+
+## License
+
+Apache-2.0
+
+## 🤝 Contributing & Support
+
+We welcome issue reports on GitHub! Please provide detailed descriptions to help us reproduce and fix the problem. We aim to address critical issues within 1-5 business days.

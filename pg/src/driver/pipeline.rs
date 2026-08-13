@@ -589,3 +589,200 @@ impl PgConnection {
             allow_no_data_nonterminal: false,
             expected_parse_completes: Some(queries.len()),
         });
+
+        loop {
+            match self.recv_msg_type_fast().await {
+                Ok(msg_type) => {
+                    let event = match flow.validate_msg_type(
+                        msg_type,
+                        "query_pipeline_count",
+                        error.is_some(),
+                    ) {
+                        Ok(event) => event,
+                        Err(err) => return return_with_desync(self, err),
+                    };
+                    match event {
+                        FastPipelineEvent::Continue => {}
+                        FastPipelineEvent::ReadyForQuery => {
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok(flow.completed_queries());
+                        }
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Execute multiple uncached SQL queries in one round-trip and stream
+    /// result rows through a zero-copy visitor.
+    pub async fn query_pipeline_visit_bytes_rows<F>(
+        &mut self,
+        queries: &[(&str, &[Option<Vec<u8>>])],
+        mut on_row: F,
+    ) -> PgResult<usize>
+    where
+        F: FnMut(&super::PgBytesRow) -> PgResult<()>,
+    {
+        if queries.is_empty() {
+            return Ok(0);
+        }
+
+        self.write_buf.clear();
+        for (sql, params) in queries {
+            PgEncoder::try_encode_parse_to(&mut self.write_buf, "", sql, &[])
+                .map_err(|e| PgError::Encode(e.to_string()))?;
+            PgEncoder::encode_bind_to(&mut self.write_buf, "", params)
+                .map_err(|e| PgError::Encode(e.to_string()))?;
+            PgEncoder::encode_execute_to(&mut self.write_buf);
+        }
+        PgEncoder::encode_sync_to(&mut self.write_buf);
+
+        self.flush_write_buf().await?;
+
+        let mut row = super::PgBytesRow::default();
+        let mut error: Option<PgError> = None;
+        let mut flow = FastExtendedFlowTracker::new(FastExtendedFlowConfig {
+            expected_queries: queries.len(),
+            allow_parse_complete: true,
+            require_parse_before_bind: true,
+            no_data_counts_as_completion: true,
+            allow_no_data_nonterminal: false,
+            expected_parse_completes: Some(queries.len()),
+        });
+
+        loop {
+            match self.recv_fill_zerocopy_row_fast(&mut row).await {
+                Ok(msg_type) => {
+                    if let Err(err) = flow.validate_msg_type(
+                        msg_type,
+                        "query_pipeline_visit_bytes_rows",
+                        error.is_some(),
+                    ) {
+                        return return_with_desync(self, err);
+                    }
+                    match msg_type {
+                        b'1' | b'2' | b'T' | b'C' | b'n' => {}
+                        b'D' => {
+                            if error.is_none() {
+                                if let Err(err) = on_row(&row) {
+                                    return return_callback_error_with_desync(self, err);
+                                }
+                                row.release_payload();
+                            }
+                        }
+                        b'Z' => {
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok(flow.completed_queries());
+                        }
+                        msg_type if is_ignorable_session_msg_type(msg_type) => {}
+                        other => {
+                            return return_with_desync(
+                                self,
+                                unexpected_backend_msg_type(
+                                    "query_pipeline_visit_bytes_rows",
+                                    other,
+                                ),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Execute multiple uncached SQL queries in one round-trip and stream only
+    /// the first column of each row.
+    pub async fn query_pipeline_visit_first_column_bytes<F>(
+        &mut self,
+        queries: &[(&str, &[Option<Vec<u8>>])],
+        mut on_value: F,
+    ) -> PgResult<usize>
+    where
+        F: FnMut(Option<&[u8]>) -> PgResult<()>,
+    {
+        if queries.is_empty() {
+            return Ok(0);
+        }
+
+        self.write_buf.clear();
+        for (sql, params) in queries {
+            PgEncoder::try_encode_parse_to(&mut self.write_buf, "", sql, &[])
+                .map_err(|e| PgError::Encode(e.to_string()))?;
+            PgEncoder::encode_bind_to(&mut self.write_buf, "", params)
+                .map_err(|e| PgError::Encode(e.to_string()))?;
+            PgEncoder::encode_execute_to(&mut self.write_buf);
+        }
+        PgEncoder::encode_sync_to(&mut self.write_buf);
+
+        self.flush_write_buf().await?;
+
+        let mut first_column: Option<Bytes> = None;
+        let mut error: Option<PgError> = None;
+        let mut flow = FastExtendedFlowTracker::new(FastExtendedFlowConfig {
+            expected_queries: queries.len(),
+            allow_parse_complete: true,
+            require_parse_before_bind: true,
+            no_data_counts_as_completion: true,
+            allow_no_data_nonterminal: false,
+            expected_parse_completes: Some(queries.len()),
+        });
+
+        loop {
+            match self
+                .recv_fill_first_column_zerocopy_fast(&mut first_column)
+                .await
+            {
+                Ok(msg_type) => {
+                    if let Err(err) = flow.validate_msg_type(
+                        msg_type,
+                        "query_pipeline_visit_first_column_bytes",
+                        error.is_some(),
+                    ) {
+                        return return_with_desync(self, err);
+                    }
+                    match msg_type {
+                        b'1' | b'2' | b'T' | b'C' | b'n' => {}
+                        b'D' => {
+                            if error.is_none() {
+                                if let Err(err) = on_value(first_column.as_deref()) {
+                                    return return_callback_error_with_desync(self, err);
+                                }
+                                first_column = None;
+                            }
+                        }
+                        b'Z' => {
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok(flow.completed_queries());
+                        }
+                        msg_type if is_ignorable_session_msg_type(msg_type) => {}
+                        other => {
+                            return return_with_desync(
+                                self,
+                                unexpected_backend_msg_type(
+                                    "query_pipeline_visit_first_column_bytes",
+                                    other,
+                                ),
+                            );
+                        }
+                    }
+                }

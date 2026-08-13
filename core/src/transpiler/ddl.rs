@@ -1054,3 +1054,154 @@ fn is_simple_identifier(s: &str) -> bool {
 pub fn build_alter_column(cmd: &Qail, dialect: Dialect) -> String {
     let generator = dialect.generator();
     let table = generator.quote_identifier(&cmd.table);
+
+    // Identified columns (target column)
+    let cols: Vec<String> = cmd
+        .columns
+        .iter()
+        .filter_map(|c| match c {
+            Expr::Named(n) => Some(n.clone()),
+            _ => None,
+        })
+        .collect();
+
+    if cols.is_empty() {
+        return "/* ERROR: Column required */".to_string();
+    }
+    let col_name = &cols[0];
+    let quoted_col = generator.quote_identifier(col_name);
+
+    match cmd.action {
+        Action::DropCol => {
+            format!("ALTER TABLE {} DROP COLUMN {}", table, quoted_col)
+        }
+        Action::RenameCol => {
+            // Find "to" or "new" in cages
+            // Syntax: rename::users:old[to=new]
+            let new_name_opt = cmd
+                .cages
+                .iter()
+                .flat_map(|c| &c.conditions)
+                .find(|c| {
+                    let col = match &c.left {
+                        Expr::Named(n) => n.as_str(),
+                        _ => "",
+                    };
+                    matches!(col, "to" | "new" | "rename")
+                })
+                .map(|c| match &c.value {
+                    Value::String(s) => s.clone(),
+                    Value::Param(_) => "PARAM".to_string(), // unsupported
+                    _ => c.value.to_string(),
+                });
+
+            if let Some(new_name) = new_name_opt {
+                let quoted_new = generator.quote_identifier(&new_name);
+                format!(
+                    "ALTER TABLE {} RENAME COLUMN {} TO {}",
+                    table, quoted_col, quoted_new
+                )
+            } else {
+                "/* ERROR: New name required (e.g. [to=new_name]) */".to_string()
+            }
+        }
+        _ => "/* ERROR: Unknown Column Action */".to_string(),
+    }
+}
+
+/// Column `COLLATE` from the constraint list; more than one is rejected.
+fn column_collate_sql(constraints: &[Constraint]) -> Result<String, String> {
+    let mut collations = constraints.iter().filter_map(|c| match c {
+        Constraint::Collate(name) => Some(name),
+        _ => None,
+    });
+    let Some(collation) = collations.next() else {
+        return Ok(String::new());
+    };
+    if collations.next().is_some() {
+        return Err("/* ERROR: Multiple column collations */".to_string());
+    }
+    collate_clause_sql(collation).map_err(|_| "/* ERROR: Invalid column collation */".to_string())
+}
+
+/// Generate ALTER TABLE ADD COLUMN SQL (for migrations).
+pub fn build_alter_add_column(cmd: &Qail, dialect: Dialect) -> String {
+    let generator = dialect.generator();
+    let table = generator.quote_identifier(&cmd.table);
+
+    let mut parts = Vec::new();
+
+    for col in &cmd.columns {
+        let Expr::Def {
+            name,
+            data_type,
+            constraints,
+        } = col
+        else {
+            return "/* ERROR: Invalid ALTER ADD column */".to_string();
+        };
+        let sql_type = data_type_to_sql(data_type);
+        let quoted_name = generator.quote_identifier(name);
+
+        let mut col_def = format!("{} {}", quoted_name, sql_type);
+        match column_collate_sql(constraints) {
+            Ok(collate) => col_def.push_str(&collate),
+            Err(err) => return err,
+        }
+
+        let is_nullable = constraints.contains(&Constraint::Nullable);
+        if !is_nullable {
+            col_def.push_str(" NOT NULL");
+        }
+        if constraints.contains(&Constraint::Unique) {
+            col_def.push_str(" UNIQUE");
+        }
+
+        for constraint in constraints {
+            if let Constraint::Default(val) = constraint {
+                col_def.push_str(" DEFAULT ");
+                let sql_default = match val.as_str() {
+                    "uuid()" => "gen_random_uuid()".to_string(),
+                    "now()" => "NOW()".to_string(),
+                    other => match checked_sql_expr_fragment(other, "column default expression") {
+                        Ok(expr) => expr,
+                        Err(err) => return err,
+                    },
+                };
+                col_def.push_str(&sql_default);
+            }
+            if let Constraint::Generated(generation) = constraint {
+                match generation {
+                    ColumnGeneration::Identity {
+                        by_default,
+                        options,
+                    } => {
+                        col_def.push_str(&identity_generation_sql(*by_default, options));
+                    }
+                    ColumnGeneration::Stored(expr) if expr == "identity" => {
+                        col_def.push_str(" GENERATED ALWAYS AS IDENTITY");
+                    }
+                    ColumnGeneration::Stored(expr) if expr == "identity_by_default" => {
+                        col_def.push_str(" GENERATED BY DEFAULT AS IDENTITY");
+                    }
+                    ColumnGeneration::Stored(expr) => {
+                        let expr =
+                            match checked_sql_expr_fragment(expr, "generated column expression") {
+                                Ok(expr) => expr,
+                                Err(err) => return err,
+                            };
+                        col_def.push_str(&format!(" GENERATED ALWAYS AS ({}) STORED", expr));
+                    }
+                    ColumnGeneration::Virtual(expr) => {
+                        let expr =
+                            match checked_sql_expr_fragment(expr, "generated column expression") {
+                                Ok(expr) => expr,
+                                Err(err) => return err,
+                            };
+                        col_def.push_str(&format!(" GENERATED ALWAYS AS ({})", expr));
+                    }
+                }
+            }
+            if let Constraint::References(target) = constraint {
+                col_def.push_str(" REFERENCES ");
+                col_def.push_str(&references_target_to_sql(target, generator.as_ref()));

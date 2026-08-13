@@ -687,3 +687,118 @@ impl PgWorkflowStore {
                     )? {
                         self.mark_started_workflow_side_effect_started_tx(conn, operation)
                             .await?;
+                        Ok(WorkflowSideEffectStatus::Execute)
+                    } else {
+                        Err(WorkflowError::Other(format!(
+                            "Workflow side effect '{}' is already in progress",
+                            operation.operation_id
+                        )))
+                    }
+                }
+                STATUS_COMPLETED => Ok(WorkflowSideEffectStatus::AlreadyCompleted {
+                    result: optional_json(row, 1)?,
+                }),
+                STATUS_FAILED => {
+                    self.mark_workflow_side_effect_started_tx(conn, operation)
+                        .await?;
+                    Ok(WorkflowSideEffectStatus::Execute)
+                }
+                other => Err(WorkflowError::Other(format!(
+                    "Unknown workflow side effect status '{other}'"
+                ))),
+            };
+        }
+
+        let now = timestamp(Utc::now());
+        let insert = Qail::add(&self.tables.side_effects)
+            .columns([
+                "operation_id",
+                "workflow_id",
+                "state",
+                "step_path",
+                "kind",
+                "status",
+                "result",
+                "error",
+                "created_at",
+                "updated_at",
+            ])
+            .values([
+                QailValue::String(operation.operation_id.clone()),
+                QailValue::String(operation.workflow_id.clone()),
+                QailValue::String(operation.state.clone()),
+                QailValue::String(operation.step_path.clone()),
+                QailValue::String(operation.kind.as_str().to_string()),
+                QailValue::String(STATUS_STARTED.to_string()),
+                QailValue::Null,
+                QailValue::Null,
+                QailValue::String(now.clone()),
+                QailValue::String(now),
+            ]);
+
+        match conn.execute_ast(&insert).await {
+            Ok(_) => Ok(WorkflowSideEffectStatus::Execute),
+            Err(err) if is_duplicate(&err) => Err(WorkflowError::Other(format!(
+                "Workflow side effect '{}' is already in progress",
+                operation.operation_id
+            ))),
+            Err(err) => Err(pg_error(err)),
+        }
+    }
+
+    fn ensure_side_effect_identity(
+        &self,
+        row: &qail_pg::PgRow,
+        operation: &WorkflowSideEffect,
+    ) -> Result<(), WorkflowError> {
+        let stored_workflow_id = required_string(row, 2, "workflow_id")?;
+        let stored_state = required_string(row, 3, "state")?;
+        let stored_step_path = required_string(row, 4, "step_path")?;
+        let stored_kind = required_string(row, 5, "kind")?;
+        let expected_kind = operation.kind.as_str();
+        if stored_workflow_id != operation.workflow_id
+            || stored_state != operation.state
+            || stored_step_path != operation.step_path
+            || stored_kind != expected_kind
+        {
+            return Err(WorkflowError::Other(format!(
+                "Workflow side effect operation id '{}' was previously used for {}/{}/{}/{}, not {}/{}/{}/{}",
+                operation.operation_id,
+                stored_workflow_id,
+                stored_state,
+                stored_step_path,
+                stored_kind,
+                operation.workflow_id,
+                operation.state,
+                operation.step_path,
+                expected_kind
+            )));
+        }
+        Ok(())
+    }
+
+    async fn mark_workflow_side_effect_started_tx<C>(
+        &self,
+        conn: &mut C,
+        operation: &WorkflowSideEffect,
+    ) -> Result<(), WorkflowError>
+    where
+        C: PgWorkflowConnection,
+    {
+        self.refresh_workflow_side_effect_started_tx(conn, operation, STATUS_FAILED)
+            .await
+    }
+
+    async fn mark_started_workflow_side_effect_started_tx<C>(
+        &self,
+        conn: &mut C,
+        operation: &WorkflowSideEffect,
+    ) -> Result<(), WorkflowError>
+    where
+        C: PgWorkflowConnection,
+    {
+        self.refresh_workflow_side_effect_started_tx(conn, operation, STATUS_STARTED)
+            .await
+    }
+
+    async fn refresh_workflow_side_effect_started_tx<C>(
