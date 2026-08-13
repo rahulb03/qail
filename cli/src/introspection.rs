@@ -1620,3 +1620,408 @@ async fn inspect_postgres(url: &str) -> Result<(Schema, Vec<String>)> {
             "con.conname",
             "src.relname",
             "ref.relname",
+            "con.condeferrable",
+            "con.condeferred",
+            "con.confdeltype",
+            "con.confupdtype",
+            "con.conkey",
+            "con.confkey",
+        ])
+        .filter("con.contype", Operator::Eq, "f")
+        .filter(
+            "con.connamespace",
+            Operator::Eq,
+            public_namespace_oid.clone(),
+        );
+
+    let fk_catalog_rows = driver
+        .fetch_all(&fk_catalog_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query FK constraint metadata: {}", e))?;
+
+    let mut fk_references = Vec::new();
+    let mut table_multi_column_fks: std::collections::HashMap<String, Vec<MultiColumnForeignKey>> =
+        std::collections::HashMap::new();
+    for row in fk_catalog_rows {
+        let constraint_name = row.text(0);
+        let source_table = row.text(1);
+        let ref_table = row.text(2);
+        if !base_tables.contains(&source_table) {
+            continue;
+        }
+        let condeferrable = row.text(3) == "t";
+        let condeferred = row.text(4) == "t";
+        let on_delete = parse_pg_constraint_fk_action(&row.text(5));
+        let on_update = parse_pg_constraint_fk_action(&row.text(6));
+        let source_attnums = parse_pg_attnum_array(&row.text(7), "pg_constraint.conkey")?;
+        let ref_attnums = parse_pg_attnum_array(&row.text(8), "pg_constraint.confkey")?;
+        let status = if condeferred {
+            qail_core::migrate::schema::Deferrable::InitiallyDeferred
+        } else if condeferrable {
+            qail_core::migrate::schema::Deferrable::Deferrable
+        } else {
+            qail_core::migrate::schema::Deferrable::NotDeferrable
+        };
+
+        if let Some(candidates) = fk_ref_candidates.get(&constraint_name)
+            && let Some(ref_constraint) = candidates.iter().find(|ref_constraint| {
+                qualified_constraint_columns.contains_key(&IntrospectedConstraintIdentity::new(
+                    ref_table.clone(),
+                    (*ref_constraint).clone(),
+                ))
+            })
+        {
+            fk_references.push(IntrospectedForeignKeyReference {
+                constraint: IntrospectedConstraintIdentity::new(source_table, constraint_name),
+                referenced_constraint: IntrospectedConstraintIdentity::new(
+                    ref_table,
+                    ref_constraint.clone(),
+                ),
+                on_delete,
+                on_update,
+                deferrable: status,
+            });
+            continue;
+        }
+
+        let source_cols = source_attnums
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, attnum)| {
+                attnum_columns
+                    .get(&(source_table.clone(), *attnum))
+                    .map(|column| {
+                        IntrospectedKeyColumn::new(source_table.clone(), column.clone(), idx as i32)
+                    })
+            })
+            .collect::<Vec<_>>();
+        let ref_cols = ref_attnums
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, attnum)| {
+                attnum_columns
+                    .get(&(ref_table.clone(), *attnum))
+                    .map(|column| {
+                        IntrospectedKeyColumn::new(ref_table.clone(), column.clone(), idx as i32)
+                    })
+            })
+            .collect::<Vec<_>>();
+        if let Some(resolved) = resolve_introspected_foreign_key(
+            &constraint_name,
+            &source_cols,
+            &ref_cols,
+            &on_delete,
+            &on_update,
+            status,
+        ) {
+            let resolved = resolved.with_options(
+                constraint_catalog
+                    .fk_options
+                    .get(&(source_table, constraint_name.clone())),
+            );
+            match resolved {
+                IntrospectedForeignKey::Single {
+                    table,
+                    column,
+                    foreign_key,
+                } => {
+                    if let Some(columns) = tables.get_mut(&table)
+                        && let Some(col) = columns.iter_mut().find(|col| col.name == column)
+                    {
+                        col.foreign_key = Some(foreign_key);
+                    }
+                }
+                IntrospectedForeignKey::Multi { table, foreign_key } => {
+                    table_multi_column_fks
+                        .entry(table)
+                        .or_default()
+                        .push(foreign_key);
+                }
+            }
+        }
+    }
+
+    // Resolve FK source column → referenced table.column with actions
+    for fk_reference in &fk_references {
+        let options = constraint_catalog.fk_options.get(&(
+            fk_reference.constraint.table.clone(),
+            fk_reference.constraint.name.clone(),
+        ));
+        match resolve_qualified_introspected_foreign_key(
+            fk_reference,
+            &qualified_constraint_columns,
+        )
+        .map(|resolved| resolved.with_options(options))
+        {
+            Some(IntrospectedForeignKey::Single {
+                table,
+                column,
+                foreign_key,
+            }) => {
+                if let Some(columns) = tables.get_mut(table.as_str()) {
+                    for col in columns.iter_mut() {
+                        if col.name == column {
+                            col.foreign_key = Some(foreign_key.clone());
+                        }
+                    }
+                }
+            }
+            Some(IntrospectedForeignKey::Multi { table, foreign_key }) => {
+                table_multi_column_fks
+                    .entry(table)
+                    .or_default()
+                    .push(foreign_key);
+            }
+            None => {}
+        }
+    }
+
+    for (table, constraint_name) in &temporal_fks {
+        mark_period_foreign_key(
+            table_multi_column_fks.get_mut(table).map(Vec::as_mut_slice),
+            table,
+            constraint_name,
+        )?;
+    }
+
+    // ── 6. RLS Status (AST-native) ──────────────────────────────────────
+    let rls_cmd = public_rls_status_cmd(public_namespace_oid.clone());
+
+    let rls_rows = driver
+        .fetch_all(&rls_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query RLS status: {}", e))?;
+
+    let mut rls_map: std::collections::HashMap<String, (bool, bool)> =
+        std::collections::HashMap::new();
+    for row in rls_rows {
+        let table_name = row.text(0);
+        let enable_rls = row.text(1) == "t";
+        let force_rls = row.text(2) == "t";
+        if enable_rls || force_rls {
+            rls_map.insert(table_name, (enable_rls, force_rls));
+        }
+    }
+
+    // ── 6b. Partitioning / inheritance (not modelled → explicit markers) ──
+    let hierarchy_rows = driver
+        .fetch_all(&table_hierarchy_cmd(public_namespace_oid.clone()))
+        .await
+        .map_err(|e| anyhow!("Failed to query table partitioning/inheritance: {}", e))?;
+    let mut hierarchy_markers = Vec::new();
+    for row in hierarchy_rows {
+        let table = row.text(0);
+        if !base_tables.contains(&table) {
+            continue;
+        }
+        let parent = row.get_string(3).filter(|s| !s.is_empty());
+        let partition_key = row.get_string(4).filter(|s| !s.is_empty());
+        let partition_bound = row.get_string(5).filter(|s| !s.is_empty());
+        if let Some(marker) = table_hierarchy_marker(
+            &table,
+            &row.text(1),
+            row.text(2) == "t",
+            parent.as_deref(),
+            partition_key.as_deref(),
+            partition_bound.as_deref(),
+        ) {
+            hierarchy_markers.push(marker);
+        }
+    }
+    hierarchy_markers.dedup();
+
+    // ── 7. Indexes (AST-native) ─────────────────────────────────────────
+    let idx_cmd = Qail::get("pg_indexes")
+        .columns(["indexname", "tablename", "indexdef", "tablespace"])
+        .filter("schemaname", Operator::Eq, "public")
+        .order_by("tablename", qail_core::ast::SortOrder::Asc)
+        .order_by("indexname", qail_core::ast::SortOrder::Asc);
+
+    let index_rows = driver
+        .fetch_all(&idx_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query indexes: {}", e))?;
+    let index_storage_params =
+        crate::pull_catalog::fetch_index_storage_params(&mut driver, &public_namespace_oid).await?;
+
+    // Index OID -> name map (public schema)
+    let idx_class_cmd = Qail::get("pg_catalog.pg_class")
+        .columns(["oid", "relname"])
+        .filter("relkind", Operator::Eq, "i")
+        .filter("relnamespace", Operator::Eq, public_namespace_oid.clone());
+    let idx_class_rows = driver
+        .fetch_all(&idx_class_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query index class metadata: {}", e))?;
+    let mut index_oid_to_name: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for row in idx_class_rows {
+        index_oid_to_name.insert(row.text(0), row.text(1));
+    }
+
+    // Constraint-backed index names (PK/UNIQUE/EXCLUSION) should not be
+    // re-emitted as plain indexes; those are represented by constraints.
+    let conidx_cmd = Qail::get("pg_catalog.pg_constraint")
+        .columns(["conindid", "contype"])
+        .filter("connamespace", Operator::Eq, public_namespace_oid.clone());
+    let conidx_rows = driver
+        .fetch_all(&conidx_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query constraint index metadata: {}", e))?;
+    let mut constraint_index_names: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for row in conidx_rows {
+        let conindid = row.text(0);
+        let contype = row.text(1);
+        if matches!(contype.as_str(), "p" | "u" | "x")
+            && conindid != "0"
+            && let Some(name) = index_oid_to_name.get(&conindid)
+        {
+            constraint_index_names.insert(name.clone());
+        }
+    }
+
+    // ── 9. Extensions (AST-native) ──────────────────────────────────────
+    let ext_cmd = Qail::get("pg_catalog.pg_extension").columns(["extname", "extversion"]);
+
+    let ext_rows = driver
+        .fetch_all(&ext_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query extensions: {}", e))?;
+
+    let mut extensions: Vec<qail_core::migrate::Extension> = Vec::new();
+    for row in ext_rows {
+        let name = row.text(0);
+        // Skip built-in plpgsql extension
+        if name == "plpgsql" {
+            continue;
+        }
+        let version = row.get_string(1);
+        extensions.push(qail_core::migrate::Extension {
+            name,
+            schema: None,
+            version,
+        });
+    }
+
+    // ── 10. Sequences (pg_sequence + OWNED BY / identity dependencies) ──
+    // Identity sequences belong to their column (identity options); a plain
+    // serial sequence is recreated by the `serial` type. Every other sequence
+    // is emitted with its settings and ownership.
+    let mut sequences: Vec<qail_core::migrate::Sequence> = Vec::new();
+    for seq in &sequence_catalog {
+        if is_internal_qail_relation(&seq.name)
+            || seq.identity
+            || plain_serial_sequences.contains_key(&seq.name)
+        {
+            continue;
+        }
+        let owned_by = match (&seq.owner, &seq.foreign_owner) {
+            (Some((table, column)), _) if base_tables.contains(table) => {
+                Some(format!("{table}.{column}"))
+            }
+            (Some((table, column)), _) => {
+                lossy.push(format!(
+                    "sequence {}: OWNED BY {}.{} (table not pulled) is not represented",
+                    seq.name, table, column
+                ));
+                None
+            }
+            (None, Some(foreign)) => {
+                lossy.push(format!(
+                    "sequence {}: OWNED BY {} (other schema) is not represented",
+                    seq.name, foreign
+                ));
+                None
+            }
+            (None, None) => None,
+        };
+        sequences.push(qail_core::migrate::Sequence {
+            name: seq.name.clone(),
+            data_type: (seq.type_name != "bigint").then(|| seq.type_name.to_string()),
+            start: Some(seq.start),
+            increment: Some(seq.increment),
+            min_value: Some(seq.min_value),
+            max_value: Some(seq.max_value),
+            cache: (seq.cache != 1).then_some(seq.cache),
+            cycle: seq.cycle,
+            owned_by,
+        });
+    }
+
+    // ── 10b. Grants (AST-native) ─────────────────────────────────────────
+    //
+    // Privileges were previously not introspected at all, which made
+    // `schema.qail` silent about who can read what. A relation created without
+    // a grant to the application role therefore looked perfectly healthy in the
+    // schema and failed only in production, at runtime, as
+    // `[42501] permission denied` — with nothing in the schema to diff against.
+    //
+    // Only non-owner entries are emitted: the owner's ACL is implied by
+    // ownership and Postgres recreates it, so recording it would add a line per
+    // relation that says nothing.
+    let acl_cmd = Qail::get("pg_catalog.pg_class")
+        .columns(["relname", "relacl", "relkind", "relowner"])
+        .filter("relnamespace", Operator::Eq, public_namespace_oid.clone())
+        .filter(
+            "relkind",
+            Operator::In,
+            Value::Array(vec![
+                Value::String("r".into()),
+                Value::String("v".into()),
+                Value::String("m".into()),
+                Value::String("S".into()),
+            ]),
+        );
+    let acl_rows = driver
+        .fetch_all(&acl_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query relation privileges: {}", e))?;
+
+    // relowner is an OID; resolve to role names so owner entries can be skipped.
+    let role_cmd = Qail::get("pg_catalog.pg_roles").columns(["oid", "rolname"]);
+    let role_rows = driver
+        .fetch_all(&role_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query roles: {}", e))?;
+    let role_by_oid: std::collections::HashMap<String, String> = role_rows
+        .iter()
+        .map(|row| (row.text(0), row.text(1)))
+        .collect();
+
+    let mut grants: Vec<Grant> = Vec::new();
+    let mut acl_warnings: Vec<String> = Vec::new();
+    for row in &acl_rows {
+        let relname = row.text(0);
+        let relacl = row.text(1);
+        let relkind = row.text(2);
+        let owner = role_by_oid.get(&row.text(3)).cloned().unwrap_or_default();
+
+        for entry in parse_acl_array(&relacl) {
+            let grantee = entry
+                .grantee
+                .clone()
+                .unwrap_or_else(|| "public".to_string());
+            if grantee == owner {
+                continue;
+            }
+            let (privileges, unmodelled) = privileges_from_acl_letters(&entry.letters, &relkind);
+            if !unmodelled.is_empty() {
+                acl_warnings.push(format!(
+                    "{relname}: {grantee} holds {} which schema.qail cannot express",
+                    unmodelled
+                        .iter()
+                        .map(|c| match c {
+                            'D' => "TRUNCATE",
+                            'x' => "REFERENCES",
+                            't' => "TRIGGER",
+                            'm' => "MAINTAIN",
+                            _ => "an unknown privilege",
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if entry.has_grant_option {
+                acl_warnings.push(format!(
+                    "{relname}: {grantee} holds WITH GRANT OPTION, which schema.qail cannot express"

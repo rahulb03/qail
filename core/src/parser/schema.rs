@@ -530,3 +530,181 @@ fn split_top_level_csv(input: &str) -> Result<Vec<String>, ()> {
 
     Ok(parts)
 }
+
+fn starts_constraint_keyword(input: &str) -> bool {
+    let lower = input.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        s if s.starts_with("primary_key")
+            || s.starts_with("primary key")
+            || s.starts_with("not_null")
+            || s.starts_with("not null")
+            || s.starts_with("unique")
+            || s.starts_with("references ")
+            || s.starts_with("check(")
+    )
+}
+
+fn default_expr_end(rest: &str) -> usize {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut paren_depth = 0usize;
+    let mut iter = rest.char_indices().peekable();
+
+    while let Some((idx, ch)) = iter.next() {
+        match ch {
+            '\'' if !in_double => {
+                if in_single && matches!(iter.peek(), Some((_, '\''))) {
+                    iter.next();
+                } else {
+                    in_single = !in_single;
+                }
+            }
+            '"' if !in_single => {
+                if in_double && matches!(iter.peek(), Some((_, '"'))) {
+                    iter.next();
+                } else {
+                    in_double = !in_double;
+                }
+            }
+            '(' if !in_single && !in_double => paren_depth += 1,
+            ')' if !in_single && !in_double && paren_depth > 0 => paren_depth -= 1,
+            c if c.is_whitespace()
+                && !in_single
+                && !in_double
+                && paren_depth == 0
+                && starts_constraint_keyword(rest[idx..].trim_start()) =>
+            {
+                return idx;
+            }
+            _ => {}
+        }
+    }
+
+    rest.len()
+}
+
+/// Parse a single column definition
+fn parse_column(input: &str) -> IResult<&str, ColumnDef> {
+    let (input, _) = ws_and_comments(input)?;
+    let (input, name) = identifier(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, type_info) = parse_type_info(input)?;
+
+    let (input, constraint_str) = opt(preceded(multispace1, constraint_text)).parse(input)?;
+
+    let mut col = ColumnDef {
+        name: name.to_string(),
+        typ: type_info.name,
+        is_array: type_info.is_array,
+        type_params: type_info.params,
+        is_serial: type_info.is_serial,
+        nullable: !type_info.is_serial, // Serial types are implicitly not null
+        ..Default::default()
+    };
+
+    if let Some(constraints) = constraint_str
+        && parse_column_constraints(&mut col, constraints).is_err()
+    {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            constraints,
+            nom::error::ErrorKind::Verify,
+        )));
+    }
+
+    Ok((input, col))
+}
+
+fn parse_column_constraints(col: &mut ColumnDef, constraints: &str) -> Result<(), ()> {
+    let mut rest = constraints.trim();
+    while !rest.is_empty() {
+        if let Some(next) = strip_keyword_ci(rest, "primary_key") {
+            if col.primary_key {
+                return Err(());
+            }
+            col.primary_key = true;
+            col.nullable = false;
+            rest = next.trim_start();
+            continue;
+        }
+        if let Some(next) = strip_keyword_pair_ci(rest, "primary", "key") {
+            if col.primary_key {
+                return Err(());
+            }
+            col.primary_key = true;
+            col.nullable = false;
+            rest = next.trim_start();
+            continue;
+        }
+        if let Some(next) = strip_keyword_ci(rest, "not_null") {
+            col.nullable = false;
+            rest = next.trim_start();
+            continue;
+        }
+        if let Some(next) = strip_keyword_pair_ci(rest, "not", "null") {
+            col.nullable = false;
+            rest = next.trim_start();
+            continue;
+        }
+        if let Some(next) = strip_keyword_ci(rest, "unique") {
+            if col.unique {
+                return Err(());
+            }
+            col.unique = true;
+            rest = next.trim_start();
+            continue;
+        }
+        if let Some(next) = strip_keyword_ci(rest, "references") {
+            if col.references.is_some() {
+                return Err(());
+            }
+            let next = next.trim_start();
+            let (target, tail) = parse_reference_constraint_target(next)?;
+            if target.is_empty() {
+                return Err(());
+            }
+            col.references = Some(target.to_string());
+            rest = tail.trim_start();
+            continue;
+        }
+        if let Some(next) = strip_keyword_ci(rest, "default") {
+            if col.default_value.is_some() {
+                return Err(());
+            }
+            let next = next.trim_start();
+            if next.is_empty() {
+                return Err(());
+            }
+            let end = default_expr_end(next);
+            if end == 0 {
+                return Err(());
+            }
+            col.default_value = Some(next[..end].trim_end().to_string());
+            rest = next[end..].trim_start();
+            continue;
+        }
+        if let Some(next) = strip_keyword_ci(rest, "check") {
+            if col.check.is_some() {
+                return Err(());
+            }
+            let next = next.trim_start();
+            let Some(after_open) = next.strip_prefix('(') else {
+                return Err(());
+            };
+            let Some(end) = checked_check_expr_end(after_open) else {
+                return Err(());
+            };
+            let expr = after_open[..end].trim();
+            if expr.is_empty() {
+                return Err(());
+            }
+            col.check = Some(expr.to_string());
+            rest = after_open[end + 1..].trim_start();
+            continue;
+        }
+
+        return Err(());
+    }
+
+    Ok(())
+}

@@ -240,3 +240,124 @@ qail migrate analyze old.qail:new.qail --codebase ./src
 # │ ❌ src/repository/promotion.rs:264 → SELECT...
 # └────────────────────────────────────────────────────┘
 ```
+
+### `qail migrate apply --phase all`
+
+Apply all pending file-based migration phases from `deltas/`:
+
+```bash
+qail migrate apply
+# → Found 1 migrations to apply
+# ✓ Connected to mydb
+#   → 20260527090000_add_user_name/expand.qail... ✓
+# ✓ All migrations applied successfully!
+```
+
+### `qail migrate reset`
+
+Nuclear option — drop all objects, clear history, re-apply target schema:
+
+```bash
+qail migrate reset schema.qail postgres://...
+# ⚠️  This will DROP all tables, clear migration history, and recreate from schema.
+# Phase 1: DROP all tables...
+# Phase 2: CLEAR migration history...
+# Phase 3: CREATE from schema...
+# ✓ Reset complete
+```
+
+### `qail migrate shadow`
+
+Test migrations against a shadow database:
+
+```bash
+qail migrate shadow v1.qail:v2.qail postgres://shadow-db/...
+```
+
+---
+
+## Other Commands
+
+### `qail explain`
+
+Parse and explain a QAIL query:
+
+```bash
+qail "get users'id'email[active = true]"
+# SELECT id, email FROM users WHERE active = true
+```
+
+### `qail repl`
+
+Interactive QAIL REPL — type queries, see SQL in real-time:
+
+```bash
+qail repl
+# QAIL REPL
+# Type QAIL queries, see SQL output.
+# qail> get users[active = true]
+# SELECT * FROM users WHERE active = true
+```
+
+### `qail types`
+
+Generate typed Rust schema from `.qail` file:
+
+```bash
+qail types schema.qail > src/generated/schema.rs
+```
+
+### `qail watch`
+
+Watch schema file for changes and auto-generate migrations:
+
+```bash
+qail watch schema.qail --url postgres://... --auto-apply
+```
+
+### `qail lint`
+
+Check schema for best practices:
+
+```bash
+qail lint schema.qail
+# 🔍 Schema Linter
+# ⚠ 144 warning(s)
+# ℹ 266 info(s)
+```
+
+| Check | Level | Description |
+|-------|-------|-------------|
+| Missing primary key | 🔴 ERROR | Every table needs a PK |
+| Missing created_at/updated_at | ⚠️ WARNING | Audit trail columns |
+| `_id` column without `references()` | ⚠️ WARNING | FK integrity |
+| Uppercase table names | ⚠️ WARNING | Use snake_case |
+
+### `qail sync generate`
+
+Generate trigger migrations from `[[sync]]` rules in `qail.toml` (Hybrid mode):
+
+```bash
+qail sync generate
+# ✓ Created phased delta files for sync triggers
+```
+
+### `qail worker`
+
+Start the background worker to sync PostgreSQL → Qdrant (Hybrid mode):
+
+```bash
+qail worker --interval 1000 --batch 100
+```
+
+---
+
+## Global Options
+
+| Flag | Description |
+|------|-------------|
+| `-f, --format` | Output format (`sql`, `ast`, `json`) |
+| `-d, --dialect` | Target SQL dialect (`postgres` — the only SQL target since 2.0) |
+| `-v, --verbose` | Verbose output |
+| `--version` | Show version |
+| `--help` | Show help |

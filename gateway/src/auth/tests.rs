@@ -476,3 +476,123 @@ async fn redteam_enrich_does_not_overwrite_existing_tenant() {
         m
     });
     auth.enrich_with_tenant_map(&map).await;
+    assert_eq!(
+        auth.tenant_id,
+        Some("already-set".to_string()),
+        "Must not overwrite existing tenant_id"
+    );
+}
+
+#[tokio::test]
+async fn redteam_enrich_skips_anonymous() {
+    let mut auth = AuthContext {
+        user_id: "anonymous".to_string(),
+        role: "anon".to_string(),
+        tenant_id: None,
+        claims: HashMap::new(),
+    };
+    let map = tokio::sync::RwLock::new({
+        let mut m = std::collections::HashMap::new();
+        m.insert("anonymous".to_string(), "should-not-see".to_string());
+        m
+    });
+    auth.enrich_with_tenant_map(&map).await;
+    assert_eq!(
+        auth.tenant_id, None,
+        "Anonymous users must not get tenant_id enrichment"
+    );
+}
+
+#[tokio::test]
+async fn platform_admin_enrichment_does_not_add_tenant_scope() {
+    let mut auth = AuthContext {
+        user_id: "platform-admin".to_string(),
+        role: "administrator".to_string(),
+        tenant_id: None,
+        claims: platform_admin_claims(),
+    };
+    let map = tokio::sync::RwLock::new({
+        let mut m = std::collections::HashMap::new();
+        m.insert("platform-admin".to_string(), "tenant-xyz".to_string());
+        m
+    });
+
+    auth.enrich_with_tenant_map(&map).await;
+
+    assert_eq!(auth.tenant_id, None);
+    assert!(
+        auth.is_platform_admin(),
+        "Explicit platform-admin JWTs must stay tenantless even when the user exists in the tenant map"
+    );
+}
+
+#[test]
+fn redteam_finance_admin_does_not_bypass_rls() {
+    let auth = AuthContext {
+        user_id: "finance-user".to_string(),
+        role: "FinanceAdmin".to_string(),
+        tenant_id: Some("tenant-123".to_string()),
+        claims: HashMap::new(),
+    };
+    let rls = auth.to_rls_context();
+    assert!(!rls.bypasses_rls(), "FinanceAdmin must NOT bypass RLS");
+}
+
+// ══════════════════════════════════════════════════════════════════
+// F1/F2: JWT hard-fail + JWKS wiring tests
+// ══════════════════════════════════════════════════════════════════
+
+#[test]
+fn denied_context_is_not_authenticated() {
+    let auth = AuthContext::denied();
+    assert!(!auth.is_authenticated());
+    assert!(auth.is_denied());
+    assert_eq!(auth.user_id, "denied");
+    assert_eq!(auth.role, "denied");
+}
+
+#[test]
+fn anonymous_context_is_not_denied() {
+    let auth = AuthContext::anonymous();
+    assert!(!auth.is_authenticated());
+    assert!(!auth.is_denied());
+}
+
+#[test]
+fn invalid_jwt_returns_denied_not_anonymous() {
+    // Test via extract_auth_from_headers_with_jwks without env mutation.
+    // With no JWKS store and no JWT_SECRET, any Bearer token must be denied.
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "Bearer invalid.jwt.token".parse().unwrap());
+
+    // No JWKS store, no JWT_SECRET env → denied
+    let auth = extract_auth_from_headers_with_jwks(&headers, None, &[]);
+    assert!(
+        auth.is_denied(),
+        "Invalid JWT must return denied, got: {:?}",
+        auth
+    );
+    assert!(!auth.is_authenticated());
+}
+
+#[test]
+fn bearer_without_any_config_returns_denied() {
+    // Bearer present but neither JWKS store nor JWT_SECRET → denied
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "Bearer some.valid.token".parse().unwrap());
+
+    let auth = extract_auth_from_headers_with_jwks(&headers, None, &[]);
+    assert!(auth.is_denied(), "Bearer without any JWT config must deny");
+}
+
+#[test]
+fn empty_bearer_token_returns_denied() {
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "Bearer ".parse().unwrap());
+
+    let auth = extract_auth_from_headers_with_jwks(&headers, None, &[]);
+
+    assert!(
+        auth.is_denied(),
+        "empty bearer credentials must fail closed instead of falling through to anonymous"
+    );
