@@ -1620,3 +1620,235 @@ fn single_named_column<'a>(
         )));
     }
     Ok(col)
+}
+
+/// Encode ALTER TABLE ALTER COLUMN SET NOT NULL.
+pub fn encode_alter_set_not_null(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), super::super::EncodeError> {
+    let col = single_named_column(cmd, "ALTER SET NOT NULL")?;
+    buf.extend_from_slice(b"ALTER TABLE ");
+    push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" ALTER COLUMN ");
+    push_identifier(buf, col);
+    buf.extend_from_slice(b" SET NOT NULL");
+    Ok(())
+}
+
+/// Encode ALTER TABLE ALTER COLUMN DROP NOT NULL.
+pub fn encode_alter_drop_not_null(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), super::super::EncodeError> {
+    let col = single_named_column(cmd, "ALTER DROP NOT NULL")?;
+    buf.extend_from_slice(b"ALTER TABLE ");
+    push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" ALTER COLUMN ");
+    push_identifier(buf, col);
+    buf.extend_from_slice(b" DROP NOT NULL");
+    Ok(())
+}
+
+/// Encode ALTER TABLE ALTER COLUMN SET DEFAULT.
+pub fn encode_alter_set_default(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), super::super::EncodeError> {
+    let col = single_named_column(cmd, "ALTER SET DEFAULT")?;
+    let Some(default_expr) = cmd.payload.as_deref() else {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "ALTER SET DEFAULT requires a default expression".to_string(),
+        ));
+    };
+    if default_expr.trim().is_empty()
+        || default_expr.contains('\0')
+        || contains_unquoted_statement_delimiter(default_expr)
+    {
+        return Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "invalid default expression: {default_expr:?}"
+        )));
+    }
+    buf.extend_from_slice(b"ALTER TABLE ");
+    push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" ALTER COLUMN ");
+    push_identifier(buf, col);
+    buf.extend_from_slice(b" SET DEFAULT ");
+    buf.extend_from_slice(default_expr.trim().as_bytes());
+    Ok(())
+}
+
+/// Encode ALTER TABLE ALTER COLUMN DROP DEFAULT.
+pub fn encode_alter_drop_default(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), super::super::EncodeError> {
+    let col = single_named_column(cmd, "ALTER DROP DEFAULT")?;
+    buf.extend_from_slice(b"ALTER TABLE ");
+    push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" ALTER COLUMN ");
+    push_identifier(buf, col);
+    buf.extend_from_slice(b" DROP DEFAULT");
+    Ok(())
+}
+
+/// Encode ALTER TABLE ENABLE ROW LEVEL SECURITY.
+pub fn encode_alter_enable_rls(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"ALTER TABLE ");
+    push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" ENABLE ROW LEVEL SECURITY");
+}
+
+/// Encode ALTER TABLE DISABLE ROW LEVEL SECURITY.
+pub fn encode_alter_disable_rls(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"ALTER TABLE ");
+    push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" DISABLE ROW LEVEL SECURITY");
+}
+
+/// Encode ALTER TABLE FORCE ROW LEVEL SECURITY.
+pub fn encode_alter_force_rls(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"ALTER TABLE ");
+    push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" FORCE ROW LEVEL SECURITY");
+}
+
+/// Encode ALTER TABLE NO FORCE ROW LEVEL SECURITY.
+pub fn encode_alter_no_force_rls(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"ALTER TABLE ");
+    push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" NO FORCE ROW LEVEL SECURITY");
+}
+
+// ── Session & procedural commands ──────────────────────────────────
+
+/// Encode SAVEPOINT name.
+pub fn encode_savepoint(cmd: &Qail, buf: &mut BytesMut) {
+    let name = quote_savepoint_name(cmd.savepoint_name.as_deref().unwrap_or("qail_sp"));
+    buf.extend_from_slice(b"SAVEPOINT ");
+    buf.extend_from_slice(name.as_bytes());
+}
+
+/// Encode RELEASE SAVEPOINT name.
+pub fn encode_release_savepoint(cmd: &Qail, buf: &mut BytesMut) {
+    let name = quote_savepoint_name(cmd.savepoint_name.as_deref().unwrap_or("qail_sp"));
+    buf.extend_from_slice(b"RELEASE SAVEPOINT ");
+    buf.extend_from_slice(name.as_bytes());
+}
+
+/// Encode ROLLBACK TO SAVEPOINT name.
+pub fn encode_rollback_to_savepoint(cmd: &Qail, buf: &mut BytesMut) {
+    let name = quote_savepoint_name(cmd.savepoint_name.as_deref().unwrap_or("qail_sp"));
+    buf.extend_from_slice(b"ROLLBACK TO SAVEPOINT ");
+    buf.extend_from_slice(name.as_bytes());
+}
+
+/// Encode CALL procedure_name.
+pub fn encode_call(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"CALL ");
+    buf.extend_from_slice(call_target_to_sql(&cmd.table).as_bytes());
+}
+
+/// Encode DO $$ body $$ LANGUAGE lang.
+pub fn encode_do(cmd: &Qail, buf: &mut BytesMut) {
+    let body = cmd.payload.as_deref().unwrap_or("");
+    let lang = if cmd.table.is_empty() {
+        "plpgsql"
+    } else {
+        &cmd.table
+    };
+    buf.extend_from_slice(b"DO ");
+    buf.extend_from_slice(dollar_quote_block(body).as_bytes());
+    buf.extend_from_slice(b" LANGUAGE ");
+    buf.extend_from_slice(escape_identifier(lang).as_bytes());
+}
+
+/// Encode SET key = 'value'.
+///
+/// The value is escaped: `'` → `''` to prevent SQL injection.
+pub fn encode_session_set(cmd: &Qail, buf: &mut BytesMut) {
+    let value = cmd.payload.as_deref().unwrap_or("");
+    buf.extend_from_slice(b"SET ");
+    encode_session_setting_name(buf, &cmd.table);
+    buf.extend_from_slice(b" = '");
+    buf.extend_from_slice(escape_sql_string_literal(value).as_bytes());
+    buf.extend_from_slice(b"'");
+}
+
+/// Encode SHOW key.
+pub fn encode_session_show(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"SHOW ");
+    encode_session_setting_name(buf, &cmd.table);
+}
+
+/// Encode RESET key.
+pub fn encode_session_reset(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"RESET ");
+    encode_session_setting_name(buf, &cmd.table);
+}
+
+fn encode_session_setting_name(buf: &mut BytesMut, name: &str) {
+    if is_valid_session_setting_name(name) {
+        buf.extend_from_slice(name.as_bytes());
+    } else {
+        buf.extend_from_slice(escape_identifier(name).as_bytes());
+    }
+}
+
+fn is_valid_session_setting_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('.').all(|part| {
+            let mut chars = part.chars();
+            matches!(chars.next(), Some(ch) if ch.is_ascii_alphabetic() || ch == '_')
+                && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        })
+}
+
+#[inline]
+fn encode_identifier_maybe_quoted(buf: &mut BytesMut, ident: &str) {
+    let needs_quotes = ident.is_empty()
+        || ident
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false)
+        || ident
+            .chars()
+            .any(|c| !c.is_ascii_alphanumeric() && c != '_');
+
+    if needs_quotes {
+        buf.extend_from_slice(b"\"");
+        buf.extend_from_slice(ident.replace('"', "\"\"").as_bytes());
+        buf.extend_from_slice(b"\"");
+    } else {
+        buf.extend_from_slice(ident.as_bytes());
+    }
+}
+
+/// Encode CREATE DATABASE name.
+pub fn encode_create_database(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"CREATE DATABASE ");
+    encode_identifier_maybe_quoted(buf, &cmd.table);
+}
+
+/// Encode DROP DATABASE IF EXISTS name.
+pub fn encode_drop_database(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"DROP DATABASE IF EXISTS ");
+    encode_identifier_maybe_quoted(buf, &cmd.table);
+}
+
+/// Encode GRANT privileges ON object TO role.
+pub fn encode_grant(cmd: &Qail, buf: &mut BytesMut) -> Result<(), super::super::EncodeError> {
+    let Some(role) = cmd.payload.as_deref() else {
+        return Err(super::super::EncodeError::UnsupportedAction(Action::Grant));
+    };
+
+    let privs = privileges_to_sql(&cmd.columns)?;
+    if cmd.table.trim().is_empty() || role.trim().is_empty() {
+        return Err(super::super::EncodeError::UnsupportedAction(Action::Grant));
+    }
+
+    buf.extend_from_slice(b"GRANT ");
+    buf.extend_from_slice(privs.as_bytes());
+    buf.extend_from_slice(b" ON ");
+    push_identifier(buf, &cmd.table);

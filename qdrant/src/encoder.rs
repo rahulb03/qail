@@ -727,3 +727,246 @@ fn encode_condition_message(cond: &qail_core::ast::Condition) -> QdrantResult<By
         )),
         (Operator::Ne, Value::Int(n)) => Ok(encode_nested_must_not_condition(
             encode_field_condition_match_integer(key, *n),
+        )),
+        (Operator::Ne, Value::Bool(b)) => Ok(encode_nested_must_not_condition(
+            encode_field_condition_match_bool(key, *b),
+        )),
+        (Operator::NotIn, Value::Array(values)) => {
+            encode_field_condition_match_any(key, values).map(encode_nested_must_not_condition)
+        }
+
+        // Range conditions
+        (Operator::Gt, Value::Int(n)) => Ok(encode_field_condition_range(
+            key,
+            None,
+            None,
+            Some(*n as f64),
+            None,
+        )),
+        (Operator::Gt, Value::Float(f)) => {
+            ensure_f64_finite(*f, "filter range float")?;
+            Ok(encode_field_condition_range(
+                key,
+                None,
+                None,
+                Some(*f),
+                None,
+            ))
+        }
+        (Operator::Gte, Value::Int(n)) => Ok(encode_field_condition_range(
+            key,
+            None,
+            None,
+            None,
+            Some(*n as f64),
+        )),
+        (Operator::Gte, Value::Float(f)) => {
+            ensure_f64_finite(*f, "filter range float")?;
+            Ok(encode_field_condition_range(
+                key,
+                None,
+                None,
+                None,
+                Some(*f),
+            ))
+        }
+        (Operator::Lt, Value::Int(n)) => Ok(encode_field_condition_range(
+            key,
+            Some(*n as f64),
+            None,
+            None,
+            None,
+        )),
+        (Operator::Lt, Value::Float(f)) => {
+            ensure_f64_finite(*f, "filter range float")?;
+            Ok(encode_field_condition_range(
+                key,
+                Some(*f),
+                None,
+                None,
+                None,
+            ))
+        }
+        (Operator::Lte, Value::Int(n)) => Ok(encode_field_condition_range(
+            key,
+            None,
+            Some(*n as f64),
+            None,
+            None,
+        )),
+        (Operator::Lte, Value::Float(f)) => {
+            ensure_f64_finite(*f, "filter range float")?;
+            Ok(encode_field_condition_range(
+                key,
+                None,
+                Some(*f),
+                None,
+                None,
+            ))
+        }
+
+        // Text match (contains / like)
+        (Operator::Contains | Operator::Like, Value::String(s)) => {
+            if s.trim().is_empty() {
+                return Err(encode_error("Qdrant text filter value must not be empty"));
+            }
+            Ok(encode_field_condition_match_text(key, s))
+        }
+
+        (Operator::IsNull, Value::Null | Value::NullUuid) => Ok(encode_is_null_condition(key)),
+        (Operator::IsNotNull, Value::Null | Value::NullUuid) => Ok(
+            encode_nested_must_not_condition(encode_is_null_condition(key)),
+        ),
+        (Operator::NotLike, Value::String(s)) => {
+            if s.trim().is_empty() {
+                return Err(encode_error("Qdrant text filter value must not be empty"));
+            }
+            Ok(encode_nested_must_not_condition(
+                encode_field_condition_match_text(key, s),
+            ))
+        }
+
+        _ => Err(QdrantError::Encode(format!(
+            "Unsupported Qdrant filter condition: op={:?}, value={:?}",
+            cond.op, cond.value
+        ))),
+    }
+}
+
+fn normalize_filter_key(raw: &str) -> &str {
+    raw.trim().trim_matches('"').trim()
+}
+
+fn point_id_from_ast_value(value: &qail_core::ast::Value) -> Option<crate::PointId> {
+    use qail_core::ast::Value;
+
+    match value {
+        Value::Int(id) if *id >= 0 => Some(crate::PointId::Num(*id as u64)),
+        Value::String(id) => Some(crate::PointId::Uuid(id.clone())),
+        Value::Uuid(id) => Some(crate::PointId::Uuid(id.to_string())),
+        _ => None,
+    }
+}
+
+fn encode_point_id_message(id: &crate::PointId) -> BytesMut {
+    let mut id_buf = BytesMut::with_capacity(40);
+    match id {
+        crate::PointId::Num(n) => {
+            id_buf.put_u8(POINT_ID_NUM);
+            encode_varint_u64(&mut id_buf, *n);
+        }
+        crate::PointId::Uuid(s) => {
+            id_buf.put_u8(POINT_ID_UUID);
+            encode_varint(&mut id_buf, s.len());
+            id_buf.extend_from_slice(s.as_bytes());
+        }
+    }
+    id_buf
+}
+
+fn encode_has_id_condition_from_value(value: &qail_core::ast::Value) -> QdrantResult<BytesMut> {
+    let id = point_id_from_ast_value(value).ok_or_else(|| {
+        QdrantError::Encode(
+            "Qdrant id filters support only integer, string, or UUID values".to_string(),
+        )
+    })?;
+    ensure_point_id(&id, "id filter")?;
+    Ok(encode_has_id_condition(&id))
+}
+
+fn encode_has_id_condition_from_array(value: &qail_core::ast::Value) -> QdrantResult<BytesMut> {
+    let qail_core::ast::Value::Array(values) = value else {
+        return Err(QdrantError::Encode(
+            "Qdrant id IN filters require an array value".to_string(),
+        ));
+    };
+    if values.is_empty() {
+        return Err(QdrantError::Encode(
+            "Qdrant id IN filters require at least one id".to_string(),
+        ));
+    }
+
+    let ids = values
+        .iter()
+        .map(|value| {
+            let id = point_id_from_ast_value(value).ok_or_else(|| {
+                QdrantError::Encode(
+                    "Qdrant id IN filters support only integer, string, or UUID values".to_string(),
+                )
+            })?;
+            ensure_point_id(&id, "id IN filter")?;
+            Ok(id)
+        })
+        .collect::<QdrantResult<Vec<_>>>()?;
+    Ok(encode_has_id_conditions(&ids))
+}
+
+fn encode_has_id_condition(id: &crate::PointId) -> BytesMut {
+    encode_has_id_conditions(std::slice::from_ref(id))
+}
+
+fn encode_has_id_conditions(ids: &[crate::PointId]) -> BytesMut {
+    let ids_len: usize = ids
+        .iter()
+        .map(|id| encode_point_id_message(id).len() + 2)
+        .sum();
+    let mut has_id_buf = BytesMut::with_capacity(ids_len);
+    for id in ids {
+        let id_buf = encode_point_id_message(id);
+        has_id_buf.put_u8(POINT_ID);
+        encode_varint(&mut has_id_buf, id_buf.len());
+        has_id_buf.extend_from_slice(&id_buf);
+    }
+
+    let mut cond_buf = BytesMut::with_capacity(has_id_buf.len() + 4);
+    cond_buf.put_u8(CONDITION_HAS_ID);
+    encode_varint(&mut cond_buf, has_id_buf.len());
+    cond_buf.extend_from_slice(&has_id_buf);
+    cond_buf
+}
+
+fn encode_nested_must_not_condition(inner: BytesMut) -> BytesMut {
+    let mut filter_buf = BytesMut::with_capacity(inner.len() + 8);
+    filter_buf.put_u8(FILTER_MUST_NOT);
+    encode_varint(&mut filter_buf, inner.len());
+    filter_buf.extend_from_slice(&inner);
+
+    let mut cond_buf = BytesMut::with_capacity(filter_buf.len() + 8);
+    cond_buf.put_u8(CONDITION_FILTER);
+    encode_varint(&mut cond_buf, filter_buf.len());
+    cond_buf.extend_from_slice(&filter_buf);
+    cond_buf
+}
+
+/// Encode a Condition { is_null: IsNullCondition { key } }.
+fn encode_is_null_condition(key: &str) -> BytesMut {
+    let mut is_null_buf = BytesMut::with_capacity(key.len() + 8);
+    is_null_buf.put_u8(0x0A); // IsNullCondition.key, field 1, LEN
+    encode_varint(&mut is_null_buf, key.len());
+    is_null_buf.extend_from_slice(key.as_bytes());
+
+    let mut cond_buf = BytesMut::with_capacity(is_null_buf.len() + 8);
+    cond_buf.put_u8(CONDITION_IS_NULL);
+    encode_varint(&mut cond_buf, is_null_buf.len());
+    cond_buf.extend_from_slice(&is_null_buf);
+    cond_buf
+}
+
+/// Encode a FieldCondition with Match { keyword } for string equality.
+///
+/// ```text
+/// Condition {
+///   field = FieldCondition {
+///     key = "field_name",
+///     match = Match { keyword = "value" }
+///   }
+/// }
+/// ```
+fn encode_field_condition_match_keyword(key: &str, value: &str) -> BytesMut {
+    // Match message: field 1 = keyword (string)
+    let mut match_buf = BytesMut::with_capacity(value.len() + 8);
+    match_buf.put_u8(0x0A); // field 1 (keyword), wire LEN
+    encode_varint(&mut match_buf, value.len());
+    match_buf.extend_from_slice(value.as_bytes());
+
+    // FieldCondition message

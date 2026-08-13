@@ -306,3 +306,106 @@ fn parse_claimed_outbox_row(row: &PgRow) -> Result<OutboxItem, MalformedOutboxIt
         })?;
     let retry_count = required_non_negative_u32(row, 5, &id, "retry_count", &locked_at)?;
     let attempts = required_non_negative_u32(row, 6, &id, "attempts", &locked_at)?;
+
+    Ok(OutboxItem {
+        id,
+        trigger_name,
+        webhook_url,
+        headers,
+        payload,
+        retry_count,
+        attempts,
+        locked_at,
+    })
+}
+
+async fn deliver_claimed_item(
+    pool: PgPool,
+    client: Arc<reqwest::Client>,
+    sem: Arc<tokio::sync::Semaphore>,
+    item: OutboxItem,
+) {
+    let permit = match tokio::time::timeout(Duration::from_secs(10), sem.acquire_owned()).await {
+        Ok(Ok(permit)) => permit,
+        _ => {
+            let result = WebhookDeliveryResult {
+                success: false,
+                attempts: 1,
+                response_status: None,
+                error: Some("webhook concurrency limit timeout".to_string()),
+            };
+            if let Err(e) = mark_failed_or_retry(&pool, &item, &result).await {
+                tracing::error!(
+                    id = %item.id,
+                    error = %e,
+                    "Webhook outbox retry update failed"
+                );
+            }
+            return;
+        }
+    };
+
+    let result = deliver_webhook_once(
+        client,
+        &item.webhook_url,
+        &item.headers,
+        &item.payload,
+        &item.trigger_name,
+    )
+    .await;
+    drop(permit);
+
+    let update = if result.success {
+        mark_delivered(&pool, &item, &result).await
+    } else {
+        mark_failed_or_retry(&pool, &item, &result).await
+    };
+
+    if let Err(e) = update {
+        tracing::error!(
+            id = %item.id,
+            trigger = %item.trigger_name,
+            error = %e,
+            "Webhook outbox status update failed"
+        );
+    }
+}
+
+async fn mark_malformed_claimed_item(
+    pool: &PgPool,
+    item: &MalformedOutboxItem,
+) -> Result<(), PgError> {
+    execute_outbox_update(
+        pool,
+        r#"
+UPDATE qail_webhook_outbox
+SET status = 'failed',
+    attempts = attempts + 1,
+    last_error = $2,
+    locked_at = NULL,
+    next_attempt_at = now()
+WHERE id = $1
+  AND status = 'delivering'
+  AND locked_at::text = $3
+"#,
+        &[
+            Some(item.id.as_bytes().to_vec()),
+            Some(item.reason.as_bytes().to_vec()),
+            Some(item.locked_at.as_bytes().to_vec()),
+        ],
+    )
+    .await
+}
+
+async fn mark_delivered(
+    pool: &PgPool,
+    item: &OutboxItem,
+    result: &WebhookDeliveryResult,
+) -> Result<(), PgError> {
+    let attempts = result.attempts.max(1).to_string();
+    let response_status = result.response_status.map(|s| s.to_string());
+    execute_outbox_update(
+        pool,
+        r#"
+UPDATE qail_webhook_outbox
+SET status = 'delivered',

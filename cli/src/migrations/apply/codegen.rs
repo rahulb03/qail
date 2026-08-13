@@ -352,3 +352,180 @@ fn compile_migration_hints_strict(
     }
 
     Ok((cmds, unsupported))
+}
+
+fn add_unsupported(unsupported: &mut Vec<&'static str>, item: &'static str) {
+    if !unsupported.contains(&item) {
+        unsupported.push(item);
+    }
+}
+
+fn format_resource_summary(resources: &[ResourceDef]) -> String {
+    resources
+        .iter()
+        .map(|r| format!("{} {}", r.kind, r.name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn function_used_by_table_columns(
+    schema: &qail_core::migrate::schema::Schema,
+    func_name: &str,
+) -> bool {
+    for table in schema.tables.values() {
+        for col in &table.columns {
+            if let Some(default) = &col.default
+                && contains_function_call(default, func_name)
+            {
+                return true;
+            }
+            if let Some(generated) = &col.generated {
+                let expr = match generated {
+                    qail_core::migrate::schema::Generated::AlwaysStored(expr)
+                    | qail_core::migrate::schema::Generated::AlwaysVirtual(expr) => expr.as_str(),
+                    qail_core::migrate::schema::Generated::AlwaysIdentity
+                    | qail_core::migrate::schema::Generated::ByDefaultIdentity => "",
+                };
+                if !expr.is_empty() && contains_function_call(expr, func_name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn contains_function_call(expr: &str, func_name: &str) -> bool {
+    let expr_l = expr.to_lowercase();
+    let name_l = func_name.to_lowercase();
+    expr_l.contains(&format!("{name_l}(")) || expr_l.contains(&format!("{name_l} ("))
+}
+
+fn compile_extensions_strict(extensions: &[Extension]) -> Result<Vec<Qail>> {
+    let mut cmds = Vec::with_capacity(extensions.len());
+
+    for ext in extensions {
+        let name = ext.name.trim();
+        if name.is_empty() {
+            bail!("Strict AST migration compiler rejects extension with empty name");
+        }
+
+        let mut columns = Vec::new();
+        if let Some(schema) = &ext.schema {
+            if !is_valid_ident_path(schema) {
+                bail!(
+                    "Strict AST migration compiler rejects invalid extension schema '{}'",
+                    schema
+                );
+            }
+            columns.push(Expr::Named(format!("SCHEMA {}", schema)));
+        }
+        if let Some(version) = &ext.version {
+            columns.push(Expr::Named(format!(
+                "VERSION '{}'",
+                escape_sql_literal(version)
+            )));
+        }
+
+        cmds.push(Qail {
+            action: Action::CreateExtension,
+            table: name.to_string(),
+            columns,
+            ..Default::default()
+        });
+    }
+
+    Ok(cmds)
+}
+
+fn compile_comments_strict(comments: &[Comment]) -> Result<Vec<Qail>> {
+    let mut cmds = Vec::with_capacity(comments.len());
+    for comment in comments {
+        let target = match &comment.target {
+            CommentTarget::Table(table) => {
+                if !is_valid_ident_path(table) {
+                    bail!(
+                        "Strict AST migration compiler rejects invalid table comment target '{}'",
+                        table
+                    );
+                }
+                table.clone()
+            }
+            CommentTarget::Column { table, column } => {
+                if !is_valid_ident_path(table) || !is_valid_ident(column) {
+                    bail!(
+                        "Strict AST migration compiler rejects invalid column comment target '{}.{}'",
+                        table,
+                        column
+                    );
+                }
+                format!("{}.{}", table, column)
+            }
+            CommentTarget::Raw(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains(';') {
+                    bail!(
+                        "Strict AST migration compiler rejects unsafe raw comment target '{}'",
+                        raw
+                    );
+                }
+                trimmed.to_string()
+            }
+        };
+        cmds.push(Qail {
+            action: Action::CommentOn,
+            table: target,
+            columns: vec![Expr::Named(comment.text.clone())],
+            ..Default::default()
+        });
+    }
+    Ok(cmds)
+}
+
+fn compile_grants_strict(grants: &[Grant]) -> Result<Vec<Qail>> {
+    let mut cmds = Vec::with_capacity(grants.len());
+    for grant in grants {
+        let object = grant.on_object.trim();
+        if object.is_empty() {
+            bail!("Strict AST migration compiler rejects GRANT/REVOKE with empty target object");
+        }
+        if object.contains(';') || object.contains('\n') {
+            bail!(
+                "Strict AST migration compiler rejects unsafe GRANT/REVOKE object '{}'",
+                grant.on_object
+            );
+        }
+
+        let role = grant.to_role.trim();
+        if !is_valid_ident_path(role) {
+            bail!(
+                "Strict AST migration compiler rejects invalid GRANT/REVOKE role '{}'",
+                grant.to_role
+            );
+        }
+
+        let privileges: Vec<Expr> = grant
+            .privileges
+            .iter()
+            .map(|p| Expr::Named(p.to_string()))
+            .collect();
+        if privileges.is_empty() {
+            bail!("Strict AST migration compiler rejects GRANT/REVOKE with empty privileges");
+        }
+
+        cmds.push(Qail {
+            action: match grant.action {
+                qail_core::migrate::schema::GrantAction::Grant => Action::Grant,
+                qail_core::migrate::schema::GrantAction::Revoke => Action::Revoke,
+            },
+            table: object.to_string(),
+            columns: privileges,
+            payload: Some(role.to_string()),
+            ..Default::default()
+        });
+    }
+    Ok(cmds)
+}
+
+fn compile_policies_strict(policies: &[RlsPolicy]) -> Result<Vec<Qail>> {
+    let mut cmds = Vec::with_capacity(policies.len());
