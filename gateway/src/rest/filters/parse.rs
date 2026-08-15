@@ -288,3 +288,149 @@ fn parse_filters_impl(
             ));
         }
         filters.push((column.to_string(), op, qail_value));
+    }
+
+    Ok(filters)
+}
+
+fn qail_value_contains_non_finite_number(value: &QailValue) -> bool {
+    match value {
+        QailValue::Float(value) => !value.is_finite(),
+        QailValue::Array(items) => items.iter().any(qail_value_contains_non_finite_number),
+        _ => false,
+    }
+}
+
+/// Parse a scalar value, attempting type detection (bool → int → float → uuid → string).
+pub(crate) fn parse_scalar_value(s: &str) -> QailValue {
+    if s == "true" {
+        return QailValue::Bool(true);
+    }
+    if s == "false" {
+        return QailValue::Bool(false);
+    }
+    if s == "null" {
+        return QailValue::Null;
+    }
+    if let Ok(n) = s.parse::<i64>() {
+        return QailValue::Int(n);
+    }
+    if is_integer_literal(s) {
+        return QailValue::String(s.to_string());
+    }
+    if let Ok(f) = s.parse::<f64>() {
+        return QailValue::Float(f);
+    }
+    if let Ok(uuid) = Uuid::parse_str(s) {
+        return QailValue::Uuid(uuid);
+    }
+    QailValue::String(s.to_string())
+}
+
+fn is_integer_literal(s: &str) -> bool {
+    let digits = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Parse a cursor value and reject non-finite numeric sentinels such as NaN/inf.
+pub(crate) fn parse_cursor_value(cursor: &str) -> Result<QailValue, String> {
+    let value = parse_scalar_value(cursor);
+    if qail_value_contains_non_finite_number(&value) {
+        return Err("cursor contains a non-finite numeric value".to_string());
+    }
+    Ok(value)
+}
+
+/// Parse an operator token used by key/value style filters.
+fn parse_operator_token(op_str: &str) -> Option<Operator> {
+    match op_str {
+        "eq" => Some(Operator::Eq),
+        "ne" | "neq" => Some(Operator::Ne),
+        "gt" => Some(Operator::Gt),
+        "gte" | "ge" => Some(Operator::Gte),
+        "lt" => Some(Operator::Lt),
+        "lte" | "le" => Some(Operator::Lte),
+        "like" => Some(Operator::Like),
+        "ilike" => Some(Operator::ILike),
+        "not_ilike" | "nilike" => Some(Operator::NotILike),
+        "fuzzy" => Some(Operator::Fuzzy),
+        "not_like" => Some(Operator::NotLike),
+        "in" => Some(Operator::In),
+        "not_in" | "nin" => Some(Operator::NotIn),
+        "is_null" => Some(Operator::IsNull),
+        "is_not_null" => Some(Operator::IsNotNull),
+        "contains" => Some(Operator::Contains),
+        _ => None,
+    }
+}
+
+/// Parse a filter value according to the resolved operator.
+fn parse_filter_value_for_op(op: Operator, decoded_value: &str) -> Result<QailValue, String> {
+    let value = match op {
+        Operator::IsNull | Operator::IsNotNull => QailValue::Null,
+        Operator::In | Operator::NotIn => QailValue::Array(parse_csv_values(decoded_value)?),
+        Operator::Like
+        | Operator::ILike
+        | Operator::NotLike
+        | Operator::NotILike
+        | Operator::Fuzzy => QailValue::String(normalize_like_pattern(decoded_value)),
+        _ => parse_scalar_value(decoded_value),
+    };
+    Ok(value)
+}
+
+/// Parse value-style operator syntax (`op.value`) such as `gt.100`, `in.(a,b)`.
+fn parse_value_style_operator(
+    decoded_value: &str,
+) -> Result<Option<(Operator, QailValue)>, String> {
+    let value = decoded_value.trim();
+
+    if value == "is_null" {
+        return Ok(Some((Operator::IsNull, QailValue::Null)));
+    }
+    if value == "is_not_null" {
+        return Ok(Some((Operator::IsNotNull, QailValue::Null)));
+    }
+
+    let Some((op_token, raw_val)) = value.split_once('.') else {
+        return Ok(None);
+    };
+    let Some(op) = parse_operator_token(op_token) else {
+        return Ok(None);
+    };
+    Ok(Some((op, parse_filter_value_for_op(op, raw_val)?)))
+}
+
+/// Parse comma-separated list values, accepting optional parenthesized form.
+fn parse_csv_values(raw: &str) -> Result<Vec<QailValue>, String> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(trimmed);
+
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut values = Vec::new();
+    for raw_value in inner.split(',') {
+        if values.len() >= MAX_FILTER_LIST_VALUES {
+            return Err(format!(
+                "Filter list contains more than {} values",
+                MAX_FILTER_LIST_VALUES
+            ));
+        }
+        values.push(parse_scalar_value(raw_value.trim()));
+    }
+    Ok(values)
+}
+
+/// Normalize wildcard syntax for LIKE/ILIKE.
+/// Accepts `*` from URL-style patterns and maps to SQL `%`.
+fn normalize_like_pattern(s: &str) -> String {
+    s.replace('*', "%")
+}
