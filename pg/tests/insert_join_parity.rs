@@ -224,3 +224,116 @@ fn join_and_where_parameters_number_in_sql_order() {
         .left_join_conds(
             "items i",
             vec![
+                join_eq("i.order_id", Value::Column("o.id".into())),
+                join_eq("i.status", Value::String("red.blue".into())),
+            ],
+        )
+        .inner_join_conds(
+            "notes n",
+            vec![
+                join_eq("n.order_id", Value::Column("o.id".into())),
+                join_eq("n.kind", Value::String("a.b".into())),
+            ],
+        )
+        .filter("o.status", Operator::Eq, "open");
+
+    let (sql, params) = native(&cmd);
+    assert_eq!(
+        sql,
+        "SELECT o.id FROM orders o \
+         LEFT JOIN items i ON i.order_id = o.id AND i.status = $1 \
+         INNER JOIN notes n ON n.order_id = o.id AND n.kind = $2 \
+         WHERE o.status = $3"
+    );
+    assert_eq!(params, vec![bind("red.blue"), bind("a.b"), bind("open")]);
+}
+
+fn database_url() -> String {
+    std::env::var("QAIL_TEST_DB_URL").unwrap_or_else(|_| {
+        "postgres://qail_lab:qail_lab@127.0.0.1:55432/qail_engine_lab".to_string()
+    })
+}
+
+#[tokio::test]
+#[ignore = "Requires a local PostgreSQL lab; set QAIL_TEST_DB_URL"]
+async fn live_join_literals_and_insert_targets() -> PgResult<()> {
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    driver
+        .execute_simple(
+            "CREATE TEMP TABLE qail_parity_orders (id integer, status text);
+             CREATE TEMP TABLE qail_parity_items (id integer, order_id integer, status text);
+             CREATE TEMP TABLE qail_parity_writes (note text, status text);
+             INSERT INTO qail_parity_orders VALUES (1, 'red.blue'), (2, 'open');
+             INSERT INTO qail_parity_items VALUES (10, 1, 'red.blue'), (20, 2, 'other');",
+        )
+        .await?;
+
+    // A dotted string is the literal text, so only item 10 matches.
+    let literal = status_join(
+        "qail_parity_orders",
+        "qail_parity_items",
+        Value::String("red.blue".into()),
+    );
+    println!("literal join native: {:?}", native(&literal).0);
+    let rows = driver.fetch_all(&literal).await?;
+    let matched: Vec<(i32, Option<i32>)> = rows
+        .iter()
+        .map(|row| (row.get_i32(0).unwrap_or_default(), row.get_i32(1)))
+        .collect();
+    println!("literal join rows (order id, item id): {matched:?}");
+    let mut matched_items: Vec<i32> = matched.iter().filter_map(|(_, item)| *item).collect();
+    matched_items.sort_unstable();
+    matched_items.dedup();
+    assert_eq!(matched_items, vec![10]);
+
+    // The transpiled preview runs and agrees.
+    let preview_rows = driver.simple_query(&literal.to_sql()).await?;
+    let preview_items: Vec<Option<String>> =
+        preview_rows.iter().map(|row| row.get_string(1)).collect();
+    println!("literal join preview item ids: {preview_items:?}");
+    assert!(preview_items.contains(&Some("10".to_string())));
+    assert!(!preview_items.contains(&Some("20".to_string())));
+
+    // A Value::Column still compares two columns: item 10 (status
+    // 'red.blue') matches order 1 (status 'red.blue'); item 20 matches none.
+    let column = status_join(
+        "qail_parity_orders",
+        "qail_parity_items",
+        Value::Column("o.status".into()),
+    );
+    println!("column join native: {:?}", native(&column).0);
+    let rows = driver.fetch_all(&column).await?;
+    let pairs: Vec<(i32, Option<i32>)> = rows
+        .iter()
+        .map(|row| (row.get_i32(0).unwrap_or_default(), row.get_i32(1)))
+        .collect();
+    println!("column join rows (order id, item id): {pairs:?}");
+    assert!(pairs.contains(&(1, Some(10))));
+    assert!(pairs.contains(&(2, None)));
+    assert_eq!(pairs.len(), 2);
+
+    // Named payload INSERT lands in `status`, not the first table column.
+    let insert = named_payload_insert("qail_parity_writes");
+    println!("named insert native: {:?}", native(&insert).0);
+    driver.execute(&insert).await?;
+    let preview = insert.to_sql();
+    println!("named insert preview: {preview}");
+    driver.execute_simple(&preview).await?;
+    let rows = driver
+        .simple_query("SELECT note, status FROM qail_parity_writes")
+        .await?;
+    let written: Vec<(Option<String>, Option<String>)> = rows
+        .iter()
+        .map(|row| (row.get_string(0), row.get_string(1)))
+        .collect();
+    println!("named insert rows (note, status): {written:?}");
+    assert_eq!(
+        written,
+        vec![
+            (None, Some("paid".to_string())),
+            (None, Some("paid".to_string()))
+        ]
+    );
+
+    Ok(())
+}

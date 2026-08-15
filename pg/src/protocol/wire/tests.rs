@@ -223,3 +223,116 @@ fn decode_auth_sasl_trailing_bytes_after_terminator_returns_error() {
 // ========== ReadyForQuery tests ==========
 
 #[test]
+fn decode_ready_for_query_idle() {
+    let buf = wire_msg(b'Z', b"I");
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    assert!(matches!(
+        msg,
+        BackendMessage::ReadyForQuery(TransactionStatus::Idle)
+    ));
+}
+
+#[test]
+fn decode_ready_for_query_in_transaction() {
+    let buf = wire_msg(b'Z', b"T");
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    assert!(matches!(
+        msg,
+        BackendMessage::ReadyForQuery(TransactionStatus::InBlock)
+    ));
+}
+
+#[test]
+fn decode_ready_for_query_failed() {
+    let buf = wire_msg(b'Z', b"E");
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    assert!(matches!(
+        msg,
+        BackendMessage::ReadyForQuery(TransactionStatus::Failed)
+    ));
+}
+
+#[test]
+fn decode_ready_for_query_empty_payload() {
+    let buf = wire_msg(b'Z', &[]);
+    assert!(BackendMessage::decode(&buf).unwrap_err().contains("empty"));
+}
+
+#[test]
+fn decode_ready_for_query_unknown_status() {
+    let buf = wire_msg(b'Z', b"X");
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("Unknown transaction")
+    );
+}
+
+#[test]
+fn decode_ready_for_query_with_trailing_bytes_returns_error() {
+    let buf = wire_msg(b'Z', b"II");
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("payload")
+    );
+}
+
+// ========== DataRow tests ==========
+
+#[test]
+fn decode_data_row_empty_columns() {
+    let payload = 0i16.to_be_bytes();
+    let buf = wire_msg(b'D', &payload);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    match msg {
+        BackendMessage::DataRow(cols) => assert!(cols.is_empty()),
+        _ => panic!("Expected DataRow"),
+    }
+}
+
+#[test]
+fn decode_data_row_with_null() {
+    let mut payload = 1i16.to_be_bytes().to_vec();
+    payload.extend_from_slice(&(-1i32).to_be_bytes()); // NULL
+    let buf = wire_msg(b'D', &payload);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    match msg {
+        BackendMessage::DataRow(cols) => {
+            assert_eq!(cols.len(), 1);
+            assert!(cols[0].is_none());
+        }
+        _ => panic!("Expected DataRow"),
+    }
+}
+
+#[test]
+fn decode_data_row_with_value() {
+    let mut payload = 1i16.to_be_bytes().to_vec();
+    let data = b"hello";
+    payload.extend_from_slice(&(data.len() as i32).to_be_bytes());
+    payload.extend_from_slice(data);
+    let buf = wire_msg(b'D', &payload);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    match msg {
+        BackendMessage::DataRow(cols) => {
+            assert_eq!(cols.len(), 1);
+            assert_eq!(cols[0].as_deref(), Some(b"hello".as_slice()));
+        }
+        _ => panic!("Expected DataRow"),
+    }
+}
+
+#[test]
+fn decode_data_row_negative_count_returns_error() {
+    let payload = (-1i16).to_be_bytes();
+    let buf = wire_msg(b'D', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("invalid column count")
+    );
+}
+
+#[test]
+fn decode_data_row_invalid_negative_length_returns_error() {

@@ -218,3 +218,113 @@ async fn execute_rollback_plan_atomic(
         let content = match fs::read_to_string(&down_migration.path) {
             Ok(content) => content,
             Err(err) => {
+                let _ = driver.rollback().await;
+                return Err(anyhow!(
+                    "Failed to read rollback file '{}': {}",
+                    down_migration.path.display(),
+                    err
+                ));
+            }
+        };
+
+        let cmds = match parse_qail_to_commands_strict(&content).with_context(|| {
+            format!(
+                "Failed to compile rollback migration '{}'",
+                down_migration.display_name
+            )
+        }) {
+            Ok(cmds) => cmds,
+            Err(err) => {
+                let _ = driver.rollback().await;
+                return Err(err);
+            }
+        };
+        let sql = commands_to_sql(&cmds);
+        if !sql.trim().is_empty() {
+            executed_sql.push_str(&sql);
+            executed_sql.push_str(";\n");
+        }
+
+        println!(
+            "  {} [{} / {}] {}",
+            "→".cyan(),
+            idx + 1,
+            plan.groups_to_rollback.len(),
+            down_migration.display_name.yellow()
+        );
+        for (step, cmd) in cmds.iter().enumerate() {
+            if let Err(err) = driver.execute(cmd).await {
+                let _ = driver.rollback().await;
+                return Err(anyhow!(
+                    "Rollback failed at group '{}' step {}/{}: {}\nTransaction rolled back - database unchanged.",
+                    group,
+                    step + 1,
+                    cmds.len(),
+                    err
+                ));
+            }
+        }
+    }
+
+    if let Err(err) = maybe_failpoint_override(
+        "rollback.after_down_before_history_delete",
+        failpoint_override,
+    ) {
+        let _ = driver.rollback().await;
+        return Err(err);
+    }
+
+    if !plan.versions_to_delete.is_empty() {
+        let delete_cmd =
+            Qail::del("_qail_migrations").in_vals("version", plan.versions_to_delete.clone());
+        if let Err(err) = driver.execute(&delete_cmd).await {
+            let _ = driver.rollback().await;
+            return Err(anyhow!(
+                "Failed to update migration history for rollback target '{}': {}",
+                target_label,
+                err
+            ));
+        }
+    }
+
+    let finished_ms = now_epoch_ms();
+    let rollback_version = format!("rollback_{}", crate::time::timestamp_version());
+    let receipt = MigrationReceipt {
+        version: rollback_version.clone(),
+        name: format!("rollback_to_{}", target_label),
+        checksum: crate::time::md5_hex(&executed_sql),
+        sql_up: executed_sql,
+        git_sha: runtime_git_sha(),
+        qail_version: env!("CARGO_PKG_VERSION").to_string(),
+        actor: runtime_actor(),
+        started_at_ms: Some(started_ms),
+        finished_at_ms: Some(finished_ms),
+        duration_ms: Some(finished_ms.saturating_sub(started_ms)),
+        affected_rows_est: Some(i64::try_from(plan.versions_to_delete.len()).unwrap_or(i64::MAX)),
+        risk_summary: Some(format!(
+            "source=rollback;to={};groups={};versions={}",
+            target_label,
+            plan.groups_to_rollback.len(),
+            plan.versions_to_delete.join(",")
+        )),
+        shadow_checksum: None,
+    };
+    if let Err(err) = write_migration_receipt(driver, &receipt).await {
+        let _ = driver.rollback().await;
+        return Err(anyhow!("Failed to record rollback receipt: {}", err));
+    }
+
+    driver
+        .commit()
+        .await
+        .map_err(|e| anyhow!("Failed to commit rollback transaction: {}", e))?;
+
+    Ok(rollback_version)
+}
+
+fn maybe_failpoint_override(name: &str, failpoint_override: Option<&str>) -> Result<()> {
+    let Some(spec) = failpoint_override else {
+        return maybe_failpoint(name);
+    };
+    if spec
+        .split(',')

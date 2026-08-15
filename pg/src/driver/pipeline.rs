@@ -786,3 +786,200 @@ impl PgConnection {
                         }
                     }
                 }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Execute multiple Qail ASTs in a single network round-trip.
+    pub async fn pipeline_execute_rows_ast(
+        &mut self,
+        cmds: &[qail_core::ast::Qail],
+    ) -> PgResult<Vec<Vec<Vec<Option<Vec<u8>>>>>> {
+        let buf = AstEncoder::encode_batch(cmds).map_err(|e| PgError::Encode(e.to_string()))?;
+        self.send_bytes(&buf).await?;
+
+        let mut all_results: Vec<Vec<Vec<Option<Vec<u8>>>>> = Vec::with_capacity(cmds.len());
+        let mut current_rows: Vec<Vec<Option<Vec<u8>>>> = Vec::new();
+        let mut error: Option<PgError> = None;
+        let mut flow = FastExtendedFlowTracker::new(FastExtendedFlowConfig {
+            expected_queries: cmds.len(),
+            allow_parse_complete: true,
+            require_parse_before_bind: true,
+            no_data_counts_as_completion: true,
+            allow_no_data_nonterminal: false,
+            expected_parse_completes: Some(cmds.len()),
+        });
+
+        loop {
+            let msg = self.recv().await?;
+            if is_ignorable_session_message(&msg) {
+                continue;
+            }
+            if let BackendMessage::ErrorResponse(err) = msg {
+                if error.is_none() {
+                    error = Some(PgError::QueryServer(err.into()));
+                }
+                continue;
+            }
+            let msg_type = backend_msg_type_for_flow(&msg)
+                .ok_or_else(|| unexpected_backend_message("pipeline ast", &msg));
+            let msg_type = match msg_type {
+                Ok(msg_type) => msg_type,
+                Err(err) => return return_with_desync(self, err),
+            };
+            if let Err(err) = flow.validate_msg_type(msg_type, "pipeline ast", error.is_some()) {
+                return return_with_desync(self, err);
+            }
+            match msg {
+                BackendMessage::ParseComplete | BackendMessage::BindComplete => {}
+                BackendMessage::RowDescription(_) => {}
+                BackendMessage::DataRow(data) => {
+                    if error.is_none() {
+                        current_rows.push(data);
+                    }
+                }
+                BackendMessage::CommandComplete(_) => {
+                    all_results.push(std::mem::take(&mut current_rows));
+                }
+                BackendMessage::NoData => {
+                    all_results.push(Vec::new());
+                }
+                BackendMessage::ReadyForQuery(_) => {
+                    if all_results.len() != cmds.len() {
+                        return Err(error.unwrap_or_else(|| {
+                            PgError::Protocol(format!(
+                                "Pipeline completion mismatch: expected {}, got {}",
+                                cmds.len(),
+                                all_results.len()
+                            ))
+                        }));
+                    }
+                    if let Some(err) = error {
+                        return Err(err);
+                    }
+                    return Ok(all_results);
+                }
+                other => {
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("pipeline ast", &other),
+                    );
+                }
+            }
+        }
+    }
+
+    /// FAST AST pipeline - returns only query count, no result parsing.
+    pub async fn pipeline_execute_count_ast_oneshot(
+        &mut self,
+        cmds: &[qail_core::ast::Qail],
+    ) -> PgResult<usize> {
+        let buf = AstEncoder::encode_batch(cmds).map_err(|e| PgError::Encode(e.to_string()))?;
+
+        self.write_all_with_timeout(&buf, "stream write").await?;
+        self.flush_with_timeout("stream flush").await?;
+
+        let mut error: Option<PgError> = None;
+        let mut flow = FastExtendedFlowTracker::new(FastExtendedFlowConfig {
+            expected_queries: cmds.len(),
+            allow_parse_complete: true,
+            require_parse_before_bind: true,
+            no_data_counts_as_completion: true,
+            allow_no_data_nonterminal: false,
+            expected_parse_completes: Some(cmds.len()),
+        });
+
+        loop {
+            match self.recv_msg_type_fast().await {
+                Ok(msg_type) => {
+                    let event = match flow.validate_msg_type(
+                        msg_type,
+                        "pipeline_execute_count_ast_oneshot",
+                        error.is_some(),
+                    ) {
+                        Ok(event) => event,
+                        Err(err) => return return_with_desync(self, err),
+                    };
+                    match event {
+                        FastPipelineEvent::Continue => {}
+                        FastPipelineEvent::ReadyForQuery => {
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok(flow.completed_queries());
+                        }
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Execute AST pipeline with explicit strategy mode.
+    ///
+    /// `Auto` uses a lightweight batch-size heuristic:
+    /// - `< 8` queries: one-shot path (`pipeline_execute_count_ast_oneshot`)
+    /// - `>= 8` queries: cached path (`pipeline_execute_count_ast_cached`)
+    #[inline]
+    pub async fn pipeline_execute_count_ast_with_mode(
+        &mut self,
+        cmds: &[qail_core::ast::Qail],
+        mode: AstPipelineMode,
+    ) -> PgResult<usize> {
+        if cmds.is_empty() {
+            return Ok(0);
+        }
+
+        match mode.resolve_for_batch_len(cmds.len()) {
+            AstPipelineMode::OneShot => self.pipeline_execute_count_ast_oneshot(cmds).await,
+            AstPipelineMode::Cached => self.pipeline_execute_count_ast_cached(cmds).await,
+            AstPipelineMode::Auto => Err(PgError::Protocol(
+                "auto pipeline mode did not resolve to a concrete strategy".to_string(),
+            )),
+        }
+    }
+
+    /// FASTEST extended query pipeline - takes pre-encoded wire bytes.
+    #[inline]
+    pub async fn pipeline_execute_count_wire(
+        &mut self,
+        wire_bytes: &[u8],
+        expected_queries: usize,
+    ) -> PgResult<usize> {
+        self.write_all_with_timeout(wire_bytes, "stream write")
+            .await?;
+        self.flush_with_timeout("stream flush").await?;
+
+        let mut error: Option<PgError> = None;
+        let mut flow = FastExtendedFlowTracker::new(FastExtendedFlowConfig {
+            expected_queries,
+            allow_parse_complete: true,
+            require_parse_before_bind: false,
+            no_data_counts_as_completion: true,
+            allow_no_data_nonterminal: false,
+            expected_parse_completes: None,
+        });
+
+        loop {
+            match self.recv_msg_type_fast().await {
+                Ok(msg_type) => {
+                    let event = match flow.validate_msg_type(
+                        msg_type,
+                        "pipeline_execute_count_wire",
+                        error.is_some(),
+                    ) {
+                        Ok(event) => event,
+                        Err(err) => return return_with_desync(self, err),

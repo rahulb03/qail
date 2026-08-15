@@ -946,3 +946,121 @@ mod tests {
     struct Products;
     impl Table for Products {
         fn table_name() -> &'static str {
+            "products"
+        }
+    }
+    impl AsRef<str> for Products {
+        fn as_ref(&self) -> &str {
+            "products"
+        }
+    }
+    impl From<Products> for String {
+        fn from(_: Products) -> String {
+            "products".into()
+        }
+    }
+    impl DirectBuild for Products {}
+
+    // RLS-protected table (has tenant_id)
+    struct Orders;
+    impl Table for Orders {
+        fn table_name() -> &'static str {
+            "orders"
+        }
+    }
+    impl AsRef<str> for Orders {
+        fn as_ref(&self) -> &str {
+            "orders"
+        }
+    }
+    impl From<Orders> for String {
+        fn from(_: Orders) -> String {
+            "orders".into()
+        }
+    }
+    impl RequiresRls for Orders {}
+
+    // Users has many Posts (users.id -> posts.user_id)
+    impl RelatedTo<Posts> for Users {
+        fn join_columns() -> (&'static str, &'static str) {
+            ("id", "user_id")
+        }
+    }
+    // Reverse: Posts belongs to Users
+    impl RelatedTo<Users> for Posts {
+        fn join_columns() -> (&'static str, &'static str) {
+            ("user_id", "id")
+        }
+    }
+    // Note: NO RelatedTo<Products> for Users — join_related(Products) should NOT compile
+
+    #[test]
+    fn test_typed_qail_entry_point() {
+        use crate::transpiler::ToSql;
+
+        let query = Qail::typed(Users).build();
+        let sql = query.to_sql();
+        assert!(sql.contains("users"), "Should query users table");
+    }
+
+    #[test]
+    fn test_typed_qail_join_related() {
+        use crate::transpiler::ToSql;
+
+        let query = Qail::typed(Users).join_related(Posts).build();
+
+        let sql = query.to_sql();
+        assert!(
+            sql.contains("LEFT JOIN posts"),
+            "Should have LEFT JOIN posts"
+        );
+        assert!(sql.contains("id"), "Should have join column");
+        assert!(sql.contains("user_id"), "Should have FK column");
+    }
+
+    #[test]
+    fn test_typed_qail_reverse_join() {
+        use crate::transpiler::ToSql;
+
+        // Posts -> Users (reverse direction)
+        let query = Qail::typed(Posts).join_related(Users).build();
+
+        let sql = query.to_sql();
+        assert!(
+            sql.contains("LEFT JOIN users"),
+            "Should have LEFT JOIN users"
+        );
+    }
+
+    #[test]
+    fn test_typed_qail_with_columns_and_filter() {
+        use crate::transpiler::ToSql;
+
+        let email: TypedColumn<String> = TypedColumn::new("users", "email");
+        let age: TypedColumn<i64> = TypedColumn::new("users", "age");
+
+        let query = Qail::typed(Users)
+            .typed_column(email)
+            .typed_eq(age, 25i64)
+            .build();
+
+        let sql = query.to_sql();
+        assert!(sql.contains("email"), "Should have email column");
+        assert!(sql.contains("age"), "Should have age filter");
+    }
+
+    #[test]
+    fn test_typed_qail_typed_columns_batch() {
+        let col1: TypedColumn<String> = TypedColumn::new("users", "name");
+        let col2: TypedColumn<String> = TypedColumn::new("users", "email");
+
+        let query = Qail::typed(Users).typed_columns(vec![col1, col2]).build();
+
+        assert_eq!(query.columns.len(), 2, "Should have 2 columns");
+    }
+
+    #[test]
+    fn test_typed_qail_full_chain() {
+        use crate::ast::SortOrder;
+        use crate::transpiler::ToSql;
+
