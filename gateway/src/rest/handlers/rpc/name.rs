@@ -498,3 +498,103 @@ pub(in super::super) fn enforce_rpc_name_contract(
         let key = function_name.canonical();
         if !allow_list.contains(&key) {
             crate::metrics::record_rpc_allowlist_rejection();
+            return Err(ApiError::forbidden(format!(
+                "RPC function '{}' is not in the allow-list",
+                key
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RpcFunctionName, build_rpc_bound_sql};
+    use crate::server::RpcCallableSignature;
+    use serde_json::json;
+
+    fn variadic_int_signature() -> RpcCallableSignature {
+        RpcCallableSignature {
+            total_args: 1,
+            default_args: 0,
+            variadic: true,
+            arg_names: vec![Some("nums".to_string())],
+            arg_types: vec!["integer[]".to_string()],
+            arg_type_oids: vec![1007],
+            variadic_element_oid: Some(23),
+            identity_args: "VARIADIC nums integer[]".to_string(),
+            result_type: "integer".to_string(),
+        }
+    }
+
+    #[test]
+    fn empty_object_call_binds_empty_variadic_array() {
+        let function = RpcFunctionName::parse("qail_test.sum_all").unwrap();
+        let args = json!({});
+        let query = build_rpc_bound_sql(
+            &function,
+            Some(&args),
+            Some(&variadic_int_signature()),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            query.sql,
+            "SELECT * FROM \"qail_test\".\"sum_all\"(VARIADIC $1)"
+        );
+        assert_eq!(query.params[0].as_deref(), Some(b"{}".as_slice()));
+        assert_eq!(query.param_type_oids, vec![1007]);
+    }
+
+    #[test]
+    fn empty_array_call_binds_empty_variadic_array() {
+        let function = RpcFunctionName::parse("qail_test.sum_all").unwrap();
+        let args = json!([]);
+        let query = build_rpc_bound_sql(
+            &function,
+            Some(&args),
+            Some(&variadic_int_signature()),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            query.sql,
+            "SELECT * FROM \"qail_test\".\"sum_all\"(VARIADIC $1)"
+        );
+        assert_eq!(query.params[0].as_deref(), Some(b"{}".as_slice()));
+        assert_eq!(query.param_type_oids, vec![1007]);
+    }
+
+    #[test]
+    fn named_rpc_args_reject_case_folded_duplicates() {
+        let function = RpcFunctionName::parse("api.search_orders").unwrap();
+        let args = json!({"Limit": 10, "limit": 20});
+
+        let err = build_rpc_bound_sql(&function, Some(&args), None, false)
+            .expect_err("case-folded duplicate RPC args must fail at gateway boundary");
+
+        assert!(
+            err.details
+                .as_deref()
+                .is_some_and(|details| details.contains("Duplicate RPC argument name 'limit'"))
+        );
+    }
+
+    #[test]
+    fn named_rpc_args_are_sorted_by_normalized_name() {
+        let function = RpcFunctionName::parse("api.search_orders").unwrap();
+        let args = json!({"Zed": 1, "alpha": 2});
+
+        let query = build_rpc_bound_sql(&function, Some(&args), None, false).unwrap();
+
+        assert_eq!(
+            query.sql,
+            "SELECT * FROM \"api\".\"search_orders\"(\"alpha\" => $1, \"zed\" => $2)"
+        );
+        assert_eq!(query.params[0].as_deref(), Some(b"2".as_slice()));
+        assert_eq!(query.params[1].as_deref(), Some(b"1".as_slice()));
+    }
+}

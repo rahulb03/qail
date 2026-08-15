@@ -937,3 +937,121 @@ impl ConditionToSql for Condition {
                     ]);
                     format!("_el {} {}", generator.fuzzy_operator(), val)
                 }
+                Operator::ArrayElemContainedInText => format!(
+                    "LOWER({}) LIKE '%' || LOWER(_el) || '%'",
+                    value_placeholder(&self.value, params)
+                ),
+                _ => return invalid_array_membership_sql(self.op),
+            };
+
+            return format!(
+                "EXISTS (SELECT 1 FROM unnest({}) _el WHERE {})",
+                col, inner_condition
+            );
+        }
+
+        match self.op {
+            Operator::Eq => {
+                // Raw conditions ({...}, op=Eq, value=Null) are now handled at col resolution
+                if matches!(self.value, Value::Null)
+                    && let Expr::Named(name) = &self.left
+                    && name.starts_with('{')
+                    && name.ends_with('}')
+                {
+                    return col; // col already contains raw SQL content
+                }
+                format!("{} = {}", col, value_placeholder(&self.value, params))
+            }
+            Operator::Fuzzy => {
+                // For LIKE, we need to wrap in wildcards
+                let placeholder = value_placeholder(&self.value, params);
+                let pattern = generator.string_concat(&["'%'", &placeholder, "'%'"]);
+                format!("{} {} {}", col, generator.fuzzy_operator(), pattern)
+            }
+            Operator::TextSearch => {
+                let vector = resolve_text_search_vector(&self.left, generator, context)
+                    .unwrap_or_else(|| col.clone());
+                format!(
+                    "to_tsvector('english', {}) @@ websearch_to_tsquery('english', {})",
+                    vector,
+                    value_placeholder(&self.value, params)
+                )
+            }
+            op if op.is_postfix() => format!("{} {}", col, op.sql_symbol()),
+            Operator::ArrayElemContainedInText => invalid_array_membership_sql(self.op),
+            Operator::In | Operator::NotIn => match &self.value {
+                Value::Array(values) if !values.is_empty() => {
+                    let value = value_placeholder(&self.value, params);
+                    if self.op == Operator::In {
+                        generator.in_array(&col, &value)
+                    } else {
+                        generator.not_in_array(&col, &value)
+                    }
+                }
+                Value::Subquery(cmd) => format!(
+                    "{} {} ({})",
+                    col,
+                    self.op.sql_symbol(),
+                    read_only_subquery_sql(cmd)
+                ),
+                Value::Param(_) | Value::NamedParam(_) => {
+                    let value = value_placeholder(&self.value, params);
+                    if self.op == Operator::In {
+                        generator.in_array(&col, &value)
+                    } else {
+                        generator.not_in_array(&col, &value)
+                    }
+                }
+                _ => invalid_in_condition_sql(),
+            },
+            Operator::Contains => {
+                generator.json_contains(&col, &value_placeholder(&self.value, params))
+            }
+            Operator::KeyExists => {
+                generator.json_key_exists(&col, &value_placeholder(&self.value, params))
+            }
+            Operator::JsonExists => {
+                let path = value_placeholder(&self.value, params);
+                generator.json_exists(&col, &path)
+            }
+            Operator::JsonQuery => {
+                let path = value_placeholder(&self.value, params);
+                format!("{} IS NOT NULL", generator.json_query(&col, &path))
+            }
+            Operator::JsonValue => {
+                let path = value_placeholder(&self.value, params);
+                format!("{} IS NOT NULL", generator.json_value(&col, &path))
+            }
+            op if op.is_range() => {
+                if let Value::Array(vals) = &self.value
+                    && vals.len() == 2
+                {
+                    let low = value_placeholder(&vals[0], params);
+                    let high = value_placeholder(&vals[1], params);
+                    return format!("{} {} {} AND {}", col, op.sql_symbol(), low, high);
+                }
+                invalid_between_condition_sql()
+            }
+            Operator::Exists => {
+                if let Value::Subquery(cmd) = &self.value {
+                    let subquery_sql = read_only_subquery_sql(cmd);
+                    format!("EXISTS ({})", subquery_sql)
+                } else {
+                    invalid_exists_condition_sql()
+                }
+            }
+            Operator::NotExists => {
+                if let Value::Subquery(cmd) = &self.value {
+                    let subquery_sql = read_only_subquery_sql(cmd);
+                    format!("NOT EXISTS ({})", subquery_sql)
+                } else {
+                    invalid_exists_condition_sql()
+                }
+            }
+            // Simple operators (Ne, Gt, Gte, Lt, Lte, Like, NotLike, ILike, NotILike) use sql_symbol()
+            _ => self
+                .op
+                .infix_sql(&col, &value_placeholder(&self.value, params)),
+        }
+    }
+}
