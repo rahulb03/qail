@@ -277,3 +277,96 @@ pub(crate) async fn rpc_contracts_handler(
             "functions": [],
             "count": 0,
         })));
+    }
+
+    let mut conn = state.acquire_with_auth_rls_guarded(&auth, None).await?;
+
+    let query = rpc_contract_catalog_query(&allowed_rpc_names);
+    let rows = conn
+        .query_rows_with_params(query.sql, &query.params)
+        .await
+        .map_err(|e| ApiError::from_pg_driver_error(&e, None));
+    conn.release().await;
+    let rows = rows?;
+
+    let mut functions: Vec<Value> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        if let Some(function) = rpc_contract_from_row(row, rpc_allow_list)? {
+            functions.push(function);
+        }
+    }
+
+    Ok(Json(json!({
+        "functions": functions,
+        "count": functions.len(),
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        callable_rpc_allow_list_key, normalize_contract_arg_types, rpc_contract_allow_list_names,
+        rpc_contract_catalog_query, rpc_contract_catalog_row_limit, rpc_contract_from_row,
+    };
+    use crate::middleware::ApiError;
+    use crate::rest::handlers::minimum_required_rpc_args;
+    use qail_pg::PgRow;
+    use std::collections::HashSet;
+
+    fn rpc_contract_row(values: &[Option<&str>]) -> PgRow {
+        PgRow {
+            columns: values
+                .iter()
+                .map(|value| value.map(|value| value.as_bytes().to_vec()))
+                .collect(),
+            column_info: None,
+        }
+    }
+
+    fn valid_rpc_contract_row() -> PgRow {
+        rpc_contract_row(&[
+            Some("api"),
+            Some("search_orders"),
+            Some("2"),
+            Some("1"),
+            Some("f"),
+            Some(r#"["tenant_id","limit"]"#),
+            Some("[]"),
+            Some(r#"["text","integer"]"#),
+            Some("tenant_id text, limit integer DEFAULT 10"),
+            Some("jsonb"),
+        ])
+    }
+
+    fn rpc_allow_list() -> HashSet<String> {
+        HashSet::from(["api.search_orders".to_string()])
+    }
+
+    fn assert_internal_error(err: ApiError) {
+        assert_eq!(err.code, "INTERNAL_ERROR");
+        assert_eq!(err.message, "An internal error occurred.");
+    }
+
+    #[test]
+    fn callable_rpc_allow_list_key_normalizes_safe_identifiers() {
+        assert_eq!(
+            callable_rpc_allow_list_key("API", "Search_Orders"),
+            Some("api.search_orders".to_string())
+        );
+    }
+
+    #[test]
+    fn callable_rpc_allow_list_key_rejects_non_callable_identifiers() {
+        assert_eq!(callable_rpc_allow_list_key("api", "search-orders"), None);
+        assert_eq!(callable_rpc_allow_list_key("quoted.schema", "fn"), None);
+    }
+
+    #[test]
+    fn normalize_contract_arg_types_matches_runtime_type_canonicalization() {
+        let arg_types =
+            normalize_contract_arg_types(r#"["UUID","\"Api\".\"My_Enum\""]"#, 2).unwrap();
+        assert_eq!(arg_types, vec!["uuid", "api.my_enum"]);
+    }
+
+    #[test]
+    fn normalize_contract_arg_types_rejects_malformed_or_mismatched_metadata() {

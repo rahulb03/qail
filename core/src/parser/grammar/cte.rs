@@ -462,3 +462,119 @@ pub fn contains_ident_outside_quotes_comments(input: &str, ident: &str) -> bool 
                     }
                     i += 1;
                 }
+            }
+            _ => {
+                // Check for identifier match at this position
+                if i + ident_len <= len
+                    && input[i..i + ident_len].eq_ignore_ascii_case(ident)
+                    && (i == 0 || !is_ident_char(bytes[i - 1]))
+                    && (i + ident_len >= len || !is_ident_char(bytes[i + ident_len]))
+                {
+                    return true;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    false
+}
+
+/// Returns true if byte is a valid identifier character: [a-zA-Z0-9_]
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Helper to take content until matching closing paren (handles nested parens).
+///
+/// This scanner is quote and comment-aware: parentheses inside single-quoted
+/// strings ('...'), double-quoted identifiers ("..."), dollar-quoted blocks
+/// ($$...$$), line comments (-- ...), and block comments (/* ... */) are
+/// ignored. Only bare `(`/`)` affect the depth counter.
+fn take_until_matching_paren(input: &str) -> IResult<&str, &str> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut depth: usize = 1;
+    let mut i = 0;
+
+    while i < len {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        if i < len && bytes[i] == b'\'' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        if i < len && bytes[i] == b'"' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'$' if i + 1 < len && bytes[i + 1] == b'$' => {
+                i += 2;
+                while i + 1 < len {
+                    if bytes[i] == b'$' && bytes[i + 1] == b'$' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < len {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((&input[i..], &input[..i]));
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    Err(nom::Err::Error(nom::error::Error::new(
+        input,
+        nom::error::ErrorKind::TakeUntil,
+    )))
+}

@@ -225,3 +225,116 @@ pub fn migrate_analyze(
                 "✓ No verified Qail AST breaking changes detected"
                     .green()
                     .bold()
+            );
+            if impact.warnings.is_empty() {
+                println!("  Native Qail references are compatible with this migration\n");
+            } else {
+                print_human_warnings(&impact);
+            }
+
+            println!("{}", "Migration preview:".cyan());
+            for cmd in &cmds {
+                let sql = cmd_to_sql(cmd);
+                println!("  {}", sql);
+            }
+        }
+    } else if ci_mode {
+        print_ci_breaking_changes(&impact, code_path);
+        print_ci_warnings(&impact, code_path);
+        std::process::exit(1);
+    } else {
+        print_human_breaking_changes(&impact);
+        print_human_warnings(&impact);
+    }
+
+    Ok(())
+}
+
+fn build_json_report(
+    schema_diff_path: &str,
+    codebase_path: &str,
+    ci_mode: bool,
+    scan_result: &qail_core::analyzer::ScanResult,
+    impact: &qail_core::analyzer::MigrationImpact,
+    code_path: &std::path::Path,
+) -> AnalyzeJsonReport {
+    let scanned_files = scan_result
+        .files
+        .iter()
+        .map(|f| AnalyzedFile {
+            file: f
+                .file
+                .strip_prefix(code_path)
+                .unwrap_or(&f.file)
+                .display()
+                .to_string(),
+            mode: match f.mode {
+                qail_core::analyzer::AnalysisMode::RustAST => "rust_ast".to_string(),
+                qail_core::analyzer::AnalysisMode::TextSemantic => "text_semantic".to_string(),
+            },
+            references: f.ref_count,
+        })
+        .collect::<Vec<_>>();
+
+    let breaking_changes = impact
+        .breaking_changes
+        .iter()
+        .map(|change| match change {
+            qail_core::analyzer::BreakingChange::DroppedColumn {
+                table,
+                column,
+                references,
+            } => BreakingChangeJson {
+                kind: "dropped_column".to_string(),
+                table: table.clone(),
+                column: Some(column.clone()),
+                old_name: None,
+                new_name: None,
+                old_type: None,
+                new_type: None,
+                references: refs_to_json(references, code_path),
+            },
+            qail_core::analyzer::BreakingChange::DroppedTable { table, references } => {
+                BreakingChangeJson {
+                    kind: "dropped_table".to_string(),
+                    table: table.clone(),
+                    column: None,
+                    old_name: None,
+                    new_name: None,
+                    old_type: None,
+                    new_type: None,
+                    references: refs_to_json(references, code_path),
+                }
+            }
+            qail_core::analyzer::BreakingChange::RenamedColumn {
+                table,
+                old_name,
+                new_name,
+                references,
+            } => BreakingChangeJson {
+                kind: "renamed_column".to_string(),
+                table: table.clone(),
+                column: None,
+                old_name: Some(old_name.clone()),
+                new_name: Some(new_name.clone()),
+                old_type: None,
+                new_type: None,
+                references: refs_to_json(references, code_path),
+            },
+            qail_core::analyzer::BreakingChange::TypeChanged {
+                table,
+                column,
+                old_type,
+                new_type,
+                references,
+            } => BreakingChangeJson {
+                kind: "type_changed".to_string(),
+                table: table.clone(),
+                column: Some(column.clone()),
+                old_name: None,
+                new_name: None,
+                old_type: Some(old_type.clone()),
+                new_type: Some(new_type.clone()),
+                references: refs_to_json(references, code_path),
+            },
+        })

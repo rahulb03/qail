@@ -691,3 +691,119 @@ impl Formatter {
         if let Some(conditions) = &join.on
             && !conditions.is_empty()
         {
+            writeln!(self.buffer)?;
+            self.indent_level += 1;
+            self.indent()?;
+            write!(self.buffer, "on ")?;
+            self.format_conditions(conditions, LogicalOp::And)?;
+            self.indent_level -= 1;
+        }
+        Ok(())
+    }
+
+    fn format_conditions(&mut self, conditions: &[Condition], logical_op: LogicalOp) -> Result {
+        for (i, cond) in conditions.iter().enumerate() {
+            if i > 0 {
+                match logical_op {
+                    LogicalOp::And => write!(self.buffer, " and ")?,
+                    LogicalOp::Or => write!(self.buffer, " or ")?,
+                }
+            }
+
+            write!(self.buffer, "{}", cond.left)?;
+
+            match cond.op {
+                Operator::Eq => write!(self.buffer, " = ")?,
+                Operator::Ne => write!(self.buffer, " != ")?,
+                Operator::Gt => write!(self.buffer, " > ")?,
+                Operator::Gte => write!(self.buffer, " >= ")?,
+                Operator::Lt => write!(self.buffer, " < ")?,
+                Operator::Lte => write!(self.buffer, " <= ")?,
+                Operator::Fuzzy => write!(self.buffer, " ~ ")?, // ILIKE
+                Operator::In => write!(self.buffer, " in ")?,
+                Operator::NotIn => write!(self.buffer, " not in ")?,
+                Operator::IsNull => write!(self.buffer, " is null")?,
+                Operator::IsNotNull => write!(self.buffer, " is not null")?,
+                Operator::Contains => write!(self.buffer, " @> ")?,
+                Operator::KeyExists => write!(self.buffer, " ? ")?,
+                Operator::IsDistinctFrom
+                | Operator::IsNotDistinctFrom
+                | Operator::BetweenSymmetric
+                | Operator::NotBetweenSymmetric => {
+                    write!(
+                        self.buffer,
+                        " {} ",
+                        cond.op.sql_symbol().to_ascii_lowercase()
+                    )?;
+                }
+                op if op.is_postfix() => {
+                    write!(self.buffer, " {}", op.sql_symbol().to_ascii_lowercase())?
+                }
+                // The DSL reads bare `@@` as text search.
+                Operator::JsonPathMatch => write!(self.buffer, " jsonpath_match ")?,
+                op if op.is_range_or_network() || op == Operator::JsonPathExists => {
+                    write!(self.buffer, " {} ", op.sql_symbol())?
+                }
+                _ => write!(self.buffer, " {:?} ", cond.op)?,
+            }
+
+            // Postfix tests (IS NULL, IS TRUE, ...) have no value; ranges
+            // print `low and high`, the form the parser reads back.
+            if cond.op.is_postfix() {
+                continue;
+            }
+            match (&cond.value, cond.op.is_range()) {
+                (Value::Array(bounds), true) if bounds.len() == 2 => {
+                    self.format_value(&bounds[0])?;
+                    write!(self.buffer, " and ")?;
+                    self.format_value(&bounds[1])?;
+                }
+                (value, _) => self.format_value(value)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// ` filter (where ...)`, spelled like WHERE so `is null` reads back.
+    fn format_aggregate_filter(&mut self, conditions: &[Condition]) -> Result {
+        write!(self.buffer, " filter (where ")?;
+        self.format_conditions(conditions, LogicalOp::And)?;
+        write!(self.buffer, ")")
+    }
+
+    fn format_value(&mut self, val: &Value) -> Result {
+        match val {
+            Value::Null => write!(self.buffer, "null")?,
+            Value::Bool(b) => write!(self.buffer, "{}", b)?,
+            Value::Int(n) => write!(self.buffer, "{}", n)?,
+            // `NaN` / `inf` would re-parse as identifiers; the parser rejects
+            // non-finite float literals, so refuse to format them.
+            Value::Float(n) if !n.is_finite() => return Err(std::fmt::Error),
+            Value::Float(n) => write!(self.buffer, "{}", n)?,
+            Value::Param(n) => write!(self.buffer, "${}", n)?,
+            Value::Function(f) => write!(self.buffer, "{}", f)?,
+            Value::Column(c) => write!(self.buffer, "{}", c)?,
+            Value::String(s) => write!(
+                self.buffer,
+                "'{}'",
+                crate::ast::values::escape_sql_literal_body(s)
+            )?,
+            // Value::Date and Value::Interval are not in AST, likely Strings
+            // Value::Date(d) => write!(self.buffer, "'{}'", d)?,
+            // Value::Interval(i) => write!(self.buffer, "interval '{}'", i)?,
+            Value::Array(arr) => {
+                write!(self.buffer, "[")?;
+                for (i, v) in arr.iter().enumerate() {
+                    if i > 0 {
+                        write!(self.buffer, ", ")?;
+                    }
+                    self.format_value(v)?;
+                }
+                write!(self.buffer, "]")?;
+            }
+            Value::NamedParam(name) => write!(self.buffer, ":{}", name)?,
+            Value::Uuid(u) => write!(self.buffer, "'{}'", u)?,
+            Value::NullUuid => write!(self.buffer, "null")?,
+            Value::Interval { amount, unit } => {
+                write!(self.buffer, "interval '{} {}'", amount, unit)?
+            }
