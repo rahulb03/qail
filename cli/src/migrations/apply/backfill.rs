@@ -341,3 +341,117 @@ async fn ensure_backfill_checkpoint_table(pg: &mut qail_pg::PgDriver) -> Result<
                 },
                 Expr::Def {
                     name: "updated_at".to_string(),
+                    data_type: "timestamptz".to_string(),
+                    constraints: vec![Constraint::Default("now()".to_string())],
+                },
+                Expr::Def {
+                    name: "finished_at".to_string(),
+                    data_type: "timestamptz".to_string(),
+                    constraints: vec![Constraint::Nullable],
+                },
+            ],
+            ..Default::default()
+        };
+        pg.execute(&create_cmd)
+            .await
+            .context("Failed to ensure _qail_backfill_checkpoints table")?;
+    } else {
+        // Cutover helper: add text checkpoint column for uuid/text PK runners.
+        let col_exists_cmd = Qail::get("information_schema.columns")
+            .column_expr(crate::util::qail_exists_projection())
+            .where_eq("table_schema", "public")
+            .where_eq("table_name", "_qail_backfill_checkpoints")
+            .where_eq("column_name", "last_pk_text")
+            .limit(1);
+        let col_rows = pg
+            .fetch_all(&col_exists_cmd)
+            .await
+            .context("Failed to inspect _qail_backfill_checkpoints columns")?;
+        if col_rows.is_empty() {
+            let alter_cmd = Qail {
+                action: Action::Mod,
+                table: "_qail_backfill_checkpoints".to_string(),
+                columns: vec![Expr::Def {
+                    name: "last_pk_text".to_string(),
+                    data_type: "text".to_string(),
+                    constraints: vec![Constraint::Nullable],
+                }],
+                ..Default::default()
+            };
+            pg.execute(&alter_cmd)
+                .await
+                .context("Failed to add last_pk_text column for backfill checkpoints")?;
+        }
+    }
+    Ok(())
+}
+
+/// Split a potentially schema-qualified table name into (schema, table).
+/// Defaults to `"public"` when no schema prefix is present.
+pub(super) fn split_schema_table(table: &str) -> (&str, &str) {
+    match table.split_once('.') {
+        Some((schema, name)) => (schema, name),
+        None => ("public", table),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackfillPkKind {
+    Integer,
+    TextComparable,
+}
+
+fn classify_backfill_pk_type(raw_type: &str) -> Result<BackfillPkKind> {
+    let typ = raw_type.trim().to_ascii_lowercase();
+
+    if ["smallint", "integer", "bigint"]
+        .iter()
+        .any(|t| typ.contains(t))
+    {
+        return Ok(BackfillPkKind::Integer);
+    }
+
+    if typ.contains("uuid")
+        || typ.contains("text")
+        || typ.contains("character varying")
+        || typ.contains("varchar")
+        || typ == "character"
+        || typ.starts_with("character(")
+        || typ.contains("bpchar")
+    {
+        return Ok(BackfillPkKind::TextComparable);
+    }
+
+    bail!(
+        "Backfill checkpoint runner supports PK types: smallint/int/bigint/uuid/text/varchar/char. Found '{}'",
+        typ
+    )
+}
+
+async fn inspect_backfill_pk_kind(
+    pg: &mut qail_pg::PgDriver,
+    table: &str,
+    pk_column: &str,
+) -> Result<BackfillPkKind> {
+    let (schema, table_name) = split_schema_table(table);
+    let cmd = Qail::get("information_schema.columns")
+        .columns(["data_type", "udt_name", "character_maximum_length"])
+        .where_eq("table_schema", schema)
+        .where_eq("table_name", table_name)
+        .where_eq("column_name", pk_column)
+        .limit(1);
+
+    let rows = pg.fetch_all(&cmd).await.map_err(|e| {
+        anyhow!(
+            "Failed to inspect backfill PK column '{}.{}': {}",
+            table,
+            pk_column,
+            e
+        )
+    })?;
+
+    let Some(row) = rows.first() else {
+        bail!(
+            "Backfill PK column '{}.{}' not found in '{}' schema",
+            table,
+            pk_column,
