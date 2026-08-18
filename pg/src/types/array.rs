@@ -552,3 +552,114 @@ mod tests {
             "{{1,2},3}",
             "{1,{2,3}}",
             "{{}}",
+            "[0:2]={1,2}",
+            "[0:1][0:1]={1,2}",
+            "[1:0]={}",
+            "{1,2}x",
+            "{1,,2}",
+            "{{{{{{{1}}}}}}}",
+            "{1",
+            r#"{"a}"#,
+            "{a\"b}",
+        ] {
+            assert!(text::<String>(bad, oid::TEXT_ARRAY).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn text_elements_decode_with_the_element_oid() {
+        let n = text::<super::super::Numeric>("{1.5,NaN,Infinity}", oid::NUMERIC_ARRAY).unwrap();
+        assert_eq!(n.elements()[2].as_ref().unwrap().as_str(), "Infinity");
+        // Unknown array OID: OID-checking decoders refuse instead of guessing.
+        assert!(text::<super::super::Numeric>("{1.5}", 0).is_err());
+        // box[] separates elements with ';'.
+        let boxes = text::<String>("{(1,1),(0,0);(2,2),(1,1)}", BOX_ARRAY_OID).unwrap();
+        assert_eq!(boxes.elements().len(), 2);
+    }
+
+    fn binary(elem_oid: u32, spec: &[(i32, i32)], elements: &[Option<&[u8]>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(spec.len() as i32).to_be_bytes());
+        out.extend_from_slice(&i32::from(elements.iter().any(Option::is_none)).to_be_bytes());
+        out.extend_from_slice(&elem_oid.to_be_bytes());
+        for (len, lower) in spec {
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&lower.to_be_bytes());
+        }
+        for element in elements {
+            match element {
+                Some(bytes) => {
+                    out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                    out.extend_from_slice(bytes);
+                }
+                None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn binary_keeps_nulls_dimensions_and_bounds() {
+        let one = 1i32.to_be_bytes();
+        let two = 2i32.to_be_bytes();
+        let bytes = binary(
+            oid::INT4,
+            &[(2, 0), (2, 5)],
+            &[Some(&one), None, Some(&two), Some(&one)],
+        );
+        let a = PgArray::<i64>::from_pg(&bytes, oid::INT4_ARRAY, 1).unwrap();
+        assert_eq!(a.dimensions(), dims(&[(2, 0), (2, 5)]));
+        assert_eq!(a.into_elements(), vec![Some(1), None, Some(2), Some(1)]);
+
+        let empty = binary(oid::INT4, &[], &[]);
+        assert!(
+            PgArray::<i64>::from_pg(&empty, oid::INT4_ARRAY, 1)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn binary_rejects_malformed_payloads() {
+        let one = 1i32.to_be_bytes();
+        let good = binary(oid::INT4, &[(1, 1)], &[Some(&one)]);
+        // Truncated anywhere.
+        for cut in 0..good.len() {
+            assert!(PgArray::<i64>::from_pg(&good[..cut], oid::INT4_ARRAY, 1).is_err());
+        }
+        // Trailing bytes.
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert!(PgArray::<i64>::from_pg(&trailing, oid::INT4_ARRAY, 1).is_err());
+        // Bad flags, too many dimensions, negative length, huge declared count.
+        let mut flags = good;
+        flags[7] = 2;
+        assert!(PgArray::<i64>::from_pg(&flags, oid::INT4_ARRAY, 1).is_err());
+        let seven = binary(oid::INT4, &[(1, 1); 7], &[Some(&one)]);
+        assert!(PgArray::<i64>::from_pg(&seven, oid::INT4_ARRAY, 1).is_err());
+        let negative = binary(oid::INT4, &[(-1, 1)], &[]);
+        assert!(PgArray::<i64>::from_pg(&negative, oid::INT4_ARRAY, 1).is_err());
+        let huge = binary(oid::INT4, &[(i32::MAX, 1), (i32::MAX, 1)], &[]);
+        assert!(PgArray::<i64>::from_pg(&huge, oid::INT4_ARRAY, 1).is_err());
+        let overflow = binary(oid::INT4, &[(2, i32::MAX)], &[Some(&one), Some(&one)]);
+        assert!(PgArray::<i64>::from_pg(&overflow, oid::INT4_ARRAY, 1).is_err());
+    }
+
+    #[test]
+    fn binary_vec_refuses_shapes_a_vec_cannot_hold() {
+        let one = 1i32.to_be_bytes();
+        let ok = binary(oid::INT4, &[(2, 1)], &[Some(&one), Some(&one)]);
+        assert_eq!(
+            decode_binary_vec::<i64>(&ok, "Vec<i64>", |_| true).unwrap(),
+            vec![1, 1]
+        );
+        for bad in [
+            binary(oid::INT4, &[(1, 1), (2, 1)], &[Some(&one), Some(&one)]),
+            binary(oid::INT4, &[(1, 0)], &[Some(&one)]),
+            binary(oid::INT4, &[(1, 1)], &[None]),
+        ] {
+            assert!(decode_binary_vec::<i64>(&bad, "Vec<i64>", |_| true).is_err());
+        }
+        assert!(decode_binary_vec::<i64>(&ok, "Vec<i64>", |_| false).is_err());
+    }
+}
