@@ -429,3 +429,111 @@ table orders {
   tenant_id UUID
 }
 "#,
+    )
+    .expect("rewrite orders");
+
+    assert_eq!(server.try_load_schema_from_uri(&uri), Some(root.clone()));
+
+    let mtime_after = {
+        let schemas = server.schemas.read().expect("schema cache");
+        let cache = schemas.get(&root).expect("root cache");
+        assert!(
+            cache
+                .build_schema
+                .as_ref()
+                .and_then(|schema| schema.tables.get("orders"))
+                .is_some_and(|table| table.columns.contains_key("tenant_id"))
+        );
+        latest_schema_mtime(&cache.schema_watch_mtimes)
+    };
+
+    assert_ne!(
+        mtime_before, mtime_after,
+        "module mtime changes should invalidate schema cache"
+    );
+
+    fs::write(schema_dir.join("_order.qail"), "missing.qail\n").expect("break order");
+    assert_eq!(server.try_load_schema_from_uri(&uri), Some(root.clone()));
+    let schemas = server.schemas.read().expect("schema cache");
+    assert!(
+        schemas.get(&root).is_none(),
+        "broken schema source should clear stale workspace cache"
+    );
+    drop(schemas);
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn validation_message_parsing_handles_windows_paths() {
+    let msg = r"C:\work\qail\src\main.rs:42: Table 'usrs' not found. Did you mean 'users'?";
+    assert_eq!(extract_line_from_validation_message(msg), Some(42));
+    assert_eq!(
+        strip_file_line_prefix(msg),
+        "Table 'usrs' not found. Did you mean 'users'?"
+    );
+}
+
+#[test]
+fn validation_message_parsing_handles_colon_in_body() {
+    let msg =
+        r"C:\work\qail\src\main.rs:17: Invalid operator '=' for column 'id': expected integer type";
+    assert_eq!(extract_line_from_validation_message(msg), Some(17));
+    assert_eq!(
+        strip_file_line_prefix(msg),
+        "Invalid operator '=' for column 'id': expected integer type"
+    );
+}
+
+#[test]
+fn embedded_query_contains_position_checks_character_bounds() {
+    let query = EmbeddedQuery {
+        kind: EmbeddedQueryKind::Qail,
+        text: "get users fields id".to_string(),
+        start_line: 2,
+        start_column: 4,
+        end_line: 2,
+        end_column: 12,
+    };
+
+    assert!(embedded_query_contains_position(
+        &query,
+        Position {
+            line: 2,
+            character: 6,
+        }
+    ));
+    assert!(!embedded_query_contains_position(
+        &query,
+        Position {
+            line: 2,
+            character: 2,
+        }
+    ));
+    assert!(!embedded_query_contains_position(
+        &query,
+        Position {
+            line: 2,
+            character: 20,
+        }
+    ));
+}
+
+#[test]
+fn literal_query_span_tracks_utf16_with_unicode_content() {
+    let src = r#"const q = "get users fields name where name = '🙂🙂'";"#;
+    let literal = extract_text_literals(src)
+        .into_iter()
+        .next()
+        .expect("literal expected");
+
+    let (kind, query_text, start_line, start_col, end_line, end_col) =
+        literal_query_span(src, &literal).expect("query span expected");
+    assert_eq!(kind, EmbeddedQueryKind::Qail);
+    assert_eq!(query_text, "get users fields name where name = '🙂🙂'");
+    assert_eq!(start_line, 1);
+    assert_eq!(end_line, 1);
+
+    let (trimmed_start, trimmed_end) = trim_query_bounds(&literal.text).expect("trim bounds");
+    let literal_abs_start = src.find(&literal.text).expect("literal body offset");
+    let index = Utf16Index::new(src);

@@ -470,3 +470,121 @@ const addAll = (cs) => cs.forEach((c) => corpus.push(c));
   }
 
   // 7b. verified examples — every one actually ran through parser + transpiler
+  const verified = readJson("verified-examples.json");
+  if (!Array.isArray(verified) || verified.length === 0) throw new Error("verified-examples.json is empty");
+  verified.forEach((e, i) => {
+    const content = `${e.input}\n-- SQL:\n${e.sql}`;
+    corpus.push({
+      id: `example/${i}`,
+      path: e.source,
+      kind: "example",
+      area: "core",
+      title: `${e.action}${e.table ? " " + e.table : ""}: ${e.input.slice(0, 60)}`,
+      headingPath: ["Verified examples", e.action || "query"],
+      content,
+      tokens: estTokens(content),
+      weight: 3.0,
+      dialect: "n/a",
+    });
+  });
+
+  // 7c. invalid examples — what NOT to generate
+  const invalid = readJson("invalid-examples.json");
+  if (!Array.isArray(invalid) || invalid.length === 0) throw new Error("invalid-examples.json is empty");
+  invalid.forEach((e, i) => {
+    const content = `INVALID QAIL (do not generate):\n${e.input}\n-- Why:\n${e.error}`;
+    corpus.push({
+      id: `negative/${i}`,
+      path: e.source,
+      kind: "negative",
+      area: "core",
+      title: `Invalid: ${e.input.slice(0, 60)}`,
+      headingPath: ["Invalid examples", `case ${i + 1}`],
+      content,
+      tokens: estTokens(content),
+      weight: 1.5,
+      dialect: "n/a",
+    });
+  });
+}
+
+// ------------------------------------------------------------- id uniqueness
+
+{
+  const seen = new Map();
+  for (const c of corpus) {
+    if (!seen.has(c.id)) {
+      seen.set(c.id, 1);
+      continue;
+    }
+    const n = seen.get(c.id) + 1;
+    seen.set(c.id, n);
+    c.id = `${c.id}~${n}`;
+  }
+  const ids = new Set(corpus.map((c) => c.id));
+  if (ids.size !== corpus.length) throw new Error("chunk ids are not unique after disambiguation");
+}
+
+// ----------------------------------------------------------------- BM25 index
+
+const STOPWORDS = new Set(
+  ("a an and are as at be but by for from has have he her his if in into is it its of on or " +
+    "our she that the their then there these they this to was were will with you your we us " +
+    "can could should would do does did not no so such than them when where which who whom why " +
+    "how what while about above after again all also am any because been before being below " +
+    "between both during each few further here him himself i itself just me more most my myself " +
+    "nor now off once only other out over own same some through too under until up very via").split(/\s+/)
+);
+
+/**
+ * Returns { terms, length }.
+ *
+ * `terms` carries a light plural stem alongside each original token, so a query
+ * for "field" still hits a chunk that only ever writes "fields". That makes the
+ * vocabulary a superset of the text.
+ *
+ * `length` counts ONLY the original tokens. The stems are index padding, not
+ * words the document actually contains — counting them would inflate every
+ * chunk's length and skew BM25's length normalisation against plural-heavy
+ * chunks. knowledge.ts documents this same split; keep the two in agreement.
+ */
+function tokenize(s) {
+  const raw = s.toLowerCase().split(/[^a-z0-9]+/);
+  const terms = [];
+  let length = 0;
+  for (const t of raw) {
+    if (t.length < 2) continue;
+    if (STOPWORDS.has(t)) continue;
+    terms.push(t);
+    length++;
+    // light stem: strip a trailing plural 's'
+    if (t.length > 3 && t.endsWith("s") && !t.endsWith("ss")) {
+      const stem = t.slice(0, -1);
+      if (stem.length >= 2 && !STOPWORDS.has(stem)) terms.push(stem);
+    }
+  }
+  return { terms, length };
+}
+
+const df = Object.create(null);
+const postings = Object.create(null);
+const len = [];
+
+corpus.forEach((c, idx) => {
+  // title + headingPath are part of the searchable surface
+  const { terms, length } = tokenize(`${c.title} ${c.headingPath.join(" ")} ${c.content}`);
+  len.push(length);
+  const tf = new Map();
+  for (const t of terms) tf.set(t, (tf.get(t) || 0) + 1);
+  for (const [term, freq] of tf) {
+    df[term] = (df[term] || 0) + 1;
+    (postings[term] || (postings[term] = [])).push([idx, freq]);
+  }
+});
+
+const totalIndexedTerms = len.reduce((a, b) => a + b, 0);
+const index = {
+  df,
+  postings,
+  len,
+  avgLen: corpus.length ? totalIndexedTerms / corpus.length : 0,

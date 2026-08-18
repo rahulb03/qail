@@ -939,3 +939,121 @@ mod tests {
     fn prepared_ast_for_sql(sql: &str) -> PreparedAstQuery {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        sql.hash(&mut hasher);
+
+        PreparedAstQuery {
+            stmt: crate::driver::PreparedStatement::from_sql(sql),
+            params: Vec::new(),
+            sql: sql.to_string(),
+            sql_hash: hasher.finish(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetch_fast_protocol_error_marks_driver_connection_desynced() {
+        let (mut driver, _peer) = test_driver_with_peer();
+        push_backend_frame(&mut driver, b'D', &0i16.to_be_bytes());
+
+        let err = match driver.fetch_all_fast(&Qail::get("users")).await {
+            Ok(_) => panic!("out-of-order DataRow must fail"),
+            Err(err) => err,
+        };
+
+        assert!(err.to_string().contains("DataRow before BindComplete"));
+        assert!(driver.connection.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_bad_command_tag_marks_driver_connection_desynced() {
+        let (mut driver, _peer) = test_driver_with_peer();
+        push_backend_frame(&mut driver, b'1', &[]);
+        push_backend_frame(&mut driver, b'2', &[]);
+        push_backend_frame(&mut driver, b'n', &[]);
+        push_command_complete(&mut driver, "UPDATE");
+        push_backend_frame(&mut driver, b'Z', b"I");
+
+        let err = driver
+            .execute(&Qail::get("users"))
+            .await
+            .expect_err("malformed CommandComplete tag must fail");
+
+        assert!(
+            err.to_string().contains("missing affected row count")
+                || err.to_string().contains("invalid affected row count")
+                || err.to_string().contains("malformed affected-row shape")
+        );
+        assert!(driver.connection.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn query_ast_rejects_invalid_utf8_without_desyncing_connection() {
+        let (mut driver, _peer) = test_driver_with_peer();
+        push_backend_frame(&mut driver, b'1', &[]);
+        push_backend_frame(&mut driver, b'2', &[]);
+        push_text_row_description(&mut driver, "bad_text");
+        push_single_column_data_row(&mut driver, &[0xff]);
+        push_command_complete(&mut driver, "SELECT 1");
+        push_backend_frame(&mut driver, b'Z', b"I");
+
+        let err = driver
+            .query_ast(&Qail::get("users").columns(["bad_text"]))
+            .await
+            .expect_err("invalid UTF-8 row data must fail");
+
+        assert!(err.to_string().contains("not valid UTF-8"));
+        assert!(!driver.connection.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepared_ast_retry_reparses_after_missing_server_statement() {
+        let (mut driver, _peer) = test_driver_with_peer();
+        let prepared = prepared_ast_for_sql("SELECT 1");
+        let stmt_name = prepared.stmt.name().to_string();
+
+        driver
+            .connection
+            .stmt_cache
+            .put(prepared.sql_hash, stmt_name.clone());
+        driver
+            .connection
+            .prepared_statements
+            .insert(stmt_name.clone(), prepared.sql.clone());
+
+        let missing_payload = error_response_payload(
+            "26000",
+            &format!("prepared statement \"{}\" does not exist", stmt_name),
+        );
+
+        // First execution: backend says local prepared state is stale.
+        push_backend_frame(&mut driver, b'E', &missing_payload);
+        push_backend_frame(&mut driver, b'Z', b"I");
+        // Re-prepare: this must consume ParseComplete + ReadyForQuery.
+        push_backend_frame(&mut driver, b'1', &[]);
+        push_backend_frame(&mut driver, b'Z', b"I");
+        // Retried execution succeeds.
+        push_backend_frame(&mut driver, b'2', &[]);
+        push_command_complete(&mut driver, "SELECT 0");
+        push_backend_frame(&mut driver, b'Z', b"I");
+
+        let rows = driver
+            .fetch_all_prepared_ast(&prepared)
+            .await
+            .expect("stale prepared AST handle should reparse and retry once");
+
+        assert!(rows.is_empty());
+        assert!(
+            driver
+                .connection
+                .prepared_statements
+                .contains_key(&stmt_name)
+        );
+        assert!(driver.connection.stmt_cache.contains(&prepared.sql_hash));
+        assert!(!driver.connection.is_io_desynced());
+    }
+}

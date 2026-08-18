@@ -1260,3 +1260,213 @@ fn encode_select_with_columns(
     cmd: &Qail,
     columns: &[Expr],
     buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+    with_scope: WithScope,
+) -> Result<(), crate::protocol::EncodeError> {
+    validate_dml_command(cmd, columns)?;
+    validate_select_shape(cmd)?;
+
+    if try_encode_simple_select_fast(cmd, columns, buf, params)? {
+        return Ok(());
+    }
+
+    let select_start = buf.len();
+
+    // CTE prefix
+    encode_cte_prefix_scoped(cmd, buf, params, with_scope)?;
+
+    buf.extend_from_slice(b"SELECT ");
+
+    // DISTINCT ON (col1, col2, ...)
+    if !cmd.distinct_on.is_empty() {
+        buf.extend_from_slice(b"DISTINCT ON (");
+        for (i, expr) in cmd.distinct_on.iter().enumerate() {
+            if i > 0 {
+                buf.extend_from_slice(b", ");
+            }
+            encode_ref_expr(expr, buf, Some(params))?;
+        }
+        buf.extend_from_slice(b") ");
+    } else if cmd.distinct {
+        // Regular DISTINCT (mutually exclusive with DISTINCT ON)
+        buf.extend_from_slice(b"DISTINCT ");
+    }
+
+    encode_columns_with_params(columns, buf, Some(params))?;
+
+    // FROM
+    buf.extend_from_slice(b" FROM ");
+    if let Some(source) = &cmd.from_source {
+        encode_from_source(source, buf, params)?;
+    } else {
+        if cmd.only_table {
+            buf.extend_from_slice(b"ONLY ");
+        }
+        push_table_ref(buf, &cmd.table);
+    }
+    append_table_sample_clause(cmd, buf);
+
+    // JOINs
+    for join in &cmd.joins {
+        match join.kind {
+            JoinKind::Inner => buf.extend_from_slice(b" INNER JOIN "),
+            JoinKind::Left => buf.extend_from_slice(b" LEFT JOIN "),
+            JoinKind::Right => buf.extend_from_slice(b" RIGHT JOIN "),
+            JoinKind::Full => buf.extend_from_slice(b" FULL OUTER JOIN "),
+            JoinKind::Cross => buf.extend_from_slice(b" CROSS JOIN "),
+            JoinKind::Lateral => buf.extend_from_slice(b" LEFT JOIN LATERAL "),
+        }
+        push_table_ref(buf, &join.table);
+
+        if join.on_true {
+            buf.extend_from_slice(b" ON TRUE");
+        } else if let Some(conditions) = &join.on
+            && !conditions.is_empty()
+        {
+            buf.extend_from_slice(b" ON ");
+            for (i, cond) in conditions.iter().enumerate() {
+                if i > 0 {
+                    buf.extend_from_slice(b" AND ");
+                }
+                encode_condition(cond, buf, OperandMode::Join(params))?;
+            }
+        }
+    }
+
+    // WHERE (supports AND + OR filter cages)
+    encode_where(cmd, buf, params)?;
+
+    encode_group_by(cmd, columns, buf, params)?;
+
+    // HAVING binds follow WHERE binds: the clause follows WHERE in the text.
+    if !cmd.having.is_empty() {
+        buf.extend_from_slice(b" HAVING ");
+        encode_condition_group(&cmd.having, b" AND ", buf, params)?;
+    }
+
+    // ORDER BY - collect ALL sort cages and output them together
+    let sort_cages: Vec<_> = cmd
+        .cages
+        .iter()
+        .filter_map(|cage| {
+            if let CageKind::Sort(order) = &cage.kind {
+                Some((cage, *order))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if !sort_cages.is_empty() {
+        buf.extend_from_slice(b" ORDER BY ");
+        let mut first = true;
+        for (cage, order) in &sort_cages {
+            for cond in &cage.conditions {
+                if !first {
+                    buf.extend_from_slice(b", ");
+                }
+                first = false;
+                encode_ref_expr(&cond.left, buf, Some(params))?;
+                append_sort_order(*order, buf);
+            }
+        }
+    }
+
+    // LIMIT
+    for cage in &cmd.cages {
+        if let CageKind::Limit(n) = cage.kind {
+            buf.extend_from_slice(b" LIMIT ");
+            write_usize(buf, n);
+            break;
+        }
+    }
+
+    // OFFSET
+    for cage in &cmd.cages {
+        if let CageKind::Offset(n) = cage.kind {
+            buf.extend_from_slice(b" OFFSET ");
+            write_usize(buf, n);
+            break;
+        }
+    }
+
+    append_fetch_clause(cmd, buf);
+    append_lock_clause(cmd, buf);
+
+    if !cmd.set_ops.is_empty() && set_operand_has_branch_clauses(cmd) {
+        wrap_sql_range_in_parens(buf, select_start);
+    }
+
+    // SET OPERATIONS (UNION, INTERSECT, EXCEPT)
+    for (set_op, other_cmd) in &cmd.set_ops {
+        buf.extend_from_slice(b" ");
+        buf.extend_from_slice(set_op.sql_keyword().as_bytes());
+        buf.extend_from_slice(b" ");
+        encode_set_operand(other_cmd, buf, params)?;
+    }
+
+    Ok(())
+}
+
+/// Encode ` GROUP BY ...` from [`Qail::group_by_clause`], shared with the
+/// transpiler so both paths pick the same keys and mode.
+fn encode_group_by(
+    cmd: &Qail,
+    columns: &[Expr],
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    let clause = cmd
+        .group_by_clause(columns)
+        .map_err(|message| crate::protocol::EncodeError::InvalidAst(message.to_string()))?;
+    let Some(clause) = clause else {
+        return Ok(());
+    };
+
+    buf.extend_from_slice(b" GROUP BY ");
+    let (prefix, keys): (&[u8], _) = match clause {
+        GroupByClause::Keys(keys) => (b"", keys),
+        GroupByClause::Rollup(keys) => (b"ROLLUP(", keys),
+        GroupByClause::Cube(keys) => (b"CUBE(", keys),
+        GroupByClause::GroupingSets(sets) => {
+            buf.extend_from_slice(b"GROUPING SETS (");
+            for (i, set) in sets.iter().enumerate() {
+                if i > 0 {
+                    buf.extend_from_slice(b", ");
+                }
+                buf.extend_from_slice(b"(");
+                for (j, col) in set.iter().enumerate() {
+                    if j > 0 {
+                        buf.extend_from_slice(b", ");
+                    }
+                    push_identifier_ref(buf, col, true);
+                }
+                buf.extend_from_slice(b")");
+            }
+            buf.extend_from_slice(b")");
+            return Ok(());
+        }
+    };
+
+    buf.extend_from_slice(prefix);
+    for (i, key) in keys.iter().enumerate() {
+        if i > 0 {
+            buf.extend_from_slice(b", ");
+        }
+        // GROUP BY binds sit between WHERE and HAVING binds, as in the text.
+        encode_ref_expr(key, buf, Some(params))?;
+    }
+    if !prefix.is_empty() {
+        buf.extend_from_slice(b")");
+    }
+    Ok(())
+}
+
+fn encode_set_operand(
+    query: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    let wrap = set_operand_needs_wrapper(query);
+    if wrap {
+        buf.extend_from_slice(b"(");
