@@ -423,3 +423,110 @@ fn parse_exact_raw_type(lower: &str) -> Option<String> {
         let mut out = format!("INTERVAL {}", fields.to_ascii_uppercase());
         if let Some(p) = p {
             out.push_str(&format!("({p})"));
+        }
+        return Some(out);
+    }
+    None
+}
+
+fn is_custom_array_type_name(input: &str) -> bool {
+    let mut parts = input.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    is_custom_type_ident(first) && parts.all(is_custom_type_ident)
+}
+
+fn is_custom_type_ident(input: &str) -> bool {
+    let mut chars = input.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_to_pg_type() {
+        assert_eq!(ColumnType::Uuid.to_pg_type(), "UUID");
+        assert_eq!(ColumnType::Text.to_pg_type(), "TEXT");
+        assert_eq!(ColumnType::Varchar(Some(255)).to_pg_type(), "VARCHAR(255)");
+        assert_eq!(ColumnType::Serial.to_pg_type(), "SERIAL");
+    }
+
+    #[test]
+    fn test_can_be_primary_key() {
+        assert!(ColumnType::Uuid.can_be_primary_key());
+        assert!(ColumnType::Text.can_be_primary_key());
+        assert!(ColumnType::Varchar(Some(32)).can_be_primary_key());
+        assert!(ColumnType::Serial.can_be_primary_key());
+        assert!(ColumnType::Int.can_be_primary_key());
+        assert!(ColumnType::Date.can_be_primary_key());
+        assert!(!ColumnType::Jsonb.can_be_primary_key());
+        assert!(!ColumnType::Bytea.can_be_primary_key());
+        assert!(!ColumnType::Array(Box::new(ColumnType::Int)).can_be_primary_key());
+    }
+
+    #[test]
+    fn test_supports_indexing() {
+        assert!(ColumnType::Text.supports_indexing());
+        assert!(ColumnType::Uuid.supports_indexing());
+        assert!(!ColumnType::Jsonb.supports_indexing());
+        assert!(!ColumnType::Bytea.supports_indexing());
+    }
+
+    #[test]
+    fn test_from_str() {
+        assert_eq!("uuid".parse::<ColumnType>(), Ok(ColumnType::Uuid));
+        assert_eq!("TEXT".parse::<ColumnType>(), Ok(ColumnType::Text));
+        assert_eq!("serial".parse::<ColumnType>(), Ok(ColumnType::Serial));
+        assert_eq!(
+            "int[]".parse::<ColumnType>(),
+            Ok(ColumnType::Array(Box::new(ColumnType::Int)))
+        );
+        assert_eq!(
+            "smallint".parse::<ColumnType>(),
+            Ok(ColumnType::Range("SMALLINT".to_string()))
+        );
+        assert!("unknown".parse::<ColumnType>().is_err());
+    }
+
+    #[test]
+    fn test_from_str_preserves_postgres_typmods_outside_native_width() {
+        assert_eq!(
+            "varchar(70000)".parse::<ColumnType>(),
+            Ok(ColumnType::Range("VARCHAR(70000)".to_string()))
+        );
+        assert_eq!(
+            "numeric(1000,2)".parse::<ColumnType>(),
+            Ok(ColumnType::Range("DECIMAL(1000,2)".to_string()))
+        );
+        assert_eq!(
+            "char(2)".parse::<ColumnType>(),
+            Ok(ColumnType::Range("CHARACTER(2)".to_string()))
+        );
+    }
+
+    #[test]
+    fn array_type_parser_rejects_column_options_after_type() {
+        assert!(
+            "text[] not_null default '{}'::text[]"
+                .parse::<ColumnType>()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn array_type_parser_allows_custom_array_type_names() {
+        assert_eq!(
+            "ltree[]".parse::<ColumnType>(),
+            Ok(ColumnType::Array(Box::new(ColumnType::Range(
+                "LTREE".to_string()
+            ))))
+        );
+    }
+}
