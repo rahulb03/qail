@@ -222,3 +222,115 @@ fn check_expr_to_sql(expr: &CheckExpr) -> Result<String, String> {
             op.as_sql_str(),
             escape_sql_string_literal(value)
         )),
+        CheckExpr::CompareColumnToCoalesce {
+            left_column,
+            op,
+            coalesce_column,
+            fallback,
+            fallback_cast,
+        } => Ok(format!(
+            "{} {} COALESCE({}, {})",
+            escape_identifier(left_column),
+            op.as_sql_str(),
+            escape_identifier(coalesce_column),
+            check_text_literal_with_cast(fallback, fallback_cast)?
+        )),
+        CheckExpr::LowerTrimEquals { column } => {
+            let column = escape_identifier(column);
+            Ok(format!("{column} = lower(btrim({column}))"))
+        }
+        CheckExpr::Regex { column, pattern } => Ok(format!(
+            "{} ~ '{}'",
+            escape_identifier(column),
+            escape_sql_string_literal(pattern)
+        )),
+        CheckExpr::MaxLength { column, max } => {
+            Ok(format!("LENGTH({}) <= {}", escape_identifier(column), max))
+        }
+        CheckExpr::MinLength { column, min } => {
+            Ok(format!("LENGTH({}) >= {}", escape_identifier(column), min))
+        }
+        CheckExpr::NotNull { column } => Ok(format!("{} IS NOT NULL", escape_identifier(column))),
+        CheckExpr::And(left, right) => Ok(format!(
+            "({} AND {})",
+            check_expr_to_sql(left)?,
+            check_expr_to_sql(right)?
+        )),
+        CheckExpr::Or(left, right) => Ok(format!(
+            "({} OR {})",
+            check_expr_to_sql(left)?,
+            check_expr_to_sql(right)?
+        )),
+        CheckExpr::Not(inner) => Ok(format!("NOT ({})", check_expr_to_sql(inner)?)),
+        CheckExpr::Sql(sql) => checked_sql_expr_fragment(sql, "check expression"),
+    }
+}
+
+fn quoted_column_list(cols: &[String]) -> String {
+    cols.iter()
+        .map(|col| escape_identifier(col))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn exclude_method_to_sql(method: &str) -> Option<&'static str> {
+    match method.trim().to_ascii_lowercase().as_str() {
+        "btree" => Some("btree"),
+        "hash" => Some("hash"),
+        "gin" => Some("gin"),
+        "gist" => Some("gist"),
+        "brin" => Some("brin"),
+        "spgist" | "sp-gist" => Some("spgist"),
+        _ => None,
+    }
+}
+
+fn exclude_element_to_sql(element: &str) -> Result<String, String> {
+    let element = element.trim();
+    if element.is_empty()
+        || element.contains('\0')
+        || contains_unquoted_statement_delimiter(element)
+    {
+        Err("/* ERROR: Invalid exclude element */".to_string())
+    } else {
+        Ok(element.to_string())
+    }
+}
+
+fn exclude_constraint_to_sql(method: &str, elements: &[String]) -> Result<String, String> {
+    let Some(method) = exclude_method_to_sql(method) else {
+        return Err("/* ERROR: Invalid exclude method */".to_string());
+    };
+    if elements.is_empty() {
+        return Err("/* ERROR: Invalid exclude element */".to_string());
+    }
+    let rendered_elements = elements
+        .iter()
+        .map(|element| exclude_element_to_sql(element))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(format!(
+        "EXCLUDE USING {} ({})",
+        method,
+        rendered_elements.join(", ")
+    ))
+}
+
+/// Transpile an `AlterTable` to SQL statements.
+///
+/// Handles all `AlterOp` variants including:
+/// - `SetRowLevelSecurity` → `ENABLE/DISABLE ROW LEVEL SECURITY`
+/// - `ForceRowLevelSecurity` → `FORCE/NO FORCE ROW LEVEL SECURITY`
+/// - Standard ops: ADD COLUMN, DROP COLUMN, RENAME, etc.
+pub fn alter_table_sql(alter: &AlterTable) -> Vec<String> {
+    let table = escape_identifier(&alter.table);
+    let mut stmts = Vec::new();
+
+    for op in &alter.ops {
+        let sql = match op {
+            AlterOp::SetRowLevelSecurity(true) => {
+                format!("ALTER TABLE {} ENABLE ROW LEVEL SECURITY", table)
+            }
+            AlterOp::SetRowLevelSecurity(false) => {
+                format!("ALTER TABLE {} DISABLE ROW LEVEL SECURITY", table)
+            }
+            AlterOp::ForceRowLevelSecurity(true) => {

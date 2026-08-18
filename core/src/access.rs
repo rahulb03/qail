@@ -342,3 +342,118 @@ impl AccessPolicy {
                     )?;
                 }
             }
+        }
+        if let Some(merge) = &cmd.merge {
+            for condition in &merge.on {
+                self.check_condition_column_refs(
+                    table,
+                    rule,
+                    &target_refs,
+                    condition,
+                    "merge condition",
+                )?;
+            }
+            for clause in &merge.clauses {
+                for condition in &clause.condition {
+                    self.check_condition_column_refs(
+                        table,
+                        rule,
+                        &target_refs,
+                        condition,
+                        "merge condition",
+                    )?;
+                }
+                match &clause.action {
+                    MergeAction::Update { assignments } => {
+                        for (_, expr) in assignments {
+                            self.check_expr_column_refs(
+                                table,
+                                rule,
+                                &target_refs,
+                                expr,
+                                "merge update value",
+                            )?;
+                        }
+                    }
+                    MergeAction::Insert { values, .. } => {
+                        for expr in values {
+                            self.check_expr_column_refs(
+                                table,
+                                rule,
+                                &target_refs,
+                                expr,
+                                "merge insert value",
+                            )?;
+                        }
+                    }
+                    MergeAction::Delete | MergeAction::DoNothing => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_distinct_on_columns(
+        &self,
+        table: &str,
+        rule: &ColumnRule,
+        target_refs: &BTreeSet<String>,
+        cmd: &Qail,
+    ) -> Result<(), AccessError> {
+        for expr in &cmd.distinct_on {
+            if expr_projects_all_columns(expr) {
+                return Err(AccessError::new(
+                    table.to_string(),
+                    Some(AccessOperation::Read),
+                    AccessErrorKind::WildcardProjectionDenied,
+                ));
+            }
+            self.check_expr_column_refs(table, rule, target_refs, expr, "distinct on")?;
+        }
+        Ok(())
+    }
+
+    fn check_grouping_set_columns(
+        &self,
+        table: &str,
+        rule: &ColumnRule,
+        target_refs: &BTreeSet<String>,
+        cmd: &Qail,
+    ) -> Result<(), AccessError> {
+        if let crate::ast::GroupByMode::GroupingSets(sets) = &cmd.group_by_mode {
+            for group in sets {
+                for column in group {
+                    check_named_read_column(table, rule, target_refs, column, "grouping sets")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_condition_column_refs(
+        &self,
+        table: &str,
+        rule: &ColumnRule,
+        target_refs: &BTreeSet<String>,
+        condition: &Condition,
+        context: &'static str,
+    ) -> Result<(), AccessError> {
+        self.check_expr_column_refs(table, rule, target_refs, &condition.left, context)?;
+        self.check_value_column_refs(table, rule, target_refs, &condition.value, context)
+    }
+
+    fn check_expr_column_refs(
+        &self,
+        table: &str,
+        rule: &ColumnRule,
+        target_refs: &BTreeSet<String>,
+        expr: &Expr,
+        context: &'static str,
+    ) -> Result<(), AccessError> {
+        match expr {
+            Expr::Named(name)
+            | Expr::Aliased { name, .. }
+            | Expr::JsonAccess { column: name, .. } => {
+                check_named_read_column(table, rule, target_refs, name, context)
+            }
+            Expr::Aggregate {

@@ -2025,3 +2025,409 @@ async fn inspect_postgres(url: &str) -> Result<(Schema, Vec<String>)> {
             if entry.has_grant_option {
                 acl_warnings.push(format!(
                     "{relname}: {grantee} holds WITH GRANT OPTION, which schema.qail cannot express"
+                ));
+            }
+            if !privileges.is_empty() {
+                grants.push(Grant::new(privileges, &relname, grantee));
+            }
+        }
+    }
+    // Stable order so a pull produces a reviewable diff instead of churn.
+    grants.sort_by(|a, b| {
+        a.on_object
+            .cmp(&b.on_object)
+            .then_with(|| a.to_role.cmp(&b.to_role))
+    });
+    if !acl_warnings.is_empty() {
+        eprintln!(
+            "{} {} privilege detail(s) could not be represented in schema.qail:",
+            "⚠".yellow(),
+            acl_warnings.len()
+        );
+        for warning in &acl_warnings {
+            eprintln!("    {warning}");
+        }
+        eprintln!(
+            "    {}",
+            "These stay in the database but will NOT be recreated from schema.qail.".dimmed()
+        );
+    }
+
+    // ── 11. Views (AST-native) ───────────────────────────────────────────
+    let view_cmd = Qail::get("pg_views")
+        .columns(["viewname", "definition"])
+        .filter("schemaname", Operator::Eq, "public");
+
+    let view_rows = driver
+        .fetch_all(&view_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query views: {}", e))?;
+
+    // `pg_views` carries no storage options, so read them off pg_class.
+    // Dropping security_invoker re-opens the owner-rights RLS bypass;
+    // dropping security_barrier lets leaky caller functions see filtered rows;
+    // dropping CHECK OPTION lets writes escape the view's WHERE clause.
+    let view_opts_cmd = Qail::get("pg_catalog.pg_class")
+        .columns(["relname", "reloptions", "oid", "relkind"])
+        .filter(
+            "relkind",
+            Operator::In,
+            Value::Array(vec![Value::String("v".into()), Value::String("m".into())]),
+        )
+        .filter("relnamespace", Operator::Eq, public_namespace_oid.clone());
+    let view_opts_rows = driver
+        .fetch_all(&view_opts_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query view options: {}", e))?;
+    let mut view_options = std::collections::HashMap::new();
+    // Creation (OID) order keeps a view after the views it selects from.
+    let mut view_oids = std::collections::HashMap::new();
+    for row in &view_opts_rows {
+        let name = row.text(0);
+        let oid = row.text(2).parse::<u64>().unwrap_or(u64::MAX);
+        view_oids.insert(name.clone(), oid);
+        if row.text(3) != "v" {
+            continue;
+        }
+        let options = parse_view_reloptions(row.get_string(1).as_deref())
+            .map_err(|e| anyhow!("View {}: {}", name, e))?;
+        view_options.insert(name, options);
+    }
+
+    let mut views: Vec<ViewDef> = Vec::new();
+    for row in view_rows {
+        let name = row.text(0);
+        let query = row.text(1).trim().trim_end_matches(';').to_string();
+        let mut view = ViewDef::new(&name, query);
+        if let Some(options) = view_options.get(&name) {
+            view.security_invoker = options.security_invoker;
+            view.security_barrier = options.security_barrier;
+            view.check_option = options.check_option;
+        }
+        views.push(view);
+    }
+
+    // ── 12. Materialized Views (AST-native) ─────────────────────────────
+    let matview_cmd = Qail::get("pg_matviews")
+        .columns(["matviewname", "definition"])
+        .filter("schemaname", Operator::Eq, "public");
+
+    let matview_rows = driver
+        .fetch_all(&matview_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query materialized views: {}", e))?;
+
+    for row in matview_rows {
+        let name = row.text(0);
+        let query = row.text(1).trim().trim_end_matches(';').to_string();
+        views.push(ViewDef::new(&name, query).materialized());
+    }
+    views.sort_by_key(|view| {
+        (
+            view_oids.get(&view.name).copied().unwrap_or(u64::MAX),
+            view.name.clone(),
+        )
+    });
+
+    // ── 13. Functions (AST-native) ────────────────────────────────────────
+    // 13a: Function metadata from information_schema.routines
+    let routine_cmd = Qail::get("information_schema.routines")
+        .columns([
+            "routine_name",
+            "specific_name",
+            "routine_definition",
+            "external_language",
+            "data_type",
+        ])
+        .filter("routine_schema", Operator::Eq, "public")
+        .filter("routine_type", Operator::Eq, "FUNCTION");
+
+    let routine_rows = driver
+        .fetch_all(&routine_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query routines: {}", e))?;
+
+    // 13b: Function parameters from information_schema.parameters
+    let param_cmd = Qail::get("information_schema.parameters")
+        .columns([
+            "specific_name",
+            "parameter_name",
+            "udt_name",
+            "parameter_mode",
+            "ordinal_position",
+            "parameter_default",
+        ])
+        .filter("specific_schema", Operator::Eq, "public");
+
+    let param_rows = driver
+        .fetch_all(&param_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query parameters: {}", e))?;
+
+    // Build parameter map: specific_name → [(ordinal, "name type")]
+    let mut param_map: std::collections::HashMap<String, Vec<(i32, String)>> =
+        std::collections::HashMap::new();
+    for row in param_rows {
+        let specific = row.text(0);
+        let pname = row.text(1);
+        let ptype = row.text(2);
+        let mode = row.text(3);
+        let ordinal = parse_required_i32(
+            row.get_string(4),
+            "information_schema.parameters.ordinal_position",
+        )?;
+        let default = row.get_string(5);
+
+        // Only include IN parameters (skip OUT/INOUT for now)
+        if mode != "IN" {
+            continue;
+        }
+
+        let mut arg_str = if pname.is_empty() {
+            ptype
+        } else {
+            format!("{} {}", pname, ptype)
+        };
+        if let Some(default) = default {
+            let d = default.trim();
+            if !d.is_empty() {
+                arg_str.push_str(" DEFAULT ");
+                arg_str.push_str(d);
+            }
+        }
+
+        param_map
+            .entry(specific)
+            .or_default()
+            .push((ordinal, arg_str));
+    }
+
+    // 13c: Execution properties from pg_proc, joined by routine identity
+    // (`specific_name` = proname_oid) so overloads never share properties.
+    let mut function_catalog =
+        crate::pull_catalog::fetch_function_catalog(&mut driver, &public_namespace_oid).await?;
+
+    // Build functions in creation (OID) order: SQL bodies may call earlier ones.
+    let mut functions: Vec<(u32, SchemaFunctionDef)> = Vec::new();
+    for row in routine_rows {
+        let name = row.text(0);
+        let specific = row.text(1);
+        let body = row.get_string(2).unwrap_or_default().trim().to_string();
+        let language = row.text(3);
+
+        // Skip extension/internal functions that are not user-authored routine bodies.
+        if language.eq_ignore_ascii_case("c") || language.eq_ignore_ascii_case("internal") {
+            continue;
+        }
+        let Some(catalog) = function_catalog.remove(&specific) else {
+            lossy.push(format!(
+                "function {name}: not a plain function (aggregate/window/procedure); not pulled"
+            ));
+            continue;
+        };
+        if body.is_empty() {
+            lossy.push(format!(
+                "function {name}: body is not visible to the pulling role; not pulled"
+            ));
+            continue;
+        }
+        if catalog.has_non_in_args {
+            lossy.push(format!(
+                "function {name}: OUT/INOUT/VARIADIC parameters are not represented; pulled with IN arguments only"
+            ));
+        }
+
+        // Assemble sorted args from param_map
+        let args = if let Some(mut params) = param_map.remove(&specific) {
+            params.sort_by_key(|(ord, _)| *ord);
+            params.into_iter().map(|(_, s)| s).collect()
+        } else {
+            Vec::new()
+        };
+
+        let oid = specific
+            .rsplit('_')
+            .next()
+            .and_then(|oid| oid.parse::<u32>().ok())
+            .ok_or_else(|| anyhow!("Unexpected routine specific_name {:?}", specific))?;
+        let mut func = SchemaFunctionDef::new(&name, &catalog.returns, body);
+        func.language = language;
+        func.args = args;
+        func.volatility = catalog.volatility;
+        func.options = catalog.options;
+        functions.push((oid, func));
+    }
+    functions.sort_by_key(|(oid, _)| *oid);
+    let functions: Vec<SchemaFunctionDef> = functions.into_iter().map(|(_, f)| f).collect();
+
+    // ── 14. Triggers (AST-native) ───────────────────────────────────────
+    let trig_cmd = Qail::get("information_schema.triggers")
+        .columns([
+            "trigger_name",
+            "event_object_table",
+            "action_timing",
+            "event_manipulation",
+            "action_statement",
+            "action_orientation",
+            "action_condition",
+            "action_reference_old_table",
+            "action_reference_new_table",
+        ])
+        .filter("trigger_schema", Operator::Eq, "public");
+
+    let trig_rows = driver
+        .fetch_all(&trig_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query triggers: {}", e))?;
+
+    let trig_update_cols_cmd = Qail::get("information_schema.triggered_update_columns")
+        .columns(["trigger_name", "event_object_table", "event_object_column"])
+        .filter("trigger_schema", Operator::Eq, "public");
+
+    let trig_update_rows = driver
+        .fetch_all(&trig_update_cols_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query trigger update columns: {}", e))?;
+
+    let mut trig_update_cols_map: std::collections::HashMap<(String, String), Vec<String>> =
+        std::collections::HashMap::new();
+    for row in trig_update_rows {
+        let trig_name = row.text(0);
+        let table = row.text(1);
+        if !base_tables.contains(&table) {
+            continue;
+        }
+        let col = row.text(2);
+        if col.is_empty() {
+            continue;
+        }
+        trig_update_cols_map
+            .entry((trig_name, table))
+            .or_default()
+            .push(col);
+    }
+
+    let trigger_catalog =
+        crate::pull_catalog::fetch_trigger_catalog(&mut driver, &public_namespace_oid).await?;
+
+    // Group by (trigger_name, table) since each event is a separate row
+    struct PulledTrigger {
+        timing: String,
+        events: Vec<String>,
+        action: String,
+        for_each_row: bool,
+        condition: Option<String>,
+        old_table: Option<String>,
+        new_table: Option<String>,
+    }
+    let mut trigger_map: std::collections::BTreeMap<(String, String), PulledTrigger> =
+        std::collections::BTreeMap::new();
+    for row in trig_rows {
+        let name = row.text(0);
+        let table = row.text(1);
+        if !base_tables.contains(&table) {
+            if !trigger_map.contains_key(&(name.clone(), table.clone())) {
+                lossy.push(format!(
+                    "trigger {name} on {table}: relation is not a pulled table; not pulled"
+                ));
+                trigger_map.insert(
+                    (name, table),
+                    PulledTrigger {
+                        timing: String::new(),
+                        events: Vec::new(),
+                        action: String::new(),
+                        for_each_row: true,
+                        condition: None,
+                        old_table: None,
+                        new_table: None,
+                    },
+                );
+            }
+            continue;
+        }
+        let orientation = row.text(5);
+        let for_each_row = match orientation.to_ascii_uppercase().as_str() {
+            "ROW" => true,
+            "STATEMENT" => false,
+            other => {
+                return Err(anyhow!(
+                    "Trigger {} on {} has unknown action_orientation {:?}",
+                    name,
+                    table,
+                    other
+                ));
+            }
+        };
+        let entry = trigger_map
+            .entry((name, table))
+            .or_insert_with(|| PulledTrigger {
+                timing: row.text(2),
+                events: Vec::new(),
+                action: row.text(4),
+                for_each_row,
+                condition: row
+                    .get_string(6)
+                    .map(|cond| strip_wrapping_parens(cond.trim()).to_string())
+                    .filter(|cond| !cond.is_empty()),
+                old_table: row.get_string(7).filter(|t| !t.is_empty()),
+                new_table: row.get_string(8).filter(|t| !t.is_empty()),
+            });
+        entry.events.push(row.text(3));
+    }
+
+    // information_schema.triggers lists INSERT, UPDATE and DELETE events
+    // only. TRUNCATE comes from pg_trigger: as one more event of a trigger
+    // listed above, or as the whole trigger when it is the only event.
+    let mut truncate_triggers: Vec<(&(String, String), &crate::pull_catalog::TriggerCatalog)> =
+        trigger_catalog
+            .iter()
+            .filter(|(_, catalog)| catalog.fires_on_truncate())
+            .collect();
+    truncate_triggers.sort_by(|a, b| a.0.cmp(b.0));
+    for ((name, table), catalog) in truncate_triggers {
+        if let Some(pulled) = trigger_map.get_mut(&(name.clone(), table.clone())) {
+            if !pulled.events.is_empty() {
+                pulled.events.push("TRUNCATE".to_string());
+            }
+            continue;
+        }
+        if !base_tables.contains(table) {
+            lossy.push(format!(
+                "trigger {name} on {table}: relation is not a pulled table; not pulled"
+            ));
+            continue;
+        }
+        match crate::pull_catalog::truncate_only_trigger(catalog) {
+            Ok((timing, action)) => {
+                trigger_map.insert(
+                    (name.clone(), table.clone()),
+                    PulledTrigger {
+                        timing,
+                        events: vec!["TRUNCATE".to_string()],
+                        action,
+                        for_each_row: false,
+                        condition: None,
+                        old_table: None,
+                        new_table: None,
+                    },
+                );
+            }
+            Err(reason) => lossy.push(format!("trigger {name} on {table}: {reason}; not pulled")),
+        }
+    }
+
+    let mut triggers: Vec<SchemaTriggerDef> = Vec::new();
+    for ((name, table), pulled) in trigger_map {
+        if pulled.events.is_empty() {
+            continue; // relation not pulled (noted above)
+        }
+        let catalog = trigger_catalog
+            .get(&(name.clone(), table.clone()))
+            .cloned()
+            .unwrap_or_default();
+        if catalog.constraint {
+            lossy.push(format!(
+                "trigger {name} on {table}: CONSTRAINT trigger (deferrable firing) is not represented; not pulled"
+            ));
+            continue;
+        }

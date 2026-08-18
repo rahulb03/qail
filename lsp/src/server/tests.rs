@@ -537,3 +537,111 @@ fn literal_query_span_tracks_utf16_with_unicode_content() {
     let (trimmed_start, trimmed_end) = trim_query_bounds(&literal.text).expect("trim bounds");
     let literal_abs_start = src.find(&literal.text).expect("literal body offset");
     let index = Utf16Index::new(src);
+    let expected_start = index
+        .offset_to_position(literal_abs_start + trimmed_start)
+        .character
+        + 1;
+    let expected_end = index
+        .offset_to_position(literal_abs_start + trimmed_end)
+        .character
+        + 1;
+    assert_eq!(start_col as u32, expected_start);
+    assert_eq!(end_col as u32, expected_end);
+}
+
+#[test]
+fn schema_cache_is_isolated_per_workspace_and_reloads_on_change() {
+    let root = create_temp_dir("schema_multi_root");
+    let workspace_a = root.join("workspace_a");
+    let workspace_b = root.join("workspace_b");
+    fs::create_dir_all(workspace_a.join("src")).expect("workspace A");
+    fs::create_dir_all(workspace_b.join("src")).expect("workspace B");
+
+    let schema_a = workspace_a.join("schema.qail");
+    let schema_b = workspace_b.join("schema.qail");
+    fs::write(
+        &schema_a,
+        r#"
+table users {
+  id UUID
+}
+"#,
+    )
+    .expect("schema A");
+    fs::write(
+        &schema_b,
+        r#"
+table orders {
+  id UUID
+}
+"#,
+    )
+    .expect("schema B");
+
+    let uri_a = Url::from_file_path(workspace_a.join("src/main.rs"))
+        .expect("uri A")
+        .to_string();
+    let uri_b = Url::from_file_path(workspace_b.join("src/main.rs"))
+        .expect("uri B")
+        .to_string();
+
+    let (service, _socket) = LspService::new(QailLanguageServer::new);
+    let server = service.inner();
+
+    assert_eq!(
+        server.try_load_schema_from_uri(&uri_a),
+        Some(workspace_a.clone())
+    );
+    assert_eq!(
+        server.try_load_schema_from_uri(&uri_b),
+        Some(workspace_b.clone())
+    );
+
+    let (mtime_a_before, mtime_b_before) = {
+        let schemas = server.schemas.read().expect("schema cache");
+        let cache_a = schemas.get(&workspace_a).expect("cache A");
+        let cache_b = schemas.get(&workspace_b).expect("cache B");
+        (
+            latest_schema_mtime(&cache_a.schema_watch_mtimes),
+            latest_schema_mtime(&cache_b.schema_watch_mtimes),
+        )
+    };
+
+    std::thread::sleep(Duration::from_secs(1));
+    fs::write(
+        &schema_a,
+        r#"
+table users {
+  id UUID
+  tenant_id UUID
+}
+"#,
+    )
+    .expect("schema A updated");
+
+    assert_eq!(
+        server.try_load_schema_from_uri(&uri_a),
+        Some(workspace_a.clone())
+    );
+
+    let (mtime_a_after, mtime_b_after) = {
+        let schemas = server.schemas.read().expect("schema cache");
+        let cache_a = schemas.get(&workspace_a).expect("cache A");
+        let cache_b = schemas.get(&workspace_b).expect("cache B");
+        (
+            latest_schema_mtime(&cache_a.schema_watch_mtimes),
+            latest_schema_mtime(&cache_b.schema_watch_mtimes),
+        )
+    };
+
+    assert_ne!(
+        mtime_a_before, mtime_a_after,
+        "workspace A schema should reload after file change"
+    );
+    assert_eq!(
+        mtime_b_before, mtime_b_after,
+        "workspace B cache should remain unchanged"
+    );
+
+    let _ = fs::remove_dir_all(root);
+}

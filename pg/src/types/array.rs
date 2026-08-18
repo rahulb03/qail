@@ -441,3 +441,114 @@ impl TextArrayParser<'_> {
             }
         }
 
+        match self.lens[depth] {
+            None => self.lens[depth] = Some(count),
+            Some(expected) if expected == count => {}
+            Some(_) => {
+                return Err(invalid(
+                    "multidimensional array has sub-arrays of different lengths",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// One element, quoted or unquoted. Unquoted `NULL` (any case) is SQL NULL.
+    fn parse_element(&mut self) -> Result<Option<String>, TypeError> {
+        let mut value = String::new();
+        if self.chars.peek() == Some(&'"') {
+            self.chars.next();
+            loop {
+                match self.chars.next() {
+                    Some('\\') => value.push(
+                        self.chars
+                            .next()
+                            .ok_or_else(|| invalid("Array element ends with dangling escape"))?,
+                    ),
+                    Some('"') => return Ok(Some(value)),
+                    Some(c) => value.push(c),
+                    None => return Err(invalid("Array element has unterminated quote")),
+                }
+            }
+        }
+
+        let mut escaped = false;
+        while let Some(&c) = self.chars.peek() {
+            if c == self.delimiter || c == '}' {
+                break;
+            }
+            self.chars.next();
+            match c {
+                '\\' => {
+                    escaped = true;
+                    value.push(
+                        self.chars
+                            .next()
+                            .ok_or_else(|| invalid("Array element ends with dangling escape"))?,
+                    );
+                }
+                '"' | '{' => return Err(invalid("Unexpected character in unquoted array element")),
+                c => value.push(c),
+            }
+        }
+        if value.is_empty() {
+            return Err(invalid("Empty unquoted array element"));
+        }
+        if !escaped && value.eq_ignore_ascii_case("NULL") {
+            return Ok(None);
+        }
+        Ok(Some(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dims(spec: &[(usize, i32)]) -> Vec<ArrayDimension> {
+        spec.iter()
+            .map(|&(len, lower_bound)| ArrayDimension { len, lower_bound })
+            .collect()
+    }
+
+    fn text<T: FromPg>(s: &str, array_oid: u32) -> Result<PgArray<T>, TypeError> {
+        PgArray::<T>::from_pg(s.as_bytes(), array_oid, 0)
+    }
+
+    #[test]
+    fn text_keeps_nulls_dimensions_and_bounds() {
+        let a = text::<String>(r#"{a,NULL,"NULL","b c"}"#, oid::TEXT_ARRAY).unwrap();
+        assert_eq!(a.dimensions(), dims(&[(4, 1)]));
+        assert_eq!(
+            a.elements(),
+            &[
+                Some("a".to_string()),
+                None,
+                Some("NULL".to_string()),
+                Some("b c".to_string())
+            ]
+        );
+
+        let m = text::<i64>("{{1,2,3},{4,NULL,6}}", oid::INT8_ARRAY).unwrap();
+        assert_eq!(m.dimensions(), dims(&[(2, 1), (3, 1)]));
+        assert_eq!(
+            m.into_elements(),
+            vec![Some(1), Some(2), Some(3), Some(4), None, Some(6)]
+        );
+
+        let b = text::<String>("[0:1][-2:-1]={{a,b},{c,d}}", oid::TEXT_ARRAY).unwrap();
+        assert_eq!(b.dimensions(), dims(&[(2, 0), (2, -2)]));
+        assert_eq!(b.elements().len(), 4);
+
+        let e = text::<i64>("{}", oid::INT4_ARRAY).unwrap();
+        assert_eq!(e.ndim(), 0);
+        assert!(e.is_empty());
+    }
+
+    #[test]
+    fn text_rejects_ragged_or_malformed_shapes() {
+        for bad in [
+            "{{1,2},{3}}",
+            "{{1,2},3}",
+            "{1,{2,3}}",
+            "{{}}",
