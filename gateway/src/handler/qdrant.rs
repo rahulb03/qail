@@ -977,3 +977,330 @@ fn ensure_qdrant_vector_size(vector_size: u64) -> Result<(), ApiError> {
             "Qdrant collection vector_size must be greater than zero",
         ));
     }
+    Ok(())
+}
+
+fn ensure_qdrant_score_threshold_finite(score_threshold: Option<f32>) -> Result<(), ApiError> {
+    if let Some(value) = score_threshold
+        && !value.is_finite()
+    {
+        return Err(ApiError::bad_request(
+            "INVALID_SCORE_THRESHOLD",
+            "Qdrant score threshold must be a finite number",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_qdrant_collection_name(collection: &str) -> Result<(), ApiError> {
+    if collection.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "INVALID_QDRANT_COLLECTION",
+            "Qdrant collection name must not be empty",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_qdrant_vector_name(vector_name: Option<&str>) -> Result<(), ApiError> {
+    if let Some(vector_name) = vector_name
+        && vector_name.trim().is_empty()
+    {
+        return Err(ApiError::bad_request(
+            "INVALID_VECTOR",
+            "Qdrant vector name must not be empty",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_qdrant_value_finite(value: &qail_core::ast::Value) -> Result<(), ApiError> {
+    use qail_core::ast::Value;
+
+    match value {
+        Value::Float(value) if !value.is_finite() => Err(ApiError::bad_request(
+            "INVALID_QDRANT_FILTER",
+            "Qdrant filter numeric values must be finite numbers",
+        )),
+        Value::Vector(values) => ensure_qdrant_vector_finite(values),
+        Value::Array(items) => {
+            for item in items {
+                ensure_qdrant_value_finite(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn ensure_qdrant_conditions_finite(
+    conditions: &[qail_core::ast::Condition],
+) -> Result<(), ApiError> {
+    for condition in conditions {
+        ensure_qdrant_value_finite(&condition.value)?;
+    }
+    Ok(())
+}
+
+fn ensure_qdrant_condition_groups_finite(
+    groups: &[Vec<qail_core::ast::Condition>],
+) -> Result<(), ApiError> {
+    for group in groups {
+        ensure_qdrant_conditions_finite(group)?;
+    }
+    Ok(())
+}
+
+fn validate_qdrant_read_filters(
+    conditions: &[qail_core::ast::Condition],
+    groups: &[Vec<qail_core::ast::Condition>],
+) -> Result<(), ApiError> {
+    for condition in conditions {
+        validate_qdrant_read_filter_condition(condition)?;
+    }
+    for group in groups {
+        for condition in group {
+            validate_qdrant_read_filter_condition(condition)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_qdrant_read_filter_condition(
+    condition: &qail_core::ast::Condition,
+) -> Result<(), ApiError> {
+    use qail_core::ast::{Expr, Operator, Value};
+
+    let field = match &condition.left {
+        Expr::Named(name) | Expr::Aliased { name, .. } => name.as_str(),
+        other => {
+            return Err(ApiError::bad_request(
+                "INVALID_QDRANT_FILTER",
+                format!("Qdrant read filters require named payload fields, got {other:?}"),
+            ));
+        }
+    };
+
+    if field.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "INVALID_QDRANT_FILTER",
+            "Qdrant read filter field cannot be empty",
+        ));
+    }
+    if normalize_qdrant_field_name(field).is_empty() {
+        return Err(ApiError::bad_request(
+            "INVALID_QDRANT_FILTER",
+            "Qdrant read filter field cannot be empty",
+        ));
+    }
+    if qdrant_reserved_field_matches(field, "id") {
+        match condition.op {
+            Operator::Eq if point_id_from_value(&condition.value).is_some() => return Ok(()),
+            Operator::In if qdrant_point_id_array_from_value(&condition.value).is_some() => {
+                return Ok(());
+            }
+            Operator::Ne if point_id_from_value(&condition.value).is_some() => return Ok(()),
+            Operator::NotIn if qdrant_point_id_array_from_value(&condition.value).is_some() => {
+                return Ok(());
+            }
+            _ => {
+                return Err(ApiError::bad_request(
+                    "INVALID_QDRANT_FILTER",
+                    "Qdrant id filters support equality, inequality, IN, or NOT IN against integer, string, or UUID values",
+                ));
+            }
+        }
+    }
+
+    match (&condition.op, &condition.value) {
+        (Operator::Eq, Value::String(_) | Value::Uuid(_) | Value::Int(_) | Value::Bool(_)) => {
+            Ok(())
+        }
+        (Operator::Ne, Value::String(_) | Value::Uuid(_) | Value::Int(_) | Value::Bool(_)) => {
+            Ok(())
+        }
+        (Operator::In, Value::Array(values)) if qdrant_match_any_values_are_supported(values) => {
+            Ok(())
+        }
+        (Operator::NotIn, Value::Array(values))
+            if qdrant_match_any_values_are_supported(values) =>
+        {
+            Ok(())
+        }
+        (
+            Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte,
+            Value::Int(_) | Value::Float(_),
+        ) => Ok(()),
+        (Operator::Contains | Operator::Like, Value::String(value)) if !value.trim().is_empty() => {
+            Ok(())
+        }
+        (Operator::NotLike, Value::String(value)) if !value.trim().is_empty() => Ok(()),
+        (Operator::IsNull, Value::Null | Value::NullUuid) => Ok(()),
+        (Operator::IsNotNull, Value::Null | Value::NullUuid) => Ok(()),
+        _ => Err(ApiError::bad_request(
+            "INVALID_QDRANT_FILTER",
+            format!(
+                "Qdrant read filter is not supported by the Qdrant transport: op={:?}, value={:?}",
+                condition.op, condition.value
+            ),
+        )),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QdrantUpsertFilterTarget<'a> {
+    Id,
+    Vector,
+    Payload { field: &'a str, exact: bool },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QdrantUpsertPointView<'a> {
+    id: &'a qail_qdrant::PointId,
+    vector: Option<&'a [f32]>,
+    payload: &'a qail_qdrant::Payload,
+}
+
+fn point_id_from_value(value: &qail_core::ast::Value) -> Option<qail_qdrant::PointId> {
+    use qail_core::ast::Value;
+    match value {
+        Value::Int(n) if *n >= 0 => Some(qail_qdrant::PointId::Num(*n as u64)),
+        Value::String(s) if !s.trim().is_empty() => Some(qail_qdrant::PointId::Uuid(s.clone())),
+        Value::Uuid(u) => Some(qail_qdrant::PointId::Uuid(u.to_string())),
+        _ => None,
+    }
+}
+
+fn qdrant_point_id_array_from_value(
+    value: &qail_core::ast::Value,
+) -> Option<Vec<qail_qdrant::PointId>> {
+    let qail_core::ast::Value::Array(values) = value else {
+        return None;
+    };
+    if values.is_empty() {
+        return None;
+    }
+    values.iter().map(point_id_from_value).collect()
+}
+
+fn qdrant_match_any_values_are_supported(values: &[qail_core::ast::Value]) -> bool {
+    !values.is_empty()
+        && (values.iter().all(|value| {
+            matches!(
+                value,
+                qail_core::ast::Value::String(_) | qail_core::ast::Value::Uuid(_)
+            )
+        }) || values
+            .iter()
+            .all(|value| matches!(value, qail_core::ast::Value::Int(_))))
+}
+
+fn vector_from_value(value: &qail_core::ast::Value) -> Option<Vec<f32>> {
+    use qail_core::ast::Value;
+    match value {
+        Value::Vector(v) if v.iter().all(|value| value.is_finite()) => Some(v.clone()),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::Int(n) => out.push(*n as f32),
+                    Value::Float(f) => {
+                        let value = *f as f32;
+                        if !value.is_finite() {
+                            return None;
+                        }
+                        out.push(value);
+                    }
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn payload_value_from_ast(
+    value: &qail_core::ast::Value,
+) -> Result<qail_qdrant::PayloadValue, ApiError> {
+    use qail_core::ast::Value;
+
+    match value {
+        Value::Null => Ok(qail_qdrant::PayloadValue::Null),
+        Value::Bool(b) => Ok(qail_qdrant::PayloadValue::Bool(*b)),
+        Value::Int(n) => Ok(qail_qdrant::PayloadValue::Integer(*n)),
+        Value::Float(f) if f.is_finite() => Ok(qail_qdrant::PayloadValue::Float(*f)),
+        Value::Float(_) => Err(ApiError::bad_request(
+            "INVALID_QDRANT_PAYLOAD",
+            "Qdrant float payload values must be finite numbers",
+        )),
+        Value::String(s) => Ok(qail_qdrant::PayloadValue::String(s.clone())),
+        Value::Uuid(u) => Ok(qail_qdrant::PayloadValue::String(u.to_string())),
+        Value::Json(s) => payload_value_from_json_str(s),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(payload_value_from_ast(item)?);
+            }
+            Ok(qail_qdrant::PayloadValue::List(out))
+        }
+        _ => Err(ApiError::bad_request(
+            "INVALID_QDRANT_PAYLOAD",
+            "Qdrant payload values support only null, bool, number, string, UUID, JSON string, and arrays",
+        )),
+    }
+}
+
+fn payload_value_from_json_str(json: &str) -> Result<qail_qdrant::PayloadValue, ApiError> {
+    let value = serde_json::from_str::<serde_json::Value>(json).map_err(|err| {
+        ApiError::bad_request(
+            "INVALID_QDRANT_PAYLOAD",
+            format!("Qdrant JSON payload value is invalid: {err}"),
+        )
+    })?;
+    payload_value_from_json(value)
+}
+
+fn payload_value_from_json(
+    value: serde_json::Value,
+) -> Result<qail_qdrant::PayloadValue, ApiError> {
+    match value {
+        serde_json::Value::Null => Ok(qail_qdrant::PayloadValue::Null),
+        serde_json::Value::Bool(value) => Ok(qail_qdrant::PayloadValue::Bool(value)),
+        serde_json::Value::Number(value) => {
+            if let Some(value) = value.as_i64() {
+                Ok(qail_qdrant::PayloadValue::Integer(value))
+            } else if let Some(value) = value.as_u64() {
+                let value = i64::try_from(value).map_err(|_| {
+                    ApiError::bad_request(
+                        "INVALID_QDRANT_PAYLOAD",
+                        "Qdrant JSON integer payload values must fit in signed 64-bit range",
+                    )
+                })?;
+                Ok(qail_qdrant::PayloadValue::Integer(value))
+            } else if let Some(value) = value.as_f64() {
+                if !value.is_finite() {
+                    return Err(ApiError::bad_request(
+                        "INVALID_QDRANT_PAYLOAD",
+                        "Qdrant JSON float payload values must be finite numbers",
+                    ));
+                }
+                Ok(qail_qdrant::PayloadValue::Float(value))
+            } else {
+                Err(ApiError::bad_request(
+                    "INVALID_QDRANT_PAYLOAD",
+                    "Qdrant JSON number payload value is not representable",
+                ))
+            }
+        }
+        serde_json::Value::String(value) => Ok(qail_qdrant::PayloadValue::String(value)),
+        serde_json::Value::Array(values) => {
+            let values = values
+                .into_iter()
+                .map(payload_value_from_json)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(qail_qdrant::PayloadValue::List(values))
+        }
+        serde_json::Value::Object(values) => {
+            let values = values
+                .into_iter()
