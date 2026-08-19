@@ -881,3 +881,180 @@ impl PgConnection {
                             // statement usable on the backend.
                             self.prepared_statements.remove(&stmt_name);
                         }
+                        error = Some(query_err);
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    if registers && !flow.saw_parse_complete() {
+                        self.prepared_statements.remove(&stmt_name);
+                    }
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("extended-query cached execute", &other),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Generate a statement name from SQL hash.
+    /// Uses a simple hash to create a unique name like "stmt_12345abc".
+    pub(crate) fn sql_to_stmt_name(sql: &str) -> String {
+        super::prepared::sql_bytes_to_stmt_name(sql.as_bytes())
+    }
+
+    /// Execute a simple SQL statement (no parameters).
+    pub async fn execute_simple(&mut self, sql: &str) -> PgResult<()> {
+        self.execute_simple_tags(sql).await.map(|_| ())
+    }
+
+    /// Execute simple SQL (no parameters) and return each statement's
+    /// CommandComplete tag, in order.
+    ///
+    /// For some statements the tag is the only report of how they ended:
+    /// COMMIT on a failed transaction completes with the tag `ROLLBACK` and
+    /// no ErrorResponse.
+    pub(crate) async fn execute_simple_tags(&mut self, sql: &str) -> PgResult<Vec<String>> {
+        let bytes = PgEncoder::try_encode_query_string(sql)?;
+        self.send_bytes(&bytes).await?;
+
+        let mut error: Option<PgError> = None;
+        let mut flow = SimpleFlowTracker::new();
+        let mut tags = Vec::new();
+
+        loop {
+            let msg = self.recv().await?;
+            match msg {
+                BackendMessage::RowDescription(_) => {
+                    // Some callers use execute_simple() with session-shaping SQL that
+                    // can legally return rows (e.g., SELECT set_config(...)).
+                    // Drain and ignore row data while preserving protocol ordering checks.
+                    if let Err(err) = flow.on_row_description("simple-query execute") {
+                        return return_with_desync(self, err);
+                    }
+                }
+                BackendMessage::DataRow(_) => {
+                    if let Err(err) = flow.on_data_row("simple-query execute") {
+                        return return_with_desync(self, err);
+                    }
+                }
+                BackendMessage::CommandComplete(tag) => {
+                    flow.on_command_complete();
+                    tags.push(tag);
+                }
+                BackendMessage::EmptyQueryResponse => {
+                    if let Err(err) = flow.on_empty_query_response("simple-query execute") {
+                        return return_with_desync(self, err);
+                    }
+                }
+                BackendMessage::ReadyForQuery(_) => {
+                    if let Some(err) = error {
+                        return Err(err);
+                    }
+                    if let Err(err) =
+                        flow.on_ready_for_query("simple-query execute", error.is_some())
+                    {
+                        return return_with_desync(self, err);
+                    }
+                    return Ok(tags);
+                }
+                BackendMessage::ErrorResponse(err) => {
+                    if error.is_none() {
+                        error = Some(PgError::QueryServer(err.into()));
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("simple-query execute", &other),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Execute a simple SQL query and return rows (Simple Query Protocol).
+    ///
+    /// Unlike `execute_simple`, this collects and returns data rows.
+    /// Used for branch management and other administrative queries.
+    ///
+    /// SECURITY: Capped at 10,000 rows to prevent OOM from unbounded results.
+    pub async fn simple_query(&mut self, sql: &str) -> PgResult<Vec<super::PgRow>> {
+        use std::sync::Arc;
+
+        /// Safety cap to prevent OOM from unbounded result accumulation.
+        /// Simple Query Protocol has no streaming; all rows are buffered in memory.
+        const MAX_SIMPLE_QUERY_ROWS: usize = 10_000;
+
+        let bytes = PgEncoder::try_encode_query_string(sql)?;
+        self.send_bytes(&bytes).await?;
+
+        let mut rows: Vec<super::PgRow> = Vec::new();
+        let mut column_info: Option<Arc<super::ColumnInfo>> = None;
+        let mut error: Option<PgError> = None;
+        let mut flow = SimpleFlowTracker::new();
+
+        loop {
+            let msg = self.recv().await?;
+            match msg {
+                BackendMessage::RowDescription(fields) => {
+                    if let Err(err) = flow.on_row_description("simple-query read") {
+                        return return_with_desync(self, err);
+                    }
+                    column_info = Some(Arc::new(super::ColumnInfo::from_fields(&fields)));
+                }
+                BackendMessage::DataRow(data) => {
+                    if let Err(err) = flow.on_data_row("simple-query read") {
+                        return return_with_desync(self, err);
+                    }
+                    if error.is_none() {
+                        if rows.len() >= MAX_SIMPLE_QUERY_ROWS {
+                            if error.is_none() {
+                                error = Some(PgError::Query(format!(
+                                    "simple_query exceeded {} row safety cap",
+                                    MAX_SIMPLE_QUERY_ROWS,
+                                )));
+                            }
+                            // Continue draining to reach ReadyForQuery
+                        } else {
+                            rows.push(super::PgRow {
+                                columns: data,
+                                column_info: column_info.clone(),
+                            });
+                        }
+                    }
+                }
+                BackendMessage::CommandComplete(_) => {
+                    flow.on_command_complete();
+                    column_info = None;
+                }
+                BackendMessage::EmptyQueryResponse => {
+                    if let Err(err) = flow.on_empty_query_response("simple-query read") {
+                        return return_with_desync(self, err);
+                    }
+                    column_info = None;
+                }
+                BackendMessage::ReadyForQuery(_) => {
+                    if let Some(err) = error {
+                        return Err(err);
+                    }
+                    if let Err(err) = flow.on_ready_for_query("simple-query read", error.is_some())
+                    {
+                        return return_with_desync(self, err);
+                    }
+                    return Ok(rows);
+                }
+                BackendMessage::ErrorResponse(err) => {
+                    if error.is_none() {
+                        error = Some(PgError::QueryServer(err.into()));
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("simple-query read", &other),
+                    );
+                }
