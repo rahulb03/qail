@@ -5420,3 +5420,606 @@ mod tests {
                     WorkflowStep::for_each(
                         "operators",
                         vec![
+                            WorkflowStep::for_each(
+                                "tasks",
+                                vec![
+                                    WorkflowStep::wait(
+                                        "task_done",
+                                        std::time::Duration::from_secs(3600),
+                                    ),
+                                    WorkflowStep::notify(
+                                        ChannelKind::WhatsApp,
+                                        "task",
+                                        "item.phone",
+                                    ),
+                                ],
+                            ),
+                            WorkflowStep::notify(ChannelKind::WhatsApp, "summary", "item.phone"),
+                        ],
+                    ),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-nested-wait-items", "active");
+        ctx.set(
+            "operators",
+            serde_json::json!([
+                {"name": "Captain A", "phone": "+628111"},
+                {"name": "Captain B", "phone": "+628222"}
+            ]),
+        );
+        ctx.set(
+            "tasks",
+            serde_json::json!([
+                {"name": "Task 1", "phone": "+629999"}
+            ]),
+        );
+
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+        assert!(
+            ctx.get("item").is_none(),
+            "paused workflow state must not persist an active loop item"
+        );
+
+        let result = resume_workflow(
+            &executor,
+            &wf,
+            "wf-nested-wait-items",
+            serde_json::json!({"event": "task_done"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "active");
+        assert!(
+            executor
+                .saved_state
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|ctx| ctx.get("item"))
+                .is_none(),
+            "paused resume state must keep item reconstruction cursor-driven"
+        );
+
+        {
+            let notifs = executor.notifications.lock().unwrap();
+            assert_eq!(
+                notifs.as_slice(),
+                &[
+                    ("+629999".to_string(), "task".to_string()),
+                    ("+628111".to_string(), "summary".to_string()),
+                ],
+                "inner wait resume must restore the outer item before summary"
+            );
+        }
+
+        let result = resume_workflow(
+            &executor,
+            &wf,
+            "wf-nested-wait-items",
+            serde_json::json!({"event": "task_done"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "done");
+
+        let notifs = executor.notifications.lock().unwrap();
+        assert_eq!(
+            notifs.as_slice(),
+            &[
+                ("+629999".to_string(), "task".to_string()),
+                ("+628111".to_string(), "summary".to_string()),
+                ("+629999".to_string(), "task".to_string()),
+                ("+628222".to_string(), "summary".to_string()),
+            ],
+            "nested for_each wait must not leak the inner item into the outer loop"
+        );
+        assert!(
+            executor
+                .saved_state
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|ctx| ctx.get("item"))
+                .is_none(),
+            "completed workflow state must not retain a stale loop item"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resume_rejects_unexpected_wait_event() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("wait_event_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::wait("payment.success", std::time::Duration::from_secs(3600)),
+                    WorkflowStep::notify(ChannelKind::Email, "paid", "customer.email"),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-event-guard", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+
+        let wait = ctx
+            .cursor
+            .as_ref()
+            .and_then(|cursor| cursor.wait.as_ref())
+            .expect("wait metadata should be persisted");
+        assert_eq!(wait.event, "payment.success");
+
+        let err = resume_workflow(
+            &executor,
+            &wf,
+            "wf-event-guard",
+            serde_json::json!({"event": "operator.declined"}),
+        )
+        .await
+        .expect_err("wrong event must not resume the workflow");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("payment.success"));
+                assert!(msg.contains("operator.declined"));
+            }
+            other => panic!("expected event mismatch error, got: {other}"),
+        }
+        assert!(executor.notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resume_event_rejects_padded_event_name_before_replay() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("wait_event_padding_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::wait("payment.success", std::time::Duration::from_secs(3600)),
+                    WorkflowStep::notify(ChannelKind::Email, "paid", "customer.email"),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-event-padding-guard", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+
+        let err = resume_workflow(
+            &executor,
+            &wf,
+            "wf-event-padding-guard",
+            serde_json::json!({"event": " payment.success "}),
+        )
+        .await
+        .expect_err("padded event name must not resume the workflow");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("leading or trailing whitespace"), "got: {msg}");
+            }
+            other => panic!("expected padded event error, got {other:?}"),
+        }
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "padded resume event must fail before notification replay"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_event_without_wait_cursor_does_not_run_transition() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("vendor_callback_guard")
+            .initial_state("awaiting_vendor")
+            .transition(
+                "awaiting_vendor",
+                "notified",
+                vec![
+                    WorkflowStep::notify(ChannelKind::WhatsApp, "vendor_ready", "vendor.phone"),
+                    WorkflowStep::transition("notified"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-no-wait-cursor", "awaiting_vendor");
+        ctx.set("vendor", serde_json::json!({"phone": "+628111"}));
+        executor.save_state(&ctx).await.unwrap();
+
+        let err = resume_workflow(
+            &executor,
+            &wf,
+            "wf-no-wait-cursor",
+            serde_json::json!({"event": "vendor.ready"}),
+        )
+        .await
+        .expect_err("event resume must not run a workflow with no wait cursor");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("not waiting for an external event"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected not-waiting error, got {other:?}"),
+        }
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "webhook resume without a wait cursor must not send vendor notifications"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_event_rejects_stale_cursor_state_before_transition() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("stale_cursor_guard")
+            .initial_state("awaiting_vendor")
+            .transition(
+                "awaiting_vendor",
+                "notified",
+                vec![
+                    WorkflowStep::notify(ChannelKind::WhatsApp, "vendor_ready", "vendor.phone"),
+                    WorkflowStep::transition("notified"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-stale-cursor", "awaiting_vendor");
+        ctx.set("vendor", serde_json::json!({"phone": "+628111"}));
+        ctx.set_cursor(WorkflowCursor {
+            state: "old_state".to_string(),
+            frames: vec![WorkflowCursorFrame::Steps { index: 1 }],
+            wait: Some(WorkflowPendingWait {
+                event: "vendor.ready".to_string(),
+                deadline_at: Utc::now() + chrono::Duration::hours(1),
+                on_timeout: vec![],
+            }),
+        });
+        executor.save_state(&ctx).await.unwrap();
+
+        let err = resume_workflow(
+            &executor,
+            &wf,
+            "wf-stale-cursor",
+            serde_json::json!({"event": "vendor.ready"}),
+        )
+        .await
+        .expect_err("stale cursor state must not resume the current transition");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("Invalid workflow resume cursor"), "got: {msg}");
+                assert!(msg.contains("state does not match"), "got: {msg}");
+            }
+            other => panic!("expected invalid cursor error, got {other:?}"),
+        }
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "stale cursor mismatch must fail before side effects"
+        );
+    }
+
+    #[tokio::test]
+    async fn normal_resume_rejects_empty_cursor_frames_before_replay() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("empty_cursor_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::notify(ChannelKind::WhatsApp, "vendor_ready", "vendor.phone"),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-empty-cursor", "active");
+        ctx.set("vendor", serde_json::json!({"phone": "+628111"}));
+        ctx.set_cursor(WorkflowCursor {
+            state: "active".to_string(),
+            frames: vec![],
+            wait: None,
+        });
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("empty cursor frames must not replay the transition from step zero");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("Invalid workflow resume cursor"), "got: {msg}");
+                assert!(msg.contains("no frames"), "got: {msg}");
+            }
+            other => panic!("expected invalid cursor error, got {other:?}"),
+        }
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "empty checkpoint cursor must fail before replaying notifications"
+        );
+    }
+
+    #[tokio::test]
+    async fn event_resume_rejects_empty_wait_cursor_frames_before_replay() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("empty_wait_cursor_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::wait("vendor.ready", std::time::Duration::from_secs(3600)),
+                    WorkflowStep::notify(ChannelKind::WhatsApp, "vendor_ready", "vendor.phone"),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-empty-wait-cursor", "active");
+        ctx.set("vendor", serde_json::json!({"phone": "+628111"}));
+        ctx.set_cursor(WorkflowCursor {
+            state: "active".to_string(),
+            frames: vec![],
+            wait: Some(WorkflowPendingWait {
+                event: "vendor.ready".to_string(),
+                deadline_at: Utc::now() + chrono::Duration::hours(1),
+                on_timeout: vec![],
+            }),
+        });
+        executor.save_state(&ctx).await.unwrap();
+
+        let err = resume_workflow(
+            &executor,
+            &wf,
+            "wf-empty-wait-cursor",
+            serde_json::json!({"event": "vendor.ready"}),
+        )
+        .await
+        .expect_err("empty wait cursor frames must not resume from step zero");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("Invalid workflow resume cursor"), "got: {msg}");
+                assert!(msg.contains("no frames"), "got: {msg}");
+            }
+            other => panic!("expected invalid cursor error, got {other:?}"),
+        }
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "empty wait cursor must fail before replaying notifications"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_with_empty_event_name_is_rejected_before_pause() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("empty_wait_event")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::wait("", std::time::Duration::from_secs(3600)),
+                    WorkflowStep::notify(ChannelKind::Email, "after_wait", "customer.email"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-empty-wait", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("empty wait event must fail before persisting a pause");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("Wait event name must not be empty"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected empty event error, got {other:?}"),
+        }
+        assert!(ctx.cursor.is_none());
+        assert!(executor.notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wait_with_padded_event_name_is_rejected_before_pause() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("padded_wait_event")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::wait(" payment.success ", std::time::Duration::from_secs(3600)),
+                    WorkflowStep::notify(ChannelKind::Email, "after_wait", "customer.email"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-padded-wait", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("padded wait event must fail before persisting a pause");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("leading or trailing whitespace"), "got: {msg}");
+            }
+            other => panic!("expected padded event error, got {other:?}"),
+        }
+        assert!(ctx.cursor.is_none());
+        assert!(executor.notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn transition_must_be_final_to_avoid_lost_follow_up_side_effects() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("transition_order_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::transition("done"),
+                    WorkflowStep::notify(ChannelKind::WhatsApp, "after_transition", "vendor.phone"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-transition-order", "active");
+        ctx.set("vendor", serde_json::json!({"phone": "+628111"}));
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("transition before side effects must fail closed");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("Transition steps must be the final step"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected transition order error, got {other:?}"),
+        }
+        assert_eq!(ctx.current_state, "active");
+        assert!(executor.notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_timeout_workflow_executes_on_timeout_fallback() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("wait_timeout")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::wait_or(
+                        "payment.success",
+                        std::time::Duration::from_secs(0),
+                        vec![
+                            WorkflowStep::notify(
+                                ChannelKind::Email,
+                                "payment_timeout",
+                                "customer.email",
+                            ),
+                            WorkflowStep::transition("timed_out"),
+                        ],
+                    ),
+                    WorkflowStep::notify(ChannelKind::Email, "paid", "customer.email"),
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-timeout", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+
+        let result = timeout_workflow(&executor, &wf, "wf-timeout")
+            .await
+            .unwrap();
+        assert_eq!(result, "timed_out");
+
+        let notifs = executor.notifications.lock().unwrap();
+        assert_eq!(
+            notifs.as_slice(),
+            &[(
+                "guest@example.com".to_string(),
+                "payment_timeout".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_timeout_fallback_is_validated_before_side_effects() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("persisted_timeout_fallback_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![WorkflowStep::wait_or(
+                    "payment.success",
+                    std::time::Duration::from_secs(0),
+                    vec![WorkflowStep::transition("timed_out")],
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-persisted-timeout-fallback", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+
+        {
+            let mut saved = executor.saved_state.lock().unwrap();
+            let saved = saved
+                .as_mut()
+                .expect("workflow should be saved while waiting for timeout");
+            let cursor = saved
+                .cursor
+                .as_mut()
+                .expect("saved workflow should have a wait cursor");
+            let wait = cursor
+                .wait
+                .as_mut()
+                .expect("saved workflow should be waiting for timeout");
+            wait.on_timeout = vec![
+                WorkflowStep::notify(ChannelKind::Email, "bad_timeout", "customer.email"),
+                WorkflowStep::transition(" "),
+            ];
+        }
+
+        let err = timeout_workflow(&executor, &wf, "wf-persisted-timeout-fallback")
+            .await
+            .expect_err("invalid persisted timeout fallback must fail before side effects");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("Transition target state must not be empty"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected timeout fallback validation error, got {other:?}"),
+        }
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),

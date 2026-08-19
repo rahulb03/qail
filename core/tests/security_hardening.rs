@@ -275,3 +275,142 @@ fn injection_repeated_escaping_idempotent() {
     let cmd = select_where("users", "name", Operator::Eq, Value::String("test".into()));
     let sql = cmd.to_sql();
     assert!(sql.contains("'test'"), "Simple string broken: {}", sql);
+    assert!(!sql.contains("''test''"), "Over-escaped: {}", sql);
+}
+
+// ============================================================================
+// 2. LIKE / PATTERN INJECTION
+// ============================================================================
+
+#[test]
+fn like_wildcard_percent_in_value() {
+    let cmd = select_where(
+        "users",
+        "name",
+        Operator::Fuzzy,
+        Value::String("100% complete".into()),
+    );
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("ILIKE") || sql.contains("LIKE"),
+        "Must use LIKE: {}",
+        sql
+    );
+    assert!(sql.contains("100% complete"), "Value present: {}", sql);
+}
+
+#[test]
+fn like_underscore_in_value() {
+    let cmd = select_where(
+        "users",
+        "name",
+        Operator::Fuzzy,
+        Value::String("user_name".into()),
+    );
+    let sql = cmd.to_sql();
+    assert!(sql.contains("user_name"), "Underscore preserved: {}", sql);
+}
+
+#[test]
+fn like_quote_injection_in_fuzzy() {
+    let cmd = select_where(
+        "users",
+        "name",
+        Operator::Fuzzy,
+        Value::String("admin' OR '1'='1".into()),
+    );
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("admin'' OR ''1''=''1"),
+        "ILIKE quote injection not escaped: {}",
+        sql
+    );
+}
+
+#[test]
+fn like_backslash_escape_attempt() {
+    let cmd = select_where(
+        "users",
+        "name",
+        Operator::Fuzzy,
+        Value::String("test\\' OR 1=1 --".into()),
+    );
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("test\\'' OR 1=1 --"),
+        "Backslash escape attack: {}",
+        sql
+    );
+}
+
+#[test]
+fn like_very_long_pattern() {
+    let long_pattern = "a".repeat(10_000);
+    let cmd = select_where(
+        "users",
+        "name",
+        Operator::Fuzzy,
+        Value::String(long_pattern),
+    );
+    let sql = cmd.to_sql();
+    assert!(
+        sql.len() > 10_000,
+        "Long pattern truncated: len={}",
+        sql.len()
+    );
+}
+
+// ============================================================================
+// 3. ENCODING ATTACKS
+// ============================================================================
+
+#[test]
+fn encoding_null_byte_in_identifier_preserved_for_downstream_rejection() {
+    let cmd = select_from("users\0injected");
+    let sql = cmd.to_sql();
+    assert!(
+        sql.as_bytes().contains(&0u8),
+        "Null bytes must reach protocol/FFI rejection boundary"
+    );
+    assert!(
+        !sql.contains("usersinjected"),
+        "Name must not silently collide after stripping: {}",
+        sql
+    );
+}
+
+#[test]
+fn encoding_null_byte_in_column_name() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        columns: vec![Expr::Named("id\0; DROP TABLE x".to_string())],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(
+        sql.as_bytes().contains(&0u8),
+        "Null bytes must reach protocol/FFI rejection boundary"
+    );
+}
+
+#[test]
+fn encoding_utf8_bom_in_identifier() {
+    let cmd = select_from("\u{FEFF}users");
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("users"),
+        "Table name contains 'users': {}",
+        sql
+    );
+}
+
+#[test]
+fn encoding_rtl_override_in_identifier() {
+    let cmd = select_from("users\u{202E}admin");
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("\""),
+        "RTL override must trigger quoting: {}",
+        sql
+    );
