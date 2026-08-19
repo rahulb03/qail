@@ -708,3 +708,180 @@ fn parse_column_constraints(col: &mut ColumnDef, constraints: &str) -> Result<()
 
     Ok(())
 }
+
+fn strip_keyword_pair_ci<'a>(input: &'a str, first: &str, second: &str) -> Option<&'a str> {
+    let rest = strip_keyword_ci(input, first)?.trim_start();
+    strip_keyword_ci(rest, second)
+}
+
+fn strip_keyword_ci<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
+    if input.len() < keyword.len() {
+        return None;
+    }
+    let (head, tail) = input.split_at(keyword.len());
+    if !head.eq_ignore_ascii_case(keyword) {
+        return None;
+    }
+    if tail
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return None;
+    }
+    Some(tail)
+}
+
+fn parse_reference_constraint_target(input: &str) -> Result<(&str, &str), ()> {
+    let mut paren_depth = 0usize;
+    let mut end = input.len();
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => {
+                if paren_depth == 0 {
+                    end = idx;
+                    break;
+                }
+                paren_depth -= 1;
+            }
+            c if c.is_whitespace() && paren_depth == 0 => {
+                end = idx;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if paren_depth != 0 {
+        return Err(());
+    }
+    Ok((&input[..end], &input[end..]))
+}
+
+/// Parse column list: (col1 type, col2 type, ...)
+fn parse_column_list(input: &str) -> IResult<&str, Vec<ColumnDef>> {
+    let (input, _) = ws_and_comments(input)?;
+    let (input, _) = char('(').parse(input)?;
+    let (input, columns) = separated_list0(char(','), parse_column).parse(input)?;
+    let (input, _) = ws_and_comments(input)?;
+    let (input, _) = char(')').parse(input)?;
+
+    Ok((input, columns))
+}
+
+/// Parse a table definition
+fn parse_table(input: &str) -> IResult<&str, TableDef> {
+    let (input, _) = ws_and_comments(input)?;
+    let (input, _) = tag_no_case("table").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, name) = identifier(input)?;
+    let (input, columns) = parse_column_list(input)?;
+    if columns.is_empty() || has_duplicate_column_names(&columns) {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Verify,
+        )));
+    }
+
+    // Optional enable_rls annotation after closing paren
+    let (input, _) = ws_and_comments(input)?;
+    let enable_rls = if let Ok((rest, _)) =
+        tag_no_case::<_, _, nom::error::Error<&str>>("enable_rls").parse(input)
+    {
+        return Ok((
+            rest,
+            TableDef {
+                name: name.to_string(),
+                columns,
+                enable_rls: true,
+            },
+        ));
+    } else {
+        false
+    };
+
+    Ok((
+        input,
+        TableDef {
+            name: name.to_string(),
+            columns,
+            enable_rls,
+        },
+    ))
+}
+
+fn has_duplicate_column_names(columns: &[ColumnDef]) -> bool {
+    let mut seen = HashSet::new();
+    columns
+        .iter()
+        .any(|column| !seen.insert(column.name.to_ascii_lowercase()))
+}
+
+// =============================================================================
+// Policy Parsing
+// =============================================================================
+
+/// A schema item is either a table, policy, or index.
+enum SchemaItem {
+    Table(TableDef),
+    Policy(Box<RlsPolicy>),
+    Index(IndexDef),
+}
+
+/// Parse a policy definition.
+///
+/// Syntax:
+/// ```text
+/// policy <name> on <table>
+///     [for all|select|insert|update|delete]
+///     [restrictive]
+///     [to <role>]
+///     [using (<expr>)]
+///     [with check (<expr>)]
+/// ```
+fn parse_policy(input: &str) -> IResult<&str, RlsPolicy> {
+    let (input, _) = ws_and_comments(input)?;
+    let (input, _) = tag_no_case("policy").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, name) = identifier(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, _) = tag_no_case("on").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, table) = identifier(input)?;
+
+    let mut policy = RlsPolicy::create(name, table);
+
+    // Parse optional clauses in any order
+    let mut remaining = input;
+    let mut seen_for = false;
+    let mut seen_restrictive = false;
+    let mut seen_role = false;
+    let mut seen_using = false;
+    let mut seen_with_check = false;
+    loop {
+        let (input, _) = ws_and_comments(remaining)?;
+
+        // for all|select|insert|update|delete
+        if let Ok((rest, _)) = tag_no_case::<_, _, nom::error::Error<&str>>("for").parse(input) {
+            if seen_for {
+                return Err(nom::Err::Error(nom::error::Error::new(
+                    input,
+                    nom::error::ErrorKind::Verify,
+                )));
+            }
+            seen_for = true;
+            let (rest, _) = multispace1(rest)?;
+            let (rest, target) = alt((
+                map(tag_no_case("all"), |_| PolicyTarget::All),
+                map(tag_no_case("select"), |_| PolicyTarget::Select),
+                map(tag_no_case("insert"), |_| PolicyTarget::Insert),
+                map(tag_no_case("update"), |_| PolicyTarget::Update),
+                map(tag_no_case("delete"), |_| PolicyTarget::Delete),
+            ))
+            .parse(rest)?;
+            policy.target = target;
+            remaining = rest;
+            continue;
+        }
+
+        // restrictive
