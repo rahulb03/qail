@@ -184,3 +184,96 @@ def scan_incomplete_docs(crate_dir: str) -> list[dict]:
                                 issues.append(f"complex fn ({param_count}+ params) without # Arguments")
 
                         if issues:
+                            incomplete.append({
+                                "file": rel_path,
+                                "line": doc_start + 1,
+                                "name": extract_item_name(next_line),
+                                "issues": issues,
+                            })
+            else:
+                i += 1
+
+    return incomplete
+
+
+def extract_item_name(line: str) -> str:
+    """Extract the item name from a Rust declaration line."""
+    for pattern in [
+        r"(?:pub\s+)?(?:async\s+)?fn\s+(\w+)",
+        r"(?:pub\s+)?struct\s+(\w+)",
+        r"(?:pub\s+)?enum\s+(\w+)",
+        r"(?:pub\s+)?trait\s+(\w+)",
+        r"(?:pub\s+)?type\s+(\w+)",
+        r"(?:pub\s+)?const\s+(\w+)",
+        r"(?:pub\s+)?mod\s+(\w+)",
+    ]:
+        m = re.search(pattern, line)
+        if m:
+            return m.group(1)
+    return line.strip()[:30]
+
+
+# ── Reporting ──────────────────────────────────────────────────────────────
+
+def grade(missing: int, total_loc: int) -> str:
+    """Assign a letter grade based on missing docs per 1000 LOC."""
+    if total_loc == 0:
+        return "N/A"
+    ratio = missing / (total_loc / 1000)
+    if ratio <= 2:
+        return f"{GREEN}A+{RESET}"
+    elif ratio <= 5:
+        return f"{GREEN}A{RESET}"
+    elif ratio <= 10:
+        return f"{GREEN}B+{RESET}"
+    elif ratio <= 20:
+        return f"{YELLOW}B{RESET}"
+    elif ratio <= 40:
+        return f"{YELLOW}C{RESET}"
+    elif ratio <= 60:
+        return f"{RED}D{RESET}"
+    else:
+        return f"{RED}F{RESET}"
+
+
+def count_loc(crate_dir: str) -> int:
+    """Count lines of Rust code in a crate."""
+    src_dir = WORKSPACE_ROOT / crate_dir / "src"
+    if not src_dir.exists():
+        return 0
+    total = 0
+    for f in src_dir.rglob("*.rs"):
+        try:
+            total += len(f.read_text().splitlines())
+        except Exception:
+            pass
+    return total
+
+
+def print_report(results: dict[str, list[dict]], incomplete: dict[str, list[dict]], brief: bool = False):
+    """Print a formatted doc coverage report."""
+    print(f"\n{BOLD}{'═' * 60}{RESET}")
+    print(f"{BOLD}  Qail Documentation Coverage Report{RESET}")
+    print(f"{DIM}  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}{RESET}")
+    print(f"{BOLD}{'═' * 60}{RESET}\n")
+
+    grand_total = 0
+    grand_incomplete = 0
+
+    # ── Summary table ──
+    print(f"  {BOLD}{'Crate':<18} {'Missing':>8} {'Incomplete':>11} {'LOC':>7} {'Grade':>8}{RESET}")
+    print(f"  {'─' * 54}")
+
+    for short_name, pkg_name in CRATES.items():
+        missing = results.get(short_name, [])
+        inc = incomplete.get(short_name, [])
+        loc = count_loc(short_name)
+        g = grade(len(missing), loc)
+        color = RED if len(missing) > 50 else YELLOW if len(missing) > 10 else GREEN
+        print(f"  {pkg_name:<18} {color}{len(missing):>8}{RESET} {len(inc):>11} {loc:>7} {g}")
+        grand_total += len(missing)
+        grand_incomplete += len(inc)
+
+    print(f"  {'─' * 54}")
+    print(f"  {BOLD}{'TOTAL':<18} {grand_total:>8} {grand_incomplete:>11}{RESET}\n")
+

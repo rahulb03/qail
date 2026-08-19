@@ -360,3 +360,124 @@ fn method_calls_outside_non_code(source: &str, method: &str) -> Vec<(usize, usiz
             continue;
         }
 
+        i += 1;
+    }
+
+    out
+}
+
+fn string_literal_equals_at(source: &str, start: usize, expected: &str) -> bool {
+    let bytes = source.as_bytes();
+
+    if let Some((_, content_start, hashes)) = raw_string_prefix(bytes, start)
+        && let Some(end_quote) = find_raw_string_end(bytes, content_start, hashes)
+    {
+        return source
+            .get(content_start..end_quote)
+            .is_some_and(|raw| raw == expected);
+    }
+
+    if bytes.get(start).copied() != Some(b'"') {
+        return false;
+    }
+
+    let mut i = start + 1;
+    let mut value = String::new();
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let Some(next) = bytes.get(i + 1).copied() else {
+                return false;
+            };
+            value.push(next as char);
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return value == expected;
+        }
+        value.push(bytes[i] as char);
+        i += 1;
+    }
+
+    false
+}
+
+fn skip_ws(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+fn starts_with_bytes(haystack: &[u8], idx: usize, needle: &[u8]) -> bool {
+    haystack
+        .get(idx..idx.saturating_add(needle.len()))
+        .is_some_and(|s| s == needle)
+}
+
+fn consume_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    let mut depth = 1usize;
+
+    while i < bytes.len() && depth > 0 {
+        if starts_with_bytes(bytes, i, b"/*") {
+            depth += 1;
+            i += 2;
+        } else if starts_with_bytes(bytes, i, b"*/") {
+            depth = depth.saturating_sub(1);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    i
+}
+
+fn consume_rust_literal(bytes: &[u8], start: usize) -> Option<usize> {
+    if let Some((_, content_start, hashes)) = raw_string_prefix(bytes, start) {
+        let end_quote = find_raw_string_end(bytes, content_start, hashes)?;
+        return Some(end_quote + 1 + hashes);
+    }
+
+    if bytes.get(start).copied() == Some(b'"') || starts_with_bytes(bytes, start, b"b\"") {
+        let quote_offset = if bytes.get(start).copied() == Some(b'"') {
+            start
+        } else {
+            start + 1
+        };
+
+        let mut i = quote_offset + 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'"' {
+                return Some(i + 1);
+            }
+            i += 1;
+        }
+        return Some(bytes.len());
+    }
+
+    if bytes.get(start).copied() == Some(b'\'') {
+        let mut i = start + 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                return Some(i + 1);
+            }
+            i += 1;
+        }
+        return Some(bytes.len());
+    }
+
+    None
+}
+
+fn raw_string_prefix(bytes: &[u8], idx: usize) -> Option<(usize, usize, usize)> {
+    if bytes.get(idx).copied() == Some(b'r') {

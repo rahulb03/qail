@@ -326,3 +326,167 @@ fn decode_scored_point(data: &[u8]) -> QdrantResult<ScoredPoint> {
                 }
             }
             _ => {
+                skip_field(&mut buf, wire_type)?;
+            }
+        }
+    }
+
+    let id = id.ok_or_else(|| QdrantError::Decode("Missing point id".to_string()))?;
+
+    Ok(ScoredPoint {
+        id,
+        score: score.unwrap_or(0.0),
+        payload,
+        vector,
+    })
+}
+
+// ============================================================================
+// GetResponse Decoder
+// ============================================================================
+
+/// Decode a GetResponse protobuf message.
+///
+/// Returns `Vec<ScoredPoint>` with score = 0.0 for convenience (Get doesn't
+/// have scores, but we reuse the same struct to keep the API simple).
+pub fn decode_get_response(data: &[u8]) -> QdrantResult<Vec<ScoredPoint>> {
+    let mut results = Vec::new();
+    let mut buf = data;
+
+    while !buf.is_empty() {
+        let (field_number, wire_type) = decode_tag(&mut buf)?;
+
+        match field_number {
+            GET_RESULT => {
+                if wire_type != WIRE_LEN {
+                    skip_field(&mut buf, wire_type)?;
+                    continue;
+                }
+                let point_data = read_submessage(&mut buf)?;
+                let point = decode_retrieved_point(point_data)?;
+                results.push(point);
+            }
+            _ => {
+                skip_field(&mut buf, wire_type)?;
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+// ============================================================================
+// ScrollResponse Decoder
+// ============================================================================
+
+/// Result of a Scroll operation.
+pub struct ScrollResult {
+    /// Points in this page.
+    pub points: Vec<ScoredPoint>,
+    /// Offset for the next page (None when no more pages).
+    pub next_offset: Option<PointId>,
+}
+
+/// Decode a ScrollResponse protobuf message.
+pub fn decode_scroll_response(data: &[u8]) -> QdrantResult<ScrollResult> {
+    let mut points = Vec::new();
+    let mut next_offset = None;
+    let mut buf = data;
+
+    while !buf.is_empty() {
+        let (field_number, wire_type) = decode_tag(&mut buf)?;
+
+        match field_number {
+            SCROLL_RESULT => {
+                if wire_type != WIRE_LEN {
+                    skip_field(&mut buf, wire_type)?;
+                    continue;
+                }
+                let point_data = read_submessage(&mut buf)?;
+                let point = decode_retrieved_point(point_data)?;
+                points.push(point);
+            }
+            SCROLL_NEXT_OFFSET => {
+                if wire_type != WIRE_LEN {
+                    skip_field(&mut buf, wire_type)?;
+                    continue;
+                }
+                let id_data = read_submessage(&mut buf)?;
+                set_decoded_point_id(
+                    &mut next_offset,
+                    decode_point_id(id_data)?,
+                    "scroll next offset",
+                )?;
+            }
+            _ => {
+                skip_field(&mut buf, wire_type)?;
+            }
+        }
+    }
+
+    Ok(ScrollResult {
+        points,
+        next_offset,
+    })
+}
+
+/// Decode a RetrievedPoint message (same shape as ScoredPoint, score = 0).
+fn decode_retrieved_point(data: &[u8]) -> QdrantResult<ScoredPoint> {
+    let mut id = None;
+    let mut payload = Payload::new();
+    let mut vector = None;
+    let mut buf = data;
+
+    while !buf.is_empty() {
+        let (field_number, wire_type) = decode_tag(&mut buf)?;
+
+        match field_number {
+            RETRIEVED_POINT_ID => {
+                if wire_type != WIRE_LEN {
+                    skip_field(&mut buf, wire_type)?;
+                    continue;
+                }
+                let id_data = read_submessage(&mut buf)?;
+                set_decoded_point_id(&mut id, decode_point_id(id_data)?, "retrieved point id")?;
+            }
+            RETRIEVED_POINT_PAYLOAD => {
+                if wire_type != WIRE_LEN {
+                    skip_field(&mut buf, wire_type)?;
+                    continue;
+                }
+                let entry_data = read_submessage(&mut buf)?;
+                let (key, value) = decode_map_entry(entry_data, 0)?;
+                insert_payload_entry(&mut payload, key, value, "retrieved point payload")?;
+            }
+            RETRIEVED_POINT_VECTORS => {
+                if wire_type != WIRE_LEN {
+                    skip_field(&mut buf, wire_type)?;
+                    continue;
+                }
+                let vec_data = read_submessage(&mut buf)?;
+                if let Some(next) = decode_vectors(vec_data)? {
+                    set_decoded_vector(&mut vector, next)?;
+                }
+            }
+            _ => {
+                skip_field(&mut buf, wire_type)?;
+            }
+        }
+    }
+
+    let id = id.ok_or_else(|| QdrantError::Decode("Missing point id".to_string()))?;
+
+    Ok(ScoredPoint {
+        id,
+        score: 0.0,
+        payload,
+        vector,
+    })
+}
+
+// ============================================================================
+// Payload Decoder (map<string, Value>)
+// ============================================================================
+
+/// Decode a map entry (MapFieldEntry with string key, Value value).
+///

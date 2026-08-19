@@ -336,3 +336,116 @@ fn decode_data_row_negative_count_returns_error() {
 
 #[test]
 fn decode_data_row_invalid_negative_length_returns_error() {
+    let mut payload = 1i16.to_be_bytes().to_vec();
+    payload.extend_from_slice(&(-2i32).to_be_bytes());
+    let buf = wire_msg(b'D', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("invalid column length")
+    );
+}
+
+#[test]
+fn decode_data_row_truncated_column_data() {
+    let mut payload = 1i16.to_be_bytes().to_vec();
+    // Claims 100 bytes of data but payload ends immediately
+    payload.extend_from_slice(&100i32.to_be_bytes());
+    let buf = wire_msg(b'D', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("truncated")
+    );
+}
+
+#[test]
+fn decode_data_row_trailing_bytes_returns_error() {
+    let mut payload = 1i16.to_be_bytes().to_vec();
+    payload.extend_from_slice(&1i32.to_be_bytes());
+    payload.push(b'x');
+    payload.push(0xAA); // trailing garbage
+    let buf = wire_msg(b'D', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("trailing")
+    );
+}
+
+#[test]
+fn decode_data_row_payload_too_short() {
+    let buf = wire_msg(b'D', &[0]); // only 1 byte, need 2
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("too short")
+    );
+}
+
+#[test]
+fn decode_data_row_claims_too_many_columns() {
+    // Claims 1000 columns but only a few bytes of payload
+    let payload = 1000i16.to_be_bytes();
+    let buf = wire_msg(b'D', &payload);
+    assert!(BackendMessage::decode(&buf).unwrap_err().contains("claims"));
+}
+
+// ========== RowDescription tests ==========
+
+#[test]
+fn decode_row_description_zero_fields() {
+    let payload = 0i16.to_be_bytes();
+    let buf = wire_msg(b'T', &payload);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    match msg {
+        BackendMessage::RowDescription(fields) => assert!(fields.is_empty()),
+        _ => panic!("Expected RowDescription"),
+    }
+}
+
+#[test]
+fn decode_row_description_negative_count() {
+    let payload = (-1i16).to_be_bytes();
+    let buf = wire_msg(b'T', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("invalid field count")
+    );
+}
+
+#[test]
+fn decode_row_description_truncated_field() {
+    let mut payload = 1i16.to_be_bytes().to_vec();
+    payload.extend_from_slice(b"id\0"); // field name
+    // Missing 18 bytes of fixed field data
+    let buf = wire_msg(b'T', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("truncated")
+    );
+}
+
+#[test]
+fn decode_row_description_single_field() {
+    let mut payload = 1i16.to_be_bytes().to_vec();
+    payload.extend_from_slice(b"id\0"); // name
+    payload.extend_from_slice(&0u32.to_be_bytes()); // table_oid
+    payload.extend_from_slice(&0i16.to_be_bytes()); // column_attr
+    payload.extend_from_slice(&23u32.to_be_bytes()); // type_oid (int4)
+    payload.extend_from_slice(&4i16.to_be_bytes()); // type_size
+    payload.extend_from_slice(&(-1i32).to_be_bytes()); // type_modifier
+    payload.extend_from_slice(&0i16.to_be_bytes()); // format (text)
+    let buf = wire_msg(b'T', &payload);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    match msg {
+        BackendMessage::RowDescription(fields) => {
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields[0].name, "id");
+            assert_eq!(fields[0].type_oid, 23); // int4
+        }
+        _ => panic!("Expected RowDescription"),
+    }
+}
