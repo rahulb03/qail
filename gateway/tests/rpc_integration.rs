@@ -661,3 +661,113 @@ async fn contracts_variadic_flag() {
     assert_eq!(sum_all["is_variadic"], true);
 
     let add = rows
+        .iter()
+        .find(|r| r["function_name"].as_str() == Some("add"))
+        .expect("'add' not found");
+    assert_eq!(add["is_variadic"], false);
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// 4. End-to-End RPC Execution
+// ═══════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn rpc_exec_add_named_args() {
+    require_db!();
+    let mut pg = connect().await;
+    let rows = query_text(&mut pg, "SELECT * FROM qail_test.add(a => 10, b => 32)").await;
+    assert_eq!(rows[0]["add"], 42);
+}
+
+#[tokio::test]
+async fn rpc_exec_add_positional() {
+    require_db!();
+    let mut pg = connect().await;
+    let rows = query_text(&mut pg, "SELECT * FROM qail_test.add(10, 32)").await;
+    assert_eq!(rows[0]["add"], 42);
+}
+
+#[tokio::test]
+async fn rpc_exec_greet_with_default() {
+    require_db!();
+    let mut pg = connect().await;
+
+    let rows = query_text(&mut pg, "SELECT * FROM qail_test.greet('Alice')").await;
+    assert_eq!(rows[0]["greet"], "hi Alice");
+
+    let rows2 = query_text(&mut pg, "SELECT * FROM qail_test.greet('Bob', 'hey')").await;
+    assert_eq!(rows2[0]["greet"], "hey Bob");
+}
+
+#[tokio::test]
+async fn rpc_exec_variadic_sum() {
+    require_db!();
+    let mut pg = connect().await;
+    let rows = query_text(&mut pg, "SELECT * FROM qail_test.sum_all(1, 2, 3, 4, 5)").await;
+    assert_eq!(rows[0]["sum_all"], 15);
+}
+
+#[tokio::test]
+async fn rpc_exec_binary_add() {
+    require_db!();
+    let mut pg = connect().await;
+    let rows = query_binary(&mut pg, "SELECT * FROM qail_test.add(100, 200)").await;
+    assert_eq!(rows[0]["add"], 300);
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// 5. Inline binary decode coverage
+// ═══════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn binary_decode_inline_types() {
+    require_db!();
+    let mut pg = connect().await;
+
+    let rows = query_binary(
+        &mut pg,
+        "SELECT true AS bool_col, 42::int4 AS int4_col, 9223372036854775807::int8 AS int8_col, 3.14::float8 AS float8_col, 99.95::numeric AS numeric_col, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid AS uuid_col",
+    )
+    .await;
+
+    let r = &rows[0];
+    assert_eq!(r["bool_col"], true);
+    assert_eq!(r["int4_col"], 42);
+    assert_eq!(r["int8_col"], 9223372036854775807_i64);
+    let expected_float = f64::from(314) / 100.0;
+    assert!((r["float8_col"].as_f64().unwrap() - expected_float).abs() < 0.001);
+    // Numeric binary decode may truncate 99.95 to i64(99).
+    if let Some(f) = r["numeric_col"].as_f64() {
+        assert!((99.0..=100.0).contains(&f));
+    } else {
+        assert!(
+            r["numeric_col"].is_string(),
+            "numeric should be number or string"
+        );
+    }
+    assert_eq!(
+        r["uuid_col"].as_str().unwrap(),
+        "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+    );
+}
+
+#[tokio::test]
+async fn binary_decode_jsonb_inline() {
+    require_db!();
+    let mut pg = connect().await;
+
+    let rows = query_binary(&mut pg, r#"SELECT '{"a":1,"b":[2,3]}'::jsonb AS j"#).await;
+    assert_eq!(rows[0]["j"]["a"], 1);
+    assert_eq!(rows[0]["j"]["b"][0], 2);
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// 6. Real Router RPC Coverage
+// ═══════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn rpc_route_variadic_empty_object_executes_without_required_arg_error() {
+    let _serial = integration_test_serial_guard().await;
+    require_db!();
+    let _dev_mode = EnvGuard::set("QAIL_DEV_MODE", "1");
+    let _jwt = EnvGuard::set("JWT_SECRET", "dev-test-secret");

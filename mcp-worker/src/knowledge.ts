@@ -595,3 +595,152 @@ function toolSearch(args: any): unknown {
 
     const limit = clampInt(args?.limit, 5, 1, 20);
     const snippetsOnly = args?.snippetsOnly !== false;
+    const filter: SearchFilter = {
+        kind: stringArray(args?.kind),
+        area: stringArray(args?.area),
+    };
+
+    const unknownKinds = (filter.kind ?? []).filter((k) => !KINDS.has(k));
+    const unknownAreas = (filter.area ?? []).filter((a) => !AREAS.has(a));
+
+    const terms = expandQuery(query);
+    const hits = search(query, filter, limit);
+
+    if (hits.length === 0) {
+        const notes: string[] = ["No matches for: " + query];
+        if (unknownKinds.length) {
+            notes.push("Unknown kind filter(s): " + unknownKinds.join(", ") + ". Available: " + [...KINDS.keys()].sort().join(", "));
+        }
+        if (unknownAreas.length) {
+            notes.push("Unknown area filter(s): " + unknownAreas.join(", ") + ". Available: " + [...AREAS.keys()].sort().join(", "));
+        }
+        notes.push("Try qail_map for the repo layout, or qail_syntax with no arguments to list every grammar construct.");
+        return toolText(notes.join("\n") + footer());
+    }
+
+    const lines: string[] = ["# qail_search: " + query, ""];
+    hits.forEach((hit, rank) => {
+        const chunk = CHUNKS[hit.idx];
+        lines.push("## " + (rank + 1) + ". " + chunk.title);
+        lines.push(
+            "id: " + chunk.id +
+            " | path: " + locationOf(chunk) +
+            " | kind: " + chunk.kind +
+            " | area: " + chunk.area +
+            " | " + chunk.tokens + " tokens" +
+            " | score " + hit.score.toFixed(2),
+        );
+        lines.push("");
+        lines.push(snippetsOnly ? snippet(chunk, terms) : fullContent(chunk));
+        lines.push("");
+    });
+
+    if (snippetsOnly) {
+        lines.push("Fetch any result in full with qail_doc { \"id\": \"<id>\" }.");
+    }
+
+    return toolText(lines.join("\n") + footer());
+}
+
+/* -------------------------------------------------------------------------- */
+/* Tool: qail_doc                                                             */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Path matching is deliberately forgiving. Agents cite documents by basename
+ * ("quickstart.md") far more often than by the full repo-relative path, and a
+ * strict match would turn a recoverable near-miss into a dead end.
+ */
+function resolvePath(path: string): number[] {
+    const wanted = path.toLowerCase().replace(/^\.?\//, "");
+    const exact = VISIBLE.filter((i) => CHUNKS[i].path.toLowerCase() === wanted);
+    if (exact.length) return exact;
+
+    const suffix = VISIBLE.filter((i) => CHUNKS[i].path.toLowerCase().endsWith(wanted));
+    if (suffix.length) return suffix;
+
+    return VISIBLE.filter((i) => CHUNKS[i].path.toLowerCase().includes(wanted));
+}
+
+function toolDoc(args: any): unknown {
+    const id = typeof args?.id === "string" ? args.id.trim() : "";
+    const path = typeof args?.path === "string" ? args.path.trim() : "";
+    const section = typeof args?.section === "string" ? args.section.trim().toLowerCase() : "";
+    const outline = args?.outline === true;
+
+    if (!id && !path) {
+        return toolError(
+            "qail_doc needs either `id` (from a qail_search result) or `path` (a repo-relative doc path, e.g. \"docs/src/reference/queries.md\").\n" +
+            "To discover either: call qail_search, or qail_map for the documentation tree.",
+        );
+    }
+
+    let indices: number[];
+    let label: string;
+
+    if (id) {
+        indices = VISIBLE.filter((i) => CHUNKS[i].id === id);
+        label = "id " + id;
+        if (indices.length === 0) {
+            const known = CHUNKS.some((c) => c.id === id);
+            return toolError(
+                known
+                    ? "Chunk " + id + " exists but teaches the legacy paren schema dialect and is intentionally not served. Use qail://core/schema-reference for the current brace dialect."
+                    : "No chunk with id " + id + ". Ids come from qail_search results and are not guessable; run qail_search first.",
+            );
+        }
+    } else {
+        indices = resolvePath(path);
+        label = "path " + path;
+        if (indices.length === 0) {
+            return toolError(
+                "No document matched path " + path + ". Paths are repo-relative (\"docs/src/...\", \"core/README.md\"). " +
+                "Call qail_map for the documentation tree or qail_search to locate the topic.",
+            );
+        }
+    }
+
+    if (section) {
+        const narrowed = indices.filter((i) => {
+            const chunk = CHUNKS[i];
+            const hay = (chunk.title + " " + (chunk.headingPath ?? []).join(" ")).toLowerCase();
+            return hay.includes(section);
+        });
+        if (narrowed.length === 0) {
+            const available = indices
+                .map((i) => CHUNKS[i].title)
+                .filter((t, n, all) => all.indexOf(t) === n)
+                .slice(0, 40);
+            return toolError(
+                "No section matching \"" + section + "\" in " + label + ". Sections present: " + available.join(" | "),
+            );
+        }
+        indices = narrowed;
+    }
+
+    // Preserve corpus order so a multi-chunk document reads top to bottom.
+    indices.sort((a, b) => a - b);
+
+    if (outline) {
+        const lines: string[] = ["# Outline: " + label, ""];
+        let totalTokens = 0;
+
+        // A basename like "quickstart.md" can resolve to more than one file.
+        // Interleaving their headings by corpus order produces an outline that
+        // reads as one incoherent document, so group under an explicit path.
+        const paths = [...new Set(indices.map((i) => CHUNKS[i].path))];
+        for (const path of paths) {
+            if (paths.length > 1) lines.push("## " + path);
+            for (const i of indices.filter((n) => CHUNKS[n].path === path)) {
+                const chunk = CHUNKS[i];
+                const depth = (chunk.headingPath ?? []).length;
+                totalTokens += chunk.tokens;
+                lines.push(
+                    "  ".repeat(depth) + "- " + chunk.title +
+                    "  (" + chunk.tokens + " tokens, id: " + chunk.id + ")",
+                );
+            }
+            if (paths.length > 1) lines.push("");
+        }
+        lines.push("");
+        lines.push(
