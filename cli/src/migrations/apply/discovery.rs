@@ -374,3 +374,98 @@ pub(crate) fn discover_migrations(
                     let sql_file = path.join(filename.replace(".qail", ".sql"));
                     if sql_file.exists() && !qail_file.exists() {
                         unsupported_sql.push(format!(
+                            "{}/{}",
+                            name_str,
+                            filename.replace(".qail", ".sql")
+                        ));
+                    }
+                    if qail_file.exists() {
+                        found_phased = true;
+                        migrations.push(MigrationFile {
+                            group_key: name_str.clone(),
+                            sort_key: format!("{}/{}", name_str, filename),
+                            display_name: format!("{}/{}", name_str, filename),
+                            path: qail_file,
+                            phase,
+                        });
+                    }
+                }
+
+                // Legacy subdirectory layout:
+                //   <dir>/up.qail + <dir>/down.qail
+                //
+                // If a group has phased files, those are authoritative and
+                // legacy up.qail is ignored. This keeps historical receipts
+                // visible without double-discovering migrated phased groups.
+                let qail_file = path.join("up.qail");
+                let sql_file = path.join("up.sql");
+                if sql_file.exists() && !qail_file.exists() {
+                    unsupported_sql.push(format!("{}/up.sql", name_str));
+                    continue;
+                }
+                if !found_phased && qail_file.exists() {
+                    migrations.push(MigrationFile {
+                        group_key: name_str.clone(),
+                        sort_key: format!("{}/up.qail", name_str),
+                        display_name: format!("{}/up.qail", name_str),
+                        path: qail_file,
+                        phase: detect_phase(&name_str),
+                    });
+                }
+            } else {
+                // Down direction: keep single rollback file
+                let qail_file = path.join(format!("{}.qail", suffix));
+                let sql_file = path.join(format!("{}.sql", suffix));
+                if sql_file.exists() && !qail_file.exists() {
+                    unsupported_sql.push(format!("{}/{}.sql", name_str, suffix));
+                    continue;
+                }
+                if qail_file.exists() {
+                    migrations.push(MigrationFile {
+                        group_key: name_str.clone(),
+                        sort_key: name_str.clone(),
+                        display_name: format!("{}/{}.qail", name_str, suffix),
+                        path: qail_file,
+                        phase: detect_phase(&name_str),
+                    });
+                }
+            }
+        } else if path.is_file() {
+            // Flat layout: NNN_name.up.qail / NNN_name.down.qail
+            let flat_suffix = format!(".{}.qail", suffix);
+            if name_str.ends_with(&flat_suffix) {
+                let group_name = name_str.trim_end_matches(&flat_suffix);
+                migrations.push(MigrationFile {
+                    group_key: normalize_group_key(group_name),
+                    sort_key: name_str.clone(),
+                    display_name: name_str.clone(),
+                    path,
+                    phase: detect_phase(&name_str),
+                });
+            } else if name_str.ends_with(&format!(".{}.sql", suffix)) {
+                unsupported_sql.push(name_str);
+            }
+        }
+    }
+
+    if !unsupported_sql.is_empty() {
+        return Err(anyhow!(
+            ".sql migrations are not supported; convert to .qail: {}",
+            unsupported_sql.join(", ")
+        ));
+    }
+
+    // Sort by group key + phase order to enforce expand -> backfill -> contract for UP.
+    // For DOWN, execute in reverse discovery order so latest groups roll back first.
+    migrations.sort_by(|a, b| {
+        a.group_key
+            .cmp(&b.group_key)
+            .then_with(|| phase_rank(a.phase).cmp(&phase_rank(b.phase)))
+            .then_with(|| a.sort_key.cmp(&b.sort_key))
+    });
+    if matches!(direction, MigrateDirection::Down) {
+        migrations.reverse();
+    }
+
+    Ok(migrations)
+}

@@ -1064,3 +1064,122 @@ mod tests {
         use crate::ast::SortOrder;
         use crate::transpiler::ToSql;
 
+        let query = Qail::typed(Users)
+            .join_related(Posts)
+            .column("email")
+            .filter("age", crate::ast::Operator::Gt, 18)
+            .order_by("created_at", SortOrder::Desc)
+            .limit(10)
+            .build();
+
+        let sql = query.to_sql();
+        assert!(sql.contains("LEFT JOIN posts"), "join");
+        assert!(sql.contains("email"), "column");
+        assert!(sql.contains("age"), "filter");
+        assert!(sql.contains("LIMIT 10"), "limit");
+    }
+
+    // =========================================================================
+    // RLS Proof Witness Tests
+    // =========================================================================
+
+    #[test]
+    fn test_rls_query_with_proof() {
+        use crate::rls::RlsContext;
+        use crate::transpiler::ToSql;
+
+        let ctx = RlsContext::tenant("tenant-123");
+        // The real test is that this COMPILES — Orders requires RLS proof
+        let query = Qail::typed(Orders)
+            .column("id")
+            .column("total")
+            .with_rls(&ctx)
+            .expect("rls should apply")
+            .build();
+
+        let sql = query.to_sql();
+        assert!(sql.contains("orders"), "Should query orders table");
+        assert!(sql.contains("id"), "Should have id column");
+    }
+
+    #[test]
+    fn test_rls_query_chaining_after_proof() {
+        use crate::ast::SortOrder;
+        use crate::rls::RlsContext;
+        use crate::transpiler::ToSql;
+
+        let ctx = RlsContext::tenant("tenant-456");
+        // The real test: chaining after .with_rls() still works
+        let query = Qail::typed(Orders)
+            .column("id")
+            .with_rls(&ctx)
+            .expect("rls should apply")
+            .column("status")
+            .filter("status", crate::ast::Operator::Eq, "active")
+            .order_by("created_at", SortOrder::Desc)
+            .limit(10)
+            .build();
+
+        let sql = query.to_sql();
+        assert!(sql.contains("orders"), "table");
+        assert!(sql.contains("status"), "filter");
+        assert!(sql.contains("LIMIT 10"), "limit");
+    }
+
+    #[test]
+    fn test_rls_query_supports_typed_columns_and_typed_filter() {
+        use crate::ast::Operator;
+        use crate::rls::RlsContext;
+        use crate::transpiler::ToSql;
+
+        let status: TypedColumn<String> = TypedColumn::new("orders", "status");
+        let total: TypedColumn<i64> = TypedColumn::new("orders", "total");
+
+        let ctx = RlsContext::tenant("tenant-typed");
+        let query = Qail::typed(Orders)
+            .with_rls(&ctx)
+            .expect("rls should apply")
+            .typed_columns(vec![status])
+            .typed_filter(total, Operator::Gt, 100_i64)
+            .build();
+
+        let sql = query.to_sql();
+        assert!(sql.contains("orders"), "table");
+        assert!(sql.contains("status"), "typed columns");
+        assert!(sql.contains("total"), "typed filter");
+    }
+
+    #[test]
+    fn test_non_rls_table_builds_directly() {
+        use crate::transpiler::ToSql;
+
+        // Users has DirectBuild — .build() works without RLS
+        let query = Qail::typed(Users).column("email").build();
+
+        let sql = query.to_sql();
+        assert!(sql.contains("users"), "Should build directly");
+    }
+
+    #[test]
+    fn test_super_admin_bypasses_rls() {
+        use crate::rls::RlsContext;
+        use crate::transpiler::ToSql;
+
+        // Super admin — RLS injection is a no-op but proof still required
+        let token = crate::rls::SuperAdminToken::for_system_process("test_super_admin_bypass");
+        let ctx = RlsContext::super_admin(token);
+        let query = Qail::typed(Orders)
+            .column("id")
+            .with_rls(&ctx)
+            .expect("super admin rls should no-op")
+            .build();
+
+        let sql = query.to_sql();
+        assert!(sql.contains("orders"), "Should query orders");
+        // Super admin should NOT inject tenant_id filter
+    }
+
+    // NOTE: The following should NOT compile — proving compile-time safety:
+    // Qail::typed(Users).join_related(Products)  // ERROR: Users: RelatedTo<Products> not satisfied
+    // Qail::typed(Orders).build()                // ERROR: Orders does not impl DirectBuild
+}

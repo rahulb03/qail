@@ -571,3 +571,117 @@ pub fn validate_ast(cmd: &Qail) -> Result<(), SanitizeError> {
         check_ident("from_source.alias", source.alias())?;
         for column in source.column_alias_list() {
             check_ident("from_source.column_alias", column)?;
+        }
+        match source {
+            crate::ast::FromSource::Subquery { query, .. } => validate_ast(query)?,
+            crate::ast::FromSource::Function { name, args, .. } => {
+                check_ident("from_source.function", name)?;
+                check_function_args("from_source", args)?;
+            }
+        }
+    }
+
+    // ── Columns ──────────────────────────────────────────────────────
+    for (i, col) in cmd.columns.iter().enumerate() {
+        check_expr(&format!("columns[{i}]"), col)?;
+    }
+
+    // ── Table Constraints ────────────────────────────────────────────
+    for (i, constraint) in cmd.table_constraints.iter().enumerate() {
+        match constraint {
+            TableConstraint::Unique(cols) | TableConstraint::PrimaryKey(cols) => {
+                for col in cols {
+                    check_ident(&format!("table_constraints[{i}].column"), col)?;
+                }
+            }
+            TableConstraint::TemporalKey {
+                name,
+                columns,
+                period,
+                ..
+            } => {
+                if let Some(name) = name {
+                    check_ident(&format!("table_constraints[{i}].name"), name)?;
+                }
+                for col in columns {
+                    check_ident(&format!("table_constraints[{i}].column"), col)?;
+                }
+                check_ident(&format!("table_constraints[{i}].period"), period)?;
+            }
+            TableConstraint::ForeignKey {
+                name,
+                columns,
+                ref_table,
+                ref_columns,
+                period: _,
+                on_delete,
+                on_update,
+                deferrable,
+                options,
+            } => {
+                if let Some(name) = name {
+                    check_ident(&format!("table_constraints[{i}].name"), name)?;
+                }
+                for col in columns {
+                    check_ident(&format!("table_constraints[{i}].column"), col)?;
+                }
+                for col in &options.on_delete_columns {
+                    check_ident(&format!("table_constraints[{i}].on_delete_column"), col)?;
+                }
+                check_ident(&format!("table_constraints[{i}].ref_table"), ref_table)?;
+                for col in ref_columns {
+                    check_ident(&format!("table_constraints[{i}].ref_column"), col)?;
+                }
+                if let Some(action) = on_delete {
+                    check_fk_action(&format!("table_constraints[{i}].on_delete"), action)?;
+                }
+                if let Some(action) = on_update {
+                    check_fk_action(&format!("table_constraints[{i}].on_update"), action)?;
+                }
+                if let Some(clause) = deferrable {
+                    check_fk_deferrable(&format!("table_constraints[{i}].deferrable"), clause)?;
+                }
+            }
+            TableConstraint::Check { name, expr, .. } => {
+                if let Some(name) = name {
+                    check_ident(&format!("table_constraints[{i}].name"), name)?;
+                }
+                check_sql_expr_fragment(&format!("table_constraints[{i}].check"), expr)?;
+            }
+            TableConstraint::Exclude { name, definition } => {
+                check_ident(&format!("table_constraints[{i}].name"), name)?;
+                check_sql_expr_fragment(&format!("table_constraints[{i}].exclude"), definition)?;
+            }
+        }
+    }
+
+    // ── Joins ────────────────────────────────────────────────────────
+    for (i, join) in cmd.joins.iter().enumerate() {
+        check_table_ref(&format!("joins[{i}].table"), &join.table)?;
+        if let Some(ref conditions) = join.on {
+            for cond in conditions {
+                check_expr(&format!("joins[{i}].on"), &cond.left)?;
+                check_value(&format!("joins[{i}].on"), &cond.value)?;
+            }
+        }
+    }
+
+    // ── Cages (filters, sorts, etc.) ─────────────────────────────────
+    for cage in &cmd.cages {
+        for cond in &cage.conditions {
+            check_expr("cage.condition.left", &cond.left)?;
+            check_value("cage.condition.value", &cond.value)?;
+        }
+    }
+
+    // ── CTEs ─────────────────────────────────────────────────────────
+    for cte in &cmd.ctes {
+        check_ident("cte.name", &cte.name)?;
+        for col in &cte.columns {
+            check_ident("cte.column", col)?;
+        }
+        validate_ast(&cte.base_query)?;
+        if let Some(ref rq) = cte.recursive_query {
+            validate_ast(rq)?;
+        }
+        if let Some(search) = &cte.search {

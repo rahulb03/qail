@@ -328,3 +328,114 @@ fn maybe_failpoint_override(name: &str, failpoint_override: Option<&str>) -> Res
     };
     if spec
         .split(',')
+        .map(str::trim)
+        .any(|token| token == "*" || token.eq_ignore_ascii_case(name))
+    {
+        bail!("Injected failpoint triggered: {}", name);
+    }
+    Ok(())
+}
+
+fn normalize_target_version(to_version: &str) -> Option<&str> {
+    let trimmed = to_version.trim();
+    if trimmed.eq_ignore_ascii_case("base")
+        || trimmed.eq_ignore_ascii_case("root")
+        || trimmed == "0"
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+#[derive(Debug)]
+struct RollbackPlan {
+    groups_to_rollback: Vec<String>,
+    versions_to_delete: Vec<String>,
+}
+
+fn plan_rollbacks(
+    applied_versions: &[String],
+    up_group_by_version: &HashMap<String, String>,
+    target: Option<&str>,
+) -> Result<RollbackPlan> {
+    let target_idx = match target {
+        Some(target_version) => Some(
+            applied_versions
+                .iter()
+                .position(|v| v == target_version)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Target version '{}' is not currently applied",
+                        target_version
+                    )
+                })?,
+        ),
+        None => None,
+    };
+
+    if let Some(idx) = target_idx {
+        let target_group = up_group_by_version
+            .get(&applied_versions[idx])
+            .ok_or_else(|| {
+                anyhow!(
+                    "Missing group metadata for target '{}'",
+                    applied_versions[idx]
+                )
+            })?;
+        let has_newer_same_group = applied_versions[idx + 1..].iter().any(|v| {
+            up_group_by_version
+                .get(v)
+                .is_some_and(|group| group == target_group)
+        });
+        if has_newer_same_group {
+            bail!(
+                "Target version '{}' is not at a rollback boundary for group '{}'. \
+                 Choose the latest applied phase for that group, or roll back to an older group.",
+                applied_versions[idx],
+                target_group
+            );
+        }
+    }
+
+    let first_idx_to_remove = target_idx.map_or(0, |idx| idx + 1);
+    let versions_to_delete = applied_versions[first_idx_to_remove..].to_vec();
+
+    let mut groups_to_rollback = Vec::<String>::new();
+    let mut seen_groups = HashSet::<String>::new();
+    for version in versions_to_delete.iter().rev() {
+        let Some(group) = up_group_by_version.get(version) else {
+            bail!(
+                "Missing group metadata for applied version '{}'. Reconcile migration files.",
+                version
+            );
+        };
+        if seen_groups.insert(group.clone()) {
+            groups_to_rollback.push(group.clone());
+        }
+    }
+
+    Ok(RollbackPlan {
+        groups_to_rollback,
+        versions_to_delete,
+    })
+}
+
+fn index_down_by_group(down: &[MigrationFile]) -> Result<HashMap<String, MigrationFile>> {
+    let mut index = HashMap::<String, MigrationFile>::new();
+    for mig in down {
+        if index.insert(mig.group_key.clone(), mig.clone()).is_some() {
+            bail!(
+                "Ambiguous rollback mapping: multiple down migrations for group '{}'",
+                mig.group_key
+            );
+        }
+    }
+    Ok(index)
+}
+
+fn ensure_up_has_down_pairing(up: &[MigrationFile], down: &[MigrationFile]) -> Result<()> {
+    if up.is_empty() {
+        return Ok(());
+    }
+    let down_index = index_down_by_group(down)?;
