@@ -352,3 +352,121 @@ impl PgEncoder {
     ) -> Result<BytesMut, EncodeError> {
         Self::validate_format_codes(param_format, result_format)?;
         if Self::has_nul(portal) || Self::has_nul(statement) {
+            return Err(EncodeError::NullByte);
+        }
+        if params.len() > i16::MAX as usize {
+            return Err(EncodeError::TooManyParameters(params.len()));
+        }
+
+        let mut buf = BytesMut::new();
+
+        // Message type 'B'
+        buf.extend_from_slice(b"B");
+
+        let mut content = Vec::new();
+
+        // Portal name (null-terminated)
+        content.extend_from_slice(portal.as_bytes());
+        content.push(0);
+
+        // Statement name (null-terminated)
+        content.extend_from_slice(statement.as_bytes());
+        content.push(0);
+
+        // Parameter format codes
+        Self::encode_param_formats_vec(&mut content, param_format);
+
+        // Parameter count
+        let param_count = Self::usize_to_i16(params.len())?;
+        content.extend_from_slice(&param_count.to_be_bytes());
+
+        // Parameters
+        for param in params {
+            match param {
+                None => {
+                    // NULL: length = -1
+                    content.extend_from_slice(&(-1i32).to_be_bytes());
+                }
+                Some(data) => {
+                    let data_len = Self::usize_to_i32(data.len())?;
+                    content.extend_from_slice(&data_len.to_be_bytes());
+                    content.extend_from_slice(data);
+                }
+            }
+        }
+
+        // Result format codes: default text (count=0) or explicit code.
+        Self::encode_result_formats_vec(&mut content, result_format);
+
+        // Length
+        let len = Self::content_len_to_wire_len(content.len())?;
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(&content);
+
+        Ok(buf)
+    }
+
+    /// Fallible Execute message encoder.
+    pub fn try_encode_execute(portal: &str, max_rows: i32) -> Result<BytesMut, EncodeError> {
+        if Self::has_nul(portal) {
+            return Err(EncodeError::NullByte);
+        }
+        if max_rows < 0 {
+            return Err(EncodeError::InvalidMaxRows(max_rows));
+        }
+
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(b"E");
+
+        let mut content = Vec::new();
+        content.extend_from_slice(portal.as_bytes());
+        content.push(0);
+        content.extend_from_slice(&max_rows.to_be_bytes());
+
+        let len = Self::content_len_to_wire_len(content.len())?;
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(&content);
+        Ok(buf)
+    }
+
+    /// Fallible Describe message encoder.
+    pub fn try_encode_describe(is_portal: bool, name: &str) -> Result<BytesMut, EncodeError> {
+        if Self::has_nul(name) {
+            return Err(EncodeError::NullByte);
+        }
+
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(b"D");
+
+        let mut content = Vec::new();
+        content.push(if is_portal { b'P' } else { b'S' });
+        content.extend_from_slice(name.as_bytes());
+        content.push(0);
+
+        let len = Self::content_len_to_wire_len(content.len())?;
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(&content);
+        Ok(buf)
+    }
+
+    /// Encode a complete extended query pipeline (OPTIMIZED).
+    /// This combines Parse + Bind + Execute + Sync in a single buffer.
+    /// Zero intermediate allocations - writes directly to pre-sized BytesMut.
+    pub fn encode_extended_query(
+        sql: &str,
+        params: &[Option<Vec<u8>>],
+    ) -> Result<BytesMut, EncodeError> {
+        Self::encode_extended_query_with_result_format(sql, params, Self::FORMAT_TEXT)
+    }
+
+    /// Encode a complete extended query pipeline with explicit result format.
+    ///
+    /// `result_format` is PostgreSQL wire format code: `0 = text`, `1 = binary`.
+    pub fn encode_extended_query_with_result_format(
+        sql: &str,
+        params: &[Option<Vec<u8>>],
+        result_format: i16,
+    ) -> Result<BytesMut, EncodeError> {
+        Self::encode_extended_query_with_formats(sql, params, Self::FORMAT_TEXT, result_format)
+    }
+

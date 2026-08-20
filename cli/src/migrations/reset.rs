@@ -108,3 +108,113 @@ pub async fn migrate_reset(
 
         for (i, cmd) in drop_cmds.iter().enumerate() {
             print!("    [{}] {} ", i + 1, format!("{:?}", cmd.action).red());
+            match driver.execute(cmd).await {
+                Ok(_) => println!("{}", "✓".green()),
+                Err(e) => {
+                    println!("{}", "✗".red());
+                    let _ = driver.rollback().await;
+                    anyhow::bail!("Drop failed at step {}: {}", i + 1, e);
+                }
+            }
+        }
+    }
+
+    // === Phase 2: Clear migration history ===
+    println!("  {} Clearing migration history...", "⊘".yellow());
+    if history_table_exists {
+        let clear_cmd = qail_core::prelude::Qail::del("_qail_migrations");
+        match driver.execute(&clear_cmd).await {
+            Ok(_) => println!("  {} Cleared migration history", "✓".green()),
+            Err(e) => {
+                let _ = driver.rollback().await;
+                anyhow::bail!(
+                    "Failed to clear migration history (stale rows may cause drift): {}",
+                    e
+                );
+            }
+        }
+    } else {
+        println!("  {} No migration history to clear", "○".dimmed());
+    }
+
+    let mut recorded_version = None;
+
+    // === Phase 3: CREATE everything ===
+    if create_cmds.is_empty() {
+        println!("  {} No objects to create", "○".dimmed());
+    } else {
+        println!(
+            "\n  {} Creating {} object(s)...",
+            "↑".green(),
+            create_cmds.len()
+        );
+
+        // Capture start time before create phase for accurate receipts
+        let started_ms = now_epoch_ms();
+
+        for (i, cmd) in create_cmds.iter().enumerate() {
+            print!("    [{}] {} ", i + 1, format!("{:?}", cmd.action).green());
+            match driver.execute(cmd).await {
+                Ok(_) => println!("{}", "✓".green()),
+                Err(e) => {
+                    println!("{}", "✗".red());
+                    let _ = driver.rollback().await;
+                    anyhow::bail!("Create failed at step {}: {}", i + 1, e);
+                }
+            }
+        }
+
+        // Record migration
+        if let Err(e) = ensure_migration_table(&mut driver).await {
+            let _ = driver.rollback().await;
+            return Err(anyhow::anyhow!(
+                "Failed to bootstrap migration table: {}",
+                e
+            ));
+        }
+
+        let version = crate::time::timestamp_version();
+        let name = format!("reset_{}", version);
+        let checksum = crate::time::md5_hex(&target_content);
+        let finished_ms = now_epoch_ms();
+        let receipt = MigrationReceipt {
+            version: version.clone(),
+            name: name.clone(),
+            checksum,
+            sql_up: "-- reset migration".to_string(),
+            git_sha: runtime_git_sha(),
+            qail_version: env!("CARGO_PKG_VERSION").to_string(),
+            actor: runtime_actor(),
+            started_at_ms: Some(started_ms),
+            finished_at_ms: Some(finished_ms),
+            duration_ms: Some(finished_ms.saturating_sub(started_ms)),
+            affected_rows_est: None,
+            risk_summary: Some(format!(
+                "source=reset;drop_cmds={};create_cmds={}",
+                drop_cmds.len(),
+                create_cmds.len()
+            )),
+            shadow_checksum: None,
+        };
+        if let Err(e) = write_migration_receipt(&mut driver, &receipt).await {
+            let _ = driver.rollback().await;
+            return Err(anyhow::anyhow!("Failed to record migration: {}", e));
+        }
+        recorded_version = Some(version);
+    }
+
+    driver
+        .commit()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to commit reset transaction: {}", e))?;
+
+    if let Some(version) = recorded_version {
+        println!(
+            "\n  {} Recorded as migration: {}",
+            "✓".green(),
+            version.white()
+        );
+    }
+
+    println!(
+        "\n{} Database reset to {} successfully",
