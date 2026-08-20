@@ -194,3 +194,102 @@ fn scan_rust_string_literals(source: &str) -> Vec<StringLiteralMatch> {
         if starts_with(bytes, i, b"/*") {
             i += 2;
             let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if starts_with(bytes, i, b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if starts_with(bytes, i, b"*/") {
+                    depth = depth.saturating_sub(1);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        if let Some((prefix_start, content_start, hashes)) = raw_string_prefix(bytes, i) {
+            if let Some(end_quote) = find_raw_string_end(bytes, content_start, hashes) {
+                let end_offset = end_quote + 1 + hashes;
+                if let Some(raw) = source.get(content_start..end_quote) {
+                    out.push(StringLiteralMatch {
+                        start_offset: prefix_start,
+                        end_offset,
+                        value: raw.to_string(),
+                    });
+                }
+                i = end_offset;
+                continue;
+            }
+            break;
+        }
+
+        if bytes[i] == b'"' || starts_with(bytes, i, b"b\"") {
+            let start_offset = i;
+            let quote_offset = if bytes[i] == b'"' { i } else { i + 1 };
+            let mut j = quote_offset + 1;
+
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j = (j + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[j] == b'"' {
+                    let end_offset = j + 1;
+                    if let Some(raw) = source.get(quote_offset + 1..j) {
+                        out.push(StringLiteralMatch {
+                            start_offset,
+                            end_offset,
+                            value: unescape_rust_string(raw),
+                        });
+                    }
+                    i = end_offset;
+                    break;
+                }
+                j += 1;
+            }
+
+            if j >= bytes.len() {
+                break;
+            }
+            continue;
+        }
+
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+
+    out
+}
+
+fn starts_with(haystack: &[u8], idx: usize, needle: &[u8]) -> bool {
+    haystack
+        .get(idx..idx.saturating_add(needle.len()))
+        .is_some_and(|s| s == needle)
+}
+
+fn raw_string_prefix(bytes: &[u8], idx: usize) -> Option<(usize, usize, usize)> {
+    if bytes.get(idx).copied() == Some(b'r') {
+        let mut j = idx + 1;
+        while bytes.get(j).copied() == Some(b'#') {
+            j += 1;
+        }
+        if bytes.get(j).copied() == Some(b'"') {
+            let hashes = j - (idx + 1);
+            return Some((idx, j + 1, hashes));
+        }
