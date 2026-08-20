@@ -355,3 +355,122 @@ fn canonical_raw_type(raw: &str) -> String {
         }
     }
     lower
+}
+
+// ── Sequences ───────────────────────────────────────────────────────────
+
+/// One sequence in the pulled namespace with its settings and owner.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SequenceCatalog {
+    pub name: String,
+    /// `smallint`, `integer`, or `bigint`.
+    pub type_name: &'static str,
+    pub start: i64,
+    pub increment: i64,
+    pub min_value: i64,
+    pub max_value: i64,
+    pub cache: i64,
+    pub cycle: bool,
+    /// Owning `(table, column)` via OWNED BY or identity, in the pulled namespace.
+    pub owner: Option<(String, String)>,
+    /// Owner table outside the pulled namespace (`schema.table.column`).
+    pub foreign_owner: Option<String>,
+    /// Identity sequence (pg_depend deptype 'i').
+    pub identity: bool,
+}
+
+fn sequence_type_bounds(type_name: &str) -> (i64, i64) {
+    match type_name {
+        "smallint" => (i16::MIN as i64, i16::MAX as i64),
+        "integer" => (i32::MIN as i64, i32::MAX as i64),
+        _ => (i64::MIN, i64::MAX),
+    }
+}
+
+impl SequenceCatalog {
+    /// Options that differ from PostgreSQL's defaults for this type and increment.
+    pub(crate) fn non_default_options(&self) -> IdentityOptions {
+        let (type_min, type_max) = sequence_type_bounds(self.type_name);
+        let ascending = self.increment > 0;
+        let default_min = if ascending { 1 } else { type_min };
+        let default_max = if ascending { type_max } else { -1 };
+        let default_start = if ascending {
+            self.min_value
+        } else {
+            self.max_value
+        };
+        IdentityOptions {
+            start: (self.start != default_start).then_some(self.start),
+            increment: (self.increment != 1).then_some(self.increment),
+            min_value: (self.min_value != default_min).then_some(self.min_value),
+            max_value: (self.max_value != default_max).then_some(self.max_value),
+            cache: (self.cache != 1).then_some(self.cache),
+            cycle: self.cycle,
+        }
+    }
+
+    /// The sequence `serial`/`bigserial` creates for `column_type`
+    /// (`integer`/`bigint`): default name, settings, and OWNED BY its column.
+    pub(crate) fn is_plain_serial_for(&self, column_type: &str) -> bool {
+        let Some((table, column)) = &self.owner else {
+            return false;
+        };
+        !self.identity
+            && matches!(column_type, "integer" | "bigint")
+            && self.type_name == column_type
+            && self.name == format!("{table}_{column}_seq")
+            && self.non_default_options().is_empty()
+    }
+}
+
+/// Read every sequence in `namespace_oid` with settings and ownership.
+pub(crate) async fn fetch_sequence_catalog(
+    driver: &mut PgDriver,
+    namespace_oid: &str,
+) -> Result<Vec<SequenceCatalog>> {
+    let seq_cmd = Qail::get("pg_catalog.pg_sequence")
+        .table_alias("q")
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class s",
+            "s.oid",
+            "q.seqrelid",
+        )
+        .columns([
+            "s.relname",
+            "s.oid",
+            "q.seqtypid",
+            "q.seqstart",
+            "q.seqincrement",
+            "q.seqmax",
+            "q.seqmin",
+            "q.seqcache",
+            "q.seqcycle",
+        ])
+        .filter("s.relnamespace", Operator::Eq, namespace_oid.to_string());
+    let seq_rows = driver
+        .fetch_all(&seq_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query sequence settings: {}", e))?;
+
+    let dep_cmd = Qail::get("pg_catalog.pg_depend")
+        .table_alias("d")
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class t",
+            "t.oid",
+            "d.refobjid",
+        )
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_namespace tn",
+            "tn.oid",
+            "t.relnamespace",
+        )
+        .inner_join_conds(
+            "pg_catalog.pg_attribute a",
+            vec![
+                join_eq("a.attrelid", "d.refobjid"),
+                join_eq("a.attnum", "d.refobjsubid"),
+            ],
+        )
