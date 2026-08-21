@@ -277,3 +277,96 @@ def print_report(results: dict[str, list[dict]], incomplete: dict[str, list[dict
     print(f"  {'─' * 54}")
     print(f"  {BOLD}{'TOTAL':<18} {grand_total:>8} {grand_incomplete:>11}{RESET}\n")
 
+    if brief:
+        return
+
+    # ── Per-crate breakdown ──
+    for short_name, pkg_name in CRATES.items():
+        missing = results.get(short_name, [])
+        inc = incomplete.get(short_name, [])
+
+        if not missing and not inc:
+            continue
+
+        print(f"\n{BOLD}{CYAN}── {pkg_name} ──{RESET}")
+
+        if missing:
+            # Group by file
+            by_file: dict[str, list[dict]] = defaultdict(list)
+            for item in missing:
+                by_file[item["file"]].append(item)
+
+            # Group by type
+            by_type = Counter(item["type"] for item in missing)
+
+            print(f"\n  {BOLD}Missing by file:{RESET}")
+            for f, items in sorted(by_file.items(), key=lambda x: -len(x[1])):
+                print(f"    {YELLOW}{len(items):>3}{RESET}  {f}")
+                if not brief:
+                    for item in items[:5]:
+                        name = item.get("name", "?")
+                        print(f"         {DIM}L{item['line']}: {item['type']} `{name}`{RESET}")
+                    if len(items) > 5:
+                        print(f"         {DIM}... and {len(items) - 5} more{RESET}")
+
+            print(f"\n  {BOLD}Missing by type:{RESET}")
+            for typ, cnt in by_type.most_common():
+                print(f"    {cnt:>3}  {typ}")
+
+        if inc:
+            print(f"\n  {BOLD}Incomplete docs:{RESET}")
+            for item in inc[:10]:
+                issues_str = ", ".join(item["issues"])
+                print(f"    {YELLOW}{item['file']}:{item['line']}{RESET} `{item['name']}` — {issues_str}")
+            if len(inc) > 10:
+                print(f"    {DIM}... and {len(inc) - 10} more{RESET}")
+
+    print()
+
+
+def save_baseline(results: dict[str, list[dict]]):
+    """Save current state as a baseline for future diff comparisons."""
+    baseline = {
+        "timestamp": datetime.now().isoformat(),
+        "crates": {},
+    }
+    for short_name, items in results.items():
+        by_file = Counter(i["file"] for i in items)
+        by_type = Counter(i["type"] for i in items)
+        baseline["crates"][short_name] = {
+            "total": len(items),
+            "by_file": dict(by_file),
+            "by_type": dict(by_type),
+        }
+
+    BASELINE_PATH.write_text(json.dumps(baseline, indent=2) + "\n")
+    print(f"{GREEN}✓ Baseline saved to {BASELINE_PATH}{RESET}")
+
+
+def print_diff(results: dict[str, list[dict]]):
+    """Compare current state with saved baseline."""
+    if not BASELINE_PATH.exists():
+        print(f"{RED}No baseline found. Run with --save first.{RESET}")
+        return
+
+    baseline = json.loads(BASELINE_PATH.read_text())
+    ts = baseline.get("timestamp", "unknown")
+    print(f"\n{BOLD}Comparing with baseline from {ts}{RESET}\n")
+
+    print(f"  {BOLD}{'Crate':<18} {'Baseline':>9} {'Current':>9} {'Delta':>8}{RESET}")
+    print(f"  {'─' * 46}")
+
+    total_before = 0
+    total_after = 0
+
+    for short_name, pkg_name in CRATES.items():
+        current = len(results.get(short_name, []))
+        prev = baseline.get("crates", {}).get(short_name, {}).get("total", 0)
+        delta = current - prev
+
+        total_before += prev
+        total_after += current
+
+        if delta < 0:
+            delta_str = f"{GREEN}{delta:>+8}{RESET}"
+        elif delta > 0:

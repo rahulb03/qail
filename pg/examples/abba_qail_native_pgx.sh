@@ -221,3 +221,115 @@ for workload in ${WORKLOADS}; do
     qail_rs_p50_runs=()
     qail_rs_p95_runs=()
     qail_rs_p99_runs=()
+    pgx_p50_runs=()
+    pgx_p95_runs=()
+    pgx_p99_runs=()
+
+    for ((i = 0; i < ROUNDS; i++)); do
+      case "${#active_runners[@]}" in
+        1)
+          order=("${active_runners[0]}")
+          ;;
+        2)
+          case $((i % 2)) in
+            0) order=("${active_runners[0]}" "${active_runners[1]}") ;;
+            1) order=("${active_runners[1]}" "${active_runners[0]}") ;;
+          esac
+          ;;
+        *)
+          echo "unsupported runner count: ${#active_runners[@]}" >&2
+          exit 1
+          ;;
+      esac
+
+      order_desc="$(printf '%s -> ' "${order[@]}")"
+      order_desc="${order_desc% -> }"
+      echo "    Round $((i + 1)) (${order_desc})"
+
+      unset pgx_qps qail_rs_qps
+      unset pgx_p50 pgx_p95 pgx_p99 qail_rs_p50 qail_rs_p95 qail_rs_p99
+      for runner in "${order[@]}"; do
+        output="$(run_once "${runner}" "${mode}" "${workload}")"
+        if [[ "${mode}" == "latency" ]]; then
+          IFS=, read -r p50 p95 p99 _avg <<<"${output}"
+          case "${runner}" in
+            pgx)
+              pgx_p50="${p50}"
+              pgx_p95="${p95}"
+              pgx_p99="${p99}"
+              pgx_p50_runs+=("${p50}")
+              pgx_p95_runs+=("${p95}")
+              pgx_p99_runs+=("${p99}")
+              ;;
+            qail_rs)
+              qail_rs_p50="${p50}"
+              qail_rs_p95="${p95}"
+              qail_rs_p99="${p99}"
+              qail_rs_p50_runs+=("${p50}")
+              qail_rs_p95_runs+=("${p95}")
+              qail_rs_p99_runs+=("${p99}")
+              ;;
+          esac
+        else
+          qps="${output}"
+          case "${runner}" in
+            pgx)
+              pgx_qps="${qps}"
+              pgx_runs+=("${qps}")
+              ;;
+            qail_rs)
+              qail_rs_qps="${qps}"
+              qail_rs_runs+=("${qps}")
+              ;;
+          esac
+        fi
+      done
+
+      if [[ "${mode}" == "latency" ]]; then
+        for runner in "${active_runners[@]}"; do
+          case "${runner}" in
+            pgx) printf "      pgx      : p50=%8.3f ms | p95=%8.3f ms | p99=%8.3f ms\n" "${pgx_p50}" "${pgx_p95}" "${pgx_p99}" ;;
+            qail_rs) printf "      qail-rs  : p50=%8.3f ms | p95=%8.3f ms | p99=%8.3f ms\n" "${qail_rs_p50}" "${qail_rs_p95}" "${qail_rs_p99}" ;;
+          esac
+        done
+      else
+        for runner in "${active_runners[@]}"; do
+          case "${runner}" in
+            pgx) printf "      pgx      : %8.0f q/s\n" "${pgx_qps}" ;;
+            qail_rs) printf "      qail-rs  : %8.0f q/s\n" "${qail_rs_qps}" ;;
+          esac
+        done
+      fi
+    done
+
+    if [[ "${mode}" == "latency" ]]; then
+      unset pgx_p50_median pgx_p99_median qail_rs_p50_median qail_rs_p99_median
+      if [[ "${#pgx_p50_runs[@]}" -gt 0 ]]; then
+        pgx_p50_median="$(calc_median "${pgx_p50_runs[@]}")"
+        pgx_p99_median="$(calc_median "${pgx_p99_runs[@]}")"
+      fi
+      if [[ "${#qail_rs_p50_runs[@]}" -gt 0 ]]; then
+        qail_rs_p50_median="$(calc_median "${qail_rs_p50_runs[@]}")"
+        qail_rs_p99_median="$(calc_median "${qail_rs_p99_runs[@]}")"
+      fi
+
+      print_latency_summary "pgx" pgx_p50_runs pgx_p95_runs pgx_p99_runs
+      print_latency_summary "qail-rs" qail_rs_p50_runs qail_rs_p95_runs qail_rs_p99_runs
+      print_delta_summary "delta p50 (qail-rs vs pgx, median)" "${qail_rs_p50_median:-}" "${pgx_p50_median:-}"
+      print_delta_summary "delta p99 (qail-rs vs pgx, median)" "${qail_rs_p99_median:-}" "${pgx_p99_median:-}"
+    else
+      unset pgx_median qail_rs_median
+      if [[ "${#pgx_runs[@]}" -gt 0 ]]; then
+        pgx_median="$(calc_median "${pgx_runs[@]}")"
+      fi
+      if [[ "${#qail_rs_runs[@]}" -gt 0 ]]; then
+        qail_rs_median="$(calc_median "${qail_rs_runs[@]}")"
+      fi
+
+      print_runner_summary "pgx" pgx_runs
+      print_runner_summary "qail-rs" qail_rs_runs
+      print_delta_summary "delta (qail-rs vs pgx, median)" "${qail_rs_median:-}" "${pgx_median:-}"
+    fi
+    echo
+  done
+done

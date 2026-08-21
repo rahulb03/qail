@@ -409,3 +409,106 @@ mod tests {
             },
         );
         assert_eq!(cache.len(), 1);
+
+        let cached = cache.get(42, None).unwrap();
+        assert!((cached.total_cost - 100.0).abs() < 0.01);
+        assert_eq!(cached.plan_rows, 50);
+
+        // Miss for unknown key
+        assert!(cache.get(99, None).is_none());
+    }
+
+    #[test]
+    fn test_cache_expiry() {
+        let cache = ExplainCache::new(Duration::from_millis(1));
+        cache.insert(
+            1,
+            ExplainEstimate {
+                total_cost: 100.0,
+                plan_rows: 50,
+            },
+        );
+
+        // Wait for expiry
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(cache.get(1, None).is_none());
+    }
+
+    #[test]
+    fn test_cache_drift_invalidation() {
+        let cache = ExplainCache::new(Duration::from_secs(60));
+
+        // ── Small dataset: relative drift alone should NOT invalidate ──
+        cache.insert(
+            1,
+            ExplainEstimate {
+                total_cost: 50.0,
+                plan_rows: 1000,
+            },
+        );
+
+        // No reltuples — pure TTL, should hit
+        assert!(cache.get(1, None).is_some());
+
+        // Same estimate — no drift, should hit
+        assert!(cache.get(1, Some(1000)).is_some());
+
+        // 60% relative drift but only 600 absolute — below 10k floor, should STILL hit
+        assert!(
+            cache.get(1, Some(1600)).is_some(),
+            "small table should not thrash"
+        );
+
+        // 60% shrinkage but only 600 absolute — should STILL hit
+        assert!(
+            cache.get(1, Some(400)).is_some(),
+            "small shrinkage should not thrash"
+        );
+
+        // ── Large dataset: BOTH relative AND absolute thresholds exceeded ──
+        cache.insert(
+            3,
+            ExplainEstimate {
+                total_cost: 500.0,
+                plan_rows: 50_000,
+            },
+        );
+
+        // 70% drift + 35k absolute (both above threshold) — should miss
+        assert!(
+            cache.get(3, Some(85_000)).is_none(),
+            "large drift should invalidate"
+        );
+
+        // 40% drift + 20k absolute (relative below 50%) — should STILL hit
+        assert!(
+            cache.get(3, Some(70_000)).is_some(),
+            "moderate drift should not invalidate"
+        );
+
+        // 60% shrinkage + 30k absolute (both above threshold) — should miss
+        assert!(
+            cache.get(3, Some(20_000)).is_none(),
+            "large shrinkage should invalidate"
+        );
+
+        // Edge: plan_rows = 0 in cache — skip drift check entirely
+        cache.insert(
+            2,
+            ExplainEstimate {
+                total_cost: 10.0,
+                plan_rows: 0,
+            },
+        );
+        assert!(cache.get(2, Some(999_999)).is_some());
+    }
+
+    #[test]
+    fn test_explain_mode_default() {
+        let config = ExplainConfig::default();
+        assert_eq!(config.mode, ExplainMode::Precheck);
+        assert_eq!(config.depth_threshold, 3);
+        assert!((config.max_total_cost - 100_000.0).abs() < 0.01);
+        assert_eq!(config.max_plan_rows, 1_000_000);
+    }
+}

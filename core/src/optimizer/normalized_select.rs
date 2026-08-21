@@ -588,3 +588,122 @@ mod tests {
     fn equivalent_shape_preserves_order_sensitive_parts() {
         let left = normalize_select(
             &Qail::get("users")
+                .column("id")
+                .column("email")
+                .order_asc("email"),
+        )
+        .expect("left query should normalize");
+
+        let right = normalize_select(
+            &Qail::get("users")
+                .column("email")
+                .column("id")
+                .order_asc("email"),
+        )
+        .expect("right query should normalize");
+
+        assert!(!left.equivalent_shape(&right));
+    }
+
+    #[test]
+    fn cleanup_merges_filter_clauses_and_dedupes_conditions() {
+        let qail = Qail {
+            action: Action::Get,
+            table: "users".to_string(),
+            cages: vec![
+                Cage {
+                    kind: CageKind::Filter,
+                    conditions: vec![Condition {
+                        left: Expr::Named("active".to_string()),
+                        op: Operator::Eq,
+                        value: Value::Bool(true),
+                        is_array_unnest: false,
+                    }],
+                    logical_op: LogicalOp::And,
+                },
+                Cage {
+                    kind: CageKind::Filter,
+                    conditions: vec![Condition {
+                        left: Expr::Named("active".to_string()),
+                        op: Operator::Eq,
+                        value: Value::Bool(true),
+                        is_array_unnest: false,
+                    }],
+                    logical_op: LogicalOp::And,
+                },
+                Cage {
+                    kind: CageKind::Filter,
+                    conditions: vec![Condition {
+                        left: Expr::Named("role".to_string()),
+                        op: Operator::Eq,
+                        value: Value::String("admin".to_string()),
+                        is_array_unnest: false,
+                    }],
+                    logical_op: LogicalOp::Or,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let normalized = normalize_select(&qail).expect("query should normalize");
+        let cleaned = cleanup_select(&normalized);
+
+        assert_eq!(cleaned.filters.len(), 2);
+        assert_eq!(cleaned.filters[0].logical_op, LogicalOp::And);
+        assert_eq!(cleaned.filters[0].conditions.len(), 1);
+        assert_eq!(cleaned.filters[1].logical_op, LogicalOp::Or);
+        assert_eq!(cleaned.filters[1].conditions.len(), 1);
+    }
+
+    #[test]
+    fn cleanup_dedupes_order_by_stably() {
+        let qail = Qail::get("users")
+            .order_asc("email")
+            .order_asc("email")
+            .order_desc("created_at");
+        let normalized = normalize_select(&qail).expect("query should normalize");
+        let cleaned = cleanup_select(&normalized);
+
+        assert_eq!(
+            cleaned.order_by,
+            vec![
+                OrderByItem {
+                    expr: Expr::Named("email".to_string()),
+                    order: SortOrder::Asc,
+                },
+                OrderByItem {
+                    expr: Expr::Named("created_at".to_string()),
+                    order: SortOrder::Desc,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn cleanup_is_idempotent() {
+        let qail = Qail::get("users")
+            .filter("active", Operator::Eq, true)
+            .filter("active", Operator::Eq, true)
+            .order_asc("email")
+            .order_asc("email");
+
+        let normalized = normalize_select(&qail).expect("query should normalize");
+        let cleaned = cleanup_select(&normalized);
+        let cleaned_twice = cleanup_select(&cleaned);
+
+        assert_eq!(cleaned, cleaned_twice);
+    }
+
+    #[test]
+    fn cleanup_preserves_equivalent_shape() {
+        let qail = Qail::get("users")
+            .filter("active", Operator::Eq, true)
+            .filter("active", Operator::Eq, true)
+            .or_filter("role", Operator::Eq, "admin");
+
+        let normalized = normalize_select(&qail).expect("query should normalize");
+        let cleaned = cleanup_select(&normalized);
+
+        assert!(normalized.equivalent_shape(&cleaned));
+    }
+}
