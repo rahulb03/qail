@@ -588,3 +588,122 @@ const index = {
   postings,
   len,
   avgLen: corpus.length ? totalIndexedTerms / corpus.length : 0,
+  n: corpus.length,
+};
+
+// -------------------------------------------------------------------- write
+
+mkdirSync(OUT_DIR, { recursive: true });
+
+const corpusPath = join(OUT_DIR, "corpus.json");
+const indexPath = join(OUT_DIR, "index.json");
+const versionPath = join(OUT_DIR, "VERSION.json");
+
+const corpusJson = JSON.stringify(corpus);
+const indexJson = JSON.stringify(index);
+writeFileSync(corpusPath, corpusJson);
+writeFileSync(indexPath, indexJson);
+
+let qailCommit = "unknown";
+try {
+  qailCommit = execFileSync("git", ["-C", REPO, "rev-parse", "--short", "HEAD"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  }).trim();
+} catch {
+  throw new Error(`could not read git commit from ${REPO}`);
+}
+
+const coreCargo = readFileSync(join(REPO, "core", "Cargo.toml"), "utf8");
+const qailVersion = coreCargo.match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1];
+if (!qailVersion) throw new Error("could not read version from core/Cargo.toml");
+
+// Deterministic on purpose: every field here is a pure function of the checked
+// out tree, so re-running the builder on an unchanged repo reproduces all three
+// outputs byte for byte. That is what lets CI gate on `git diff --exit-code`.
+//
+// There is deliberately no `generatedAt` timestamp: nothing reads it, and a
+// wall-clock field would make the drift gate fail on every run. `qailCommit` is
+// the one field that legitimately moves without the corpus changing (committing
+// a regenerated VERSION.json advances HEAD), so the CI gate compares VERSION.json
+// with that key removed. See .github/workflows/mcp.yml, job `corpus-fresh`.
+writeFileSync(
+  versionPath,
+  JSON.stringify({ qailCommit, qailVersion, chunkCount: corpus.length }, null, 2) + "\n"
+);
+
+// --------------------------------------------------------------- assertions
+
+const byKind = {};
+for (const c of corpus) byKind[c.kind] = (byKind[c.kind] || 0) + 1;
+
+const REQUIRED_KINDS = ["guide", "crate-readme", "sdk-readme", "example-code", "schema-sample", "production", "example", "negative"];
+const errors = [];
+
+if (corpus.length < 300 || corpus.length > 2000) {
+  errors.push(`chunk count ${corpus.length} outside [300, 2000]`);
+}
+for (const k of REQUIRED_KINDS) {
+  if (!byKind[k]) errors.push(`no chunks of kind "${k}"`);
+}
+const totalBytes = Buffer.byteLength(corpusJson) + Buffer.byteLength(indexJson);
+if (totalBytes > 3 * 1024 * 1024) {
+  errors.push(`corpus.json + index.json = ${totalBytes} B exceeds 3 MB`);
+}
+// Enforce the hard max on every chunk that was splittable. Chunks marked
+// `atomic` are single fn bodies the contract forbids splitting, so they are
+// exempt from the error but still surfaced in the summary below.
+const oversize = corpus.filter((c) => c.tokens > HARD_MAX_TOKENS && !c.atomic);
+if (oversize.length) {
+  errors.push(`${oversize.length} splittable chunk(s) exceed ${HARD_MAX_TOKENS} tokens, e.g. ${oversize[0].id} (${oversize[0].tokens})`);
+}
+const atomicOversize = corpus.filter((c) => c.atomic);
+
+// ------------------------------------------------------------------ summary
+
+const totalTokens = corpus.reduce((a, c) => a + c.tokens, 0);
+const kb = (b) => `${(b / 1024).toFixed(1)} KB`;
+
+log("");
+log("qail knowledge base");
+log(`  repo            ${REPO}`);
+log(`  commit          ${qailCommit}  (qail-core ${qailVersion})`);
+log(`  chunks          ${corpus.length}`);
+log(`  total tokens    ${totalTokens.toLocaleString("en-US")}`);
+log(`  indexed terms   ${totalIndexedTerms.toLocaleString("en-US")} (${Object.keys(df).length.toLocaleString("en-US")} unique, avgLen ${index.avgLen.toFixed(1)})`);
+log("");
+log("  outputs");
+log(`    corpus.json   ${kb(Buffer.byteLength(corpusJson))}`);
+log(`    index.json    ${kb(Buffer.byteLength(indexJson))}`);
+log(`    combined      ${kb(totalBytes)} / 3072.0 KB budget`);
+log("");
+log("  by kind");
+for (const k of Object.keys(byKind).sort((a, b) => byKind[b] - byKind[a])) {
+  const toks = corpus.filter((c) => c.kind === k).reduce((a, c) => a + c.tokens, 0);
+  log(`    ${k.padEnd(14)} ${String(byKind[k]).padStart(4)} chunks  ${String(toks).padStart(7)} tokens`);
+}
+
+if (atomicOversize.length) {
+  log("");
+  log(`  oversize but indivisible (single fn body, never split mid-fn)`);
+  for (const c of atomicOversize.sort((a, b) => b.tokens - a.tokens)) {
+    log(`    ${String(c.tokens).padStart(5)} tokens  ${c.id}`);
+  }
+}
+
+if (skipped.length) {
+  log("");
+  log("  skipped files");
+  for (const s of skipped) log(`    ${s}`);
+}
+
+if (errors.length) {
+  log("");
+  console.error("ASSERTIONS FAILED:");
+  for (const e of errors) console.error(`  - ${e}`);
+  process.exit(1);
+}
+
+log("");
+log("  assertions      OK");
+log("");

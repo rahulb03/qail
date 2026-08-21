@@ -490,3 +490,167 @@ fn decode_retrieved_point(data: &[u8]) -> QdrantResult<ScoredPoint> {
 
 /// Decode a map entry (MapFieldEntry with string key, Value value).
 ///
+/// Protobuf maps are encoded as repeated fields where each entry is:
+/// ```text
+/// message MapEntry {
+///   string key = 1;
+///   Value value = 2;
+/// }
+/// ```
+fn decode_map_entry(data: &[u8], depth: usize) -> QdrantResult<(String, PayloadValue)> {
+    let mut key = None;
+    let mut value = None;
+    let mut buf = data;
+
+    while !buf.is_empty() {
+        let (field_number, wire_type) = decode_tag(&mut buf)?;
+
+        match field_number {
+            1 => {
+                // key (string)
+                if wire_type != WIRE_LEN {
+                    return Err(QdrantError::Decode(
+                        "Invalid wire type for payload map key".to_string(),
+                    ));
+                }
+                let s_data = read_submessage(&mut buf)?;
+                let decoded_key = std::str::from_utf8(s_data).map_err(|e| {
+                    QdrantError::Decode(format!("Invalid UTF-8 payload map key: {}", e))
+                })?;
+                set_decoded_string(&mut key, decoded_key.to_string(), "payload map key")?;
+            }
+            2 => {
+                // value (Value message)
+                if wire_type != WIRE_LEN {
+                    return Err(QdrantError::Decode(
+                        "Invalid wire type for payload map value".to_string(),
+                    ));
+                }
+                let v_data = read_submessage(&mut buf)?;
+                set_decoded_payload_value(
+                    &mut value,
+                    decode_value_with_depth(v_data, depth)?,
+                    "payload map value",
+                )?;
+            }
+            _ => {
+                skip_field(&mut buf, wire_type)?;
+            }
+        }
+    }
+
+    let key = key.ok_or_else(|| QdrantError::Decode("Missing payload map key".to_string()))?;
+    ensure_non_empty_decoded_name(&key, "Payload map key")?;
+    let value =
+        value.ok_or_else(|| QdrantError::Decode("Missing payload map value".to_string()))?;
+    Ok((key, value))
+}
+
+fn insert_payload_entry(
+    payload: &mut Payload,
+    key: String,
+    value: PayloadValue,
+    label: &str,
+) -> QdrantResult<()> {
+    if payload.contains_key(&key) {
+        return Err(QdrantError::Decode(format!(
+            "Duplicate payload key in {label}: {key}"
+        )));
+    }
+    payload.insert(key, value);
+    Ok(())
+}
+
+fn set_decoded_payload_value(
+    slot: &mut Option<PayloadValue>,
+    next: PayloadValue,
+    label: &str,
+) -> QdrantResult<()> {
+    if slot.is_some() {
+        return Err(duplicate_decode_error(label));
+    }
+    *slot = Some(next);
+    Ok(())
+}
+
+/// Decode a protobuf Value message into PayloadValue.
+///
+/// ```text
+/// message Value {
+///   oneof kind {
+///     NullValue null_value = 1;
+///     double double_value = 2;
+///     int64 integer_value = 3;
+///     string string_value = 4;
+///     bool bool_value = 5;
+///     Struct struct_value = 6;
+///     ListValue list_value = 7;
+///   }
+/// }
+/// ```
+#[cfg(test)]
+fn decode_value(data: &[u8]) -> QdrantResult<PayloadValue> {
+    decode_value_with_depth(data, 0)
+}
+
+/// Decode a protobuf Value message into PayloadValue with depth tracking.
+fn decode_value_with_depth(data: &[u8], depth: usize) -> QdrantResult<PayloadValue> {
+    if depth > MAX_DECODE_DEPTH {
+        return Err(QdrantError::Decode(
+            "Payload value nesting exceeds maximum depth".to_string(),
+        ));
+    }
+
+    let mut value = None;
+    let mut buf = data;
+
+    while !buf.is_empty() {
+        let (field_number, wire_type) = decode_tag(&mut buf)?;
+
+        match field_number {
+            VALUE_NULL => {
+                // NullValue enum (varint)
+                if wire_type == WIRE_VARINT {
+                    let v = decode_varint(&mut buf)?;
+                    if v != 0 {
+                        return Err(QdrantError::Decode(format!(
+                            "Invalid payload null enum value: {v}"
+                        )));
+                    }
+                } else {
+                    return Err(QdrantError::Decode(
+                        "Invalid wire type for payload null value".to_string(),
+                    ));
+                }
+                set_decoded_payload_value(&mut value, PayloadValue::Null, "payload value kind")?;
+            }
+            VALUE_DOUBLE => {
+                // double (fixed64)
+                if wire_type != WIRE_FIXED64 {
+                    return Err(QdrantError::Decode(
+                        "Invalid wire type for payload double value".to_string(),
+                    ));
+                }
+                if buf.len() < 8 {
+                    return Err(QdrantError::Decode(
+                        "Truncated payload double value".to_string(),
+                    ));
+                }
+                let bytes: [u8; 8] = buf[..8].try_into().map_err(|_| {
+                    QdrantError::Decode("Truncated payload double value".to_string())
+                })?;
+                let float_value = f64::from_le_bytes(bytes);
+                buf = &buf[8..];
+                if !float_value.is_finite() {
+                    return Err(QdrantError::Decode(
+                        "Invalid non-finite payload float value".to_string(),
+                    ));
+                }
+                set_decoded_payload_value(
+                    &mut value,
+                    PayloadValue::Float(float_value),
+                    "payload value kind",
+                )?;
+            }
+            VALUE_INTEGER => {
+                // int64 (varint)

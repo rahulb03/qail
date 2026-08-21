@@ -983,3 +983,126 @@ impl AsyncWrite for GssEncStream {
         let to_wrap = &buf[..buf.len().min(PQ_GSS_MAX_PACKET)];
         let packet = this.wrap(to_wrap)?;
         let plaintext_len = to_wrap.len();
+
+        this.pending_write = Some(PendingWrite {
+            data: packet,
+            written: 0,
+            plaintext_len,
+        });
+        this.poll_flush_pending_write(cx)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().tcp).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().tcp).poll_shutdown(cx)
+    }
+}
+
+impl Drop for GssEncStream {
+    fn drop(&mut self) {
+        if !self.context.is_null() {
+            let mut minor: OmUint32 = 0;
+            // SAFETY: `self.context` is owned by this stream and nulled after
+            // GSSAPI releases it.
+            let _ = unsafe {
+                gss_delete_sec_context(
+                    &mut minor,
+                    &mut self.context,
+                    std::ptr::null_mut::<GssBufferDesc>(),
+                )
+            };
+            self.context = std::ptr::null_mut();
+        }
+        if !self._target_name.is_null() {
+            let mut minor: OmUint32 = 0;
+            // SAFETY: `_target_name` is owned by this stream after handshake
+            // ownership transfer and is released exactly once.
+            let _ = unsafe { gss_release_name(&mut minor, &mut self._target_name) };
+            self._target_name = std::ptr::null_mut();
+        }
+    }
+}
+
+/// RAII guard for GSS resources during handshake.
+///
+/// Releases `target_name` and `context` on drop unless ownership is
+/// transferred out via `into_stream()`.
+struct GssHandshakeGuard {
+    context: GssContext,
+    target_name: GssName,
+}
+
+// SAFETY: The guard owns opaque GSS handles and is moved by value only.
+// It is never aliased; cleanup runs once in Drop. Moving between threads
+// does not violate handle ownership or aliasing guarantees.
+unsafe impl Send for GssHandshakeGuard {}
+
+impl GssHandshakeGuard {
+    fn new(target_name: GssName) -> Self {
+        Self {
+            context: std::ptr::null_mut(),
+            target_name,
+        }
+    }
+
+    /// Transfer ownership to a `GssEncStream` — suppresses cleanup.
+    fn into_stream(mut self, tcp: TcpStream) -> GssEncStream {
+        let stream = GssEncStream::new(tcp, self.context, self.target_name);
+        // Prevent Drop from releasing resources now owned by the stream.
+        self.context = std::ptr::null_mut();
+        self.target_name = std::ptr::null_mut();
+        stream
+    }
+}
+
+impl Drop for GssHandshakeGuard {
+    fn drop(&mut self) {
+        let mut minor: OmUint32 = 0;
+        if !self.context.is_null() {
+            // SAFETY: The guard owns this context unless `into_stream` nulled it.
+            let _ = unsafe {
+                gss_delete_sec_context(
+                    &mut minor,
+                    &mut self.context,
+                    std::ptr::null_mut::<GssBufferDesc>(),
+                )
+            };
+        }
+        if !self.target_name.is_null() {
+            // SAFETY: The guard owns this target name unless `into_stream` nulled it.
+            let _ = unsafe { gss_release_name(&mut minor, &mut self.target_name) };
+        }
+    }
+}
+
+fn import_gss_target_name(host: &str) -> Result<GssHandshakeGuard, String> {
+    let target_str = format!("postgres@{}", host);
+    let mut minor: OmUint32 = 0;
+    let mut target_name: GssName = std::ptr::null_mut();
+    let name_buf = GssBufferDesc {
+        length: target_str.len(),
+        value: target_str.as_ptr() as *mut c_void,
+    };
+    // SAFETY: `name_buf` points to `target_str` bytes alive for the call and
+    // `target_name` is an out-parameter owned by the returned guard.
+    let major = unsafe {
+        gss_import_name(
+            &mut minor,
+            &name_buf,
+            GSS_C_NT_HOSTBASED_SERVICE,
+            &mut target_name,
+        )
+    };
+    if is_gss_error(major) {
+        return Err(format!(
+            "gss_import_name failed: {}",
+            format_gss_error(major, minor)
+        ));
+    }
+    Ok(GssHandshakeGuard::new(target_name))
+}
+
+/// Perform the GSSAPI session encryption handshake on a TCP stream that

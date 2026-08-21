@@ -233,3 +233,121 @@ impl ToSql for Qail {
                     "REFRESH MATERIALIZED VIEW {}",
                     escape_identifier(&self.table)
                 )
+            }
+            // DROP MATERIALIZED VIEW
+            Action::DropMaterializedView => {
+                format!(
+                    "DROP MATERIALIZED VIEW IF EXISTS {}",
+                    escape_identifier(&self.table)
+                )
+            }
+            // LISTEN/NOTIFY (Pub/Sub)
+            Action::Listen => {
+                if let Some(ch) = &self.channel {
+                    format!("LISTEN {}", quote_single_identifier(ch))
+                } else {
+                    "LISTEN".to_string()
+                }
+            }
+            Action::Notify => {
+                if let Some(ch) = &self.channel {
+                    if let Some(msg) = &self.payload {
+                        format!(
+                            "NOTIFY {}, '{}'",
+                            quote_single_identifier(ch),
+                            escape_sql_string_literal(msg)
+                        )
+                    } else {
+                        format!("NOTIFY {}", quote_single_identifier(ch))
+                    }
+                } else {
+                    "NOTIFY".to_string()
+                }
+            }
+            Action::Unlisten => {
+                if let Some(ch) = &self.channel {
+                    format!("UNLISTEN {}", quote_single_identifier(ch))
+                } else {
+                    "UNLISTEN *".to_string()
+                }
+            }
+            // Savepoints
+            Action::Savepoint => {
+                if let Some(name) = &self.savepoint_name {
+                    format!("SAVEPOINT {}", quote_single_identifier(name))
+                } else {
+                    "SAVEPOINT".to_string()
+                }
+            }
+            Action::ReleaseSavepoint => {
+                if let Some(name) = &self.savepoint_name {
+                    format!("RELEASE SAVEPOINT {}", quote_single_identifier(name))
+                } else {
+                    "RELEASE SAVEPOINT".to_string()
+                }
+            }
+            Action::RollbackToSavepoint => {
+                if let Some(name) = &self.savepoint_name {
+                    format!("ROLLBACK TO SAVEPOINT {}", quote_single_identifier(name))
+                } else {
+                    "ROLLBACK TO SAVEPOINT".to_string()
+                }
+            }
+            // Views
+            Action::CreateView => {
+                // A plain view runs against its base tables with the view
+                // OWNER's rights, so RLS on those tables is evaluated as the
+                // owner and effectively bypassed. `security_invoker` makes
+                // Postgres use the CALLER's rights instead (PG15+).
+                let opts = crate::ast::view_with_clause(
+                    self.view_security_invoker,
+                    self.view_security_barrier,
+                );
+                let check_option = crate::ast::view_check_option_clause(self.view_check_option);
+                if let Some(source) = &self.source_query {
+                    format!(
+                        "CREATE VIEW {}{} AS {}{}",
+                        escape_identifier(&self.table),
+                        opts,
+                        source.to_sql_with_dialect(dialect),
+                        check_option
+                    )
+                } else if let Some(query) = &self.payload {
+                    match checked_sql_query_fragment(query, "view query") {
+                        Ok(query) => {
+                            format!(
+                                "CREATE VIEW {}{} AS {}{}",
+                                escape_identifier(&self.table),
+                                opts,
+                                query,
+                                check_option
+                            )
+                        }
+                        Err(err) => err,
+                    }
+                } else {
+                    format!(
+                        "CREATE VIEW {}{} AS {}{}",
+                        escape_identifier(&self.table),
+                        opts,
+                        dml::select::build_select(self, dialect),
+                        check_option
+                    )
+                }
+            }
+            Action::DropView => format!("DROP VIEW IF EXISTS {}", escape_identifier(&self.table)),
+            // Vector database operations - use qail-qdrant driver instead
+            operators::Action::Search | operators::Action::Upsert | operators::Action::Scroll => {
+                format!(
+                    "-- Vector operation {:?} not supported in SQL. Use qail-qdrant driver.",
+                    self.action
+                )
+            }
+            operators::Action::CreateCollection | operators::Action::DeleteCollection => {
+                format!(
+                    "-- Vector DDL {:?} not supported in SQL. Use qail-qdrant driver.",
+                    self.action
+                )
+            }
+            // Function and Trigger operations
+            operators::Action::CreateFunction => {

@@ -108,3 +108,114 @@ pub fn parse_value(input: &str) -> IResult<&str, Value> {
 
 fn parse_single_quoted_string(input: &str) -> IResult<&str, Value> {
     parse_quoted_string(input, '\'')
+}
+
+fn parse_double_quoted_string(input: &str) -> IResult<&str, Value> {
+    parse_quoted_string(input, '"')
+}
+
+fn parse_quoted_string(input: &str, quote: char) -> IResult<&str, Value> {
+    if !input.starts_with(quote) {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Char,
+        )));
+    }
+
+    let mut value = String::new();
+    let mut index = quote.len_utf8();
+
+    while index < input.len() {
+        let Some(ch) = input.get(index..).and_then(|s| s.chars().next()) else {
+            return Err(nom::Err::Error(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::Char,
+            )));
+        };
+        index += ch.len_utf8();
+
+        if ch == quote {
+            if input[index..].starts_with(quote) {
+                value.push(quote);
+                index += quote.len_utf8();
+            } else {
+                return Ok((&input[index..], Value::String(value)));
+            }
+        } else {
+            value.push(ch);
+        }
+    }
+
+    Err(nom::Err::Error(nom::error::Error::new(
+        input,
+        nom::error::ErrorKind::Eof,
+    )))
+}
+
+/// Parse triple-quoted multi-line string: '''content''' or """content"""
+fn parse_triple_quoted_string(input: &str) -> IResult<&str, Value> {
+    alt((
+        // Triple single quotes
+        map(
+            delimited(
+                tag("'''"),
+                nom::bytes::complete::take_until("'''"),
+                tag("'''"),
+            ),
+            |s: &str| Value::String(s.to_string()),
+        ),
+        // Triple double quotes
+        map(
+            delimited(
+                tag("\"\"\""),
+                nom::bytes::complete::take_until("\"\"\""),
+                tag("\"\"\""),
+            ),
+            |s: &str| Value::String(s.to_string()),
+        ),
+    ))
+    .parse(input)
+}
+
+/// Parse JSON object literal: { key: value, ... } or array: [...]
+/// This captures the entire JSON structure as a string for Value::Json
+fn parse_json_literal(input: &str) -> IResult<&str, Value> {
+    // Determine if it's an object or array
+    let trimmed = input.trim_start();
+    if trimmed.is_empty() {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Tag,
+        )));
+    }
+
+    let (open_char, close_char) = match trimmed.chars().next() {
+        Some('{') => ('{', '}'),
+        Some('[') => ('[', ']'),
+        _ => {
+            return Err(nom::Err::Error(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::Tag,
+            )));
+        }
+    };
+
+    // Count brackets to find matching close
+    let mut depth = 0;
+    let mut in_string = false;
+    let mut escape_next = false;
+    let mut end_pos = 0;
+
+    for (i, c) in trimmed.char_indices() {
+        if escape_next {
+            escape_next = false;
+            continue;
+        }
+
+        if c == '\\' && in_string {
+            escape_next = true;
+            continue;
+        }
+
+        if c == '"' {
+            in_string = !in_string;
