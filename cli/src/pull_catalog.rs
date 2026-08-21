@@ -474,3 +474,122 @@ pub(crate) async fn fetch_sequence_catalog(
                 join_eq("a.attnum", "d.refobjsubid"),
             ],
         )
+        .columns([
+            "d.objid",
+            "d.deptype",
+            "t.relname",
+            "t.relnamespace",
+            "a.attname",
+            "tn.nspname",
+        ])
+        .filter("d.classid", Operator::Eq, PG_CLASS_RELID)
+        .filter("d.refclassid", Operator::Eq, PG_CLASS_RELID)
+        .filter("d.deptype", Operator::In, text_list(&["a", "i"]))
+        .filter("d.refobjsubid", Operator::Gt, 0);
+    let dep_rows = driver
+        .fetch_all(&dep_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query sequence ownership: {}", e))?;
+    let mut owners: HashMap<String, (String, String, String, String, String)> = HashMap::new();
+    for row in dep_rows {
+        owners.insert(
+            row.text(0),
+            (
+                row.text(1),
+                row.text(2),
+                row.text(3),
+                row.text(4),
+                row.text(5),
+            ),
+        );
+    }
+
+    let parse_i64 = |raw: String, label: &str| -> Result<i64> {
+        raw.trim()
+            .parse::<i64>()
+            .map_err(|e| anyhow!("Invalid pg_sequence.{label} {:?}: {}", raw, e))
+    };
+    let mut out = Vec::new();
+    for row in seq_rows {
+        let name = row.text(0);
+        let type_name = match row.text(2).as_str() {
+            "21" => "smallint",
+            "23" => "integer",
+            "20" => "bigint",
+            other => {
+                return Err(anyhow!(
+                    "Sequence {} has unsupported data type oid {}",
+                    name,
+                    other
+                ));
+            }
+        };
+        let (owner, foreign_owner, identity) = match owners.get(&row.text(1)) {
+            Some((deptype, table, table_ns, column, table_schema)) => {
+                if table_ns == namespace_oid {
+                    (Some((table.clone(), column.clone())), None, deptype == "i")
+                } else {
+                    (
+                        None,
+                        Some(format!("{table_schema}.{table}.{column}")),
+                        deptype == "i",
+                    )
+                }
+            }
+            None => (None, None, false),
+        };
+        out.push(SequenceCatalog {
+            name,
+            type_name,
+            start: parse_i64(row.text(3), "seqstart")?,
+            increment: parse_i64(row.text(4), "seqincrement")?,
+            max_value: parse_i64(row.text(5), "seqmax")?,
+            min_value: parse_i64(row.text(6), "seqmin")?,
+            cache: parse_i64(row.text(7), "seqcache")?,
+            cycle: row.text(8) == "t",
+            owner,
+            foreign_owner,
+            identity,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// Sequence name inside a `nextval('name'::regclass)` default, unquoted.
+pub(crate) fn nextval_sequence_name(default: &str) -> Option<String> {
+    let inner = default
+        .trim()
+        .strip_prefix("nextval('")?
+        .strip_suffix("'::regclass)")?;
+    let unquoted = inner
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .map(|s| s.replace("\"\"", "\""))
+        .unwrap_or_else(|| inner.to_string());
+    Some(unquoted)
+}
+
+// ── Functions ───────────────────────────────────────────────────────────
+
+/// Execution properties of one routine, keyed by information_schema `specific_name`.
+#[derive(Debug, Clone)]
+pub(crate) struct FunctionCatalog {
+    pub volatility: Option<String>,
+    /// `pg_get_function_result` (keeps SETOF / TABLE / exact type names).
+    pub returns: String,
+    pub options: FunctionOptions,
+    /// OUT / INOUT / VARIADIC parameters exist (the pull keeps IN arguments only).
+    pub has_non_in_args: bool,
+}
+
+/// `SET` clauses from `pg_get_functiondef` output, as `name TO value`.
+pub(crate) fn function_set_clauses(def: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in def.lines() {
+        // The header ends where the body starts.
+        if line.starts_with("AS ")
+            || line.starts_with("BEGIN ATOMIC")
+            || line.starts_with(" RETURN ")
+        {
+            break;

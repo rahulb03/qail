@@ -771,3 +771,114 @@ async fn rpc_route_variadic_empty_object_executes_without_required_arg_error() {
     require_db!();
     let _dev_mode = EnvGuard::set("QAIL_DEV_MODE", "1");
     let _jwt = EnvGuard::set("JWT_SECRET", "dev-test-secret");
+    let app = build_rpc_router(&["qail_test.sum_all"]).await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/rpc/qail_test.sum_all")
+                .header("content-type", "application/json")
+                .header("x-user-id", "rpc-user")
+                .header("x-user-role", "administrator")
+                .body(Body::from("{}"))
+                .expect("request"),
+        )
+        .await
+        .expect("router response");
+
+    let status = response.status();
+    let body = response_json(response).await;
+    assert_eq!(status, StatusCode::OK, "response body: {}", body);
+    assert_eq!(body["data"][0]["sum_all"], 0);
+}
+
+#[tokio::test]
+async fn rpc_route_custom_enum_and_domain_use_typed_probe_fallback() {
+    let _serial = integration_test_serial_guard().await;
+    require_db!();
+    let _dev_mode = EnvGuard::set("QAIL_DEV_MODE", "1");
+    let _jwt = EnvGuard::set("JWT_SECRET", "dev-test-secret");
+
+    let enum_app = build_rpc_router(&["qail_test.echo_priority"]).await;
+    let enum_response = enum_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/rpc/qail_test.echo_priority")
+                .header("content-type", "application/json")
+                .header("x-user-id", "rpc-user")
+                .header("x-user-role", "administrator")
+                .body(Body::from(r#""high""#))
+                .expect("enum request"),
+        )
+        .await
+        .expect("enum response");
+    let enum_status = enum_response.status();
+    let enum_body = response_json(enum_response).await;
+    assert_eq!(
+        enum_status,
+        StatusCode::OK,
+        "enum response body: {}",
+        enum_body
+    );
+    assert_eq!(enum_body["data"][0]["echo_priority"], "high");
+
+    let domain_app = build_rpc_router(&["qail_test.echo_short"]).await;
+    let domain_response = domain_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/rpc/qail_test.echo_short")
+                .header("content-type", "application/json")
+                .header("x-user-id", "rpc-user")
+                .header("x-user-role", "administrator")
+                .body(Body::from(r#""hello""#))
+                .expect("domain request"),
+        )
+        .await
+        .expect("domain response");
+    let domain_status = domain_response.status();
+    let domain_body = response_json(domain_response).await;
+    assert_eq!(
+        domain_status,
+        StatusCode::OK,
+        "domain response body: {}",
+        domain_body
+    );
+    assert_eq!(domain_body["data"][0]["echo_short"], "hello");
+}
+
+#[tokio::test]
+async fn rpc_contracts_route_marks_variadic_tail_optional() {
+    let _serial = integration_test_serial_guard().await;
+    require_db!();
+    let _dev_mode = EnvGuard::set("QAIL_DEV_MODE", "1");
+    let _jwt = EnvGuard::set("JWT_SECRET", "dev-test-secret");
+    let app = build_rpc_router(&["qail_test.sum_all"]).await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/_rpc/contracts")
+                .header("x-user-id", "admin-user")
+                .header("x-user-role", "administrator")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("router response");
+
+    let status = response.status();
+    let body = response_json(response).await;
+    assert_eq!(status, StatusCode::OK, "response body: {}", body);
+    let functions = body["functions"].as_array().expect("functions array");
+    let sum_all = functions
+        .iter()
+        .find(|f| f["name"] == "qail_test.sum_all")
+        .expect("sum_all contract");
+    assert_eq!(sum_all["required_args"], 0);
+    assert_eq!(sum_all["args"][0]["required"], false);
+    assert_eq!(sum_all["args"][0]["variadic"], true);
+}

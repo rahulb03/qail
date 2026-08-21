@@ -367,3 +367,126 @@ fn encode_column_expr_inner(
             buf.extend_from_slice(b")");
         }
         Expr::Window {
+            func,
+            params: window_params,
+            filter,
+            partition,
+            order,
+            frame,
+            ..
+        } => {
+            buf.extend_from_slice(func.to_uppercase().as_bytes());
+            buf.extend_from_slice(b"(");
+            for (i, p) in window_params.iter().enumerate() {
+                if i > 0 {
+                    buf.extend_from_slice(b", ");
+                }
+                encode_column_expr_inner(p, buf, params.as_deref_mut())?;
+            }
+            buf.extend_from_slice(b")");
+            // Aggregate FILTER (WHERE ...) goes between the call and OVER.
+            if let Some(conditions) = filter
+                && !conditions.is_empty()
+            {
+                buf.extend_from_slice(b" FILTER (WHERE ");
+                for (i, cond) in conditions.iter().enumerate() {
+                    if i > 0 {
+                        buf.extend_from_slice(b" AND ");
+                    }
+                    let mode = match params.as_deref_mut() {
+                        Some(params) => OperandMode::Bind(params),
+                        None => OperandMode::Literal(None),
+                    };
+                    encode_condition(cond, buf, mode)?;
+                }
+                buf.extend_from_slice(b")");
+            }
+            buf.extend_from_slice(b" OVER (");
+            if !partition.is_empty() {
+                buf.extend_from_slice(b"PARTITION BY ");
+                for (i, col) in partition.iter().enumerate() {
+                    if i > 0 {
+                        buf.extend_from_slice(b", ");
+                    }
+                    push_identifier_ref(buf, col, false);
+                }
+            }
+            if !order.is_empty() {
+                if !partition.is_empty() {
+                    buf.extend_from_slice(b" ");
+                }
+                buf.extend_from_slice(b"ORDER BY ");
+                for (i, cage) in order.iter().enumerate() {
+                    if i > 0 {
+                        buf.extend_from_slice(b", ");
+                    }
+                    if let Some(cond) = cage.conditions.first() {
+                        encode_column_expr_inner(&cond.left, buf, params.as_deref_mut())?;
+                    }
+                    if let CageKind::Sort(sort) = &cage.kind {
+                        match sort {
+                            SortOrder::Asc => buf.extend_from_slice(b" ASC"),
+                            SortOrder::Desc => buf.extend_from_slice(b" DESC"),
+                            SortOrder::AscNullsFirst => buf.extend_from_slice(b" ASC NULLS FIRST"),
+                            SortOrder::AscNullsLast => buf.extend_from_slice(b" ASC NULLS LAST"),
+                            SortOrder::DescNullsFirst => {
+                                buf.extend_from_slice(b" DESC NULLS FIRST")
+                            }
+                            SortOrder::DescNullsLast => buf.extend_from_slice(b" DESC NULLS LAST"),
+                        }
+                    }
+                }
+            }
+            // FRAME clause (ROWS/RANGE BETWEEN ... AND ...)
+            if let Some(f) = frame {
+                buf.extend_from_slice(b" ");
+                encode_window_frame(f, buf)?;
+            }
+            buf.extend_from_slice(b")");
+        }
+        Expr::ArrayConstructor { elements, .. } => {
+            buf.extend_from_slice(b"ARRAY[");
+            for (i, elem) in elements.iter().enumerate() {
+                if i > 0 {
+                    buf.extend_from_slice(b", ");
+                }
+                encode_column_expr_inner(elem, buf, params.as_deref_mut())?;
+            }
+            buf.extend_from_slice(b"]");
+        }
+        Expr::RowConstructor { elements, .. } => {
+            buf.extend_from_slice(b"ROW(");
+            for (i, elem) in elements.iter().enumerate() {
+                if i > 0 {
+                    buf.extend_from_slice(b", ");
+                }
+                encode_column_expr_inner(elem, buf, params.as_deref_mut())?;
+            }
+            buf.extend_from_slice(b")");
+        }
+        Expr::Subscript { expr, index, .. } => {
+            encode_subscript_base(expr, buf, params.as_deref_mut())?;
+            buf.extend_from_slice(b"[");
+            encode_column_expr_inner(index, buf, params.as_deref_mut())?;
+            buf.extend_from_slice(b"]");
+        }
+        Expr::ArraySlice {
+            expr, lower, upper, ..
+        } => {
+            encode_subscript_base(expr, buf, params.as_deref_mut())?;
+            buf.extend_from_slice(b"[");
+            if let Some(lower) = lower {
+                encode_column_expr_inner(lower, buf, params.as_deref_mut())?;
+            }
+            buf.extend_from_slice(b":");
+            if let Some(upper) = upper {
+                encode_column_expr_inner(upper, buf, params.as_deref_mut())?;
+            }
+            buf.extend_from_slice(b"]");
+        }
+        Expr::Collate {
+            expr, collation, ..
+        } => {
+            encode_column_expr_inner(expr, buf, params.as_deref_mut())?;
+            buf.extend_from_slice(b" COLLATE ");
+            push_identifier_ref(buf, collation, false);
