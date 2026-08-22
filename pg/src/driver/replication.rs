@@ -815,3 +815,120 @@ mod tests {
     #[tokio::test]
     async fn replication_error_response_marks_connection_desynced() {
         let mut conn = test_conn();
+        conn.replication_stream_active = true;
+        conn.last_replication_wal_end = Some(20);
+        let payload = error_response_payload("XX000", "replication failed");
+        push_backend_frame(&mut conn, b'E', &payload);
+
+        let err = conn
+            .recv_replication_message()
+            .await
+            .expect_err("server error must fail");
+
+        assert!(matches!(err, PgError::QueryServer(_)));
+        assert!(!conn.replication_stream_active);
+        assert!(conn.last_replication_wal_end.is_none());
+        assert!(conn.is_io_desynced());
+    }
+
+    #[test]
+    fn validate_ident_rejects_bad_names() {
+        assert!(validate_ident("slot_name", "").is_err());
+        assert!(validate_ident("slot_name", "9slot").is_err());
+        assert!(validate_ident("slot_name", "bad-name").is_err());
+        assert!(validate_ident("slot_name", "has space").is_err());
+    }
+
+    #[test]
+    fn validate_ident_accepts_safe_names() {
+        assert!(validate_ident("slot_name", "slot_a1").is_ok());
+        assert!(validate_ident("output_plugin", "pgoutput").is_ok());
+    }
+
+    #[test]
+    fn parse_and_format_lsn_roundtrip() {
+        let lsn = parse_lsn_text("16/B6C50").unwrap();
+        assert_eq!(format_lsn(lsn), "16/000B6C50");
+    }
+
+    #[test]
+    fn build_create_logical_replication_slot_sql_variants() {
+        let sql =
+            build_create_logical_replication_slot_sql("slot_main", "pgoutput", true, true).unwrap();
+        assert_eq!(
+            sql,
+            "CREATE_REPLICATION_SLOT slot_main TEMPORARY LOGICAL pgoutput TWO_PHASE"
+        );
+    }
+
+    #[test]
+    fn build_drop_replication_slot_sql_variants() {
+        let sql = build_drop_replication_slot_sql("slot_main", true).unwrap();
+        assert_eq!(sql, "DROP_REPLICATION_SLOT slot_main WAIT");
+    }
+
+    #[test]
+    fn build_start_logical_replication_sql_with_options() {
+        let sql = build_start_logical_replication_sql(
+            "slot_main",
+            "0/16B6C50",
+            &[
+                ReplicationOption {
+                    key: "proto_version".to_string(),
+                    value: "1".to_string(),
+                },
+                ReplicationOption {
+                    key: "publication_names".to_string(),
+                    value: "pub1,pub2".to_string(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            "START_REPLICATION SLOT slot_main LOGICAL 0/16B6C50 (proto_version '1', publication_names 'pub1,pub2')"
+        );
+    }
+
+    #[test]
+    fn build_start_logical_replication_sql_rejects_too_many_options() {
+        let options: Vec<ReplicationOption> = (0..=MAX_REPLICATION_OPTIONS)
+            .map(|i| ReplicationOption {
+                key: format!("opt{}", i),
+                value: "x".to_string(),
+            })
+            .collect();
+
+        let err =
+            build_start_logical_replication_sql("slot_main", "0/16B6C50", &options).unwrap_err();
+        assert!(err.to_string().contains("too many replication options"));
+    }
+
+    #[test]
+    fn build_start_logical_replication_sql_rejects_null_value() {
+        let options = vec![ReplicationOption {
+            key: "proto_version".to_string(),
+            value: "1\0oops".to_string(),
+        }];
+        let err =
+            build_start_logical_replication_sql("slot_main", "0/16B6C50", &options).unwrap_err();
+        assert!(err.to_string().contains("contains NUL byte"));
+    }
+
+    #[test]
+    fn build_start_logical_replication_sql_rejects_oversized_value() {
+        let options = vec![ReplicationOption {
+            key: "publication_names".to_string(),
+            value: "x".repeat(MAX_REPLICATION_OPTION_VALUE_BYTES + 1),
+        }];
+        let err =
+            build_start_logical_replication_sql("slot_main", "0/16B6C50", &options).unwrap_err();
+        assert!(err.to_string().contains("value too large"));
+    }
+
+    #[test]
+    fn parse_identify_system_row_happy_path() {
+        let row = text_row(&[
+            Some("7416469842679442267"),
+            Some("1"),
+            Some("0/16B6C50"),
