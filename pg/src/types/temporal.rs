@@ -563,3 +563,116 @@ impl Date {
     }
 
     /// Whether this is PostgreSQL `infinity`.
+    pub fn is_infinity(&self) -> bool {
+        *self == Self::INFINITY
+    }
+
+    /// Whether this is PostgreSQL `-infinity`.
+    pub fn is_neg_infinity(&self) -> bool {
+        *self == Self::NEG_INFINITY
+    }
+}
+
+impl FromPg for Date {
+    fn from_pg(bytes: &[u8], oid_val: u32, format: i16) -> Result<Self, TypeError> {
+        if oid_val != oid::DATE {
+            return Err(TypeError::UnexpectedOid {
+                expected: "date",
+                got: oid_val,
+            });
+        }
+
+        if format == 1 {
+            // Binary: 4 bytes, days since 2000-01-01
+            if bytes.len() != 4 {
+                return Err(TypeError::InvalidData(
+                    "Expected 4 bytes for date".to_string(),
+                ));
+            }
+            let days = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            Ok(Date { days })
+        } else {
+            // Text format: YYYY-MM-DD (or German DD.MM.YYYY), optional " BC"
+            let s =
+                std::str::from_utf8(bytes).map_err(|e| TypeError::InvalidData(e.to_string()))?;
+            parse_date_text(s)
+        }
+    }
+}
+
+impl ToPg for Date {
+    fn to_pg(&self) -> (Vec<u8>, u32, i16) {
+        (self.days.to_be_bytes().to_vec(), oid::DATE, 1)
+    }
+}
+
+/// Time type (microseconds since midnight).
+///
+/// PostgreSQL also stores `24:00:00`, the end of the day, as
+/// [`Time::END_OF_DAY`]; it is distinct from midnight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Time {
+    /// Microseconds since midnight (0 through 86 400 000 000 inclusive)
+    pub usec: i64,
+}
+
+impl Time {
+    /// PostgreSQL `24:00:00`.
+    pub const END_OF_DAY: Time = Time { usec: USEC_PER_DAY };
+
+    /// Create from hours, minutes, seconds, microseconds.
+    ///
+    /// Invalid components return midnight instead of panicking. Use
+    /// [`Time::try_new`] when invalid input must be reported to the caller.
+    ///
+    /// # Arguments
+    ///
+    /// * `hour` — Hour component (0–23).
+    /// * `minute` — Minute component (0–59).
+    /// * `second` — Second component (0–59).
+    /// * `usec` — Microseconds within the current second.
+    pub fn new(hour: u8, minute: u8, second: u8, usec: u32) -> Self {
+        Self::try_new(hour, minute, second, usec).unwrap_or(Time { usec: 0 })
+    }
+
+    /// Fallible constructor from hours, minutes, seconds, microseconds.
+    pub fn try_new(hour: u8, minute: u8, second: u8, usec: u32) -> Result<Self, TypeError> {
+        validate_time_components(hour as i32, minute as i32, second as i32, usec as i64)?;
+        Ok(Self {
+            usec: hour as i64 * 3_600_000_000
+                + minute as i64 * 60_000_000
+                + second as i64 * 1_000_000
+                + usec as i64,
+        })
+    }
+
+    /// Get hours component (0-23, or 24 for [`Time::END_OF_DAY`])
+    pub fn hour(&self) -> u8 {
+        if *self == Self::END_OF_DAY {
+            return 24;
+        }
+        ((self.usec / 3_600_000_000) % 24) as u8
+    }
+
+    /// Get minutes component (0-59)
+    pub fn minute(&self) -> u8 {
+        ((self.usec / 60_000_000) % 60) as u8
+    }
+
+    /// Get seconds component (0-59)
+    pub fn second(&self) -> u8 {
+        ((self.usec / 1_000_000) % 60) as u8
+    }
+
+    /// Get microseconds component (0-999999)
+    pub fn microsecond(&self) -> u32 {
+        (self.usec % 1_000_000) as u32
+    }
+}
+
+impl FromPg for Time {
+    fn from_pg(bytes: &[u8], oid_val: u32, format: i16) -> Result<Self, TypeError> {
+        if oid_val != oid::TIME {
+            return Err(TypeError::UnexpectedOid {
+                expected: "time",
+                got: oid_val,
