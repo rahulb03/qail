@@ -370,3 +370,96 @@ fn pg_array_to_json(s: &str) -> serde_json::Value {
                 }
                 '\\' => {
                     escaped = true;
+                    element_started = true;
+                }
+                '"' => {
+                    if brace_depth > 0 {
+                        in_quotes = !in_quotes;
+                        current.push(c);
+                        element_started = true;
+                    } else if !in_quotes && !current.trim().is_empty() {
+                        malformed = true;
+                        break;
+                    } else {
+                        in_quotes = !in_quotes;
+                        was_quoted = true;
+                        element_started = true;
+                    }
+                }
+                '{' if !in_quotes => {
+                    brace_depth += 1;
+                    current.push(c);
+                    element_started = true;
+                }
+                '}' if !in_quotes => {
+                    if brace_depth == 0 {
+                        malformed = true;
+                        break;
+                    }
+                    brace_depth -= 1;
+                    current.push(c);
+                    element_started = true;
+                }
+                ',' if !in_quotes && brace_depth == 0 => {
+                    if !element_started {
+                        malformed = true;
+                        break;
+                    }
+                    elements.push(finish_array_element(current, was_quoted));
+                    current = String::new();
+                    was_quoted = false;
+                    element_started = false;
+                }
+                _ => {
+                    current.push(c);
+                    element_started = true;
+                }
+            }
+        }
+        if malformed || escaped || in_quotes || brace_depth != 0 || !element_started {
+            return serde_json::Value::String(s.to_string());
+        }
+        elements.push(finish_array_element(current, was_quoted));
+        serde_json::Value::Array(elements)
+    } else {
+        serde_json::Value::String(s.to_string())
+    }
+}
+
+fn finish_array_element(s: String, was_quoted: bool) -> serde_json::Value {
+    if was_quoted {
+        return serde_json::Value::String(s);
+    }
+
+    let trimmed = s.trim();
+
+    // Recursive case for nested arrays
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        return pg_array_to_json(trimmed);
+    }
+
+    if trimmed.eq_ignore_ascii_case("null") {
+        return serde_json::Value::Null;
+    }
+    match trimmed {
+        "t" | "T" | "true" | "TRUE" => return serde_json::Value::Bool(true),
+        "f" | "F" | "false" | "FALSE" => return serde_json::Value::Bool(false),
+        _ => {}
+    }
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return serde_json::Value::Number(n.into());
+    }
+    if let Some(num) = trimmed
+        .parse::<f64>()
+        .ok()
+        .and_then(serde_json::Number::from_f64)
+    {
+        return serde_json::Value::Number(num);
+    }
+
+    // For unquoted non-numeric values, return the normalized element text.
+    serde_json::Value::String(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests;
