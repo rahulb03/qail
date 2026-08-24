@@ -699,3 +699,120 @@ fn collect_usage_columns(cmd: &Qail) -> Vec<String> {
             for cond in &clause.condition {
                 collect_columns_from_condition(cond, &mut push);
             }
+            match &clause.action {
+                MergeAction::Update { assignments } => {
+                    for (column, expr) in assignments {
+                        push(column);
+                        collect_columns_from_expr(expr, &mut push);
+                    }
+                }
+                MergeAction::Insert {
+                    columns, values, ..
+                } => {
+                    for column in columns {
+                        push(column);
+                    }
+                    for expr in values {
+                        collect_columns_from_expr(expr, &mut push);
+                    }
+                }
+                MergeAction::Delete | MergeAction::DoNothing => {}
+            }
+        }
+    }
+
+    columns
+}
+
+fn collect_usage_related_tables(cmd: &Qail) -> Vec<String> {
+    let Some(merge) = &cmd.merge else {
+        return Vec::new();
+    };
+    match &merge.source {
+        MergeSource::Table { name, .. } if !name.trim().is_empty() => vec![name.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn collect_columns_from_condition(cond: &Condition, push: &mut dyn FnMut(&str)) {
+    collect_columns_from_expr(&cond.left, push);
+    if let Value::Column(col) = &cond.value {
+        push(col);
+    }
+}
+
+fn collect_columns_from_expr(expr: &Expr, push: &mut dyn FnMut(&str)) {
+    match expr {
+        Expr::Named(name) => push(name),
+        Expr::Aliased { name, .. } => push(name),
+        Expr::Aggregate {
+            col,
+            args,
+            order_by,
+            within_group,
+            ..
+        } => {
+            // `col` is empty when the arguments live in `args`.
+            if !col.is_empty() {
+                push(col);
+            }
+            for arg in args {
+                collect_columns_from_expr(arg, push);
+            }
+            for cage in order_by.iter().chain(within_group) {
+                for cond in &cage.conditions {
+                    collect_columns_from_condition(cond, push);
+                }
+            }
+        }
+        Expr::Cast { expr, .. } => collect_columns_from_expr(expr, push),
+        Expr::JsonAccess { column, .. } => push(column),
+        Expr::FunctionCall { args, .. } => {
+            for arg in args {
+                collect_columns_from_expr(arg, push);
+            }
+        }
+        Expr::SpecialFunction { args, .. } => {
+            for (_, arg) in args {
+                collect_columns_from_expr(arg, push);
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_columns_from_expr(left, push);
+            collect_columns_from_expr(right, push);
+        }
+        Expr::ArrayConstructor { elements, .. } | Expr::RowConstructor { elements, .. } => {
+            for element in elements {
+                collect_columns_from_expr(element, push);
+            }
+        }
+        Expr::Subscript { expr, index, .. } => {
+            collect_columns_from_expr(expr, push);
+            collect_columns_from_expr(index, push);
+        }
+        Expr::ArraySlice {
+            expr, lower, upper, ..
+        } => {
+            collect_columns_from_expr(expr, push);
+            for bound in [lower, upper].into_iter().flatten() {
+                collect_columns_from_expr(bound, push);
+            }
+        }
+        Expr::Collate { expr, .. } => collect_columns_from_expr(expr, push),
+        Expr::FunctionArg { value, .. } => collect_columns_from_expr(value, push),
+        _ => {}
+    }
+}
+
+fn cmd_has_explicit_tenant_scope(cmd: &Qail) -> bool {
+    cmd.cages.iter().any(|cage| {
+        cage.conditions
+            .iter()
+            .any(is_explicit_tenant_scope_condition)
+    })
+}
+
+fn is_explicit_tenant_scope_condition(cond: &Condition) -> bool {
+    let Expr::Named(raw_left) = &cond.left else {
+        return false;
+    };

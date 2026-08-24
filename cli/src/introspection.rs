@@ -2431,3 +2431,408 @@ async fn inspect_postgres(url: &str) -> Result<(Schema, Vec<String>)> {
             ));
             continue;
         }
+        // "EXECUTE FUNCTION func_name('arg', ...)" or "EXECUTE PROCEDURE ...";
+        // arguments are kept (`execute f('a', 42)` in schema.qail).
+        let action_stmt = &pulled.action;
+        let call = action_stmt
+            .trim()
+            .strip_prefix("EXECUTE FUNCTION ")
+            .or_else(|| action_stmt.trim().strip_prefix("EXECUTE PROCEDURE "))
+            .ok_or_else(|| {
+                anyhow!(
+                    "Trigger '{}' on '{}': unrecognised action statement '{}'",
+                    name,
+                    table,
+                    action_stmt
+                )
+            })?;
+        let (exec_fn, exec_args) = qail_core::migrate::parse_trigger_function_call(call)
+            .map_err(|e| anyhow!("Trigger '{}' on '{}': {}", name, table, e))?;
+
+        // information_schema returns one row per event in no defined order.
+        let mut events = pulled.events;
+        events.sort_by_key(|event| {
+            ["INSERT", "UPDATE", "DELETE", "TRUNCATE"]
+                .iter()
+                .position(|known| event.eq_ignore_ascii_case(known))
+                .unwrap_or(usize::MAX)
+        });
+        events.dedup();
+
+        let mut trig = SchemaTriggerDef::new(&name, &table, &exec_fn).execute_args(exec_args);
+        trig.timing = pulled.timing;
+        trig.events = events.clone();
+        trig.for_each_row = pulled.for_each_row;
+        trig.condition = pulled.condition;
+        trig.old_table = pulled.old_table;
+        trig.new_table = pulled.new_table;
+        if events.iter().any(|e| e.eq_ignore_ascii_case("UPDATE"))
+            && let Some(mut cols) = trig_update_cols_map.remove(&(name.clone(), table.clone()))
+        {
+            cols.sort();
+            cols.dedup();
+            trig.update_columns = cols;
+        }
+        triggers.push(trig);
+    }
+    // Built from a HashMap; sort so two pulls of one database are identical.
+    triggers.sort_by(|a, b| a.table.cmp(&b.table).then_with(|| a.name.cmp(&b.name)));
+
+    // ── 15. RLS Policies (AST-native) ──────────────────────────────────
+    let policy_cmd = Qail::get("pg_policies")
+        .columns([
+            "policyname",
+            "tablename",
+            "cmd",
+            "permissive",
+            "roles",
+            "qual",
+            "with_check",
+        ])
+        .filter("schemaname", Operator::Eq, "public");
+
+    let policy_rows = driver
+        .fetch_all(&policy_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query RLS policies: {}", e))?;
+
+    let mut policies: Vec<RlsPolicy> = Vec::new();
+    for row in policy_rows {
+        let name = row.text(0);
+        let table = row.text(1);
+        if !base_tables.contains(&table) {
+            continue;
+        }
+        let cmd_str = row.text(2);
+        let permissive_str = row.text(3); // "PERMISSIVE" or "RESTRICTIVE"
+        let roles_str = row.text(4); // e.g. "{app_user}" or "{public}"
+        let qual = row.get_string(5); // USING expression (raw SQL)
+        let with_check = row.get_string(6); // WITH CHECK expression (raw SQL)
+
+        let target = match cmd_str.as_str() {
+            "ALL" => PolicyTarget::All,
+            "SELECT" => PolicyTarget::Select,
+            "INSERT" => PolicyTarget::Insert,
+            "UPDATE" => PolicyTarget::Update,
+            "DELETE" => PolicyTarget::Delete,
+            // Widening an unknown command to ALL would grant more than the database does.
+            other => {
+                return Err(anyhow!(
+                    "Policy {} on {} has unmodelled command {:?}",
+                    name,
+                    table,
+                    other
+                ));
+            }
+        };
+
+        let permissiveness = if permissive_str == "RESTRICTIVE" {
+            PolicyPermissiveness::Restrictive
+        } else {
+            PolicyPermissiveness::Permissive
+        };
+
+        // `name[]` text: "{app_user,audit_user}", "{\"space role\"}", "{public}".
+        let roles = policy_roles_from_pg(&roles_str)
+            .map_err(|e| anyhow!("Policy {} on {}: {}", name, table, e))?;
+
+        // Preserve policy predicates as raw SQL expressions from pg_policies.
+        // Parsing/re-serializing can mutate semantics for complex predicates.
+        let using_expr = qual.map(qail_core::ast::Expr::Named);
+        let with_check_expr = with_check.map(qail_core::ast::Expr::Named);
+
+        let mut policy = RlsPolicy::create(&name, &table).to_roles(roles);
+        policy.target = target;
+        policy.permissiveness = permissiveness;
+        policy.using = using_expr;
+        policy.with_check = with_check_expr;
+        policies.push(policy);
+    }
+    policies.sort_by(|a, b| a.table.cmp(&b.table).then_with(|| a.name.cmp(&b.name)));
+
+    // ── 16. Table/Column comments (AST-native joins) ───────────────────
+    let table_comment_cmd = table_comment_cmd(public_namespace_oid.clone());
+
+    let table_comment_rows = driver
+        .fetch_all(&table_comment_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query table comments: {}", e))?;
+
+    let col_comment_cmd = column_comment_cmd(public_namespace_oid.clone());
+
+    let col_comment_rows = driver
+        .fetch_all(&col_comment_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query column comments: {}", e))?;
+
+    let mut comments: Vec<qail_core::migrate::schema::Comment> = Vec::new();
+    for row in table_comment_rows {
+        let table = row.text(0);
+        let relkind = row.text(1);
+        let text = normalize_comment_text(&row.get_string(2).unwrap_or_default());
+        if relkind == "r" && base_tables.contains(&table) && !text.trim().is_empty() {
+            comments.push(qail_core::migrate::schema::Comment::on_table(table, text));
+        }
+    }
+    for row in col_comment_rows {
+        let table = row.text(0);
+        let column = row.text(1);
+        let attnum = parse_required_i32(row.get_string(2), "pg_attribute.attnum")?;
+        let attisdropped = row.text(3) == "t";
+        let text = normalize_comment_text(&row.get_string(4).unwrap_or_default());
+        if attnum > 0
+            && !attisdropped
+            && base_tables.contains(&table)
+            && !text.trim().is_empty()
+            && !is_internal_qail_relation(&table)
+        {
+            comments.push(qail_core::migrate::schema::Comment::on_column(
+                table, column, text,
+            ));
+        }
+    }
+
+    let fn_comment_cmd = function_comment_cmd(public_namespace_oid.clone());
+
+    let fn_comment_rows = driver
+        .fetch_all(&fn_comment_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query function comments: {}", e))?;
+    for row in fn_comment_rows {
+        let name = row.text(0);
+        let args = row.get_string(1).unwrap_or_default();
+        let text = normalize_comment_text(&row.get_string(2).unwrap_or_default());
+        if !text.trim().is_empty() {
+            comments.push(qail_core::migrate::schema::Comment::on_raw(
+                format!("function public.{}({})", name, args),
+                text,
+            ));
+        }
+    }
+
+    let type_comment_cmd = type_comment_cmd(public_namespace_oid.clone());
+
+    let type_comment_rows = driver
+        .fetch_all(&type_comment_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query type comments: {}", e))?;
+    for row in type_comment_rows {
+        let typname = row.text(0);
+        let text = normalize_comment_text(&row.get_string(1).unwrap_or_default());
+        if !text.trim().is_empty() {
+            comments.push(qail_core::migrate::schema::Comment::on_raw(
+                format!("type public.{}", typname),
+                text,
+            ));
+        }
+    }
+
+    let policy_comment_cmd = policy_comment_cmd(public_namespace_oid.clone());
+
+    let policy_comment_rows = driver
+        .fetch_all(&policy_comment_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query policy comments: {}", e))?;
+    for row in policy_comment_rows {
+        let name = row.text(0);
+        let table = row.text(1);
+        let text = normalize_comment_text(&row.get_string(2).unwrap_or_default());
+        if !text.trim().is_empty() && base_tables.contains(&table) {
+            comments.push(qail_core::migrate::schema::Comment::on_raw(
+                format!("policy {} on public.{}", name, table),
+                text,
+            ));
+        }
+    }
+
+    let constraint_comment_cmd = Qail::get("pg_catalog.pg_constraint")
+        .table_alias("con")
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class c",
+            "c.oid",
+            "con.conrelid",
+        )
+        .join(
+            JoinKind::Left,
+            "pg_catalog.pg_description d",
+            "d.objoid",
+            "con.oid",
+        )
+        .columns(["con.conname", "c.relname", "d.description"])
+        .filter("c.relnamespace", Operator::Eq, public_namespace_oid)
+        .filter("d.objsubid", Operator::Eq, 0);
+
+    let constraint_comment_rows = driver
+        .fetch_all(&constraint_comment_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query constraint comments: {}", e))?;
+    for row in constraint_comment_rows {
+        let name = row.text(0);
+        let table = row.text(1);
+        let text = normalize_comment_text(&row.get_string(2).unwrap_or_default());
+        if !text.trim().is_empty() && base_tables.contains(&table) {
+            comments.push(qail_core::migrate::schema::Comment::on_raw(
+                format!("constraint {} on public.{}", name, table),
+                text,
+            ));
+        }
+    }
+
+    // ── Build Schema ────────────────────────────────────────────────────
+    let mut schema = Schema::new();
+    schema.enums = enum_types;
+    schema.extensions = extensions;
+    schema.sequences = sequences;
+    schema.views = views;
+    schema.grants = grants;
+    schema.functions = functions;
+    schema.triggers = triggers;
+    schema.policies = policies;
+    schema.comments = comments;
+
+    schema.unsupported = constraint_catalog.unsupported.clone();
+    schema.unsupported.extend(hierarchy_markers);
+    schema.unsupported.sort();
+    schema.unsupported.dedup();
+    let mut table_exclusions = constraint_catalog.exclusions;
+    for (name, columns) in tables {
+        let mut table = Table::new(&name);
+        table.columns = columns;
+        table.multi_column_fks = table_multi_column_fks.remove(&name).unwrap_or_default();
+        table.temporal_keys = temporal_keys.remove(&name).unwrap_or_default();
+        table
+            .multi_column_fks
+            .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.columns.cmp(&b.columns)));
+        table.exclusions = table_exclusions.remove(&name).unwrap_or_default();
+        // Apply RLS status
+        if let Some((enable, force)) = rls_map.get(&name) {
+            table.enable_rls = *enable;
+            table.force_rls = *force;
+        }
+        schema.add_table(table);
+    }
+
+    for row in index_rows {
+        let name = row.text(0);
+        let table = row.text(1);
+        let def = row.text(2);
+
+        if !base_tables.contains(&table) {
+            continue;
+        }
+
+        // Skip indexes owned by constraints (PK/UNIQUE/EXCLUSION).
+        if constraint_index_names.contains(&name) {
+            continue;
+        }
+
+        let is_unique = is_unique_index_definition(&def);
+        let (cols, include, where_clause, method) = parse_index_parts(&def);
+        let has_expressions = cols.iter().any(|c| !is_simple_index_column(c));
+
+        let mut index = if has_expressions {
+            qail_core::migrate::Index::expression(&name, &table, cols)
+        } else {
+            qail_core::migrate::Index::new(&name, &table, cols)
+        };
+        if is_unique {
+            index.unique = true;
+        }
+        if let Some(predicate) = where_clause {
+            index.where_clause = Some(qail_core::migrate::schema::CheckExpr::Sql(predicate));
+        }
+        index.include = include;
+        index.method = method;
+        // parse_index_parts skips the NULLS NOT DISTINCT clause; the catalog flag is authoritative.
+        index.nulls_not_distinct = nulls_not_distinct_indexes.contains(&name);
+        index.storage_params = index_storage_params.get(&name).cloned().unwrap_or_default();
+        if let Some(tablespace) = row.get_string(3).filter(|t| !t.is_empty()) {
+            lossy.push(format!(
+                "index {name}: TABLESPACE {tablespace} is not represented"
+            ));
+        }
+        schema.add_index(index);
+    }
+    for index in unique_constraint_indexes {
+        schema.add_index(index);
+    }
+    schema.indexes.sort_by(|a, b| a.name.cmp(&b.name));
+
+    if !schema.unsupported.is_empty() {
+        eprintln!(
+            "{} {} object(s) cannot be represented in schema.qail; recorded as `unsupported`:",
+            "⚠".yellow(),
+            schema.unsupported.len()
+        );
+        for item in &schema.unsupported {
+            eprintln!("    {item}");
+        }
+        eprintln!(
+            "    {}",
+            "Strict apply and checked diff refuse this schema until they are resolved.".dimmed()
+        );
+    }
+
+    Ok((schema, lossy))
+}
+
+fn map_pg_column_type(
+    udt_name: &str,
+    data_type: &str,
+    char_max_len: Option<&str>,
+    numeric_precision: Option<&str>,
+    numeric_scale: Option<&str>,
+    nextval_default: bool,
+    enum_names: &std::collections::HashMap<String, Vec<String>>,
+) -> qail_core::migrate::ColumnType {
+    if let Some(values) = enum_names.get(udt_name) {
+        return qail_core::migrate::ColumnType::Enum {
+            name: udt_name.to_string(),
+            values: values.clone(),
+        };
+    }
+
+    if let Some(array_inner) = udt_name.strip_prefix('_') {
+        let inner = map_pg_column_type(array_inner, data_type, None, None, None, false, enum_names);
+        return qail_core::migrate::ColumnType::Array(Box::new(inner));
+    }
+
+    let lower_udt = udt_name.to_ascii_lowercase();
+    let lower_data_type = data_type.to_ascii_lowercase();
+    match lower_udt.as_str() {
+        "int2" | "smallint" => qail_core::migrate::ColumnType::Range("SMALLINT".to_string()),
+        "int4" | "integer" => {
+            if nextval_default {
+                qail_core::migrate::ColumnType::Serial
+            } else {
+                qail_core::migrate::ColumnType::Int
+            }
+        }
+        "int8" | "bigint" => {
+            if nextval_default {
+                qail_core::migrate::ColumnType::BigSerial
+            } else {
+                qail_core::migrate::ColumnType::BigInt
+            }
+        }
+        "varchar" | "bpchar" => {
+            let len = match char_max_len {
+                Some(raw) => match raw.trim().parse::<u16>() {
+                    Ok(len) => Some(len),
+                    Err(_) => {
+                        return qail_core::migrate::ColumnType::Range(format!(
+                            "VARCHAR({})",
+                            raw.trim()
+                        ));
+                    }
+                },
+                None => None,
+            };
+            qail_core::migrate::ColumnType::Varchar(len)
+        }
+        "numeric" => {
+            let p = match numeric_precision {
+                Some(raw) => match raw.trim().parse::<u8>() {
+                    Ok(value) => Some(value),
+                    Err(_) => {
