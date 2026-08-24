@@ -1608,3 +1608,325 @@ pub fn diff_schemas(old: &Schema, new: &Schema) -> Vec<Qail> {
 
         remaining = next_remaining;
     }
+
+    for name in dropped_tables {
+        cmds.push(Qail {
+            action: Action::Drop,
+            table: name.clone(),
+            ..Default::default()
+        });
+    }
+
+    // Detect column changes in existing tables
+    for (name, new_table) in &new.tables {
+        if let Some(old_table) = old.tables.get(name) {
+            let old_cols: std::collections::HashSet<_> =
+                old_table.columns.iter().map(|c| &c.name).collect();
+            let new_cols: std::collections::HashSet<_> =
+                new_table.columns.iter().map(|c| &c.name).collect();
+
+            // New columns
+            for col in &new_table.columns {
+                if !old_cols.contains(&col.name) {
+                    let col_path = format!("{}.{}", name, col.name);
+                    let is_rename_target = new
+                        .migrations
+                        .iter()
+                        .any(|h| matches!(h, MigrationHint::Rename { to, .. } if to == &col_path));
+
+                    if !is_rename_target {
+                        let mut constraints = Vec::new();
+                        if col.nullable {
+                            constraints.push(Constraint::Nullable);
+                        }
+                        if col.unique {
+                            constraints.push(Constraint::Unique);
+                        }
+                        if let Some(def) = &col.default {
+                            constraints.push(Constraint::Default(def.clone()));
+                        }
+                        if let Some(fk) = &col.foreign_key {
+                            constraints.push(Constraint::References(foreign_key_to_sql(fk)));
+                        }
+                        for check in col.checks() {
+                            let check_sql = check_expr_to_sql(&check.expr);
+                            if let Some(name) = &check.name {
+                                constraints.push(Constraint::Check(vec![format!(
+                                    "CONSTRAINT {} CHECK ({})",
+                                    name, check_sql
+                                )]));
+                            } else {
+                                constraints.push(Constraint::Check(vec![check_sql]));
+                            }
+                        }
+                        constraints.extend(column_constraints_for_create(col));
+                        // SERIAL is a pseudo-type only valid in CREATE TABLE
+                        // For ALTER TABLE ADD COLUMN, convert to INTEGER/BIGINT
+                        let data_type = match &col.data_type {
+                            super::types::ColumnType::Serial => "INTEGER".to_string(),
+                            super::types::ColumnType::BigSerial => "BIGINT".to_string(),
+                            other => other.to_pg_type(),
+                        };
+
+                        cmds.push(Qail {
+                            action: Action::Alter,
+                            table: name.clone(),
+                            columns: vec![Expr::Def {
+                                name: col.name.clone(),
+                                data_type,
+                                constraints,
+                            }],
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+
+            // Dropped columns (not handled by hints)
+            for col in &old_table.columns {
+                if !new_cols.contains(&col.name) {
+                    let col_path = format!("{}.{}", name, col.name);
+                    let is_rename_source = new.migrations.iter().any(
+                        |h| matches!(h, MigrationHint::Rename { from, .. } if from == &col_path),
+                    );
+
+                    let is_drop_hinted = new.migrations.iter().any(|h| {
+                        matches!(h, MigrationHint::Drop { target, confirmed: true } if target == &col_path)
+                    });
+
+                    if !is_rename_source && !is_drop_hinted {
+                        cmds.push(Qail {
+                            action: Action::AlterDrop,
+                            table: name.clone(),
+                            columns: vec![Expr::Named(col.name.clone())],
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+
+            // Detect type changes in existing columns
+            for new_col in &new_table.columns {
+                if let Some(old_col) = old_table.columns.iter().find(|c| c.name == new_col.name) {
+                    let new_type = new_col.data_type.to_pg_type();
+
+                    if !column_types_equivalent_for_diff(&old_col.data_type, &new_col.data_type) {
+                        // Type changed - ALTER COLUMN TYPE
+                        // SERIAL is pseudo-type only valid in CREATE TABLE
+                        let safe_new_type = match &new_col.data_type {
+                            super::types::ColumnType::Serial => "INTEGER".to_string(),
+                            super::types::ColumnType::BigSerial => "BIGINT".to_string(),
+                            _ => new_type,
+                        };
+
+                        cmds.push(Qail {
+                            action: Action::AlterType,
+                            table: name.clone(),
+                            columns: vec![Expr::Def {
+                                name: new_col.name.clone(),
+                                data_type: safe_new_type,
+                                constraints: vec![],
+                            }],
+                            ..Default::default()
+                        });
+                    }
+
+                    // Detect NOT NULL changes
+                    if old_col.nullable && !new_col.nullable && !new_col.primary_key {
+                        // Was nullable, now NOT NULL → SET NOT NULL
+                        cmds.push(Qail {
+                            action: Action::AlterSetNotNull,
+                            table: name.clone(),
+                            columns: vec![Expr::Named(new_col.name.clone())],
+                            ..Default::default()
+                        });
+                    } else if !old_col.nullable && new_col.nullable && !old_col.primary_key {
+                        // Was NOT NULL, now nullable → DROP NOT NULL
+                        cmds.push(Qail {
+                            action: Action::AlterDropNotNull,
+                            table: name.clone(),
+                            columns: vec![Expr::Named(new_col.name.clone())],
+                            ..Default::default()
+                        });
+                    }
+
+                    // Detect DEFAULT changes
+                    match (&old_col.default, &new_col.default) {
+                        (None, Some(new_default)) => {
+                            // No default before, now has one → SET DEFAULT
+                            cmds.push(Qail {
+                                action: Action::AlterSetDefault,
+                                table: name.clone(),
+                                columns: vec![Expr::Named(new_col.name.clone())],
+                                payload: Some(new_default.clone()),
+                                ..Default::default()
+                            });
+                        }
+                        (Some(_), None) => {
+                            // Had default, now removed → DROP DEFAULT
+                            cmds.push(Qail {
+                                action: Action::AlterDropDefault,
+                                table: name.clone(),
+                                columns: vec![Expr::Named(new_col.name.clone())],
+                                ..Default::default()
+                            });
+                        }
+                        (Some(old_default), Some(new_default)) if old_default != new_default => {
+                            // Default value changed → SET DEFAULT (new)
+                            cmds.push(Qail {
+                                action: Action::AlterSetDefault,
+                                table: name.clone(),
+                                columns: vec![Expr::Named(new_col.name.clone())],
+                                payload: Some(new_default.clone()),
+                                ..Default::default()
+                            });
+                        }
+                        _ => {} // Same or both None
+                    }
+                }
+            }
+
+            // Detect RLS changes
+            if !old_table.enable_rls && new_table.enable_rls {
+                cmds.push(Qail {
+                    action: Action::AlterEnableRls,
+                    table: name.clone(),
+                    ..Default::default()
+                });
+            } else if old_table.enable_rls && !new_table.enable_rls {
+                cmds.push(Qail {
+                    action: Action::AlterDisableRls,
+                    table: name.clone(),
+                    ..Default::default()
+                });
+            }
+
+            if !old_table.force_rls && new_table.force_rls {
+                cmds.push(Qail {
+                    action: Action::AlterForceRls,
+                    table: name.clone(),
+                    ..Default::default()
+                });
+            } else if old_table.force_rls && !new_table.force_rls {
+                cmds.push(Qail {
+                    action: Action::AlterNoForceRls,
+                    table: name.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    // Detect new indexes
+    for new_idx in &new.indexes {
+        let exists = old.indexes.iter().any(|i| i.name == new_idx.name);
+        if !exists {
+            cmds.push(Qail {
+                action: Action::Index,
+                table: String::new(),
+                index_def: Some(Box::new(IndexDef {
+                    name: new_idx.name.clone(),
+                    table: new_idx.table.clone(),
+                    columns: if !new_idx.expressions.is_empty() {
+                        new_idx.expressions.clone()
+                    } else {
+                        new_idx.columns.clone()
+                    },
+                    unique: new_idx.unique,
+                    index_type: Some(index_method_str(&new_idx.method).to_string()),
+                    include: new_idx.include.clone(),
+                    concurrently: new_idx.concurrently,
+                    where_clause: new_idx.where_clause.as_ref().map(check_expr_to_sql),
+                    nulls_not_distinct: new_idx.nulls_not_distinct,
+                    storage_params: new_idx.storage_params.clone(),
+                })),
+                ..Default::default()
+            });
+        }
+    }
+
+    let mut fk_table_names: Vec<&String> = new
+        .tables
+        .iter()
+        .filter(|(_, table)| !table.multi_column_fks.is_empty())
+        .map(|(name, _)| name)
+        .collect();
+    fk_table_names.sort();
+    for name in fk_table_names {
+        let new_table = &new.tables[name];
+        if let Some(old_table) = old.tables.get(name) {
+            for fk in &new_table.multi_column_fks {
+                if !old_table.multi_column_fks.contains(fk) {
+                    cmds.push(multi_column_fk_to_alter_command(name, fk));
+                }
+            }
+        } else {
+            for fk in &new_table.multi_column_fks {
+                cmds.push(multi_column_fk_to_alter_command(name, fk));
+            }
+        }
+    }
+
+    // Detect dropped indexes
+    for old_idx in &old.indexes {
+        let exists = new.indexes.iter().any(|i| i.name == old_idx.name);
+        if !exists {
+            cmds.push(Qail {
+                action: Action::DropIndex,
+                table: old_idx.name.clone(),
+                ..Default::default()
+            });
+        }
+    }
+
+    cmds
+}
+
+/// Parse "table.column" format
+fn parse_table_col(s: &str) -> Option<(&str, &str)> {
+    let parts: Vec<&str> = s.splitn(2, '.').collect();
+    if parts.len() == 2 {
+        Some((parts[0], parts[1]))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::schema::{
+        CheckExpr, Column, FkAction, Index, IndexMethod, MultiColumnForeignKey, Table, ViewDef,
+    };
+    use super::super::types::ColumnType;
+    use super::*;
+
+    #[test]
+    fn test_diff_new_table() {
+        use super::super::types::ColumnType;
+        let old = Schema::default();
+        let mut new = Schema::default();
+        new.add_table(
+            Table::new("users")
+                .column(Column::new("id", ColumnType::Serial).primary_key())
+                .column(Column::new("name", ColumnType::Text).not_null()),
+        );
+
+        let cmds = diff_schemas(&old, &new);
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(cmds[0].action, Action::Make));
+    }
+
+    #[test]
+    fn state_diff_support_rejects_non_table_object_families() {
+        let old = Schema::default();
+        let mut new = Schema::default();
+        new.add_view(ViewDef::new("active_users", "SELECT 1"));
+
+        let err = validate_state_diff_support(&old, &new)
+            .expect_err("state-based diff should reject unsupported view objects");
+        assert!(
+            err.contains("views"),
+            "error should include unsupported family name"
+        );
+    }
+

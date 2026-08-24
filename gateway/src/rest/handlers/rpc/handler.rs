@@ -533,3 +533,110 @@ mod tests {
             None,
             Some("tenant-a"),
             "tenant_id",
+            "api.delete_order",
+        )
+        .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+        assert!(err.message.contains("requires signature validation"));
+    }
+
+    #[test]
+    fn rpc_tenant_boundary_rejects_scalar_args_without_signature() {
+        let args = json!("tenant-a");
+
+        let err = enforce_rpc_tenant_arg_boundary(
+            Some(&args),
+            None,
+            Some("tenant-a"),
+            "tenant_id",
+            "api.find_order",
+        )
+        .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+        assert!(err.message.contains("requires signature validation"));
+    }
+
+    #[test]
+    fn rpc_tenant_boundary_checks_positional_arg_when_signature_names_it() {
+        let args = json!(["tenant-b", "order-1"]);
+        let signature = signature_with_args(&[Some("tenant_id"), Some("order_id")]);
+
+        let err = enforce_rpc_tenant_arg_boundary(
+            Some(&args),
+            Some(&signature),
+            Some("tenant-a"),
+            "tenant_id",
+            "api.delete_order",
+        )
+        .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn rpc_tenant_boundary_allows_matching_tenant_arg() {
+        let args = json!({"tenant_id": "tenant-a", "order_id": "order-1"});
+
+        enforce_rpc_tenant_arg_boundary(
+            Some(&args),
+            None,
+            Some("tenant-a"),
+            "tenant_id",
+            "api.delete_order",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rpc_tenant_boundary_rejects_omitted_defaulted_named_tenant_arg() {
+        let args = json!({"order_id": "order-1"});
+        let mut signature = signature_with_args(&[Some("order_id"), Some("tenant_id")]);
+        signature.default_args = 1;
+
+        let err = enforce_rpc_tenant_arg_boundary(
+            Some(&args),
+            Some(&signature),
+            Some("tenant-a"),
+            "tenant_id",
+            "api.close_order",
+        )
+        .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn rpc_tenant_boundary_rejects_omitted_defaulted_positional_tenant_arg() {
+        let args = json!(["order-1"]);
+        let mut signature = signature_with_args(&[Some("order_id"), Some("tenant_id")]);
+        signature.default_args = 1;
+
+        let err = enforce_rpc_tenant_arg_boundary(
+            Some(&args),
+            Some(&signature),
+            Some("tenant-a"),
+            "tenant_id",
+            "api.close_order",
+        )
+        .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn rpc_tenant_boundary_allows_omitted_arg_when_signature_has_no_tenant_arg() {
+        let args = json!({"order_id": "order-1"});
+        let signature = signature_with_args(&[Some("order_id")]);
+
+        enforce_rpc_tenant_arg_boundary(
+            Some(&args),
+            Some(&signature),
+            Some("tenant-a"),
+            "tenant_id",
+            "api.close_order",
+        )
+        .unwrap();
+    }
+}

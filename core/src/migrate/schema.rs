@@ -1961,3 +1961,396 @@ impl Table {
         self.columns.push(col);
         self
     }
+
+    /// Add a table-level multi-column foreign key
+    pub fn foreign_key(mut self, fk: MultiColumnForeignKey) -> Self {
+        self.multi_column_fks.push(fk);
+        self
+    }
+}
+
+impl Column {
+    fn primary_key_type_error(&self) -> String {
+        format!(
+            "Column '{}' of type {} cannot be a primary key. \
+             Valid PK types: scalar/indexable types \
+             (UUID, TEXT, VARCHAR, INT, BIGINT, SERIAL, BIGSERIAL, BOOLEAN, FLOAT, DECIMAL, \
+             TIMESTAMP, TIMESTAMPTZ, DATE, TIME, ENUM, INET, CIDR, MACADDR)",
+            self.name,
+            self.data_type.name()
+        )
+    }
+
+    fn unique_type_error(&self) -> String {
+        format!(
+            "Column '{}' of type {} cannot have UNIQUE constraint. \
+             JSONB and BYTEA types do not support standard indexing.",
+            self.name,
+            self.data_type.name()
+        )
+    }
+
+    /// Create a new column with compile-time type validation.
+    pub fn new(name: impl Into<String>, data_type: ColumnType) -> Self {
+        Self {
+            name: name.into(),
+            data_type,
+            nullable: true,
+            primary_key: false,
+            unique: false,
+            default: None,
+            foreign_key: None,
+            check: None,
+            extra_checks: Vec::new(),
+            generated: None,
+            collation: None,
+            identity_options: crate::ast::IdentityOptions::default(),
+        }
+    }
+
+    /// Mark as NOT NULL.
+    pub fn not_null(mut self) -> Self {
+        self.nullable = false;
+        self
+    }
+
+    /// Set as primary key with compile-time validation.
+    /// Validates that the column type can be a primary key.
+    ///
+    /// This method is fail-soft: invalid type combinations are allowed to
+    /// continue without panicking so production callers cannot crash on
+    /// dynamic schema input. Use [`Column::try_primary_key`] for strict mode.
+    pub fn primary_key(mut self) -> Self {
+        if !self.data_type.can_be_primary_key() {
+            #[cfg(debug_assertions)]
+            eprintln!("QAIL: {}", self.primary_key_type_error());
+        }
+        self.primary_key = true;
+        self.nullable = false;
+        self
+    }
+
+    /// Strict variant of [`Column::primary_key`].
+    ///
+    /// Returns an error instead of panicking when type policy disallows PK.
+    pub fn try_primary_key(mut self) -> Result<Self, String> {
+        if !self.data_type.can_be_primary_key() {
+            return Err(self.primary_key_type_error());
+        }
+        self.primary_key = true;
+        self.nullable = false;
+        Ok(self)
+    }
+
+    /// Set as unique with compile-time validation.
+    /// Validates that the column type supports indexing.
+    ///
+    /// This method is fail-soft: invalid type combinations are allowed to
+    /// continue without panicking so production callers cannot crash on
+    /// dynamic schema input. Use [`Column::try_unique`] for strict mode.
+    pub fn unique(mut self) -> Self {
+        if !self.data_type.supports_indexing() {
+            #[cfg(debug_assertions)]
+            eprintln!("QAIL: {}", self.unique_type_error());
+        }
+        self.unique = true;
+        self
+    }
+
+    /// Strict variant of [`Column::unique`].
+    ///
+    /// Returns an error instead of panicking when type policy disallows UNIQUE.
+    pub fn try_unique(mut self) -> Result<Self, String> {
+        if !self.data_type.supports_indexing() {
+            return Err(self.unique_type_error());
+        }
+        self.unique = true;
+        Ok(self)
+    }
+
+    /// Set a DEFAULT value expression.
+    pub fn default(mut self, val: impl Into<String>) -> Self {
+        self.default = Some(val.into());
+        self
+    }
+
+    /// Add a foreign key reference to another table.
+    /// # Example
+    /// ```ignore
+    /// Column::new("user_id", ColumnType::Uuid)
+    ///     .references("users", "id")
+    ///     .on_delete(FkAction::Cascade)
+    /// ```
+    pub fn references(mut self, table: &str, column: &str) -> Self {
+        self.foreign_key = Some(ForeignKey {
+            table: table.to_string(),
+            column: column.to_string(),
+            on_delete: FkAction::default(),
+            on_update: FkAction::default(),
+            deferrable: Deferrable::default(),
+            options: ForeignKeyOptions::default(),
+        });
+        self
+    }
+
+    /// Set the ON DELETE action for the foreign key.
+    pub fn on_delete(mut self, action: FkAction) -> Self {
+        if let Some(ref mut fk) = self.foreign_key {
+            fk.on_delete = action;
+        }
+        self
+    }
+
+    /// Set the ON UPDATE action for the foreign key.
+    pub fn on_update(mut self, action: FkAction) -> Self {
+        if let Some(ref mut fk) = self.foreign_key {
+            fk.on_update = action;
+        }
+        self
+    }
+
+    // ==================== Phase 1: CHECK ====================
+
+    /// Add a CHECK constraint (AST-native)
+    pub fn check(mut self, expr: CheckExpr) -> Self {
+        self.check = Some(CheckConstraint::new(expr, None));
+        self
+    }
+
+    /// Add a named CHECK constraint
+    pub fn check_named(mut self, name: impl Into<String>, expr: CheckExpr) -> Self {
+        self.check = Some(CheckConstraint::new(expr, Some(name.into())));
+        self
+    }
+
+    /// Add another CHECK constraint to a column that already has one.
+    pub fn additional_check(mut self, expr: CheckExpr) -> Self {
+        self.extra_checks.push(CheckConstraint::new(expr, None));
+        self
+    }
+
+    /// Add another named CHECK constraint to a column that already has one.
+    pub fn additional_check_named(mut self, name: impl Into<String>, expr: CheckExpr) -> Self {
+        self.extra_checks
+            .push(CheckConstraint::new(expr, Some(name.into())));
+        self
+    }
+
+    /// Iterate all CHECK constraints attached to this column.
+    pub fn checks(&self) -> impl Iterator<Item = &CheckConstraint> {
+        self.check.iter().chain(self.extra_checks.iter())
+    }
+
+    // ==================== Phase 2: DEFERRABLE ====================
+
+    /// Make foreign key DEFERRABLE
+    pub fn deferrable(mut self) -> Self {
+        if let Some(ref mut fk) = self.foreign_key {
+            fk.deferrable = Deferrable::Deferrable;
+        }
+        self
+    }
+
+    /// Make foreign key DEFERRABLE INITIALLY DEFERRED
+    pub fn initially_deferred(mut self) -> Self {
+        if let Some(ref mut fk) = self.foreign_key {
+            fk.deferrable = Deferrable::InitiallyDeferred;
+        }
+        self
+    }
+
+    /// Make foreign key DEFERRABLE INITIALLY IMMEDIATE
+    pub fn initially_immediate(mut self) -> Self {
+        if let Some(ref mut fk) = self.foreign_key {
+            fk.deferrable = Deferrable::InitiallyImmediate;
+        }
+        self
+    }
+
+    // ==================== Phase 3: GENERATED ====================
+
+    /// GENERATED ALWAYS AS (expr) STORED
+    pub fn generated_stored(mut self, expr: impl Into<String>) -> Self {
+        self.generated = Some(Generated::AlwaysStored(expr.into()));
+        self
+    }
+
+    /// GENERATED ALWAYS AS (expr) VIRTUAL
+    pub fn generated_virtual(mut self, expr: impl Into<String>) -> Self {
+        self.generated = Some(Generated::AlwaysVirtual(expr.into()));
+        self
+    }
+
+    /// Column-definition COLLATE.
+    pub fn collate(mut self, collation: impl Into<String>) -> Self {
+        self.collation = Some(collation.into());
+        self
+    }
+
+    /// GENERATED ALWAYS AS IDENTITY
+    pub fn generated_identity(mut self) -> Self {
+        self.generated = Some(Generated::AlwaysIdentity);
+        self
+    }
+
+    /// GENERATED BY DEFAULT AS IDENTITY
+    pub fn generated_by_default(mut self) -> Self {
+        self.generated = Some(Generated::ByDefaultIdentity);
+        self
+    }
+}
+
+impl Index {
+    /// Create a new index on the given columns.
+    pub fn new(name: impl Into<String>, table: impl Into<String>, columns: Vec<String>) -> Self {
+        Self {
+            name: name.into(),
+            table: table.into(),
+            columns,
+            unique: false,
+            method: IndexMethod::default(),
+            where_clause: None,
+            include: Vec::new(),
+            concurrently: false,
+            expressions: Vec::new(),
+            nulls_not_distinct: false,
+            storage_params: Vec::new(),
+        }
+    }
+
+    /// Create an expression index (e.g. `CREATE INDEX ON t ((lower(email)))`)
+    pub fn expression(
+        name: impl Into<String>,
+        table: impl Into<String>,
+        expressions: Vec<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            table: table.into(),
+            columns: Vec::new(),
+            unique: false,
+            method: IndexMethod::default(),
+            where_clause: None,
+            include: Vec::new(),
+            concurrently: false,
+            expressions,
+            nulls_not_distinct: false,
+            storage_params: Vec::new(),
+        }
+    }
+
+    /// Treat NULL keys as equal (`NULLS NOT DISTINCT`); only valid on UNIQUE indexes.
+    pub fn nulls_not_distinct(mut self) -> Self {
+        self.nulls_not_distinct = true;
+        self
+    }
+
+    /// Mark this index as UNIQUE.
+    pub fn unique(mut self) -> Self {
+        self.unique = true;
+        self
+    }
+
+    // ==================== Phase 4: Advanced Index Options ====================
+
+    /// Set index method (USING clause)
+    pub fn using(mut self, method: IndexMethod) -> Self {
+        self.method = method;
+        self
+    }
+
+    /// Create a partial index with WHERE clause
+    pub fn partial(mut self, expr: CheckExpr) -> Self {
+        self.where_clause = Some(expr);
+        self
+    }
+
+    /// Add INCLUDE columns (covering index)
+    pub fn include(mut self, cols: Vec<String>) -> Self {
+        self.include = cols;
+        self
+    }
+
+    /// Create index CONCURRENTLY
+    pub fn concurrently(mut self) -> Self {
+        self.concurrently = true;
+        self
+    }
+}
+
+/// Format a Schema to .qail format string.
+/// Convert FkAction to its QAIL string representation
+fn fk_action_str(action: &FkAction) -> &'static str {
+    match action {
+        FkAction::NoAction => "no_action",
+        FkAction::Cascade => "cascade",
+        FkAction::SetNull => "set_null",
+        FkAction::SetDefault => "set_default",
+        FkAction::Restrict => "restrict",
+    }
+}
+
+/// `set_null(a,b)` when ON DELETE names a column subset; written without
+/// spaces so the token survives whitespace splitting.
+fn fk_on_delete_qail(action: &FkAction, options: &ForeignKeyOptions) -> String {
+    if options.on_delete_columns.is_empty() {
+        fk_action_str(action).to_string()
+    } else {
+        format!(
+            "{}({})",
+            fk_action_str(action),
+            options.on_delete_columns.join(",")
+        )
+    }
+}
+
+fn constraint_state_qail(not_valid: bool, not_enforced: bool) -> String {
+    let mut out = String::new();
+    if not_valid {
+        out.push_str(" not_valid");
+    }
+    if not_enforced {
+        out.push_str(" not_enforced");
+    }
+    out
+}
+
+fn format_qail_value_token(value: &str, extra_special: &[char]) -> String {
+    let needs_quotes = value.is_empty()
+        || value.chars().any(|ch| {
+            ch.is_whitespace() || matches!(ch, ',' | '\'' | '"') || extra_special.contains(&ch)
+        });
+
+    if needs_quotes {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn format_check_in_value(value: &str) -> String {
+    format_qail_value_token(value, &['[', ']'])
+}
+
+fn format_sql_text_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn format_sql_text_literal_with_cast(value: &str, cast: &Option<String>) -> String {
+    let literal = format_sql_text_literal(value);
+    match cast {
+        Some(cast) => format!("{literal}::{cast}"),
+        None => literal,
+    }
+}
+
+/// Serialize CheckExpr to QAIL check syntax
+fn check_expr_str(expr: &CheckExpr) -> String {
+    match expr {
+        CheckExpr::GreaterThan { column, value } => format!("{} > {}", column, value),
+        CheckExpr::GreaterOrEqual { column, value } => format!("{} >= {}", column, value),
+        CheckExpr::LessThan { column, value } => format!("{} < {}", column, value),
+        CheckExpr::LessOrEqual { column, value } => format!("{} <= {}", column, value),
+        CheckExpr::Between { column, low, high } => format!("{} between {} {}", column, low, high),
+        CheckExpr::In { column, values } => format!(
+            "{} in [{}]",
