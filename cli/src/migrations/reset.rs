@@ -218,3 +218,113 @@ pub async fn migrate_reset(
 
     println!(
         "\n{} Database reset to {} successfully",
+        "✅".green(),
+        schema_file.cyan()
+    );
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::migrate_reset;
+    use qail_core::prelude::Qail;
+    use qail_pg::PgDriver;
+
+    async fn table_exists(pg: &mut PgDriver, table: &str) -> bool {
+        let cmd = Qail::get("information_schema.tables")
+            .column_expr(crate::util::qail_exists_projection())
+            .where_eq("table_schema", "public")
+            .where_eq("table_name", table)
+            .limit(1);
+        match pg.fetch_all(&cmd).await {
+            Ok(rows) => !rows.is_empty(),
+            Err(_) => false,
+        }
+    }
+
+    async fn version_exists(pg: &mut PgDriver, version: &str) -> bool {
+        let cmd = Qail::get("_qail_migrations")
+            .column("version")
+            .where_eq("version", version)
+            .limit(1);
+        match pg.query_ast(&cmd).await {
+            Ok(result) => !result.rows.is_empty(),
+            Err(_) => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_create_failure_rolls_back_drops_and_history_cleanup_in_real_db() {
+        let Some(url) = std::env::var("QAIL_TEST_DB_URL").ok() else {
+            eprintln!("Skipping reset atomicity DB test (set QAIL_TEST_DB_URL)");
+            return;
+        };
+
+        let suffix = format!(
+            "{}_{}",
+            std::process::id(),
+            crate::time::timestamp_version()
+        );
+        let marker_table = format!("reset_atomic_marker_{}", suffix);
+        let seed_version = format!("reset_atomic_seed_{}.up.qail", suffix);
+        let schema_file = std::env::temp_dir().join(format!("reset_atomic_{}.qail", suffix));
+
+        let mut pg = PgDriver::connect_url(&url)
+            .await
+            .expect("connect QAIL_TEST_DB_URL");
+        crate::migrations::ensure_migration_table(&mut pg)
+            .await
+            .expect("bootstrap _qail_migrations");
+
+        let _ = pg
+            .execute_simple(&format!("DROP TABLE IF EXISTS {} CASCADE", marker_table))
+            .await;
+        let cleanup_seed = Qail::del("_qail_migrations").where_eq("version", seed_version.as_str());
+        let _ = pg.execute(&cleanup_seed).await;
+
+        pg.execute_simple(&format!("CREATE TABLE {} (id integer)", marker_table))
+            .await
+            .expect("create marker table");
+        let seed = Qail::add("_qail_migrations")
+            .set_value("version", seed_version.as_str())
+            .set_value("name", "reset_atomic_seed")
+            .set_value("checksum", "reset_atomic_seed_checksum")
+            .set_value("sql_up", "-- reset atomic seed");
+        pg.execute(&seed).await.expect("seed migration history");
+
+        std::fs::write(
+            &schema_file,
+            "table _qail_migrations {\n  id serial primary_key\n}\n",
+        )
+        .expect("write conflicting reset schema");
+
+        let err = migrate_reset(
+            schema_file.to_str().expect("utf-8 temp path"),
+            &url,
+            true,
+            Some(10),
+        )
+        .await
+        .expect_err("reset should fail when target create conflicts with history table");
+
+        assert!(
+            err.to_string().contains("Create failed"),
+            "unexpected reset error: {err}"
+        );
+        assert!(
+            table_exists(&mut pg, marker_table.as_str()).await,
+            "drop phase should be rolled back when create fails"
+        );
+        assert!(
+            version_exists(&mut pg, seed_version.as_str()).await,
+            "history cleanup should be rolled back when create fails"
+        );
+
+        let _ = pg
+            .execute_simple(&format!("DROP TABLE IF EXISTS {} CASCADE", marker_table))
+            .await;
+        let _ = pg.execute(&cleanup_seed).await;
+        let _ = std::fs::remove_file(&schema_file);
+    }
+}

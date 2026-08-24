@@ -573,3 +573,118 @@ impl PgConnection {
                 BackendMessage::ErrorResponse(err) => {
                     if startup_error.is_none() {
                         startup_error = Some(PgError::QueryServer(err.into()));
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    return return_with_desync(self, unexpected_backend_message(context, &other));
+                }
+            }
+        }
+    }
+
+    async fn stream_copy_out_chunks<F, Fut>(
+        &mut self,
+        context: &str,
+        mut on_chunk: F,
+    ) -> PgResult<()>
+    where
+        F: FnMut(Vec<u8>) -> Fut,
+        Fut: Future<Output = PgResult<()>>,
+    {
+        let mut stream_error: Option<PgError> = None;
+        let mut callback_error: Option<PgError> = None;
+        let mut saw_copy_done = false;
+        let mut saw_command_complete = false;
+
+        loop {
+            let msg = self.recv().await?;
+            match msg {
+                BackendMessage::CopyData(chunk) => {
+                    if saw_copy_done {
+                        return return_with_desync(
+                            self,
+                            PgError::Protocol(format!(
+                                "{} received CopyData after CopyDone",
+                                context
+                            )),
+                        );
+                    }
+                    if stream_error.is_none()
+                        && callback_error.is_none()
+                        && let Err(e) = on_chunk(chunk).await
+                    {
+                        callback_error = Some(e);
+                    }
+                }
+                BackendMessage::CopyDone => {
+                    if saw_copy_done {
+                        return return_with_desync(
+                            self,
+                            PgError::Protocol(format!("{} received duplicate CopyDone", context)),
+                        );
+                    }
+                    saw_copy_done = true;
+                }
+                BackendMessage::CommandComplete(_) => {
+                    if !saw_copy_done {
+                        return return_with_desync(
+                            self,
+                            PgError::Protocol(format!(
+                                "{} received CommandComplete before CopyDone",
+                                context
+                            )),
+                        );
+                    }
+                    if saw_command_complete {
+                        return return_with_desync(
+                            self,
+                            PgError::Protocol(format!(
+                                "{} received duplicate CommandComplete",
+                                context
+                            )),
+                        );
+                    }
+                    saw_command_complete = true;
+                }
+                BackendMessage::ReadyForQuery(_) => {
+                    if let Some(err) = stream_error {
+                        return Err(err);
+                    }
+                    if let Some(err) = callback_error {
+                        return Err(err);
+                    }
+                    if !saw_copy_done {
+                        return return_with_desync(
+                            self,
+                            PgError::Protocol(format!(
+                                "{} missing CopyDone before ReadyForQuery",
+                                context
+                            )),
+                        );
+                    }
+                    if !saw_command_complete {
+                        return return_with_desync(
+                            self,
+                            PgError::Protocol(format!(
+                                "{} missing CommandComplete before ReadyForQuery",
+                                context
+                            )),
+                        );
+                    }
+                    return Ok(());
+                }
+                BackendMessage::ErrorResponse(err) => {
+                    if stream_error.is_none() {
+                        stream_error = Some(PgError::QueryServer(err.into()));
+                    }
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    return return_with_desync(self, unexpected_backend_message(context, &other));
+                }
+            }
+        }
+    }
+
+    /// Export data using COPY TO STDOUT (AST-native).
