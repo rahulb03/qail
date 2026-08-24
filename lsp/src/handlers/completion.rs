@@ -530,3 +530,110 @@ fn push_builder_method_items(items: &mut Vec<CompletionItem>) {
         (".recursive", "Add recursive CTE part"),
         (".from_cte", "Read from a CTE"),
         (".select_from_cte", "Select columns from a CTE"),
+        (".set_value", "Set column value for UPDATE/INSERT"),
+        (".set_opt", "Set optional column value"),
+        (".set_coalesce", "Set column with COALESCE"),
+        (".set_coalesce_opt", "Set COALESCE only when value is Some"),
+        (".values", "Set positional INSERT values"),
+        (".update_from", "Add UPDATE FROM tables"),
+        (".delete_using", "Add DELETE USING tables"),
+        (".returning", "Add RETURNING clause"),
+        (".returning_all", "Add RETURNING *"),
+        (".on_conflict_update", "Add ON CONFLICT DO UPDATE"),
+        (".on_conflict_nothing", "Add ON CONFLICT DO NOTHING"),
+        (".with_rls", "Inject RLS context; returns QailBuildResult"),
+        (".rls", "Apply RLS on a typed builder"),
+        (".for_update", "Add FOR UPDATE row lock"),
+        (
+            ".for_update_skip_locked",
+            "Add FOR UPDATE SKIP LOCKED row lock",
+        ),
+        (".for_no_key_update", "Add FOR NO KEY UPDATE row lock"),
+        (".for_share", "Add FOR SHARE row lock"),
+        (".for_key_share", "Add FOR KEY SHARE row lock"),
+        (".fetch_first", "Add FETCH FIRST rows only"),
+        (".fetch_with_ties", "Add FETCH FIRST rows with ties"),
+        (".default_values", "Use INSERT DEFAULT VALUES"),
+        (".overriding_system_value", "Add OVERRIDING SYSTEM VALUE"),
+        (".overriding_user_value", "Add OVERRIDING USER VALUE"),
+        (".tablesample_bernoulli", "Add TABLESAMPLE BERNOULLI"),
+        (".tablesample_system", "Add TABLESAMPLE SYSTEM"),
+        (".repeatable", "Add TABLESAMPLE REPEATABLE seed"),
+        (".only", "Select from ONLY this table"),
+        (".table_alias", "Set an alias for the source table"),
+        (".vector", "Set vector search embedding"),
+        (".vector_name", "Set named vector"),
+        (".score_threshold", "Set vector score threshold"),
+        (".with_vectors", "Include vectors in results"),
+    ];
+
+    for (method, doc) in builder_methods {
+        items.push(CompletionItem {
+            label: method.to_string(),
+            kind: Some(CompletionItemKind::METHOD),
+            detail: Some(doc.to_string()),
+            ..Default::default()
+        });
+    }
+}
+
+fn push_schema_items(items: &mut Vec<CompletionItem>, validator: &qail_core::validator::Validator) {
+    for table in validator.table_names() {
+        items.push(CompletionItem {
+            label: format!("get {}", table),
+            kind: Some(CompletionItemKind::CLASS),
+            detail: Some(format!("SELECT * FROM {}", table)),
+            insert_text: Some(format!("get {} fields ", table)),
+            ..Default::default()
+        });
+    }
+
+    for table in validator.table_names() {
+        if let Some(cols) = validator.column_names(table) {
+            for col in cols {
+                items.push(CompletionItem {
+                    label: format!("{}.{}", table, col),
+                    kind: Some(CompletionItemKind::FIELD),
+                    detail: Some(format!("Column in {}", table)),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn position_at_marker(src: &str) -> (String, Position) {
+        let marker = "/*cursor*/";
+        let offset = src.find(marker).expect("test source should contain marker");
+        let content = src.replace(marker, "");
+        let position = Utf16Index::new(&content).offset_to_position(offset);
+        (content, position)
+    }
+
+    #[test]
+    fn rust_builder_context_detects_active_builder_statement() {
+        let src = r#"let _q = Qail::get("users")
+    .columns(["id"])
+    ."#;
+
+        assert!(rust_builder_context(
+            src,
+            Position {
+                line: 2,
+                character: 5,
+            }
+        ));
+    }
+
+    #[test]
+    fn rust_builder_context_ignores_previous_statement() {
+        let src = r#"let _q = Qail::get("users");
+foo."#;
+
+        assert!(!rust_builder_context(
+            src,
+            Position {

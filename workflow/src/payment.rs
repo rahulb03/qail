@@ -366,3 +366,96 @@ mod tests {
             restored.idempotency_key.as_deref(),
             Some("charge:booking-001")
         );
+    }
+
+    #[test]
+    fn test_charge_response_serialization() {
+        let res = ChargeResponse {
+            charge_id: "xendit-abc123".into(),
+            status: ChargeStatus::Pending,
+            redirect_url: None,
+            qr_code: Some("00020101021226610014ID.CO.XENDIT".into()),
+            payment_code: None,
+            expires_at: Some("2026-02-13T16:00:00Z".into()),
+            raw: None,
+        };
+        let json = serde_json::to_string(&res).unwrap();
+        let restored: ChargeResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.charge_id, "xendit-abc123");
+        assert_eq!(restored.status, ChargeStatus::Pending);
+    }
+
+    #[test]
+    fn test_payment_event_serialization() {
+        let event = PaymentEvent {
+            charge_id: "xendit-abc123".into(),
+            status: ChargeStatus::Paid,
+            amount: Some(150_000),
+            reference_id: Some("booking-001".into()),
+            payment_method: Some("QRIS".into()),
+            order_origin: Some(OrderOrigin::WhatsApp),
+            metadata: None,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        let restored: PaymentEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.status, ChargeStatus::Paid);
+        assert_eq!(restored.order_origin, Some(OrderOrigin::WhatsApp));
+    }
+
+    #[test]
+    fn test_payment_kind_display() {
+        assert_eq!(PaymentKind::Xendit.to_string(), "xendit");
+    }
+
+    #[test]
+    fn test_order_origin_parse() {
+        assert_eq!(OrderOrigin::parse("whatsapp"), Some(OrderOrigin::WhatsApp));
+        assert_eq!(OrderOrigin::parse("wa"), Some(OrderOrigin::WhatsApp));
+        assert_eq!(OrderOrigin::parse("mcp"), Some(OrderOrigin::Mcp));
+        assert_eq!(OrderOrigin::parse("chatgpt"), Some(OrderOrigin::Mcp));
+        assert_eq!(OrderOrigin::parse("ios"), Some(OrderOrigin::IosApp));
+        assert_eq!(
+            OrderOrigin::parse("android-app"),
+            Some(OrderOrigin::AndroidApp)
+        );
+        assert_eq!(OrderOrigin::parse("unknown"), None);
+    }
+
+    #[test]
+    fn test_payment_display_omits_raw_provider_data() {
+        let req = ChargeRequest {
+            amount: 150_000,
+            currency: Currency::IDR,
+            reference_id: "booking-001".into(),
+            description: Some("Ferry ticket Bali-Nusa Penida".into()),
+            payment_method: Some("QRIS".into()),
+            order_origin: Some(OrderOrigin::Mcp),
+            idempotency_key: Some("idem-1".into()),
+            return_url: None,
+            metadata: None,
+        };
+        let res = ChargeResponse {
+            charge_id: "xendit-abc123".into(),
+            status: ChargeStatus::Pending,
+            redirect_url: None,
+            qr_code: Some("00020101021226610014ID.CO.XENDIT".into()),
+            payment_code: None,
+            expires_at: Some("2026-02-13T16:00:00Z".into()),
+            raw: Some(serde_json::json!({"secret": "do-not-show"})),
+        };
+        let display = res.display_for(&req);
+        let value = serde_json::to_value(display).unwrap();
+        assert!(value.get("raw").is_none());
+        assert_eq!(
+            value.get("order_origin").and_then(|v| v.as_str()),
+            Some("mcp")
+        );
+    }
+
+    #[test]
+    fn test_charge_status_display() {
+        assert_eq!(ChargeStatus::Pending.to_string(), "pending");
+        assert_eq!(ChargeStatus::Paid.to_string(), "paid");
+        assert_eq!(ChargeStatus::Expired.to_string(), "expired");
+    }
+}
