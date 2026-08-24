@@ -579,3 +579,120 @@ mod tests {
 
     #[test]
     fn resolve_single_file() {
+        let root = tmp_dir("single");
+        fs::create_dir_all(&root).expect("mkdir");
+        let schema_file = root.join("schema.qail");
+        fs::write(&schema_file, "table users {\n  id uuid primary_key\n}\n").expect("write file");
+
+        let resolved = resolve_schema_source(&schema_file).expect("resolved");
+        assert!(!resolved.is_directory());
+        assert_eq!(resolved.files, vec![schema_file]);
+        assert!(
+            resolved
+                .read_merged()
+                .expect("read")
+                .contains("table users")
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn order_file_reorders_modules_and_appends_unlisted() {
+        let root = tmp_dir("order");
+        let schema_dir = root.join("schema");
+        fs::create_dir_all(&schema_dir).expect("mkdir schema");
+        fs::write(
+            schema_dir.join("auth.qail"),
+            "table auth_users {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write auth");
+        fs::write(
+            schema_dir.join("user.qail"),
+            "table users {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write user");
+        fs::write(
+            schema_dir.join("billing.qail"),
+            "table invoices {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write billing");
+        fs::write(schema_dir.join(MODULE_ORDER_FILE), "user.qail\nauth.qail\n")
+            .expect("write order");
+
+        let resolved = resolve_schema_source(root.join("schema")).expect("resolved");
+        assert_eq!(resolved.files.len(), 3);
+        assert_eq!(
+            resolved.files[0].file_name().and_then(|n| n.to_str()),
+            Some("user.qail")
+        );
+        assert_eq!(
+            resolved.files[1].file_name().and_then(|n| n.to_str()),
+            Some("auth.qail")
+        );
+        assert_eq!(
+            resolved.files[2].file_name().and_then(|n| n.to_str()),
+            Some("billing.qail")
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn order_file_strict_manifest_requires_full_listing() {
+        let root = tmp_dir("order_strict_missing");
+        let schema_dir = root.join("schema");
+        fs::create_dir_all(&schema_dir).expect("mkdir schema");
+        fs::write(
+            schema_dir.join("auth.qail"),
+            "table auth_users {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write auth");
+        fs::write(
+            schema_dir.join("user.qail"),
+            "table users {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write user");
+        fs::write(
+            schema_dir.join("billing.qail"),
+            "table invoices {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write billing");
+        fs::write(
+            schema_dir.join(MODULE_ORDER_FILE),
+            "-- qail: strict-manifest\nuser.qail\nauth.qail\n",
+        )
+        .expect("write order");
+
+        let err = resolve_schema_source(root.join("schema")).expect_err("should error");
+        assert!(err.contains("strict manifest enabled"));
+        assert!(err.contains("billing.qail"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn order_file_strict_manifest_allows_complete_listing() {
+        let root = tmp_dir("order_strict_ok");
+        let schema_dir = root.join("schema");
+        fs::create_dir_all(&schema_dir).expect("mkdir schema");
+        fs::write(
+            schema_dir.join("auth.qail"),
+            "table auth_users {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write auth");
+        fs::write(
+            schema_dir.join("user.qail"),
+            "table users {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write user");
+        fs::write(
+            schema_dir.join("billing.qail"),
+            "table invoices {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write billing");
+        fs::write(
+            schema_dir.join(MODULE_ORDER_FILE),
+            "-- qail: strict-manifest\nuser.qail\nauth.qail\nbilling.qail\n",
+        )
+        .expect("write order");

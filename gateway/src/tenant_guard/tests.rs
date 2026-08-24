@@ -526,3 +526,108 @@ async fn prepare_tenant_guarded_query_scopes_write_cte_bodies() {
     );
     cmd = cmd.with(
         "made",
+        qail_core::ast::Qail::add("orders")
+            .set_value("status", "draft")
+            .set_value("tenant_id", "tenant-2")
+            .returning(["id"]),
+    );
+
+    prepare_tenant_guarded_query(&state, &auth, &mut cmd).unwrap();
+
+    let (sql, params) = qail_pg::protocol::AstEncoder::encode_cmd_sql(&cmd).unwrap();
+    let params: Vec<String> = params
+        .iter()
+        .map(|p| String::from_utf8(p.clone().unwrap_or_default()).unwrap())
+        .collect();
+    assert!(
+        sql.contains("DELETE FROM orders WHERE") && sql.contains("tenant_id = $"),
+        "{sql}"
+    );
+    assert!(params.iter().all(|p| p != "tenant-2"), "{sql} {params:?}");
+    assert_eq!(
+        params.iter().filter(|p| p.as_str() == "tenant-1").count(),
+        2,
+        "{sql} {params:?}"
+    );
+}
+
+#[tokio::test]
+async fn prepare_tenant_guarded_query_filters_expression_subquery() {
+    let state = build_tenant_guard_state().await;
+    let auth = tenant_auth();
+    let mut cmd = qail_core::ast::Qail::get("orders").columns(["id"]);
+    cmd.columns.push(qail_core::ast::Expr::Subquery {
+        query: Box::new(qail_core::ast::Qail::get("source_orders").columns(["total"])),
+        alias: Some("source_total".to_string()),
+    });
+
+    prepare_tenant_guarded_query(&state, &auth, &mut cmd).unwrap();
+
+    let subquery = cmd
+        .columns
+        .iter()
+        .find_map(|expr| {
+            if let qail_core::ast::Expr::Subquery { query, .. } = expr {
+                Some(query)
+            } else {
+                None
+            }
+        })
+        .expect("expression subquery");
+    assert!(subquery.cages.iter().any(|cage| {
+        matches!(cage.kind, qail_core::ast::CageKind::Filter)
+            && cage.conditions.iter().any(|condition| {
+                matches!(&condition.left, qail_core::ast::Expr::Named(name) if name == "tenant_id")
+                    && matches!(&condition.value, qail_core::ast::Value::String(value) if value == "tenant-1")
+            })
+    }));
+}
+
+#[tokio::test]
+async fn prepare_tenant_guarded_query_filters_from_subquery() {
+    let state = build_tenant_guard_state().await;
+    let auth = tenant_auth();
+    let inner = qail_core::ast::Qail::get("source_orders").columns(["id", "total"]);
+    let mut cmd = qail_core::ast::Qail::get("o")
+        .from_source(qail_core::ast::FromSource::subquery(inner, "o"))
+        .columns(["id"]);
+
+    let plan = prepare_tenant_guarded_query(&state, &auth, &mut cmd).unwrap();
+    assert!(plan.is_some(), "the FROM subquery reads a tenant table");
+
+    let Some(qail_core::ast::FromSource::Subquery { query, .. }) = &cmd.from_source else {
+        panic!("FROM subquery kept");
+    };
+    assert!(query.cages.iter().any(|cage| {
+        matches!(cage.kind, qail_core::ast::CageKind::Filter)
+            && cage.conditions.iter().any(|condition| {
+                matches!(&condition.left, qail_core::ast::Expr::Named(name) if name == "tenant_id")
+                    && matches!(&condition.value, qail_core::ast::Value::String(value) if value == "tenant-1")
+            })
+    }));
+}
+
+#[tokio::test]
+async fn prepare_tenant_guarded_query_filters_condition_value_subquery() {
+    let state = build_tenant_guard_state().await;
+    let auth = tenant_auth();
+    let mut cmd = qail_core::ast::Qail::get("orders").filter(
+        "id",
+        qail_core::ast::Operator::In,
+        qail_core::ast::Value::Subquery(Box::new(
+            qail_core::ast::Qail::get("source_orders").columns(["id"]),
+        )),
+    );
+
+    prepare_tenant_guarded_query(&state, &auth, &mut cmd).unwrap();
+
+    let subquery = cmd
+        .cages
+        .iter()
+        .flat_map(|cage| &cage.conditions)
+        .find_map(|condition| {
+            if let qail_core::ast::Value::Subquery(query) = &condition.value {
+                Some(query)
+            } else {
+                None
+            }
