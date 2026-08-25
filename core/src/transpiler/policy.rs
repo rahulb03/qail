@@ -334,3 +334,115 @@ pub fn alter_table_sql(alter: &AlterTable) -> Vec<String> {
                 format!("ALTER TABLE {} DISABLE ROW LEVEL SECURITY", table)
             }
             AlterOp::ForceRowLevelSecurity(true) => {
+                format!("ALTER TABLE {} FORCE ROW LEVEL SECURITY", table)
+            }
+            AlterOp::ForceRowLevelSecurity(false) => {
+                format!("ALTER TABLE {} NO FORCE ROW LEVEL SECURITY", table)
+            }
+            AlterOp::AddColumn(col) => {
+                format!(
+                    "ALTER TABLE {} ADD COLUMN {} {}",
+                    table,
+                    escape_identifier(&col.name),
+                    col.data_type.to_pg_type()
+                )
+            }
+            AlterOp::DropColumn { name, cascade } => {
+                let cascade_str = if *cascade { " CASCADE" } else { "" };
+                format!(
+                    "ALTER TABLE {} DROP COLUMN {}{}",
+                    table,
+                    escape_identifier(name),
+                    cascade_str
+                )
+            }
+            AlterOp::RenameColumn { from, to } => {
+                format!(
+                    "ALTER TABLE {} RENAME COLUMN {} TO {}",
+                    table,
+                    escape_identifier(from),
+                    escape_identifier(to)
+                )
+            }
+            AlterOp::RenameTable(new_name) => {
+                format!(
+                    "ALTER TABLE {} RENAME TO {}",
+                    table,
+                    escape_identifier(new_name)
+                )
+            }
+            AlterOp::SetSchema(schema) => {
+                format!(
+                    "ALTER TABLE {} SET SCHEMA {}",
+                    table,
+                    escape_identifier(schema)
+                )
+            }
+            AlterOp::AlterType {
+                column,
+                new_type,
+                using,
+            } => {
+                let mut s = format!(
+                    "ALTER TABLE {} ALTER COLUMN {} TYPE {}",
+                    table,
+                    escape_identifier(column),
+                    new_type
+                );
+                if let Some(using_expr) = using {
+                    match checked_sql_expr_fragment(using_expr, "USING expression") {
+                        Ok(using_expr) => {
+                            s.push_str(&format!(" USING {using_expr}"));
+                            s
+                        }
+                        Err(err) => err,
+                    }
+                } else {
+                    s
+                }
+            }
+            AlterOp::SetNotNull(col) => {
+                format!(
+                    "ALTER TABLE {} ALTER COLUMN {} SET NOT NULL",
+                    table,
+                    escape_identifier(col)
+                )
+            }
+            AlterOp::DropNotNull(col) => {
+                format!(
+                    "ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL",
+                    table,
+                    escape_identifier(col)
+                )
+            }
+            AlterOp::SetDefault { column, expr } => {
+                match checked_sql_expr_fragment(expr, "default expression") {
+                    Ok(expr) => format!(
+                        "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {expr}",
+                        table,
+                        escape_identifier(column)
+                    ),
+                    Err(err) => err,
+                }
+            }
+            AlterOp::DropDefault(col) => {
+                format!(
+                    "ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT",
+                    table,
+                    escape_identifier(col)
+                )
+            }
+            AlterOp::AddConstraint { name, constraint } => {
+                if let crate::migrate::alter::TableConstraint::Check(expr) = constraint {
+                    match check_expr_to_sql(expr) {
+                        Ok(expr) => format!(
+                            "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({expr})",
+                            table,
+                            escape_identifier(name)
+                        ),
+                        Err(err) => err,
+                    }
+                } else if let crate::migrate::alter::TableConstraint::Exclude { method, elements } =
+                    constraint
+                {
+                    match exclude_constraint_to_sql(method, elements) {

@@ -568,3 +568,117 @@ mod tests {
             Some("order-1"),
             Some("insert"),
             Some(r#""scalar""#),
+        )];
+        let mut rows = Vec::new();
+
+        let err = apply_branch_overlay_rows(&overlay_rows, &mut rows, "id").unwrap_err();
+        assert_internal_error(err);
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn apply_branch_overlay_rows_rejects_insert_pk_drift() {
+        let overlay_rows = vec![overlay_row(
+            Some("order-1"),
+            Some("insert"),
+            Some(r#"{"id":"order-2","status":"draft"}"#),
+        )];
+        let mut rows = Vec::new();
+
+        let err = apply_branch_overlay_rows(&overlay_rows, &mut rows, "id").unwrap_err();
+
+        assert_internal_error(err);
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn apply_branch_overlay_rows_rejects_update_pk_drift() {
+        let overlay_rows = vec![overlay_row(
+            Some("order-1"),
+            Some("update"),
+            Some(r#"{"id":"order-2","status":"branch"}"#),
+        )];
+        let mut rows = vec![json!({"id": "order-1", "status": "main"})];
+
+        let err = apply_branch_overlay_rows(&overlay_rows, &mut rows, "id").unwrap_err();
+
+        assert_internal_error(err);
+        assert_eq!(rows, vec![json!({"id": "order-1", "status": "main"})]);
+    }
+
+    #[test]
+    fn apply_branch_overlay_rows_rejects_unknown_or_incomplete_operation() {
+        let mut rows = vec![json!({"id": "order-1", "status": "draft"})];
+        let err = apply_branch_overlay_rows(
+            &[overlay_row(Some("order-1"), Some("replace"), Some(r#"{}"#))],
+            &mut rows,
+            "id",
+        )
+        .unwrap_err();
+        assert_internal_error(err);
+
+        let err =
+            apply_branch_overlay_rows(&[overlay_row(None, Some("delete"), None)], &mut rows, "id")
+                .unwrap_err();
+        assert_internal_error(err);
+    }
+
+    #[test]
+    fn branch_overlay_row_state_replays_last_operation_for_row() {
+        let ops = [
+            ("order-1", "insert"),
+            ("order-2", "delete"),
+            ("order-1", "delete"),
+            ("order-1", "update"),
+        ];
+
+        assert_eq!(
+            branch_overlay_row_state_from_ops(ops, "order-1"),
+            BranchOverlayRowState::Visible
+        );
+        assert_eq!(
+            branch_overlay_row_state_from_ops(ops, "order-2"),
+            BranchOverlayRowState::Deleted
+        );
+        assert_eq!(
+            branch_overlay_row_state_from_ops(ops, "order-3"),
+            BranchOverlayRowState::Absent
+        );
+    }
+
+    #[test]
+    fn branch_overlay_row_state_reads_pg_rows_without_metadata() {
+        let rows = vec![
+            qail_pg::PgRow {
+                columns: vec![Some(b"order-1".to_vec()), Some(b"insert".to_vec())],
+                column_info: None,
+            },
+            qail_pg::PgRow {
+                columns: vec![Some(b"order-1".to_vec()), Some(b"delete".to_vec())],
+                column_info: None,
+            },
+        ];
+
+        assert_eq!(
+            branch_overlay_row_state(&rows, "order-1").unwrap(),
+            BranchOverlayRowState::Deleted
+        );
+    }
+
+    #[test]
+    fn branch_overlay_row_state_rejects_malformed_pg_rows() {
+        let missing_operation = vec![qail_pg::PgRow {
+            columns: vec![Some(b"order-1".to_vec()), None],
+            column_info: None,
+        }];
+        let err = branch_overlay_row_state(&missing_operation, "order-1").unwrap_err();
+        assert_eq!(err.code, "INTERNAL_ERROR");
+
+        let unknown_operation = vec![qail_pg::PgRow {
+            columns: vec![Some(b"order-1".to_vec()), Some(b"replace".to_vec())],
+            column_info: None,
+        }];
+        let err = branch_overlay_row_state(&unknown_operation, "order-1").unwrap_err();
+        assert_eq!(err.code, "INTERNAL_ERROR");
+    }
+}

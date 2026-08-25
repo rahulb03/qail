@@ -1289,3 +1289,326 @@ impl Qail {
                 let cage = &mut self.cages[idx];
                 cage.conditions
                     .push(make_positional_condition(idx_col, tenant_value));
+                return Ok(self);
+            }
+        }
+
+        let cage = &mut self.cages[idx];
+        cage.conditions
+            .retain(|cond| !is_tenant_column_condition(cond, tenant_col));
+        cage.conditions
+            .push(make_named_condition(tenant_col, tenant_value));
+        Ok(self)
+    }
+
+    /// Stamp explicit, row-preserving SELECT projections. Other shapes require
+    /// a derived-table boundary to preserve grouping, ordering and set semantics.
+    fn scope_insert_select_value(mut self, column: &str, value: Value) -> QailBuildResult<Self> {
+        fn scalar(value: &Value) -> bool {
+            matches!(
+                value,
+                Value::Null
+                    | Value::Bool(_)
+                    | Value::Int(_)
+                    | Value::String(_)
+                    | Value::Uuid(_)
+                    | Value::NullUuid
+            )
+        }
+        fn named(expr: &Expr) -> bool {
+            matches!(expr, Expr::Named(name) if name.split('.').all(simple_scope_ident))
+        }
+        let reject = |reason| QailBuildError::RlsInsertSelectUnsupported {
+            table: self.table.clone(),
+            column: column.to_string(),
+            reason,
+        };
+        if matches!(&value, Value::String(text) if text.contains('\0')) {
+            return Err(reject("scope values cannot contain NUL"));
+        }
+        if self.action != Action::Add || self.default_values || !self.ctes.is_empty() {
+            return Err(reject(
+                "requires plain INSERT with no DEFAULT VALUES or outer CTEs",
+            ));
+        }
+        if self.overriding == Some(crate::ast::OverridingKind::UserValue) {
+            return Err(reject("OVERRIDING USER VALUE discards the supplied scope"));
+        }
+        if self
+            .cages
+            .iter()
+            .any(|c| matches!(c.kind, CageKind::Payload))
+        {
+            return Err(reject(
+                "cannot combine a SELECT source with a VALUES payload",
+            ));
+        }
+        if !simple_scope_ident(column) || self.columns.is_empty() {
+            return Err(reject("requires explicit simple lowercase target columns"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for expr in &self.columns {
+            match expr {
+                Expr::Named(name) if simple_scope_ident(name) && seen.insert(name) => {}
+                _ => return Err(reject("requires distinct simple lowercase target columns")),
+            }
+        }
+        let Some(source) = self.source_query.as_ref() else {
+            return Err(reject("requires a SELECT source"));
+        };
+        if !simple_scope_ident(&self.table) || !simple_scope_ident(&source.table) {
+            return Err(reject(
+                "requires canonical simple registered relation names",
+            ));
+        }
+        let source_tenant = tenant_column_for(&source.table)?;
+        let source_owner = owner_column_for(&source.table)?;
+        if (source_tenant.is_none() && source_owner.is_none())
+            || (source_tenant.is_some() && tenant_column_for(&self.table)?.is_none())
+            || (source_owner.is_some() && owner_column_for(&self.table)?.is_none())
+        {
+            return Err(reject(
+                "source scope dimensions must be registered and retained by the target",
+            ));
+        }
+        if source.action != Action::Get
+            || source.source_query.is_some()
+            || !source.ctes.is_empty()
+            || !source.joins.is_empty()
+            || !source.set_ops.is_empty()
+            || source.distinct
+            || !source.distinct_on.is_empty()
+            || !source.having.is_empty()
+            || source.group_by_mode != crate::ast::GroupByMode::Simple
+            || source.cages.iter().any(|c| {
+                !matches!(
+                    c.kind,
+                    CageKind::Filter | CageKind::Limit(_) | CageKind::Offset(_)
+                )
+            })
+        {
+            return Err(reject(
+                "requires a single ungrouped SELECT without joins, sorting, DISTINCT or set operations",
+            ));
+        }
+        if source.columns.len() != self.columns.len()
+            || source
+                .columns
+                .iter()
+                .any(|expr| !(named(expr) || matches!(expr, Expr::Literal(v) if scalar(v))))
+            || source
+                .cages
+                .iter()
+                .flat_map(|c| &c.conditions)
+                .any(|c| !named(&c.left) || !scalar(&c.value))
+        {
+            return Err(reject(
+                "requires matching explicit source columns and simple scalar filters",
+            ));
+        }
+        let position = self
+            .columns
+            .iter()
+            .position(|e| matches!(e, Expr::Named(n) if n == column));
+        let Some(source) = self.source_query.as_mut() else {
+            return Err(reject("requires a SELECT source"));
+        };
+        if let Some(position) = position {
+            source.columns[position] = Expr::Literal(value);
+        } else {
+            self.columns.push(Expr::Named(column.to_string()));
+            source.columns.push(Expr::Literal(value));
+        }
+        Ok(self)
+    }
+
+    fn scope_merge_tenant(mut self, tenant_col: &str, ctx: &RlsContext) -> QailBuildResult<Self> {
+        self.scope_merge_query_source(ctx, tenant_col)?;
+        self.reject_merge_tenant_update_mutation(tenant_col)?;
+        let target_col = self.merge_target_tenant_col(tenant_col);
+        let source_col = self.merge_source_tenant_col(tenant_col)?;
+        self.scope_merge_on_tenant_equality(tenant_col, target_col.clone(), source_col.clone());
+
+        let condition = Condition {
+            left: Expr::Named(target_col),
+            op: Operator::Eq,
+            value: Value::String(ctx.tenant_id.clone()),
+            is_array_unnest: false,
+        };
+        let source_condition = source_col.map(|source_col| Condition {
+            left: Expr::Named(source_col),
+            op: Operator::Eq,
+            value: Value::String(ctx.tenant_id.clone()),
+            is_array_unnest: false,
+        });
+        self.scope_merge_clause_conditions(tenant_col, condition, source_condition);
+        self.scope_merge_insert_value(
+            tenant_col,
+            Expr::Literal(Value::String(ctx.tenant_id.clone())),
+        )?;
+        Ok(self)
+    }
+
+    fn scope_merge_global(mut self, tenant_col: &str) -> QailBuildResult<Self> {
+        self.scope_merge_query_source(&RlsContext::global(), tenant_col)?;
+        self.reject_merge_tenant_update_mutation(tenant_col)?;
+        let target_col = self.merge_target_tenant_col(tenant_col);
+        let source_col = self.merge_source_tenant_col(tenant_col)?;
+        self.scope_merge_on_tenant_equality(tenant_col, target_col.clone(), source_col.clone());
+
+        let condition = Condition {
+            left: Expr::Named(target_col),
+            op: Operator::IsNull,
+            value: Value::Null,
+            is_array_unnest: false,
+        };
+        let source_condition = source_col.map(|source_col| Condition {
+            left: Expr::Named(source_col),
+            op: Operator::IsNull,
+            value: Value::Null,
+            is_array_unnest: false,
+        });
+        self.scope_merge_clause_conditions(tenant_col, condition, source_condition);
+        self.scope_merge_insert_value(tenant_col, Expr::Literal(Value::Null))?;
+        Ok(self)
+    }
+
+    fn scope_merge_query_source(
+        &mut self,
+        ctx: &RlsContext,
+        tenant_col: &str,
+    ) -> QailBuildResult<()> {
+        let has_query_source = matches!(
+            self.merge.as_ref().map(|merge| &merge.source),
+            Some(MergeSource::Query { .. })
+        );
+        let Some(source_tenant_col) = self.merge_query_source_tenant_col(tenant_col)? else {
+            if has_query_source {
+                return Err(QailBuildError::RlsMergeSourceTenantProjectionRequired {
+                    table: self.table.clone(),
+                    tenant_column: tenant_col.to_string(),
+                });
+            }
+            return Ok(());
+        };
+        let target_table = self.table.clone();
+
+        let Some(merge) = &mut self.merge else {
+            return Ok(());
+        };
+        let MergeSource::Query { query, .. } = &mut merge.source else {
+            return Ok(());
+        };
+
+        let scoped_query = std::mem::take(query.as_mut()).with_rls(ctx)?;
+        let scoped_query = ensure_merge_query_source_projects_tenant(
+            scoped_query,
+            &target_table,
+            &source_tenant_col,
+        )?;
+        **query = scoped_query;
+        Ok(())
+    }
+
+    fn merge_target_tenant_col(&self, tenant_col: &str) -> String {
+        let (target_table, inline_alias) = split_table_reference(&self.table);
+        let qualifier = self
+            .merge
+            .as_ref()
+            .and_then(|merge| merge.target_alias.as_ref())
+            .map(String::as_str)
+            .or(inline_alias)
+            .unwrap_or(target_table);
+        format!("{qualifier}.{tenant_col}")
+    }
+
+    fn merge_source_tenant_col(&self, tenant_col: &str) -> QailBuildResult<Option<String>> {
+        let Some(merge) = self.merge.as_ref() else {
+            return Ok(None);
+        };
+        match &merge.source {
+            MergeSource::Table { name, alias, .. } => {
+                let (source_table, inline_alias) = split_table_reference(name);
+                let Some(source_tenant_col) = tenant_column_for(source_table)? else {
+                    return Ok(None);
+                };
+                let qualifier = alias.as_deref().or(inline_alias).unwrap_or(source_table);
+                Ok(Some(format!("{qualifier}.{source_tenant_col}")))
+            }
+            MergeSource::Query { query, alias } => {
+                let Some(source_tenant_col) = self.merge_query_source_tenant_col(tenant_col)?
+                else {
+                    return Ok(None);
+                };
+                let Some(qualifier) = alias.as_deref() else {
+                    return Ok(None);
+                };
+                if query_projects_tenant_col(query, &source_tenant_col) {
+                    Ok(Some(format!("{qualifier}.{source_tenant_col}")))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    fn merge_query_source_tenant_col(&self, tenant_col: &str) -> QailBuildResult<Option<String>> {
+        let Some(merge) = self.merge.as_ref() else {
+            return Ok(None);
+        };
+        let MergeSource::Query { query, .. } = &merge.source else {
+            return Ok(None);
+        };
+
+        let (source_table, _) = split_table_reference(&query.table);
+        if let Some(source_tenant_col) = tenant_column_for(source_table)? {
+            return Ok(Some(source_tenant_col));
+        }
+
+        if query_projects_tenant_col(query, tenant_col)
+            || self.cte_exposes_tenant_col(source_table, tenant_col)?
+        {
+            return Ok(Some(tenant_col.to_string()));
+        }
+
+        Ok(None)
+    }
+
+    fn cte_exposes_tenant_col(&self, cte_name: &str, tenant_col: &str) -> QailBuildResult<bool> {
+        let Some(cte) = self
+            .ctes
+            .iter()
+            .find(|cte| normalize_ident(&cte.name) == normalize_ident(cte_name))
+        else {
+            return Ok(false);
+        };
+        if !cte.columns.is_empty() {
+            return Ok(cte
+                .columns
+                .iter()
+                .any(|col| normalize_ident(col) == normalize_ident(tenant_col)));
+        }
+        let (base_table, _) = split_table_reference(&cte.base_query.table);
+        if query_projects_tenant_col(&cte.base_query, tenant_col) {
+            return Ok(true);
+        }
+        Ok(tenant_column_for(base_table)?
+            .is_some_and(|col| normalize_ident(&col) == normalize_ident(tenant_col)))
+    }
+
+    fn scope_merge_on_tenant_equality(
+        &mut self,
+        tenant_col: &str,
+        target_col: String,
+        source_col: Option<String>,
+    ) {
+        let Some(merge) = &mut self.merge else {
+            return;
+        };
+        merge
+            .on
+            .retain(|cond| !condition_references_tenant_column(cond, tenant_col));
+
+        if let Some(source_col) = source_col {
+            merge.on.push(Condition {
+                left: Expr::Named(target_col),

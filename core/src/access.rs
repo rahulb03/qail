@@ -457,3 +457,118 @@ impl AccessPolicy {
                 check_named_read_column(table, rule, target_refs, name, context)
             }
             Expr::Aggregate {
+                col,
+                filter,
+                args,
+                order_by,
+                within_group,
+                ..
+            } => {
+                // `col` is empty when the arguments live in `args`.
+                if col != "*" && !col.is_empty() {
+                    check_named_read_column(table, rule, target_refs, col, context)?;
+                }
+                for arg in args {
+                    self.check_expr_column_refs(table, rule, target_refs, arg, context)?;
+                }
+                if let Some(conditions) = filter {
+                    for condition in conditions {
+                        self.check_condition_column_refs(
+                            table,
+                            rule,
+                            target_refs,
+                            condition,
+                            context,
+                        )?;
+                    }
+                }
+                for cage in order_by.iter().chain(within_group) {
+                    for condition in &cage.conditions {
+                        self.check_condition_column_refs(
+                            table,
+                            rule,
+                            target_refs,
+                            condition,
+                            context,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Cast { expr, .. }
+            | Expr::Mod { col: expr, .. }
+            | Expr::FieldAccess { expr, .. }
+            | Expr::Collate { expr, .. }
+            | Expr::FunctionArg { value: expr, .. } => {
+                self.check_expr_column_refs(table, rule, target_refs, expr, context)
+            }
+            Expr::Subscript { expr, index, .. } => {
+                self.check_expr_column_refs(table, rule, target_refs, expr, context)?;
+                self.check_expr_column_refs(table, rule, target_refs, index, context)
+            }
+            Expr::ArraySlice {
+                expr, lower, upper, ..
+            } => {
+                self.check_expr_column_refs(table, rule, target_refs, expr, context)?;
+                for bound in [lower, upper].into_iter().flatten() {
+                    self.check_expr_column_refs(table, rule, target_refs, bound, context)?;
+                }
+                Ok(())
+            }
+            Expr::FunctionCall { args, .. } => {
+                for arg in args {
+                    self.check_expr_column_refs(table, rule, target_refs, arg, context)?;
+                }
+                Ok(())
+            }
+            Expr::SpecialFunction { args, .. } => {
+                for (_, arg) in args {
+                    self.check_expr_column_refs(table, rule, target_refs, arg, context)?;
+                }
+                Ok(())
+            }
+            Expr::Binary { left, right, .. } => {
+                self.check_expr_column_refs(table, rule, target_refs, left, context)?;
+                self.check_expr_column_refs(table, rule, target_refs, right, context)
+            }
+            Expr::Literal(value) => {
+                self.check_value_column_refs(table, rule, target_refs, value, context)
+            }
+            Expr::ArrayConstructor { elements, .. } | Expr::RowConstructor { elements, .. } => {
+                for element in elements {
+                    self.check_expr_column_refs(table, rule, target_refs, element, context)?;
+                }
+                Ok(())
+            }
+            Expr::Case {
+                when_clauses,
+                else_value,
+                ..
+            } => {
+                for (condition, value) in when_clauses {
+                    self.check_condition_column_refs(table, rule, target_refs, condition, context)?;
+                    self.check_expr_column_refs(table, rule, target_refs, value, context)?;
+                }
+                if let Some(value) = else_value {
+                    self.check_expr_column_refs(table, rule, target_refs, value, context)?;
+                }
+                Ok(())
+            }
+            Expr::Window {
+                params,
+                filter,
+                partition,
+                order,
+                ..
+            } => {
+                for param in params {
+                    self.check_expr_column_refs(table, rule, target_refs, param, context)?;
+                }
+                for condition in filter.iter().flatten() {
+                    self.check_condition_column_refs(table, rule, target_refs, condition, context)?;
+                }
+                for column in partition {
+                    check_named_read_column(table, rule, target_refs, column, context)?;
+                }
+                for cage in order {
+                    for condition in &cage.conditions {
