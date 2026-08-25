@@ -402,3 +402,105 @@ fn error_code_internal_errors_are_500() {
 fn error_code_unknown_falls_back_to_500() {
     let err = ApiError::with_code("TOTALLY_UNKNOWN_CODE", "test");
     assert_eq!(
+        err.status_code(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "unknown codes should fall back to 500"
+    );
+}
+
+#[test]
+fn error_serialization_includes_code_and_message() {
+    let err = ApiError::rate_limited();
+    let json = serde_json::to_string(&err).unwrap();
+    assert!(json.contains("\"code\":\"RATE_LIMITED\""));
+    assert!(json.contains("\"message\":"));
+}
+
+#[test]
+fn error_serialization_omits_null_fields() {
+    let err = ApiError::timeout();
+    let json = serde_json::to_string(&err).unwrap();
+    // skip_serializing_if fields should not appear when None
+    assert!(!json.contains("\"details\""));
+    assert!(!json.contains("\"request_id\""));
+    assert!(!json.contains("\"hint\""));
+    assert!(!json.contains("\"table\""));
+    assert!(!json.contains("\"column\""));
+}
+
+#[test]
+fn error_builder_chain_attaches_metadata() {
+    let err = ApiError::not_found("users")
+        .with_request_id("req-123")
+        .with_hint("try a different ID")
+        .with_table("users")
+        .with_column("id");
+
+    assert_eq!(err.request_id.as_deref(), Some("req-123"));
+    assert_eq!(err.hint.as_deref(), Some("try a different ID"));
+    assert_eq!(err.table.as_deref(), Some("users"));
+    assert_eq!(err.column.as_deref(), Some("id"));
+}
+
+// ══════════════════════════════════════════════════════════════════
+// Phase 5: W3C Trace Context parsing
+// ══════════════════════════════════════════════════════════════════
+
+#[test]
+fn traceparent_valid_sampled() {
+    let ctx = super::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        .unwrap();
+    assert_eq!(ctx.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(ctx.parent_id, "00f067aa0ba902b7");
+    assert_eq!(ctx.flags, 1);
+}
+
+#[test]
+fn traceparent_valid_not_sampled() {
+    let ctx = super::parse_traceparent("00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1-bbbbbbbbbbbbbb01-00")
+        .unwrap();
+    assert_eq!(ctx.flags, 0);
+}
+
+#[test]
+fn traceparent_rejects_unsupported_version() {
+    assert!(
+        super::parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .is_none()
+    );
+}
+
+#[test]
+fn traceparent_rejects_all_zero_trace_id() {
+    assert!(
+        super::parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01")
+            .is_none()
+    );
+}
+
+#[test]
+fn traceparent_rejects_all_zero_parent_id() {
+    assert!(
+        super::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01")
+            .is_none()
+    );
+}
+
+#[test]
+fn traceparent_rejects_short_trace_id() {
+    assert!(super::parse_traceparent("00-4bf92f3577b34da6-00f067aa0ba902b7-01").is_none());
+}
+
+#[test]
+fn traceparent_rejects_wrong_part_count() {
+    assert!(super::parse_traceparent("00-abc-01").is_none());
+    assert!(super::parse_traceparent("").is_none());
+}
+
+#[test]
+fn traceparent_rejects_non_hex() {
+    assert!(
+        super::parse_traceparent("00-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ-00f067aa0ba902b7-01")
+            .is_none()
+    );
+}

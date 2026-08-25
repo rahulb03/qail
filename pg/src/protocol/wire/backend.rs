@@ -316,3 +316,110 @@ impl BackendMessage {
                 &payload[pos..end],
                 "NegotiateProtocolVersion option",
             )?);
+            pos = end + 1;
+        }
+
+        if pos != payload.len() {
+            return Err("NegotiateProtocolVersion has trailing bytes".to_string());
+        }
+
+        Ok(BackendMessage::NegotiateProtocolVersion {
+            newest_minor_supported,
+            unrecognized_protocol_options: options,
+        })
+    }
+
+    fn decode_ready_for_query(payload: &[u8]) -> Result<Self, String> {
+        if payload.len() != 1 {
+            return Err("ReadyForQuery payload empty".to_string());
+        }
+        let status = match payload[0] {
+            b'I' => TransactionStatus::Idle,
+            b'T' => TransactionStatus::InBlock,
+            b'E' => TransactionStatus::Failed,
+            _ => return Err("Unknown transaction status".to_string()),
+        };
+        Ok(BackendMessage::ReadyForQuery(status))
+    }
+
+    fn decode_row_description(payload: &[u8]) -> Result<Self, String> {
+        if payload.len() < 2 {
+            return Err("RowDescription payload too short".to_string());
+        }
+
+        let raw_count = i16::from_be_bytes([payload[0], payload[1]]);
+        if raw_count < 0 {
+            return Err(format!("RowDescription invalid field count: {}", raw_count));
+        }
+        let field_count = raw_count as usize;
+        let mut fields = Vec::with_capacity(field_count);
+        let mut pos = 2;
+
+        for _ in 0..field_count {
+            // Field name (null-terminated string)
+            let name_end = payload[pos..]
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or("Missing null terminator in field name")?;
+            let name = decode_utf8(&payload[pos..pos + name_end], "RowDescription field name")?;
+            pos += name_end + 1; // Skip null terminator
+
+            // Ensure we have enough bytes for the fixed fields
+            if pos + 18 > payload.len() {
+                return Err("RowDescription field truncated".to_string());
+            }
+
+            let table_oid = u32::from_be_bytes([
+                payload[pos],
+                payload[pos + 1],
+                payload[pos + 2],
+                payload[pos + 3],
+            ]);
+            pos += 4;
+
+            let column_attr = i16::from_be_bytes([payload[pos], payload[pos + 1]]);
+            pos += 2;
+
+            let type_oid = u32::from_be_bytes([
+                payload[pos],
+                payload[pos + 1],
+                payload[pos + 2],
+                payload[pos + 3],
+            ]);
+            pos += 4;
+
+            let type_size = i16::from_be_bytes([payload[pos], payload[pos + 1]]);
+            pos += 2;
+
+            let type_modifier = i32::from_be_bytes([
+                payload[pos],
+                payload[pos + 1],
+                payload[pos + 2],
+                payload[pos + 3],
+            ]);
+            pos += 4;
+
+            let format = i16::from_be_bytes([payload[pos], payload[pos + 1]]);
+            if !(0..=1).contains(&format) {
+                return Err(format!("RowDescription invalid format code: {}", format));
+            }
+            pos += 2;
+
+            fields.push(FieldDescription {
+                name,
+                table_oid,
+                column_attr,
+                type_oid,
+                type_size,
+                type_modifier,
+                format,
+            });
+        }
+
+        if pos != payload.len() {
+            return Err("RowDescription has trailing bytes".to_string());
+        }
+
+        Ok(BackendMessage::RowDescription(fields))
+    }
+
