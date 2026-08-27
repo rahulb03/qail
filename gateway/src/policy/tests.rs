@@ -1980,3 +1980,223 @@ fn test_on_conflict_update_column_blacklist_rejects_assignment() {
         .set_value("id", "user-1")
         .set_value("is_admin", true)
         .on_conflict_update(
+            &["id"],
+            &[("is_admin", Expr::Named("EXCLUDED.is_admin".into()))],
+        );
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("denies Update on column 'is_admin'")
+    );
+}
+
+#[test]
+fn test_on_conflict_update_column_blacklist_rejects_assignment_rhs() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "users_create".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Create],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+    engine.add_policy(PolicyDef {
+        name: "users_update".to_string(),
+        table: "users".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Update],
+        allowed_columns: vec![],
+        denied_columns: vec!["password_hash".into()],
+    });
+
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "support".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::add("users")
+        .set_value("id", "user-1")
+        .set_value("status", "active")
+        .on_conflict_update(
+            &["id"],
+            &[("status", Expr::Named("users.password_hash".into()))],
+        );
+    let err = engine.apply_policies(&auth, &mut cmd).unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("denies Update on column 'password_hash'")
+    );
+}
+
+// ══════════════════════════════════════════════════════════════════
+// SECURITY: expand_filter SQL injection hardening (G1)
+// ══════════════════════════════════════════════════════════════════
+
+#[test]
+fn security_expand_filter_escapes_user_id_quotes() {
+    let engine = PolicyEngine::new();
+    let auth = AuthContext {
+        user_id: "x' OR 1=1 --".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims: std::collections::HashMap::new(),
+    };
+    let result = engine.expand_filter("user_id = $user_id", &auth);
+    assert_eq!(result, "user_id = 'x'' OR 1=1 --'");
+    assert!(
+        !result.contains("x' OR"),
+        "Unescaped quote in user_id: {}",
+        result
+    );
+}
+
+#[test]
+fn security_expand_filter_escapes_role_quotes() {
+    let engine = PolicyEngine::new();
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "admin'; DROP TABLE users; --".to_string(),
+        tenant_id: None,
+        claims: std::collections::HashMap::new(),
+    };
+    let result = engine.expand_filter("role = $role", &auth);
+    assert!(
+        result.contains("admin''; DROP TABLE users; --"),
+        "Unescaped quote in role: {}",
+        result
+    );
+}
+
+#[test]
+fn security_expand_filter_escapes_claim_string_quotes() {
+    let engine = PolicyEngine::new();
+    let mut claims = std::collections::HashMap::new();
+    claims.insert("org_name".to_string(), serde_json::json!("Acme' OR '1'='1"));
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims,
+    };
+    let result = engine.expand_filter("org = $org_name", &auth);
+    assert!(
+        result.contains("Acme'' OR ''1''=''1"),
+        "Unescaped quote in claim: {}",
+        result
+    );
+}
+
+#[test]
+fn security_expand_filter_prefers_longest_claim_placeholder() {
+    let engine = PolicyEngine::new();
+    let mut claims = std::collections::HashMap::new();
+    claims.insert("org".to_string(), serde_json::json!("wrong"));
+    claims.insert("org_id".to_string(), serde_json::json!("org-123"));
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims,
+    };
+
+    let result = engine.expand_filter("org_id = $org_id", &auth);
+    assert_eq!(result, "org_id = 'org-123'");
+}
+
+#[test]
+fn security_expand_filter_does_not_partially_replace_unknown_longer_placeholder() {
+    let engine = PolicyEngine::new();
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "user".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let result = engine.expand_filter("tenant_shadow = $tenant_id_shadow", &auth);
+    assert_eq!(result, "tenant_shadow = $tenant_id_shadow");
+}
+
+#[test]
+fn security_expand_filter_does_not_reexpand_replacement_values() {
+    let engine = PolicyEngine::new();
+    let mut claims = std::collections::HashMap::new();
+    claims.insert("org_id".to_string(), serde_json::json!("$user_id"));
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims,
+    };
+
+    let result = engine.expand_filter("org_id = $org_id", &auth);
+    assert_eq!(result, "org_id = '$user_id'");
+}
+
+#[test]
+fn security_expand_filter_numeric_claim_no_quotes() {
+    let engine = PolicyEngine::new();
+    let mut claims = std::collections::HashMap::new();
+    claims.insert("age".to_string(), serde_json::json!(42));
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims,
+    };
+    let result = engine.expand_filter("age = $age", &auth);
+    assert_eq!(result, "age = 42");
+}
+
+#[test]
+fn security_expand_filter_bool_claim_no_quotes() {
+    let engine = PolicyEngine::new();
+    let mut claims = std::collections::HashMap::new();
+    claims.insert("active".to_string(), serde_json::json!(true));
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims,
+    };
+    let result = engine.expand_filter("active = $active", &auth);
+    assert_eq!(result, "active = true");
+}
+
+#[test]
+fn security_expand_filter_safe_values_unchanged() {
+    let engine = PolicyEngine::new();
+    let auth = AuthContext {
+        user_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+        role: "operator".to_string(),
+        tenant_id: None,
+        claims: std::collections::HashMap::new(),
+    };
+    let result = engine.expand_filter("user_id = $user_id AND role = $role", &auth);
+    assert_eq!(
+        result,
+        "user_id = '550e8400-e29b-41d4-a716-446655440000' AND role = 'operator'"
+    );
+}
+
+// ══════════════════════════════════════════════════════════════════
+// SECURITY: $tenant_id expansion (H1)
+// ══════════════════════════════════════════════════════════════════
+
+#[test]
+fn test_expand_filter_tenant_id() {
+    let engine = PolicyEngine::new();
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "user".to_string(),
+        tenant_id: Some("tenant_abc".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+    let result = engine.expand_filter("operator_id = $tenant_id", &auth);

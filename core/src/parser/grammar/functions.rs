@@ -422,3 +422,109 @@ fn parse_filter_value(input: &str) -> IResult<&str, Value> {
         }
     }
 
+    if end_pos == 0 {
+        end_pos = input.len();
+    }
+
+    let expr_str = input[..end_pos].trim();
+    if expr_str.is_empty() {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::TakeWhile1,
+        )));
+    }
+
+    // Try to parse as expression and get proper SQL
+    if let Ok((_, expr)) = parse_expression(expr_str) {
+        return Ok((&input[end_pos..], Value::Function(expr.to_string())));
+    }
+
+    Ok((&input[end_pos..], Value::Function(expr_str.to_string())))
+}
+
+/// Parse PARTITION BY col1, col2 clause for window functions
+fn parse_partition_by(input: &str) -> IResult<&str, Vec<String>> {
+    let (input, _) = tag_no_case("partition").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, _) = tag_no_case("by").parse(input)?;
+    let (input, _) = multispace1(input)?;
+
+    let (input, cols) =
+        separated_list1((multispace0, char(','), multispace0), parse_identifier).parse(input)?;
+
+    Ok((input, cols.into_iter().map(|s| s.to_string()).collect()))
+}
+
+/// Parse ORDER BY col1 [asc|desc], col2 clause for window functions
+fn parse_window_order_by(input: &str) -> IResult<&str, Vec<Cage>> {
+    let (input, _) = tag_no_case("order").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, _) = tag_no_case("by").parse(input)?;
+    let (input, _) = multispace1(input)?;
+
+    let (input, order_parts) = separated_list1(
+        (multispace0, char(','), multispace0),
+        parse_window_sort_item,
+    )
+    .parse(input)?;
+
+    Ok((input, order_parts))
+}
+
+/// Parse a single order by item: col [asc|desc]
+fn parse_window_sort_item(input: &str) -> IResult<&str, Cage> {
+    use nom::combinator::value;
+
+    let (input, col) = parse_identifier(input)?;
+    let (input, _) = multispace0(input)?;
+
+    let (input, order) = opt(alt((
+        value(SortOrder::Desc, tag_no_case("desc")),
+        value(SortOrder::Asc, tag_no_case("asc")),
+    )))
+    .parse(input)?;
+
+    Ok((
+        input,
+        Cage {
+            kind: CageKind::Sort(order.unwrap_or(SortOrder::Asc)),
+            conditions: vec![Condition {
+                left: Expr::Named(col.to_string()),
+                op: Operator::Eq,
+                value: Value::Null,
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::And,
+        },
+    ))
+}
+
+/// Parse window frame: ROWS/RANGE/GROUPS BETWEEN start AND end [EXCLUDE ...]
+fn parse_window_frame(input: &str) -> IResult<&str, WindowFrame> {
+    use nom::combinator::value;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Rows,
+        Range,
+        Groups,
+    }
+
+    let (input, mode) = alt((
+        value(Mode::Rows, tag_no_case("rows")),
+        value(Mode::Range, tag_no_case("range")),
+        value(Mode::Groups, tag_no_case("groups")),
+    ))
+    .parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, _) = tag_no_case("between").parse(input)?;
+    let (input, _) = multispace1(input)?;
+
+    // Parse start bound
+    let (input, start) = parse_frame_bound(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, _) = tag_no_case("and").parse(input)?;
+    let (input, _) = multispace1(input)?;
+
+    // Parse end bound
+    let (input, end) = parse_frame_bound(input)?;

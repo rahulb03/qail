@@ -529,3 +529,180 @@ fn compile_grants_strict(grants: &[Grant]) -> Result<Vec<Qail>> {
 
 fn compile_policies_strict(policies: &[RlsPolicy]) -> Result<Vec<Qail>> {
     let mut cmds = Vec::with_capacity(policies.len());
+    for policy in policies {
+        if !is_valid_ident(&policy.name) {
+            bail!(
+                "Strict AST migration compiler rejects invalid policy name '{}'",
+                policy.name
+            );
+        }
+        if !is_valid_ident_path(&policy.table) {
+            bail!(
+                "Strict AST migration compiler rejects invalid policy table '{}'",
+                policy.table
+            );
+        }
+        if let Err(error) = policy.validate_roles() {
+            bail!("Strict AST migration compiler rejects {}", error);
+        }
+        for role in policy.roles() {
+            if !is_valid_ident_path(role) {
+                bail!(
+                    "Strict AST migration compiler rejects invalid policy role '{}'",
+                    role
+                );
+            }
+        }
+
+        cmds.push(Qail {
+            action: Action::CreatePolicy,
+            policy_def: Some(Box::new(policy.clone())),
+            ..Default::default()
+        });
+    }
+    Ok(cmds)
+}
+
+/// CREATE SEQUENCE commands, plus ALTER SEQUENCE ... OWNED BY commands for
+/// owners created in the same migration. Those must run after CREATE TABLE:
+/// the owner table references the sequence in its nextval() default, so the
+/// sequence has to exist first and can only be attached afterwards.
+fn compile_sequences_strict(
+    sequences: &[Sequence],
+    declared_tables: &std::collections::BTreeSet<&str>,
+) -> Result<(Vec<Qail>, Vec<Qail>)> {
+    let mut cmds = Vec::with_capacity(sequences.len());
+    let mut ownership_cmds = Vec::new();
+    for seq in sequences {
+        if !is_valid_ident_path(&seq.name) {
+            bail!(
+                "Strict AST migration compiler rejects invalid sequence identifier '{}'",
+                seq.name
+            );
+        }
+
+        let mut opts = Vec::new();
+        if let Some(data_type) = &seq.data_type {
+            opts.push(Expr::Named(format!("AS {}", data_type)));
+        }
+        if let Some(start) = seq.start {
+            opts.push(Expr::Named(format!("START WITH {}", start)));
+        }
+        if let Some(increment) = seq.increment {
+            opts.push(Expr::Named(format!("INCREMENT BY {}", increment)));
+        }
+        if let Some(min_value) = seq.min_value {
+            opts.push(Expr::Named(format!("MINVALUE {}", min_value)));
+        }
+        if let Some(max_value) = seq.max_value {
+            opts.push(Expr::Named(format!("MAXVALUE {}", max_value)));
+        }
+        if let Some(cache) = seq.cache {
+            opts.push(Expr::Named(format!("CACHE {}", cache)));
+        }
+        if seq.cycle {
+            opts.push(Expr::Named("CYCLE".to_string()));
+        }
+        if let Some(owned_by) = &seq.owned_by {
+            if !is_valid_ident_path(owned_by) {
+                bail!(
+                    "Strict AST migration compiler rejects invalid sequence OWNED BY target '{}'",
+                    owned_by
+                );
+            }
+            let owner_table = owned_by
+                .rsplit_once('.')
+                .map(|(table, _)| table)
+                .unwrap_or_default();
+            if declared_tables.contains(owner_table) {
+                ownership_cmds.push(Qail {
+                    action: Action::AlterSequence,
+                    table: seq.name.clone(),
+                    columns: vec![Expr::Named(format!("OWNED BY {}", owned_by))],
+                    ..Default::default()
+                });
+            } else {
+                opts.push(Expr::Named(format!("OWNED BY {}", owned_by)));
+            }
+        }
+
+        cmds.push(Qail {
+            action: Action::CreateSequence,
+            table: seq.name.clone(),
+            columns: opts,
+            ..Default::default()
+        });
+    }
+    Ok((cmds, ownership_cmds))
+}
+
+fn compile_enums_strict(enums: &[EnumType]) -> Result<Vec<Qail>> {
+    let mut cmds = Vec::with_capacity(enums.len());
+    for enum_type in enums {
+        if !is_valid_ident_path(&enum_type.name) {
+            bail!(
+                "Strict AST migration compiler rejects invalid enum type identifier '{}'",
+                enum_type.name
+            );
+        }
+        if enum_type.values.is_empty() {
+            bail!(
+                "Strict AST migration compiler rejects enum '{}' with no values",
+                enum_type.name
+            );
+        }
+
+        cmds.push(Qail {
+            action: Action::CreateEnum,
+            table: enum_type.name.clone(),
+            columns: enum_type
+                .values
+                .iter()
+                .map(|v| Expr::Named(v.clone()))
+                .collect(),
+            ..Default::default()
+        });
+    }
+    Ok(cmds)
+}
+
+fn compile_views_strict(views: &[ViewDef]) -> Result<Vec<Qail>> {
+    let mut cmds = Vec::with_capacity(views.len());
+    for view in views {
+        if !is_valid_ident_path(&view.name) {
+            bail!(
+                "Strict AST migration compiler rejects invalid view identifier '{}'",
+                view.name
+            );
+        }
+        let query = view.query.trim();
+        if query.is_empty() {
+            bail!(
+                "Strict AST migration compiler rejects view '{}' with empty query body",
+                view.name
+            );
+        }
+
+        cmds.push(Qail {
+            action: if view.materialized {
+                Action::CreateMaterializedView
+            } else {
+                Action::CreateView
+            },
+            table: view.name.clone(),
+            payload: Some(query.to_string()),
+            // Postgres has no security_invoker for MATERIALIZED views, so the
+            // flag only rides along on plain ones.
+            view_security_invoker: view.security_invoker && !view.materialized,
+            // The encoders reject these on a materialized view.
+            view_security_barrier: view.security_barrier,
+            view_check_option: view.check_option,
+            ..Default::default()
+        });
+    }
+    Ok(cmds)
+}
+
+fn compile_functions_strict(functions: &[SchemaFunctionDef]) -> Result<Vec<Qail>> {
+    let mut cmds = Vec::with_capacity(functions.len());
+    for func in functions {
