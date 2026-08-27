@@ -728,3 +728,125 @@ fn find_keyword_top_level_from(text: &str, keyword: &str, min_idx: usize) -> Opt
                 !is_ident_byte(upper[i - 1])
             };
             let after = i + kw.len();
+            let after_ok = if after >= upper.len() {
+                true
+            } else {
+                !is_ident_byte(upper[after])
+            };
+
+            if before_ok && after_ok {
+                return Some(i);
+            }
+        }
+
+        i += 1;
+    }
+
+    None
+}
+
+fn parse_sql_object_name(text: &str, start: usize) -> Option<(String, usize)> {
+    let mut cursor = skip_ws(text, start);
+    let mut segments = Vec::new();
+
+    loop {
+        let (segment, next) = parse_identifier_segment(text, cursor)?;
+        let segment = segment.trim();
+        if segment.is_empty() {
+            break;
+        }
+        segments.push(segment.to_string());
+
+        cursor = skip_ws(text, next);
+        if text.as_bytes().get(cursor).copied() == Some(b'.') {
+            cursor += 1;
+            cursor = skip_ws(text, cursor);
+            continue;
+        }
+        break;
+    }
+
+    let raw = segments.last()?.as_str();
+    Some((trim_wrapping_quotes(raw).to_string(), cursor))
+}
+
+fn parse_identifier_segment(text: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    let mut cursor = skip_ws(text, start);
+
+    let quote = bytes.get(cursor).copied();
+    if matches!(quote, Some(b'"') | Some(b'`')) {
+        let q = quote?;
+        let open = cursor;
+        cursor += 1;
+        while cursor < bytes.len() {
+            if bytes[cursor] == q {
+                if bytes.get(cursor + 1).copied() == Some(q) {
+                    cursor += 2;
+                    continue;
+                }
+                cursor += 1;
+                return text.get(open..cursor).map(|s| (s, cursor));
+            }
+            cursor += 1;
+        }
+        return None;
+    }
+
+    let start_ident = cursor;
+    while cursor < bytes.len() {
+        let b = bytes[cursor];
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            cursor += 1;
+        } else {
+            break;
+        }
+    }
+
+    if cursor == start_ident {
+        None
+    } else {
+        text.get(start_ident..cursor).map(|s| (s, cursor))
+    }
+}
+
+fn parse_keyword_word(text: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let mut cursor = skip_ws(text, start);
+    let word_start = cursor;
+
+    while cursor < bytes.len() && bytes[cursor].is_ascii_alphabetic() {
+        cursor += 1;
+    }
+
+    if cursor == word_start {
+        None
+    } else {
+        Some((text.get(word_start..cursor)?.to_string(), cursor))
+    }
+}
+
+fn normalize_ref_name(raw: &str) -> String {
+    raw.split('.')
+        .map(|part| trim_wrapping_quotes(part.trim()))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn trim_wrapping_quotes(raw: &str) -> &str {
+    raw.trim_matches('"').trim_matches('`')
+}
+
+fn find_matching_paren(text: &str, open_idx: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(open_idx).copied() != Some(b'(') {
+        return None;
+    }
+
+    let mut depth = 1usize;
+    let mut in_quote: Option<u8> = None;
+    let mut i = open_idx + 1;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+

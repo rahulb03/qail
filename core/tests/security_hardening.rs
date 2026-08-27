@@ -414,3 +414,141 @@ fn encoding_rtl_override_in_identifier() {
         "RTL override must trigger quoting: {}",
         sql
     );
+}
+
+#[test]
+fn encoding_zero_width_space_in_identifier() {
+    let cmd = select_from("users\u{200B}");
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("\""),
+        "Zero-width space must trigger quoting: {}",
+        sql
+    );
+}
+
+#[test]
+fn encoding_homoglyph_in_identifier() {
+    let cmd = select_from("us\u{0435}rs"); // Cyrillic 'е'
+    let sql = cmd.to_sql();
+    assert!(sql.contains("us\u{0435}rs"), "Homoglyph preserved: {}", sql);
+}
+
+#[test]
+fn encoding_null_byte_in_string_value() {
+    let cmd = select_where(
+        "users",
+        "name",
+        Operator::Eq,
+        Value::String("hello\0world".into()),
+    );
+    let sql = cmd.to_sql();
+    assert!(sql.contains("hello"), "Value contains hello: {}", sql);
+}
+
+#[test]
+fn encoding_mixed_unicode_scripts() {
+    let cmd = select_where(
+        "users",
+        "name",
+        Operator::Eq,
+        Value::String("Hello 世界 🌍 مرحبا".into()),
+    );
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("Hello 世界 🌍 مرحبا"),
+        "Unicode preserved: {}",
+        sql
+    );
+}
+
+// ============================================================================
+// 4. VALUE TYPE CONFUSION
+// ============================================================================
+
+#[test]
+fn value_float_nan() {
+    let cmd = select_where("stats", "val", Operator::Eq, Value::Float(f64::NAN));
+    let sql = cmd.to_sql();
+    assert!(sql.contains("NaN"), "NaN representable: {}", sql);
+}
+
+#[test]
+fn value_float_infinity() {
+    let cmd = select_where("stats", "val", Operator::Eq, Value::Float(f64::INFINITY));
+    let sql = cmd.to_sql();
+    assert!(sql.contains("inf"), "Infinity representable: {}", sql);
+}
+
+#[test]
+fn value_float_neg_infinity() {
+    let cmd = select_where(
+        "stats",
+        "val",
+        Operator::Eq,
+        Value::Float(f64::NEG_INFINITY),
+    );
+    let sql = cmd.to_sql();
+    assert!(sql.contains("-inf"), "Negative infinity: {}", sql);
+}
+
+#[test]
+fn value_float_negative_zero() {
+    let cmd = select_where("stats", "val", Operator::Eq, Value::Float(-0.0));
+    let sql = cmd.to_sql();
+    assert!(sql.contains("0"), "Negative zero: {}", sql);
+}
+
+#[test]
+fn value_int_max() {
+    let cmd = select_where("users", "id", Operator::Eq, Value::Int(i64::MAX));
+    let sql = cmd.to_sql();
+    assert!(sql.contains("9223372036854775807"), "i64::MAX: {}", sql);
+}
+
+#[test]
+fn value_int_min() {
+    let cmd = select_where("users", "id", Operator::Eq, Value::Int(i64::MIN));
+    let sql = cmd.to_sql();
+    assert!(sql.contains("-9223372036854775808"), "i64::MIN: {}", sql);
+}
+
+#[test]
+fn value_empty_string() {
+    let cmd = select_where("users", "name", Operator::Eq, Value::String("".into()));
+    let sql = cmd.to_sql();
+    assert!(sql.contains("''"), "Empty string: {}", sql);
+}
+
+#[test]
+fn value_whitespace_only_string() {
+    let cmd = select_where("users", "name", Operator::Eq, Value::String("   ".into()));
+    let sql = cmd.to_sql();
+    assert!(sql.contains("'   '"), "Whitespace preserved: {}", sql);
+}
+
+// ============================================================================
+// 5. OPERATOR ABUSE
+// ============================================================================
+
+#[test]
+fn operator_between_with_injection() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "orders".to_string(),
+        cages: vec![filter_cage(vec![Condition {
+            left: Expr::Named("price".to_string()),
+            op: Operator::Between,
+            value: Value::Array(vec![
+                Value::String("0'; DROP TABLE orders; --".into()),
+                Value::String("100".into()),
+            ]),
+            is_array_unnest: false,
+        }])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.contains("BETWEEN"), "Must contain BETWEEN: {}", sql);
+    assert!(
+        sql.contains("0''; DROP TABLE orders; --"),
+        "BETWEEN bound injection not escaped: {}",
