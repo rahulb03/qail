@@ -238,3 +238,123 @@ fn build_qdrant_upsert(cmd: &Qail) -> Result<String, String> {
                     }
                     let name = named_qdrant_field(&cond.left)?;
                     if qdrant_reserved_field_matches(name, "id") {
+                        if point_id.replace(point_id_to_json(&cond.value)?).is_some() {
+                            return Err(
+                                "Duplicate Qdrant upsert id fields are not supported".to_string()
+                            );
+                        }
+                    } else if qdrant_reserved_field_matches(name, "vector") {
+                        if vector.replace(vector_to_json(&cond.value)?).is_some() {
+                            return Err("Duplicate Qdrant upsert vector fields are not supported"
+                                .to_string());
+                        }
+                    } else if qdrant_reserved_field_matches(name, ORIGINAL_POINT_ID_PAYLOAD_KEY) {
+                        return Err(format!(
+                            "Qdrant upsert payload field `{ORIGINAL_POINT_ID_PAYLOAD_KEY}` is reserved"
+                        ));
+                    } else {
+                        if !payload_fields.insert(name.to_string()) {
+                            return Err(format!(
+                                "Duplicate Qdrant upsert payload field `{name}` is not supported"
+                            ));
+                        }
+                        payload_parts.push(format!(
+                            "{}: {}",
+                            json_string(name),
+                            value_to_json(&cond.value)?
+                        ));
+                    }
+                }
+            }
+            CageKind::Filter => {
+                let can_infer_identity =
+                    matches!(cage.logical_op, LogicalOp::And) || cage.conditions.len() == 1;
+                for cond in &cage.conditions {
+                    let name = named_qdrant_field(&cond.left)?;
+                    if cond.op != Operator::Eq {
+                        return Err(
+                            "Qdrant upsert filter fallbacks require equality values".to_string()
+                        );
+                    }
+                    if qdrant_reserved_field_matches(name, "id") {
+                        if !can_infer_identity {
+                            if point_id.is_none() {
+                                return Err(
+                                    "Qdrant upsert id cannot be inferred from a multi-condition OR filter"
+                                        .to_string(),
+                                );
+                            }
+                            continue;
+                        }
+                        let next = point_id_to_json(&cond.value)?;
+                        if point_id.as_ref().is_some_and(|existing| existing != &next) {
+                            return Err(
+                                "Qdrant upsert filter id conflicts with payload id".to_string()
+                            );
+                        }
+                        point_id = Some(next);
+                    } else if qdrant_reserved_field_matches(name, "vector") {
+                        if !can_infer_identity {
+                            if vector.is_none() {
+                                return Err(
+                                    "Qdrant upsert vector cannot be inferred from a multi-condition OR filter"
+                                        .to_string(),
+                                );
+                            }
+                            continue;
+                        }
+                        let next = vector_to_json(&cond.value)?;
+                        if vector.as_ref().is_some_and(|existing| existing != &next) {
+                            return Err(
+                                "Qdrant upsert filter vector conflicts with payload vector"
+                                    .to_string(),
+                            );
+                        }
+                        vector = Some(next);
+                    } else {
+                        return Err(format!(
+                            "Qdrant upsert filters cannot be encoded as conditional writes: `{name}`"
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let point_id =
+        point_id.ok_or_else(|| "Qdrant upsert requires payload/filter field `id`".to_string())?;
+    let vector = vector.ok_or_else(|| {
+        "Qdrant upsert requires payload/filter field `vector` or cmd.vector".to_string()
+    })?;
+
+    let payload_json = if payload_parts.is_empty() {
+        "{}".to_string()
+    } else {
+        format!("{{ {} }}", payload_parts.join(", "))
+    };
+
+    // Construct single point
+    let point = format!(
+        "{{ \"id\": {}, \"vector\": {}, \"payload\": {} }}",
+        point_id, vector, payload_json
+    );
+
+    Ok(format!("{{ \"points\": [{}] }}", point))
+}
+
+fn build_qdrant_delete(cmd: &Qail) -> Result<String, String> {
+    // POST /collections/{name}/points/delete
+    // Body: { "points": [1, 2, 3] } OR { "filter": ... }
+    //
+    // Use the filter selector even for id predicates. A point-id selector cannot
+    // be combined with tenant/policy payload filters, and extracting ids would
+    // silently drop those additional predicates.
+    let filter = build_filter(cmd)?;
+    if filter.is_empty() {
+        return Err("Qdrant delete requires an id or filter condition".to_string());
+    }
+    Ok(format!("{{ \"filter\": {} }}", filter))
+}
+
+fn build_qdrant_search(cmd: &Qail) -> Result<String, String> {

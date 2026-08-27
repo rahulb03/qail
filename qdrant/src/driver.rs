@@ -442,3 +442,114 @@ impl QdrantDriver {
         validate_score_threshold(score_threshold)?;
         validate_conditions_finite(conditions, "filter condition")?;
 
+        self.buffer.clear();
+        encoder::encode_search_with_filter_proto(
+            &mut self.buffer,
+            encoder::SearchRequest {
+                collection,
+                vector,
+                limit,
+                score_threshold,
+                vector_name: None,
+                with_vectors: false,
+            },
+            conditions,
+            is_or,
+        )?;
+        let request_bytes = self.buffer.split().freeze();
+        let response = self.client.search(request_bytes).await?;
+        decoder::decode_search_response(&response)
+    }
+
+    /// Filtered vector search with grouped conditions.
+    ///
+    /// `must_conditions` are joined with AND, `should_conditions` with OR.
+    pub async fn search_filtered_grouped(
+        &mut self,
+        request: encoder::SearchRequest<'_>,
+        must_conditions: &[qail_core::ast::Condition],
+        should_conditions: &[qail_core::ast::Condition],
+    ) -> QdrantResult<Vec<ScoredPoint>> {
+        validate_search_request(&request)?;
+        validate_conditions_finite(must_conditions, "filter condition")?;
+        validate_conditions_finite(should_conditions, "filter condition")?;
+
+        self.buffer.clear();
+        encoder::encode_search_with_filter_groups_proto(
+            &mut self.buffer,
+            request,
+            must_conditions,
+            should_conditions,
+        )?;
+        let request_bytes = self.buffer.split().freeze();
+        let response = self.client.search(request_bytes).await?;
+        decoder::decode_search_response(&response)
+    }
+
+    /// Filtered vector search preserving OR-cage groups.
+    ///
+    /// Each OR group is treated as its own disjunction that must be satisfied.
+    pub async fn search_filtered_grouped_cages(
+        &mut self,
+        request: encoder::SearchRequest<'_>,
+        must_conditions: &[qail_core::ast::Condition],
+        should_groups: &[Vec<qail_core::ast::Condition>],
+    ) -> QdrantResult<Vec<ScoredPoint>> {
+        validate_search_request(&request)?;
+        validate_conditions_finite(must_conditions, "filter condition")?;
+        validate_condition_groups_finite(should_groups, "filter condition")?;
+
+        self.buffer.clear();
+        encoder::encode_search_with_filter_grouped_cages_proto(
+            &mut self.buffer,
+            request,
+            must_conditions,
+            should_groups,
+        )?;
+        let request_bytes = self.buffer.split().freeze();
+        let response = self.client.search(request_bytes).await?;
+        decoder::decode_search_response(&response)
+    }
+
+    /// Search multiple vectors concurrently using HTTP/2 pipelining.
+    ///
+    /// This sends all requests concurrently over a single h2 connection,
+    /// achieving 2-3x speedup compared to sequential searches.
+    ///
+    /// # Example
+    /// ```ignore
+    /// let vectors = vec![vec1, vec2, vec3];
+    /// let results = driver.search_batch("products", &vectors, 10, None).await?;
+    /// ```
+    pub async fn search_batch(
+        &mut self,
+        collection: &str,
+        vectors: &[Vec<f32>],
+        limit: u64,
+        score_threshold: Option<f32>,
+    ) -> QdrantResult<Vec<Vec<ScoredPoint>>> {
+        use futures_util::future::join_all;
+
+        validate_collection_name(collection)?;
+        if vectors.is_empty() {
+            return Err(encode_error(
+                "Qdrant batch search vectors must not be empty",
+            ));
+        }
+        validate_search_limit(limit)?;
+        validate_score_threshold(score_threshold)?;
+
+        let mut encoded_requests = Vec::with_capacity(vectors.len());
+        for (idx, vector) in vectors.iter().enumerate() {
+            validate_vector_finite(&format!("batch search vector {idx}"), vector)?;
+            self.buffer.clear();
+            encoder::encode_search_proto(
+                &mut self.buffer,
+                collection,
+                vector,
+                limit,
+                score_threshold,
+                None,
+                false,
+            )?;
+            encoded_requests.push(self.buffer.split().freeze());

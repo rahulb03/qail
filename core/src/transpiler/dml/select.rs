@@ -702,3 +702,120 @@ fn build_group_by_clause(
             })
             .collect::<Vec<_>>()
             .join(", ")
+    };
+
+    match cmd.group_by_clause(columns) {
+        Ok(None) => String::new(),
+        Ok(Some(GroupByClause::Keys(keys))) => format!(" GROUP BY {}", render_keys(&keys)),
+        Ok(Some(GroupByClause::Rollup(keys))) => {
+            format!(" GROUP BY ROLLUP({})", render_keys(&keys))
+        }
+        Ok(Some(GroupByClause::Cube(keys))) => format!(" GROUP BY CUBE({})", render_keys(&keys)),
+        Ok(Some(GroupByClause::GroupingSets(sets))) => {
+            let sets: Vec<String> = sets.iter().map(|s| format!("({})", s.join(", "))).collect();
+            format!(" GROUP BY GROUPING SETS ({})", sets.join(", "))
+        }
+        Err(message) => format!(" GROUP BY /* ERROR: {message} */"),
+    }
+}
+
+fn append_fetch_clause(sql: &mut String, fetch: Option<(u64, bool)>) {
+    if let Some((count, with_ties)) = fetch {
+        if with_ties {
+            sql.push_str(&format!(" FETCH FIRST {} ROWS WITH TIES", count));
+        } else {
+            sql.push_str(&format!(" FETCH FIRST {} ROWS ONLY", count));
+        }
+    }
+}
+
+/// Render an expression for ORDER BY (and potentially other contexts).
+/// Handles CASE, Binary, FunctionCall, SpecialFunction, and Named expressions.
+/// An `Expr::Aggregate` call without its alias.
+fn render_aggregate(
+    expr: &Expr,
+    generator: &dyn crate::transpiler::SqlGenerator,
+    cmd: &Qail,
+) -> String {
+    crate::transpiler::aggregate::aggregate_call_sql(
+        expr,
+        &|col| render_named_reference(col, generator, cmd),
+        &|arg| render_expr_for_orderby(arg, generator, cmd),
+        &|conditions| {
+            conditions
+                .iter()
+                .map(|condition| condition.to_sql(generator, Some(cmd)))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        },
+    )
+}
+
+fn render_expr_for_orderby(
+    expr: &Expr,
+    generator: &dyn crate::transpiler::SqlGenerator,
+    cmd: &Qail,
+) -> String {
+    match expr {
+        Expr::Star => "*".to_string(),
+        Expr::Named(name) => {
+            // Don't quote if already quoted, is a param, or is numeric
+            if name.starts_with('\'')
+                || name.starts_with('"')
+                || name.starts_with(':')
+                || name.starts_with('$')
+                || name.parse::<f64>().is_ok()
+                || name.eq_ignore_ascii_case("NULL")
+                || name.eq_ignore_ascii_case("TRUE")
+                || name.eq_ignore_ascii_case("FALSE")
+            {
+                name.clone()
+            } else {
+                render_named_reference(name, generator, cmd)
+            }
+        }
+        Expr::Aliased { name, .. } => render_named_reference(name, generator, cmd),
+        Expr::Literal(value) => render_value_for_expression(value, generator, cmd),
+        Expr::Aggregate { .. } => render_aggregate(expr, generator, cmd),
+        Expr::Case {
+            when_clauses,
+            else_value,
+            ..
+        } => {
+            let mut case_sql = String::from("CASE");
+            for (cond, val) in when_clauses {
+                case_sql.push_str(&format!(
+                    " WHEN {} THEN {}",
+                    cond.to_sql(generator, Some(cmd)),
+                    render_expr_for_orderby(val, generator, cmd)
+                ));
+            }
+            if let Some(e) = else_value {
+                case_sql.push_str(&format!(
+                    " ELSE {}",
+                    render_expr_for_orderby(e, generator, cmd)
+                ));
+            }
+            case_sql.push_str(" END");
+            case_sql
+        }
+        Expr::Binary {
+            left, op, right, ..
+        } => {
+            let left_sql = render_expr_for_orderby(left, generator, cmd);
+            let right_sql = render_expr_for_orderby(right, generator, cmd);
+            match op {
+                op if op.is_postfix() => format!("({} {})", left_sql, op),
+                _ => op.infix_sql(&left_sql, &right_sql),
+            }
+        }
+        Expr::FunctionCall { name, args, .. } => {
+            let Some(function) = render_function_name(name) else {
+                return "/* ERROR: Invalid function name */".to_string();
+            };
+            match crate::transpiler::render_function_args(args, generator, |a| {
+                render_expr_for_orderby(a, generator, cmd)
+            }) {
+                Ok(args) => format!("{function}({args})"),
+                Err(error) => error,
+            }
