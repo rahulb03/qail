@@ -440,3 +440,113 @@ fn parse_query_file(input: &str) -> IResult<&str, QueryFile> {
             nom::error::ErrorKind::Verify,
         )));
     }
+
+    Ok((input, QueryFile { queries }))
+}
+
+fn query_names_are_unique(queries: &[QueryDef]) -> bool {
+    let mut names = HashSet::new();
+    queries
+        .iter()
+        .all(|query| names.insert(query.name.to_ascii_lowercase()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_simple_query() {
+        let input = r#"
+            query find_user(id: Uuid) -> User:
+              get users where id = :id
+        "#;
+
+        let qf = QueryFile::parse(input).expect("parse failed");
+        assert_eq!(qf.queries.len(), 1);
+
+        let q = &qf.queries[0];
+        assert_eq!(q.name, "find_user");
+        assert!(!q.is_execute);
+        assert_eq!(q.params.len(), 1);
+        assert_eq!(q.params[0].name, "id");
+        assert_eq!(q.params[0].typ, "Uuid");
+        assert!(matches!(q.return_type, Some(ReturnType::Single(ref t)) if t == "User"));
+        assert!(q.body.contains("get users"));
+    }
+
+    #[test]
+    fn test_parse_vec_return() {
+        let input = r#"
+            query list_orders(user_id: Uuid) -> Vec<Order>:
+              get orders where user_id = :user_id order by created_at desc
+        "#;
+
+        let qf = QueryFile::parse(input).expect("parse failed");
+        let q = &qf.queries[0];
+        assert!(matches!(q.return_type, Some(ReturnType::Vec(ref t)) if t == "Order"));
+    }
+
+    #[test]
+    fn test_parse_option_return() {
+        let input = r#"
+            query find_optional(email: String) -> Option<User>:
+              get users where email = :email limit 1
+        "#;
+
+        let qf = QueryFile::parse(input).expect("parse failed");
+        let q = &qf.queries[0];
+        assert!(matches!(q.return_type, Some(ReturnType::Option(ref t)) if t == "User"));
+    }
+
+    #[test]
+    fn test_parse_generic_param_and_nested_return_types() {
+        let input = r#"
+            query find_many(ids: std::vec::Vec<Uuid>, tags: Option<Vec<String>>) -> Option<Vec<User>>:
+              get users where id in :ids
+        "#;
+
+        let qf = QueryFile::parse(input).expect("parse failed");
+        let q = &qf.queries[0];
+        assert_eq!(q.params[0].typ, "std::vec::Vec<Uuid>");
+        assert_eq!(q.params[1].typ, "Option<Vec<String>>");
+        assert!(matches!(q.return_type, Some(ReturnType::Option(ref t)) if t == "Vec<User>"));
+    }
+
+    #[test]
+    fn test_parse_rejects_unbalanced_generic_param_type() {
+        let input = r#"
+            query broken(ids: Vec<Uuid) -> Vec<User>:
+              get users where id in :ids
+        "#;
+
+        let err = QueryFile::parse(input).expect_err("unbalanced generic must fail");
+        assert!(err.contains("Parse error") || err.contains("Unexpected content"));
+    }
+
+    #[test]
+    fn test_parse_rejects_invalid_query_and_param_identifiers() {
+        let invalid_query_name = r#"
+            query 1find_user(id: Uuid) -> User:
+              get users where id = :id
+        "#;
+        QueryFile::parse(invalid_query_name)
+            .expect_err("query names must be valid Rust identifiers");
+
+        let invalid_param_name = r#"
+            query find_user(1id: Uuid) -> User:
+              get users where id = :id
+        "#;
+        QueryFile::parse(invalid_param_name)
+            .expect_err("parameter names must be valid Rust identifiers");
+    }
+
+    #[test]
+    fn test_parse_rejects_empty_generic_type_arguments() {
+        for input in [
+            r#"
+            query broken(ids: Vec<>) -> Vec<User>:
+              get users where id in :ids
+            "#,
+            r#"
+            query broken(id: Uuid) -> Option<>:
