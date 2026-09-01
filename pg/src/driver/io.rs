@@ -1041,3 +1041,177 @@ impl PgConnection {
             }
         };
         if mark_desync {
+            self.mark_io_desynced();
+        }
+        result
+    }
+
+    /// Read from socket without timeout guard.
+    ///
+    /// Used for long-idle LISTEN/NOTIFY connections.
+    pub(crate) async fn read_without_timeout(&mut self) -> PgResult<usize> {
+        reserve_read_spare_capacity(&mut self.buffer);
+
+        use super::stream::PgStream;
+        let (stream, buffer) = (&mut self.stream, &mut self.buffer);
+        let read_result = match stream {
+            PgStream::Tcp(stream) => stream.read_buf(buffer).await,
+            PgStream::Tls(stream) => stream.read_buf(buffer).await,
+            #[cfg(all(target_os = "linux", feature = "native-io-uring"))]
+            PgStream::Uring(stream) => stream.read_into(buffer, 131072).await,
+            #[cfg(unix)]
+            PgStream::Unix(stream) => stream.read_buf(buffer).await,
+            #[cfg(all(feature = "enterprise-gssapi", target_os = "linux"))]
+            PgStream::GssEnc(stream) => stream.read_buf(buffer).await,
+        };
+
+        match read_result {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                self.mark_io_desynced();
+                Err(PgError::Connection(format!("Read error: {}", e)))
+            }
+        }
+    }
+
+    /// Send raw bytes to the stream.
+    /// Includes flush for TLS safety — TLS buffers internally and
+    /// needs flush to push encrypted data to the underlying TCP socket.
+    pub async fn send_bytes(&mut self, bytes: &[u8]) -> PgResult<()> {
+        self.write_all_with_timeout(bytes, "send raw bytes").await?;
+        self.flush_with_timeout("flush raw bytes").await?;
+        Ok(())
+    }
+
+    #[inline]
+    fn decode_fast_message_type(&mut self, msg_bytes: BytesMut) -> PgResult<Option<u8>> {
+        let msg_type = msg_bytes[0];
+        let (msg, _) = match BackendMessage::decode(&msg_bytes) {
+            Ok(decoded) => decoded,
+            Err(e) => return self.protocol_desync(e),
+        };
+        match msg {
+            BackendMessage::ErrorResponse(err) => Err(PgError::QueryServer(err.into())),
+            BackendMessage::NotificationResponse {
+                process_id,
+                channel,
+                payload,
+            } => {
+                self.buffer_notification(super::notification::Notification {
+                    process_id,
+                    channel,
+                    payload,
+                })?;
+                Ok(None)
+            }
+            _ => Ok(Some(msg_type)),
+        }
+    }
+
+    // ==================== BUFFERED WRITE API (High Performance) ====================
+
+    /// Buffer bytes for later flush (NO SYSCALL).
+    /// Use flush_write_buf() to send all buffered data.
+    #[inline]
+    pub fn buffer_bytes(&mut self, bytes: &[u8]) {
+        self.write_buf.extend_from_slice(bytes);
+    }
+
+    /// Flush the write buffer to the stream (single write_all + flush).
+    /// The flush is critical for TLS connections.
+    pub async fn flush_write_buf(&mut self) -> PgResult<()> {
+        if !self.write_buf.is_empty() {
+            let payload = self.write_buf.split().freeze();
+            self.write_all_with_timeout(&payload, "flush write buffer")
+                .await?;
+            self.flush_with_timeout("flush write buffer").await?;
+        }
+        Ok(())
+    }
+
+    /// FAST receive - returns only message type byte, skips parsing.
+    /// This is ~10x faster than recv() for pipelining benchmarks.
+    /// Returns: message_type
+    #[inline]
+    pub(crate) async fn recv_msg_type_fast(&mut self) -> PgResult<u8> {
+        loop {
+            if self.buffer.len() >= 5 {
+                let msg_len = u32::from_be_bytes([
+                    self.buffer[1],
+                    self.buffer[2],
+                    self.buffer[3],
+                    self.buffer[4],
+                ]) as usize;
+
+                if msg_len < 4 {
+                    return self.protocol_desync(format!(
+                        "Invalid message length: {} (minimum 4)",
+                        msg_len
+                    ));
+                }
+
+                if msg_len > MAX_MESSAGE_SIZE {
+                    return self.protocol_desync(format!(
+                        "Message too large: {} bytes (max {})",
+                        msg_len, MAX_MESSAGE_SIZE
+                    ));
+                }
+
+                if self.buffer.len() > msg_len {
+                    let msg_bytes = self.buffer.split_to(msg_len + 1);
+                    if let Some(msg_type) = self.decode_fast_message_type(msg_bytes)? {
+                        return Ok(msg_type);
+                    }
+                    continue;
+                }
+            }
+
+            let n = self.read_with_timeout().await?;
+            if n == 0 {
+                return self.connection_desync("Connection closed".to_string());
+            }
+        }
+    }
+
+    /// FAST receive for result consumption - inline DataRow parsing.
+    /// Returns: (msg_type, Option<row_data>)
+    /// For 'D' (DataRow): returns parsed columns
+    /// For other types: returns None
+    /// This avoids BackendMessage enum allocation for non-DataRow messages.
+    #[inline]
+    pub(crate) async fn recv_with_data_fast(
+        &mut self,
+    ) -> PgResult<(u8, Option<Vec<Option<Vec<u8>>>>)> {
+        loop {
+            if self.buffer.len() >= 5 {
+                let msg_len = u32::from_be_bytes([
+                    self.buffer[1],
+                    self.buffer[2],
+                    self.buffer[3],
+                    self.buffer[4],
+                ]) as usize;
+
+                if msg_len < 4 {
+                    return self.protocol_desync(format!(
+                        "Invalid message length: {} (minimum 4)",
+                        msg_len
+                    ));
+                }
+
+                if msg_len > MAX_MESSAGE_SIZE {
+                    return self.protocol_desync(format!(
+                        "Message too large: {} bytes (max {})",
+                        msg_len, MAX_MESSAGE_SIZE
+                    ));
+                }
+
+                if self.buffer.len() > msg_len {
+                    let msg_type = self.buffer[0];
+
+                    // Fast path: DataRow - parse inline
+                    if msg_type == b'D' {
+                        let parse_result = {
+                            let payload = &self.buffer[5..msg_len + 1];
+                            parse_data_row_payload_owned(payload)
+                        };
+
