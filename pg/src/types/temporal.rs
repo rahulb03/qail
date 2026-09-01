@@ -676,3 +676,116 @@ impl FromPg for Time {
             return Err(TypeError::UnexpectedOid {
                 expected: "time",
                 got: oid_val,
+            });
+        }
+
+        if format == 1 {
+            // Binary: 8 bytes, microseconds since midnight
+            if bytes.len() != 8 {
+                return Err(TypeError::InvalidData(
+                    "Expected 8 bytes for time".to_string(),
+                ));
+            }
+            let usec = i64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            validate_time_usec(usec)?;
+            Ok(Time { usec })
+        } else {
+            // Text format: HH:MM:SS or HH:MM:SS.ffffff
+            let s =
+                std::str::from_utf8(bytes).map_err(|e| TypeError::InvalidData(e.to_string()))?;
+            parse_time_text(s)
+        }
+    }
+}
+
+impl ToPg for Time {
+    fn to_pg(&self) -> (Vec<u8>, u32, i16) {
+        (self.usec.to_be_bytes().to_vec(), oid::TIME, 1)
+    }
+}
+
+/// Parse PostgreSQL text time format
+fn parse_time_text(s: &str) -> Result<Time, TypeError> {
+    // The server prints the end of the day as "24:00:00"; nothing past it exists.
+    if matches!(s, "24:00:00" | "24:00") {
+        return Ok(Time::END_OF_DAY);
+    }
+    let (hour, minute, second, usec) = parse_time_components(s)?;
+
+    Ok(Time {
+        usec: hour as i64 * 3_600_000_000
+            + minute as i64 * 60_000_000
+            + second as i64 * 1_000_000
+            + usec,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(feature = "chrono")]
+    use chrono::{Datelike, Timelike};
+
+    #[test]
+    fn test_timestamp_unix_conversion() {
+        // 2024-01-01 00:00:00 UTC
+        let ts = Timestamp::from_unix_secs(1704067200);
+        let back = ts.to_unix_secs();
+        assert_eq!(back, 1704067200);
+    }
+
+    #[test]
+    fn test_timestamp_extreme_conversion_saturates() {
+        assert_eq!(
+            Timestamp::from_unix_secs(i64::MAX).usec,
+            i64::MAX.saturating_sub(PG_EPOCH_OFFSET_USEC)
+        );
+        assert_eq!(Timestamp::from_pg_usec(i64::MAX).to_unix_usec(), i64::MAX);
+    }
+
+    #[test]
+    fn test_timestamp_from_pg_binary() {
+        // Some arbitrary timestamp in binary
+        let usec: i64 = 789_012_345_678_900; // ~25 years after 2000
+        let bytes = usec.to_be_bytes();
+        let ts = Timestamp::from_pg(&bytes, oid::TIMESTAMP, 1).unwrap();
+        assert_eq!(ts.usec, usec);
+    }
+
+    #[test]
+    fn test_date_from_pg_binary() {
+        // 2024-01-01 = 8766 days since 2000-01-01
+        let days: i32 = 8766;
+        let bytes = days.to_be_bytes();
+        let date = Date::from_pg(&bytes, oid::DATE, 1).unwrap();
+        assert_eq!(date.days, days);
+    }
+
+    #[test]
+    fn test_time_from_pg_binary() {
+        // 12:30:45.123456 = 45045123456 microseconds
+        let usec: i64 = 12 * 3_600_000_000 + 30 * 60_000_000 + 45 * 1_000_000 + 123456;
+        let bytes = usec.to_be_bytes();
+        let time = Time::from_pg(&bytes, oid::TIME, 1).unwrap();
+        assert_eq!(time.hour(), 12);
+        assert_eq!(time.minute(), 30);
+        assert_eq!(time.second(), 45);
+        assert_eq!(time.microsecond(), 123456);
+    }
+
+    #[test]
+    fn test_time_from_pg_binary_rejects_out_of_range_values() {
+        assert!(Time::from_pg(&(-1i64).to_be_bytes(), oid::TIME, 1).is_err());
+        assert!(Time::from_pg(&(USEC_PER_DAY + 1).to_be_bytes(), oid::TIME, 1).is_err());
+        assert_eq!(
+            Time::from_pg(&USEC_PER_DAY.to_be_bytes(), oid::TIME, 1).unwrap(),
+            Time::END_OF_DAY
+        );
+    }
+
+    #[test]
+    fn test_time_new_rejects_invalid_components() {
+        assert!(Time::try_new(24, 0, 0, 0).is_err());
+        assert!(Time::try_new(23, 60, 0, 0).is_err());

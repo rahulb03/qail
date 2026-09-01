@@ -391,3 +391,102 @@ mod tests {
                 .unwrap_or_default()
                 .as_nanos()
         );
+        let path = std::env::temp_dir().join(tmp_name);
+
+        let code = r#"
+            fn query() {
+                let cmd = Qail::get("users")
+                    .filter("status", Operator::Eq, "active")
+                    .columns(["id", "name", "email"]);
+            }
+        "#;
+
+        fs::write(&path, code).expect("write temp rust file");
+        let refs = RustAnalyzer::scan_file(&path);
+        let _ = fs::remove_file(&path);
+
+        assert!(!refs.is_empty());
+        assert!(refs.iter().any(|r| r.table == "users"));
+        assert!(
+            refs.iter()
+                .any(|r| r.columns.contains(&"status".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_detect_raw_sql() {
+        let code = r#"
+            fn query() {
+                let sql = "SELECT id, name FROM users WHERE status = 'active'";
+                query(sql);
+            }
+        "#;
+
+        let matches = detect_raw_sql(code);
+        assert!(!matches.is_empty());
+        assert_eq!(matches[0].sql_type, "SELECT");
+        assert!(matches[0].suggested_qail.contains("Qail::get"));
+    }
+
+    #[test]
+    fn test_detect_raw_multiline_cte_sql() {
+        let code = r##"
+            fn get_insights() {
+                let sql = r#"
+                    WITH stats AS (
+                        SELECT COUNT(*) FILTER (WHERE direction = 'outbound'
+                        AND created_at > NOW() - INTERVAL '24 hours') AS sent
+                        FROM messages
+                    )
+                    SELECT sent FROM stats
+                "#;
+            }
+        "##;
+
+        let matches = detect_raw_sql(code);
+        assert!(!matches.is_empty());
+
+        let qail = &matches[0].suggested_qail;
+        assert!(
+            qail.contains("CTE 'stats'") || qail.contains("stats_cte"),
+            "Should generate CTE variable: {}",
+            qail
+        );
+        assert!(
+            qail.contains("messages"),
+            "Should find source table 'messages': {}",
+            qail
+        );
+    }
+
+    #[test]
+    fn ignores_sql_in_comments() {
+        let code = r#"
+            // SELECT id FROM users
+            /*
+              DELETE FROM sessions
+            */
+            fn ok() {
+                let msg = "just text";
+            }
+        "#;
+
+        let matches = detect_raw_sql(code);
+        assert!(matches.is_empty(), "matches: {matches:?}");
+    }
+
+    #[test]
+    fn detects_raw_merge_sql() {
+        let code = r#"
+            fn merge_orders() {
+                let sql = "MERGE INTO orders USING staging_orders ON orders.id = staging_orders.id WHEN MATCHED THEN UPDATE SET status = staging_orders.status";
+                query(sql);
+            }
+        "#;
+
+        let matches = detect_raw_sql(code);
+
+        assert_eq!(matches.len(), 1, "{matches:?}");
+        assert_eq!(matches[0].sql_type, "MERGE");
+    }
+}
