@@ -495,3 +495,103 @@ fn normalize_policy_permissive(s: &str) -> String {
 }
 
 #[cfg(test)]
+mod tests {
+    use super::{
+        effective_nullable, is_simple_index_column, normalize_ident, normalize_policy_cmd,
+        normalize_policy_permissive, schema_fingerprint_lines,
+    };
+    use qail_core::migrate::{Column, ColumnType, Generated, Schema, Table};
+
+    #[test]
+    fn normalize_ident_is_stable() {
+        assert_eq!(normalize_ident("\"Users\""), "users");
+        assert_eq!(normalize_ident("  Posts "), "posts");
+    }
+
+    #[test]
+    fn policy_normalization_handles_variants() {
+        assert_eq!(normalize_policy_cmd("*"), "ALL");
+        assert_eq!(normalize_policy_cmd("select"), "SELECT");
+        assert_eq!(normalize_policy_permissive("t"), "PERMISSIVE");
+        assert_eq!(normalize_policy_permissive("RESTRICTIVE"), "RESTRICTIVE");
+    }
+
+    #[test]
+    fn schema_fingerprint_is_order_stable() {
+        let users = Table::new("users")
+            .column(Column::new("email", ColumnType::Text))
+            .column(Column::new("id", ColumnType::Uuid).primary_key());
+        let posts = Table::new("posts").column(Column::new("id", ColumnType::Uuid).primary_key());
+
+        let mut a = Schema::new();
+        a.add_table(users.clone());
+        a.add_table(posts.clone());
+
+        let mut b = Schema::new();
+        b.add_table(posts);
+        b.add_table(users);
+
+        assert_eq!(schema_fingerprint_lines(&a), schema_fingerprint_lines(&b));
+    }
+
+    #[test]
+    fn identity_columns_are_effectively_not_nullable() {
+        let mut col = Column::new("row_seq", ColumnType::BigInt);
+        col.nullable = true;
+        col.generated = Some(Generated::ByDefaultIdentity);
+
+        assert!(!effective_nullable(&col));
+    }
+
+    #[test]
+    fn schema_fingerprint_sees_temporal_keys_and_period_fks() {
+        let temporal = qail_core::migrate::parse_qail(
+            "table bookings {\n  room_id INT not_null\n  during TSTZRANGE not_null\n  primary_key (room_id, during without_overlaps)\n}\n\
+             table cleanings {\n  room_id INT not_null\n  during TSTZRANGE not_null\n  foreign_key (room_id, period during) references bookings(room_id, period during)\n}\n",
+        )
+        .expect("temporal schema");
+        let mut named = temporal.clone();
+        named
+            .tables
+            .get_mut("bookings")
+            .expect("bookings")
+            .temporal_keys[0]
+            .name = Some("bookings_pkey".to_string());
+        assert_eq!(
+            schema_fingerprint_lines(&temporal),
+            schema_fingerprint_lines(&named),
+            "a server-chosen key name is not drift"
+        );
+
+        let mut without_overlaps = temporal.clone();
+        without_overlaps
+            .tables
+            .get_mut("bookings")
+            .expect("bookings")
+            .temporal_keys
+            .clear();
+        assert_ne!(
+            schema_fingerprint_lines(&temporal),
+            schema_fingerprint_lines(&without_overlaps)
+        );
+
+        let mut without_period = temporal.clone();
+        without_period
+            .tables
+            .get_mut("cleanings")
+            .expect("cleanings")
+            .multi_column_fks[0]
+            .period = false;
+        assert_ne!(
+            schema_fingerprint_lines(&temporal),
+            schema_fingerprint_lines(&without_period)
+        );
+    }
+
+    #[test]
+    fn expression_index_columns_are_not_simple() {
+        assert!(is_simple_index_column("tenant_id"));
+        assert!(is_simple_index_column("public.tenant_id"));
+        assert!(!is_simple_index_column("lower(full_name)"));
+    }
+}

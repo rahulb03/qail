@@ -396,3 +396,136 @@ fn resource_meta(uri: &str, name: &str, title: &str, description: &str) -> Value
             "audience": ["assistant"],
             "priority": 0.8
         }
+    })
+}
+
+fn prompts() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "learn_qail_ast",
+            "title": "Learn QAIL AST",
+            "description": "Guide an LLM through QAIL AST kernel concepts before writing code.",
+            "arguments": []
+        }),
+        json!({
+            "name": "explain_qail_query",
+            "title": "Explain QAIL Query",
+            "description": "Explain a QAIL query with AST and SQL context.",
+            "arguments": [
+                {
+                    "name": "query",
+                    "description": "QAIL query to explain.",
+                    "required": true
+                }
+            ]
+        }),
+        json!({
+            "name": "write_qail_builder",
+            "title": "Write QAIL Builder",
+            "description": "Write Rust code using qail_core::prelude builder APIs.",
+            "arguments": [
+                {
+                    "name": "goal",
+                    "description": "Desired database operation.",
+                    "required": true
+                }
+            ]
+        }),
+    ]
+}
+
+/// Validate `arguments` against the tool's advertised inputSchema.
+///
+/// The schemas declare typed fields and `additionalProperties: false`, so
+/// silently coercing a wrong type or ignoring an unknown key would make the
+/// advertised contract a fiction — a client sending `"parameterized": "false"`
+/// (a string) would get parameterized output and never learn why.
+///
+/// This is a targeted check against the property table rather than a general
+/// JSON Schema implementation: the schemas here are flat objects of strings,
+/// booleans and enums, and a full validator would be far more machinery than
+/// that shape warrants.
+fn validate_tool_args(tool: &Value, args: &Value) -> Result<(), McpError> {
+    let Some(schema) = tool.get("inputSchema") else {
+        return Ok(());
+    };
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let Some(provided) = args.as_object() else {
+        return Err(McpError::invalid_params("arguments must be an object"));
+    };
+
+    for (key, value) in provided {
+        let Some(spec) = properties.get(key) else {
+            let known: Vec<&str> = properties.keys().map(String::as_str).collect();
+            return Err(McpError::invalid_params(format!(
+                "Unknown argument \"{key}\". Accepted: {}",
+                known.join(", ")
+            )));
+        };
+
+        let expected = spec.get("type").and_then(Value::as_str).unwrap_or("");
+        let matches = match expected {
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            _ => true,
+        };
+        if !matches {
+            return Err(McpError::invalid_params(format!(
+                "Argument \"{key}\" must be a {expected}, got {}",
+                json_type_name(value)
+            )));
+        }
+
+        // Enum members are part of the advertised contract too; an unlisted
+        // value would otherwise fall through to a silent default.
+        if let Some(allowed) = spec.get("enum").and_then(Value::as_array)
+            && !allowed.contains(value)
+        {
+            let names: Vec<String> = allowed.iter().map(ToString::to_string).collect();
+            return Err(McpError::invalid_params(format!(
+                "Argument \"{key}\" must be one of: {}",
+                names.join(", ")
+            )));
+        }
+    }
+
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        for key in required.iter().filter_map(Value::as_str) {
+            if !provided.contains_key(key) {
+                return Err(McpError::invalid_params(format!(
+                    "Missing required argument: {key}"
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn handle_tool_call(params: &Value) -> Result<Value, McpError> {
+    let name = required_str(params, "name")?;
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let Some(tool) = tools().into_iter().find(|t| t["name"] == name) else {
+        return Err(McpError::invalid_params(format!("Unknown tool: {name}")));
+    };

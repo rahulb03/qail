@@ -293,3 +293,101 @@ fn raw_string_prefix(bytes: &[u8], idx: usize) -> Option<(usize, usize, usize)> 
             let hashes = j - (idx + 1);
             return Some((idx, j + 1, hashes));
         }
+        return None;
+    }
+
+    if bytes.get(idx).copied() == Some(b'b') && bytes.get(idx + 1).copied() == Some(b'r') {
+        let mut j = idx + 2;
+        while bytes.get(j).copied() == Some(b'#') {
+            j += 1;
+        }
+        if bytes.get(j).copied() == Some(b'"') {
+            let hashes = j - (idx + 2);
+            return Some((idx, j + 1, hashes));
+        }
+    }
+
+    None
+}
+
+fn find_raw_string_end(bytes: &[u8], mut idx: usize, hashes: usize) -> Option<usize> {
+    while idx < bytes.len() {
+        if bytes[idx] == b'"' {
+            let mut ok = true;
+            for off in 0..hashes {
+                if bytes.get(idx + 1 + off).copied() != Some(b'#') {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Some(idx);
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn unescape_rust_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('x') => {
+                let h1 = chars.next();
+                let h2 = chars.next();
+                if let (Some(a), Some(b)) = (h1, h2)
+                    && let (Some(ha), Some(hb)) = (a.to_digit(16), b.to_digit(16))
+                    && let Some(decoded) = char::from_u32((ha * 16) + hb)
+                {
+                    out.push(decoded);
+                    continue;
+                }
+                out.push('\\');
+                out.push('x');
+                if let Some(a) = h1 {
+                    out.push(a);
+                }
+                if let Some(b) = h2 {
+                    out.push(b);
+                }
+            }
+            Some(other) => {
+                // Keep unknown escapes stable for downstream SQL parsing.
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_detect_qail_scan_file() {
+        let tmp_name = format!(
+            "qail_detector_test_{}_{}.rs",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );

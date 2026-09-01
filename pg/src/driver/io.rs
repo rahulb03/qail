@@ -867,3 +867,177 @@ impl PgConnection {
                     return Ok(msg);
                 }
             }
+
+            let n = self.read_with_timeout().await?;
+            if n == 0 {
+                return self.connection_desync("Connection closed".to_string());
+            }
+        }
+    }
+
+    /// Receive a backend message with idle-friendly timeout behavior.
+    ///
+    /// For long-lived idle streams (e.g. logical replication), an empty
+    /// buffer uses no-timeout reads so inactivity does not fail the stream.
+    /// If a backend frame is already partially buffered, switch back to the
+    /// normal read timeout to fail-closed on partial-frame stalls.
+    pub(crate) async fn recv_without_timeout(&mut self) -> PgResult<BackendMessage> {
+        loop {
+            if self.buffer.len() >= 5 {
+                let msg_len = u32::from_be_bytes([
+                    self.buffer[1],
+                    self.buffer[2],
+                    self.buffer[3],
+                    self.buffer[4],
+                ]) as usize;
+
+                if msg_len < 4 {
+                    return self.protocol_desync(format!(
+                        "Invalid message length: {} (minimum 4)",
+                        msg_len
+                    ));
+                }
+
+                if msg_len > MAX_MESSAGE_SIZE {
+                    return self.protocol_desync(format!(
+                        "Message too large: {} bytes (max {})",
+                        msg_len, MAX_MESSAGE_SIZE
+                    ));
+                }
+
+                if self.buffer.len() > msg_len {
+                    let msg_bytes = self.buffer.split_to(msg_len + 1);
+                    let (msg, _) = match BackendMessage::decode(&msg_bytes) {
+                        Ok(decoded) => decoded,
+                        Err(e) => return self.protocol_desync(e),
+                    };
+
+                    if let BackendMessage::NotificationResponse {
+                        process_id,
+                        channel,
+                        payload,
+                    } = msg
+                    {
+                        self.buffer_notification(super::notification::Notification {
+                            process_id,
+                            channel,
+                            payload,
+                        })?;
+                        continue;
+                    }
+
+                    return Ok(msg);
+                }
+            }
+
+            let n = if self.buffer.is_empty() {
+                self.read_without_timeout().await?
+            } else {
+                self.read_with_timeout().await?
+            };
+            if n == 0 {
+                return self.connection_desync("Connection closed".to_string());
+            }
+        }
+    }
+
+    /// Read from the socket with a timeout guard.
+    /// Returns the number of bytes read, or an error if the timeout fires.
+    /// This prevents Slowloris DoS attacks where a malicious server sends
+    /// partial data then goes silent, causing the driver to hang forever.
+    #[inline]
+    pub(crate) async fn read_with_timeout(&mut self) -> PgResult<usize> {
+        reserve_read_spare_capacity(&mut self.buffer);
+
+        use super::stream::PgStream;
+        let (stream, buffer) = (&mut self.stream, &mut self.buffer);
+        let mut mark_desync = false;
+        let result = match stream {
+            PgStream::Tcp(stream) => {
+                match tokio::time::timeout(DEFAULT_READ_TIMEOUT, stream.read_buf(buffer)).await {
+                    Ok(Ok(n)) => Ok(n),
+                    Ok(Err(e)) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!("Read error: {}", e)))
+                    }
+                    Err(_) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!(
+                            "Read timeout after {:?} — possible Slowloris attack or dead connection",
+                            DEFAULT_READ_TIMEOUT
+                        )))
+                    }
+                }
+            }
+            PgStream::Tls(stream) => {
+                match tokio::time::timeout(DEFAULT_READ_TIMEOUT, stream.read_buf(buffer)).await {
+                    Ok(Ok(n)) => Ok(n),
+                    Ok(Err(e)) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!("Read error: {}", e)))
+                    }
+                    Err(_) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!(
+                            "Read timeout after {:?} — possible Slowloris attack or dead connection",
+                            DEFAULT_READ_TIMEOUT
+                        )))
+                    }
+                }
+            }
+            #[cfg(all(target_os = "linux", feature = "native-io-uring"))]
+            PgStream::Uring(stream) => {
+                match tokio::time::timeout(DEFAULT_READ_TIMEOUT, stream.read_into(buffer, 131072))
+                    .await
+                {
+                    Ok(Ok(n)) => Ok(n),
+                    Ok(Err(e)) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!("Read error: {}", e)))
+                    }
+                    Err(_) => {
+                        mark_desync = true;
+                        let _ = stream.abort_inflight();
+                        Err(PgError::Connection(format!(
+                            "Read timeout after {:?} — possible Slowloris attack or dead connection",
+                            DEFAULT_READ_TIMEOUT
+                        )))
+                    }
+                }
+            }
+            #[cfg(unix)]
+            PgStream::Unix(stream) => {
+                match tokio::time::timeout(DEFAULT_READ_TIMEOUT, stream.read_buf(buffer)).await {
+                    Ok(Ok(n)) => Ok(n),
+                    Ok(Err(e)) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!("Read error: {}", e)))
+                    }
+                    Err(_) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!(
+                            "Read timeout after {:?} — possible Slowloris attack or dead connection",
+                            DEFAULT_READ_TIMEOUT
+                        )))
+                    }
+                }
+            }
+            #[cfg(all(feature = "enterprise-gssapi", target_os = "linux"))]
+            PgStream::GssEnc(stream) => {
+                match tokio::time::timeout(DEFAULT_READ_TIMEOUT, stream.read_buf(buffer)).await {
+                    Ok(Ok(n)) => Ok(n),
+                    Ok(Err(e)) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!("Read error: {}", e)))
+                    }
+                    Err(_) => {
+                        mark_desync = true;
+                        Err(PgError::Connection(format!(
+                            "Read timeout after {:?} — possible Slowloris attack or dead connection",
+                            DEFAULT_READ_TIMEOUT
+                        )))
+                    }
+                }
+            }
+        };
+        if mark_desync {
