@@ -397,3 +397,137 @@ pub enum Expr {
     },
     /// Function call expression (COALESCE, NULLIF, etc.)
     FunctionCall {
+        /// Function name (coalesce, nullif, etc.)
+        name: String,
+        /// Arguments to the function (now supports nested expressions)
+        args: Vec<Expr>,
+        /// Optional alias
+        alias: Option<String>,
+    },
+    /// Special SQL function with keyword arguments (SUBSTRING, EXTRACT, TRIM, etc.)
+    /// e.g., SUBSTRING(expr FROM pos [FOR len]), EXTRACT(YEAR FROM date)
+    SpecialFunction {
+        /// Function name (SUBSTRING, EXTRACT, TRIM, etc.)
+        name: String,
+        /// Arguments as (optional_keyword, expr) pairs
+        /// e.g., [(None, col), (Some("FROM"), 2), (Some("FOR"), 5)]
+        args: Vec<(Option<String>, Box<Expr>)>,
+        /// Optional alias
+        alias: Option<String>,
+    },
+    /// Binary expression (left op right)
+    Binary {
+        /// Left operand.
+        left: Box<Expr>,
+        /// Binary operator.
+        op: BinaryOp,
+        /// Right operand.
+        right: Box<Expr>,
+        /// Optional alias.
+        alias: Option<String>,
+    },
+    /// Literal value (string, number) for use in expressions
+    /// e.g., '62', 0, 'active'
+    Literal(Value),
+    /// Array constructor: ARRAY[expr1, expr2, ...]
+    ArrayConstructor {
+        /// Array elements.
+        elements: Vec<Expr>,
+        /// Optional alias.
+        alias: Option<String>,
+    },
+    /// Row constructor: ROW(expr1, expr2, ...) or (expr1, expr2, ...)
+    RowConstructor {
+        /// Row elements.
+        elements: Vec<Expr>,
+        /// Optional alias.
+        alias: Option<String>,
+    },
+    /// Array/string subscript: `arr[index]`.
+    Subscript {
+        /// Base expression.
+        expr: Box<Expr>,
+        /// Index expression.
+        index: Box<Expr>,
+        /// Optional alias.
+        alias: Option<String>,
+    },
+    /// Array slice: `arr[lower:upper]`; an omitted bound is open (`arr[2:]`, `arr[:]`).
+    ArraySlice {
+        /// Base expression.
+        expr: Box<Expr>,
+        /// Lower bound, inclusive.
+        lower: Option<Box<Expr>>,
+        /// Upper bound, inclusive.
+        upper: Option<Box<Expr>>,
+        /// Optional alias.
+        alias: Option<String>,
+    },
+    /// Collation: expr COLLATE "collation_name"
+    Collate {
+        /// Expression.
+        expr: Box<Expr>,
+        /// Collation name.
+        collation: String,
+        /// Optional alias.
+        alias: Option<String>,
+    },
+    /// Field selection from composite: (row).field
+    FieldAccess {
+        /// Composite expression.
+        expr: Box<Expr>,
+        /// Field name.
+        field: String,
+        /// Optional alias.
+        alias: Option<String>,
+    },
+    /// Scalar subquery: (SELECT ... LIMIT 1)
+    /// Used in COALESCE, comparisons, etc.
+    Subquery {
+        /// Inner query.
+        query: Box<super::Qail>,
+        /// Optional alias.
+        alias: Option<String>,
+    },
+    /// EXISTS subquery: EXISTS(SELECT ...)
+    Exists {
+        /// Inner query.
+        query: Box<super::Qail>,
+        /// Whether this is NOT EXISTS.
+        negated: bool,
+        /// Optional alias.
+        alias: Option<String>,
+    },
+    /// `DEFAULT`: the column default, as a whole MERGE UPDATE assignment value
+    /// or MERGE INSERT value. Every other position rejects it.
+    Default,
+    /// One argument of a [`FunctionCall`](Expr::FunctionCall) in named
+    /// notation (`name => value`) and/or as the `VARIADIC` array expansion.
+    /// Valid only directly inside `FunctionCall.args` (or a FROM function's
+    /// args); encoders reject it anywhere else. PostgreSQL requires named
+    /// arguments after positional ones and `VARIADIC` on the last argument.
+    FunctionArg {
+        /// Parameter name for named notation.
+        name: Option<String>,
+        /// `VARIADIC`: pass `value` (an array) as the variadic parameter.
+        variadic: bool,
+        /// Argument value.
+        value: Box<Expr>,
+    },
+}
+
+/// PostgreSQL call-argument rules for [`Expr::FunctionArg`]: named arguments
+/// after every positional one, `VARIADIC` only on the last argument, no
+/// repeated name. Bare positional args need no wrapper.
+pub fn validate_function_args(args: &[Expr]) -> Result<(), String> {
+    let mut seen_named = false;
+    let mut names: Vec<&str> = Vec::new();
+    for (i, arg) in args.iter().enumerate() {
+        let (name, variadic) = match arg {
+            Expr::FunctionArg { name, variadic, .. } => (name.as_deref(), *variadic),
+            _ => (None, false),
+        };
+        if variadic && i + 1 != args.len() {
+            return Err("VARIADIC must mark the last function argument".to_string());
+        }
+        match name {

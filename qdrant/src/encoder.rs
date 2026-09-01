@@ -970,3 +970,246 @@ fn encode_field_condition_match_keyword(key: &str, value: &str) -> BytesMut {
     match_buf.extend_from_slice(value.as_bytes());
 
     // FieldCondition message
+    let mut fc_buf = BytesMut::with_capacity(key.len() + match_buf.len() + 16);
+    // field 1: key (string)
+    fc_buf.put_u8(0x0A);
+    encode_varint(&mut fc_buf, key.len());
+    fc_buf.extend_from_slice(key.as_bytes());
+    // field 2: match (Match message)
+    fc_buf.put_u8(0x12);
+    encode_varint(&mut fc_buf, match_buf.len());
+    fc_buf.extend_from_slice(&match_buf);
+
+    // Condition: field 1 = FieldCondition
+    let mut cond_buf = BytesMut::with_capacity(fc_buf.len() + 4);
+    cond_buf.put_u8(0x0A); // field 1
+    encode_varint(&mut cond_buf, fc_buf.len());
+    cond_buf.extend_from_slice(&fc_buf);
+
+    cond_buf
+}
+
+/// Encode a FieldCondition with Match { integer } for int equality.
+fn encode_field_condition_match_integer(key: &str, value: i64) -> BytesMut {
+    // Match message: field 2 = integer (int64)
+    let mut match_buf = BytesMut::with_capacity(16);
+    match_buf.put_u8(0x10); // field 2 (integer), wire VARINT
+    encode_varint_u64(&mut match_buf, value as u64);
+
+    let mut fc_buf = BytesMut::with_capacity(key.len() + match_buf.len() + 16);
+    fc_buf.put_u8(0x0A);
+    encode_varint(&mut fc_buf, key.len());
+    fc_buf.extend_from_slice(key.as_bytes());
+    fc_buf.put_u8(0x12);
+    encode_varint(&mut fc_buf, match_buf.len());
+    fc_buf.extend_from_slice(&match_buf);
+
+    let mut cond_buf = BytesMut::with_capacity(fc_buf.len() + 4);
+    cond_buf.put_u8(0x0A);
+    encode_varint(&mut cond_buf, fc_buf.len());
+    cond_buf.extend_from_slice(&fc_buf);
+
+    cond_buf
+}
+
+/// Encode a FieldCondition with Match { boolean }.
+fn encode_field_condition_match_bool(key: &str, value: bool) -> BytesMut {
+    // Match message: field 3 = boolean (bool)
+    let mut match_buf = BytesMut::with_capacity(4);
+    match_buf.put_u8(0x18); // field 3 (boolean), wire VARINT
+    match_buf.put_u8(if value { 1 } else { 0 });
+
+    let mut fc_buf = BytesMut::with_capacity(key.len() + match_buf.len() + 16);
+    fc_buf.put_u8(0x0A);
+    encode_varint(&mut fc_buf, key.len());
+    fc_buf.extend_from_slice(key.as_bytes());
+    fc_buf.put_u8(0x12);
+    encode_varint(&mut fc_buf, match_buf.len());
+    fc_buf.extend_from_slice(&match_buf);
+
+    let mut cond_buf = BytesMut::with_capacity(fc_buf.len() + 4);
+    cond_buf.put_u8(0x0A);
+    encode_varint(&mut cond_buf, fc_buf.len());
+    cond_buf.extend_from_slice(&fc_buf);
+
+    cond_buf
+}
+
+/// Encode a FieldCondition with Match { text } for full-text search.
+fn encode_field_condition_match_text(key: &str, value: &str) -> BytesMut {
+    // Match message: field 4 = text (string)
+    let mut match_buf = BytesMut::with_capacity(value.len() + 8);
+    match_buf.put_u8(0x22); // field 4 (text), wire LEN
+    encode_varint(&mut match_buf, value.len());
+    match_buf.extend_from_slice(value.as_bytes());
+
+    let mut fc_buf = BytesMut::with_capacity(key.len() + match_buf.len() + 16);
+    fc_buf.put_u8(0x0A);
+    encode_varint(&mut fc_buf, key.len());
+    fc_buf.extend_from_slice(key.as_bytes());
+    fc_buf.put_u8(0x12);
+    encode_varint(&mut fc_buf, match_buf.len());
+    fc_buf.extend_from_slice(&match_buf);
+
+    let mut cond_buf = BytesMut::with_capacity(fc_buf.len() + 4);
+    cond_buf.put_u8(0x0A);
+    encode_varint(&mut cond_buf, fc_buf.len());
+    cond_buf.extend_from_slice(&fc_buf);
+
+    cond_buf
+}
+
+fn encode_field_condition_match_any(
+    key: &str,
+    values: &[qail_core::ast::Value],
+) -> QdrantResult<BytesMut> {
+    use qail_core::ast::Value;
+
+    if values.is_empty() {
+        return Err(encode_error("Qdrant IN filters require at least one value"));
+    }
+    if values
+        .iter()
+        .all(|value| matches!(value, Value::String(_) | Value::Uuid(_)))
+    {
+        let mut repeated = BytesMut::with_capacity(values.len() * 16);
+        for value in values {
+            let value = match value {
+                Value::String(value) => value.clone(),
+                Value::Uuid(value) => value.to_string(),
+                _ => unreachable!("checked by all()"),
+            };
+            repeated.put_u8(0x0A); // RepeatedStrings.strings, field 1
+            encode_varint(&mut repeated, value.len());
+            repeated.extend_from_slice(value.as_bytes());
+        }
+
+        let mut match_buf = BytesMut::with_capacity(repeated.len() + 4);
+        match_buf.put_u8(0x2A); // Match.keywords, field 5
+        encode_varint(&mut match_buf, repeated.len());
+        match_buf.extend_from_slice(&repeated);
+        return Ok(encode_field_condition_match_message(key, match_buf));
+    }
+    if values.iter().all(|value| matches!(value, Value::Int(_))) {
+        let mut repeated = BytesMut::with_capacity(values.len() * 10);
+        for value in values {
+            let Value::Int(value) = value else {
+                unreachable!("checked by all()");
+            };
+            repeated.put_u8(0x08); // RepeatedIntegers.integers, field 1
+            encode_varint_u64(&mut repeated, *value as u64);
+        }
+
+        let mut match_buf = BytesMut::with_capacity(repeated.len() + 4);
+        match_buf.put_u8(0x32); // Match.integers, field 6
+        encode_varint(&mut match_buf, repeated.len());
+        match_buf.extend_from_slice(&repeated);
+        return Ok(encode_field_condition_match_message(key, match_buf));
+    }
+
+    Err(encode_error(
+        "Qdrant IN filters support only a non-empty homogeneous string/UUID or integer array",
+    ))
+}
+
+fn encode_field_condition_match_message(key: &str, match_buf: BytesMut) -> BytesMut {
+    let mut fc_buf = BytesMut::with_capacity(key.len() + match_buf.len() + 16);
+    fc_buf.put_u8(0x0A);
+    encode_varint(&mut fc_buf, key.len());
+    fc_buf.extend_from_slice(key.as_bytes());
+    fc_buf.put_u8(0x12);
+    encode_varint(&mut fc_buf, match_buf.len());
+    fc_buf.extend_from_slice(&match_buf);
+
+    let mut cond_buf = BytesMut::with_capacity(fc_buf.len() + 4);
+    cond_buf.put_u8(0x0A);
+    encode_varint(&mut cond_buf, fc_buf.len());
+    cond_buf.extend_from_slice(&fc_buf);
+
+    cond_buf
+}
+
+/// Encode a FieldCondition with Range.
+///
+/// Range proto: { lt, gt, gte, lte } — all optional f64.
+fn encode_field_condition_range(
+    key: &str,
+    lt: Option<f64>,
+    lte: Option<f64>,
+    gt: Option<f64>,
+    gte: Option<f64>,
+) -> BytesMut {
+    // Range message fields (all double / f64)
+    // field 1: lt  -> 0x09 (field 1, wire FIXED64)
+    // field 2: gt  -> 0x11 (field 2, wire FIXED64)
+    // field 3: gte -> 0x19 (field 3, wire FIXED64)
+    // field 4: lte -> 0x21 (field 4, wire FIXED64)
+    let mut range_buf = BytesMut::with_capacity(40);
+    if let Some(v) = lt {
+        range_buf.put_u8(0x09); // field 1, wire 1 (64-bit)
+        range_buf.put_f64_le(v);
+    }
+    if let Some(v) = gt {
+        range_buf.put_u8(0x11); // field 2, wire 1
+        range_buf.put_f64_le(v);
+    }
+    if let Some(v) = gte {
+        range_buf.put_u8(0x19); // field 3, wire 1
+        range_buf.put_f64_le(v);
+    }
+    if let Some(v) = lte {
+        range_buf.put_u8(0x21); // field 4, wire 1
+        range_buf.put_f64_le(v);
+    }
+
+    // FieldCondition: key + range
+    let mut fc_buf = BytesMut::with_capacity(key.len() + range_buf.len() + 16);
+    fc_buf.put_u8(0x0A); // field 1: key
+    encode_varint(&mut fc_buf, key.len());
+    fc_buf.extend_from_slice(key.as_bytes());
+    fc_buf.put_u8(0x1A); // field 3: range (Range message)
+    encode_varint(&mut fc_buf, range_buf.len());
+    fc_buf.extend_from_slice(&range_buf);
+
+    // Condition: field 1 = FieldCondition
+    let mut cond_buf = BytesMut::with_capacity(fc_buf.len() + 4);
+    cond_buf.put_u8(0x0A);
+    encode_varint(&mut cond_buf, fc_buf.len());
+    cond_buf.extend_from_slice(&fc_buf);
+
+    cond_buf
+}
+
+// ============================================================================
+// UpsertPoints Encoder
+// ============================================================================
+
+/// Encode an UpsertPoints request to protobuf wire format.
+pub fn encode_upsert_proto(
+    buf: &mut BytesMut,
+    collection: &str,
+    points: &[crate::Point],
+    wait: bool,
+) -> QdrantResult<()> {
+    ensure_collection_name(collection)?;
+    ensure_points(points)?;
+
+    buf.clear();
+
+    // Field 1: collection_name
+    buf.put_u8(UPSERT_COLLECTION);
+    encode_varint(buf, collection.len());
+    buf.extend_from_slice(collection.as_bytes());
+
+    // Field 2: wait (bool)
+    if wait {
+        buf.put_u8(UPSERT_WAIT);
+        buf.put_u8(0x01);
+    }
+
+    // Field 3: points (repeated PointStruct)
+    for point in points {
+        encode_point_struct(buf, point)?;
+    }
+
+    Ok(())

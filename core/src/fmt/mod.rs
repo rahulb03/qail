@@ -807,3 +807,119 @@ impl Formatter {
             Value::Interval { amount, unit } => {
                 write!(self.buffer, "interval '{} {}'", amount, unit)?
             }
+            Value::Timestamp(ts) => write!(
+                self.buffer,
+                "'{}'",
+                crate::ast::values::escape_sql_literal_body(ts)
+            )?,
+            Value::Bytes(bytes) => {
+                write!(self.buffer, "'\\x")?;
+                for byte in bytes {
+                    write!(self.buffer, "{:02x}", byte)?;
+                }
+                write!(self.buffer, "'")?;
+            }
+            Value::Subquery(cmd) => {
+                write!(self.buffer, "(")?;
+                self.visit_cmd(cmd)?;
+                write!(self.buffer, ")")?;
+            }
+            Value::Expr(expr) => write!(self.buffer, "{}", expr)?,
+            Value::Vector(v) => {
+                write!(self.buffer, "[")?;
+                for (i, val) in v.iter().enumerate() {
+                    if i > 0 {
+                        write!(self.buffer, ", ")?;
+                    }
+                    write!(self.buffer, "{}", val)?;
+                }
+                write!(self.buffer, "]")?;
+            }
+            Value::Json(json) => write!(
+                self.buffer,
+                "'{}'::jsonb",
+                crate::ast::values::escape_sql_literal_body(json)
+            )?,
+        }
+        Ok(())
+    }
+
+    fn format_sort_order(&mut self, order: SortOrder) -> Result {
+        match order {
+            SortOrder::Asc => {}
+            SortOrder::Desc => write!(self.buffer, " desc")?,
+            SortOrder::AscNullsFirst => write!(self.buffer, " nulls first")?,
+            SortOrder::AscNullsLast => write!(self.buffer, " nulls last")?,
+            SortOrder::DescNullsFirst => write!(self.buffer, " desc nulls first")?,
+            SortOrder::DescNullsLast => write!(self.buffer, " desc nulls last")?,
+        }
+        Ok(())
+    }
+}
+
+/// Window frame bound in the DSL spelling the parser reads back.
+fn frame_bound_text(bound: &FrameBound) -> String {
+    match bound {
+        FrameBound::UnboundedPreceding => "unbounded preceding".to_string(),
+        FrameBound::Preceding(n) => format!("{n} preceding"),
+        FrameBound::CurrentRow => "current row".to_string(),
+        FrameBound::Following(n) => format!("{n} following"),
+        FrameBound::UnboundedFollowing => "unbounded following".to_string(),
+        // The frame grammar reads only the interval shorthand (`7d preceding`),
+        // not `interval '7 days'`.
+        FrameBound::IntervalPreceding { amount, unit } => {
+            format!("{amount}{} preceding", interval_shorthand_unit(unit))
+        }
+        FrameBound::IntervalFollowing { amount, unit } => {
+            format!("{amount}{} following", interval_shorthand_unit(unit))
+        }
+    }
+}
+
+/// Unit suffix of the DSL interval shorthand (`24h`, `6mo`).
+fn interval_shorthand_unit(unit: &crate::ast::values::IntervalUnit) -> &'static str {
+    use crate::ast::values::IntervalUnit;
+    match unit {
+        IntervalUnit::Second => "s",
+        IntervalUnit::Minute => "m",
+        IntervalUnit::Hour => "h",
+        IntervalUnit::Day => "d",
+        IntervalUnit::Week => "w",
+        IntervalUnit::Month => "mo",
+        IntervalUnit::Year => "y",
+    }
+}
+
+/// Frame exclusion in DSL spelling; the default `no others` is omitted.
+fn frame_exclusion_text(exclude: &crate::ast::FrameExclusion) -> &'static str {
+    use crate::ast::FrameExclusion;
+    match exclude {
+        FrameExclusion::NoOthers => "",
+        FrameExclusion::CurrentRow => " exclude current row",
+        FrameExclusion::Group => " exclude group",
+        FrameExclusion::Ties => " exclude ties",
+    }
+}
+
+/// Aggregate ORDER BY / WITHIN GROUP keys in the DSL spelling the parser
+/// reads back. A malformed cage writes text that fails to parse.
+fn aggregate_sort_text(cages: &[Cage]) -> String {
+    cages
+        .iter()
+        .map(|cage| match crate::ast::aggregate_sort_key(cage) {
+            Ok((key, order)) => {
+                let suffix = match order {
+                    SortOrder::Asc => "",
+                    SortOrder::Desc => " desc",
+                    SortOrder::AscNullsFirst => " nulls first",
+                    SortOrder::AscNullsLast => " nulls last",
+                    SortOrder::DescNullsFirst => " desc nulls first",
+                    SortOrder::DescNullsLast => " desc nulls last",
+                };
+                format!("{key}{suffix}")
+            }
+            Err(message) => format!("<{message}>"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}

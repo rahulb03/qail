@@ -571,3 +571,118 @@ mod tests {
                     kind: CageKind::Payload,
                     logical_op: LogicalOp::And,
                     conditions: vec![eq("active", Value::Bool(true))],
+                },
+                Cage {
+                    kind: CageKind::Filter,
+                    logical_op: LogicalOp::And,
+                    conditions: vec![eq("id", Value::Int(1)), eq("id", Value::Int(1))],
+                },
+                Cage {
+                    kind: CageKind::Filter,
+                    logical_op: LogicalOp::Or,
+                    conditions: vec![eq("role", Value::String("admin".to_string()))],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let normalized = normalize_mutation(&qail).expect("update should normalize");
+        let cleaned = normalized.cleaned();
+
+        assert_eq!(cleaned.payload.len(), 1);
+        assert_eq!(cleaned.payload[0].conditions.len(), 2);
+        assert_eq!(cleaned.filters.len(), 2);
+        assert_eq!(cleaned.filters[0].logical_op, LogicalOp::And);
+        assert_eq!(cleaned.filters[0].conditions.len(), 1);
+        assert_eq!(cleaned.filters[1].logical_op, LogicalOp::Or);
+    }
+
+    #[test]
+    fn normalized_mutation_roundtrips_to_canonical_qail() {
+        let qail = Qail {
+            action: Action::Set,
+            table: "users".to_string(),
+            cages: vec![
+                Cage {
+                    kind: CageKind::Payload,
+                    logical_op: LogicalOp::And,
+                    conditions: vec![eq("email", Value::String("x@y.com".to_string()))],
+                },
+                Cage {
+                    kind: CageKind::Filter,
+                    logical_op: LogicalOp::And,
+                    conditions: vec![eq("id", Value::Int(42))],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let normalized = normalize_mutation(&qail).expect("update should normalize");
+        let roundtrip = normalized.to_qail();
+        let roundtrip_normalized =
+            normalize_mutation(&roundtrip).expect("roundtrip should normalize");
+
+        assert!(normalized.equivalent_shape(&roundtrip_normalized));
+    }
+
+    #[test]
+    fn cleanup_is_idempotent() {
+        let qail = Qail {
+            action: Action::Del,
+            table: "users".to_string(),
+            cages: vec![
+                Cage {
+                    kind: CageKind::Filter,
+                    logical_op: LogicalOp::And,
+                    conditions: vec![eq("id", Value::Int(1)), eq("id", Value::Int(1))],
+                },
+                Cage {
+                    kind: CageKind::Filter,
+                    logical_op: LogicalOp::And,
+                    conditions: vec![eq("active", Value::Bool(true))],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let normalized = normalize_mutation(&qail).expect("delete should normalize");
+        let cleaned = normalized.cleaned();
+        let cleaned_twice = cleaned.cleaned();
+        assert_eq!(cleaned, cleaned_twice);
+    }
+
+    #[test]
+    fn equivalent_shape_ignores_filter_condition_order() {
+        let left = Qail {
+            action: Action::Del,
+            table: "users".to_string(),
+            cages: vec![Cage {
+                kind: CageKind::Filter,
+                logical_op: LogicalOp::And,
+                conditions: vec![
+                    eq("active", Value::Bool(true)),
+                    eq("tenant_id", Value::String("t1".to_string())),
+                ],
+            }],
+            ..Default::default()
+        };
+        let right = Qail {
+            action: Action::Del,
+            table: "users".to_string(),
+            cages: vec![Cage {
+                kind: CageKind::Filter,
+                logical_op: LogicalOp::And,
+                conditions: vec![
+                    eq("tenant_id", Value::String("t1".to_string())),
+                    eq("active", Value::Bool(true)),
+                ],
+            }],
+            ..Default::default()
+        };
+
+        let left = normalize_mutation(&left).expect("left mutation should normalize");
+        let right = normalize_mutation(&right).expect("right mutation should normalize");
+
+        assert!(left.equivalent_shape(&right));
+    }
+}
