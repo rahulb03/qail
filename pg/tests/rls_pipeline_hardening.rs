@@ -96,3 +96,101 @@ fn backend_frame(msg_type: u8, payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(payload);
     out
 }
+
+fn auth_ok() -> Vec<u8> {
+    backend_frame(b'R', &0i32.to_be_bytes())
+}
+
+fn ready_status(status: u8) -> Vec<u8> {
+    backend_frame(b'Z', &[status])
+}
+
+fn ready_idle() -> Vec<u8> {
+    ready_status(b'I')
+}
+
+fn ready_in_block() -> Vec<u8> {
+    ready_status(b'T')
+}
+
+fn ready_failed() -> Vec<u8> {
+    ready_status(b'E')
+}
+
+fn bind_complete() -> Vec<u8> {
+    backend_frame(b'2', &[])
+}
+
+fn command_complete(tag: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(tag.len() + 1);
+    payload.extend_from_slice(tag.as_bytes());
+    payload.push(0);
+    backend_frame(b'C', &payload)
+}
+
+fn error_response(code: &str, message: &str) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.push(b'S');
+    payload.extend_from_slice(b"ERROR");
+    payload.push(0);
+    payload.push(b'C');
+    payload.extend_from_slice(code.as_bytes());
+    payload.push(0);
+    payload.push(b'M');
+    payload.extend_from_slice(message.as_bytes());
+    payload.push(0);
+    payload.push(0);
+    backend_frame(b'E', &payload)
+}
+
+/// Answer the pool reset's marker query with the token row it asks for.
+async fn answer_reset_marker(sock: &mut TcpStream) {
+    let (msg_type, payload) = read_frontend_frame(sock).await;
+    assert_eq!(msg_type, b'Q');
+    let sql = payload_cstr(&payload);
+    let token = sql
+        .strip_prefix("SELECT '")
+        .and_then(|rest| rest.strip_suffix('\''))
+        .expect("marker query");
+    let mut row = Vec::new();
+    row.extend_from_slice(&1i16.to_be_bytes());
+    row.extend_from_slice(&(token.len() as i32).to_be_bytes());
+    row.extend_from_slice(token.as_bytes());
+    sock.write_all(&backend_frame(b'D', &row)).await.unwrap();
+    sock.write_all(&command_complete("SELECT 1")).await.unwrap();
+    sock.write_all(&ready_idle()).await.unwrap();
+}
+
+fn pool_config(port: u16) -> PoolConfig {
+    PoolConfig::new_dev("127.0.0.1", port, "test_user", "test_db")
+        .min_connections(0)
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(2))
+        .connect_timeout(Duration::from_secs(2))
+}
+
+#[tokio::test]
+async fn dropped_pooled_connection_rolls_back_instead_of_commit() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, payload) = timeout(Duration::from_secs(2), read_frontend_frame(&mut sock))
+            .await
+            .expect("timed out waiting for leaked connection cleanup");
+        assert_eq!(msg_type, b'Q');
+        assert_eq!(
+            payload_cstr(&payload),
+            release_rollback_sql(),
+            "implicit Drop cleanup must fail closed and never COMMIT"
+        );
+
+        sock.write_all(&command_complete("ROLLBACK")).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        answer_reset_marker(&mut sock).await;
+        sock.flush().await.unwrap();

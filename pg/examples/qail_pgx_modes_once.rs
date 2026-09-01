@@ -815,3 +815,120 @@ async fn run_pipeline_iteration_prepared(
             }
             Ok(stats)
         }
+        ResultMode::WideRows => {
+            let mut stats = BatchStats::default();
+            stats.completed = conn
+                .pipeline_execute_prepared_visit_bytes_rows(stmt, params, |row| {
+                    consume_wide_bytes_row(row, &mut stats);
+                    Ok(())
+                })
+                .await?;
+            Ok(stats)
+        }
+    }
+}
+
+async fn run_pipeline_iteration_unprepared(
+    conn: &mut PgConnection,
+    sql: &str,
+    params: &[Vec<Option<Vec<u8>>>],
+    result_mode: ResultMode,
+) -> Result<BatchStats, Box<dyn std::error::Error>> {
+    let queries: Vec<(&str, &[Option<Vec<u8>>])> = params
+        .iter()
+        .map(|param_set| (sql, param_set.as_slice()))
+        .collect();
+
+    match result_mode {
+        ResultMode::CompleteOnly => {
+            let completed = conn.query_pipeline_count(&queries).await?;
+            if completed != params.len() {
+                return Err(format!(
+                    "pipeline completed {} queries, expected {}",
+                    completed,
+                    params.len()
+                )
+                .into());
+            }
+            Ok(BatchStats {
+                completed,
+                ..BatchStats::default()
+            })
+        }
+        ResultMode::ScalarInt => {
+            let mut stats = BatchStats::default();
+            stats.completed = conn
+                .query_pipeline_visit_first_column_bytes(&queries, |value| {
+                    consume_scalar_value(value, &mut stats);
+                    Ok(())
+                })
+                .await?;
+            if stats.completed != params.len() {
+                return Err(format!(
+                    "pipeline completed {} queries, expected {}",
+                    stats.completed,
+                    params.len()
+                )
+                .into());
+            }
+            Ok(stats)
+        }
+        ResultMode::WideRows => {
+            let mut stats = BatchStats::default();
+            stats.completed = conn
+                .query_pipeline_visit_bytes_rows(&queries, |row| {
+                    consume_wide_bytes_row(row, &mut stats);
+                    Ok(())
+                })
+                .await?;
+            Ok(stats)
+        }
+    }
+}
+
+async fn run_pipeline_iteration(
+    conn: &mut PgConnection,
+    sql: &str,
+    stmt: Option<&PreparedStatement>,
+    params: &[Vec<Option<Vec<u8>>>],
+    result_mode: ResultMode,
+    statement_mode: StatementMode,
+) -> Result<BatchStats, Box<dyn std::error::Error>> {
+    match statement_mode {
+        StatementMode::Prepared => {
+            run_pipeline_iteration_prepared(
+                conn,
+                stmt.ok_or_else(|| "missing prepared statement for prepared mode".to_string())?,
+                params,
+                result_mode,
+            )
+            .await
+        }
+        StatementMode::Unprepared => {
+            run_pipeline_iteration_unprepared(conn, sql, params, result_mode).await
+        }
+    }
+}
+
+async fn run_single_mode(
+    cfg: &BenchDbConfig,
+    spec: WorkloadSpec,
+    statement_mode: StatementMode,
+    params: &[Vec<Option<Vec<u8>>>],
+) -> Result<BenchmarkResult, Box<dyn std::error::Error>> {
+    ensure_workload_ready(cfg, spec).await?;
+    let mut conn = connect_bench_connection(cfg).await?;
+    let stmt = match statement_mode {
+        StatementMode::Prepared => Some(conn.prepare(spec.sql).await?),
+        StatementMode::Unprepared => None,
+    };
+
+    let warmup = run_single_iteration(
+        &mut conn,
+        spec.sql,
+        stmt.as_ref(),
+        params,
+        spec.result_mode,
+        statement_mode,
+    )
+    .await?;

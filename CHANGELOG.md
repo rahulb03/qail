@@ -236,3 +236,123 @@ Every item below is a public surface that 1.x retained for compatibility and 2.0
 - **Dart SDK (`sdk/dart`):** pure-Dart client for Flutter and server-side Dart, mirroring the Swift/Kotlin surface — fluent builders, raw DSL (`/qail`, `/qail/fast`, `/qail/batch`), transactions, realtime WebSocket subscribe, raw HTTP verbs, and structured `QailError`. Typed rows use explicit `fromJson` decoders (Dart generics are not reified). WS auth mode resolves per platform: `header` on `dart:io`, `query` on web (browsers cannot set handshake headers).
 - **TypeScript SDK:** `queryFast()` (`/qail/fast`), transactions (`beginTxn()` → query/commit/rollback/savepoint with `X-Transaction-Id`), and `ResponseMetadata`/`request_id` on responses and errors.
 
+### Fixed
+- **`aclitem` parser, quoted role names:** the parser now records the `=` separator during the scan rather than searching for it afterwards. A quoted role name may contain both a comma and an `=`, and splitting after quote-stripping cut such a name in half.
+- **MCP release freshness:** Regenerated the public MCP knowledge corpus and Worker metadata from the v1.3.6 tree so the service no longer advertises or teaches v1.3.5 after the security release.
+- **TypeScript SDK drift (breaking, `@qail/client` 0.2.0):** realigned response shapes with the gateway — `QueryResponse` is `{rows, count, metadata?}` (was `{data, rows_affected, columns}`), `MutationResponse` is `{data, count?, metadata?}` (was `rows_affected`), `batch()` sends the `{"queries": [...]}` envelope and returns `BatchResponse {results, total, success, metadata?}` (was a raw array body returning `BatchResult[]`), `QailError.detail` renamed to `details`.
+
+### Changed
+- **Versioning/docs:** Bumped the Rust workspace crates and current install/docs references to `1.4.0`.
+
+## [1.3.6] - 2026-07-20
+
+### Security
+- **PostgreSQL SCRAM dependency correctness:** Updated `cmov` to `0.5.4`, fixing incorrect constant-time selection results on AArch64 when high register bits are set. The dependency reaches `qail-pg` authentication through `postgres-protocol`.
+- **Gateway concurrency dependency safety:** Updated `crossbeam-epoch` to `0.9.20`, addressing the invalid pointer dereference reported as RUSTSEC-2026-0204 in the gateway's metrics and cache dependency paths.
+- **VS Code packaging dependencies:** Updated `form-data` to `4.0.6` and `markdown-it` to `14.3.0` through `@vscode/vsce` `3.9.2`. These dependencies are confined to extension build tooling.
+
+### Fixed
+- **Rust 1.97 release compatibility:** Updated formatting and Clippy findings so formatting, panic safety, workspace Clippy, and the Linux `io_uring` Clippy gate can pass on the release toolchain.
+
+### Changed
+- **Versioning/docs:** Bumped the Rust workspace crates and current install/docs references to `1.3.6`.
+
+## [1.3.5] - 2026-06-29
+
+### Fixed
+- **CI formatting compatibility:** Applied the Rust stable `1.96.0` rustfmt shape required by the GitHub Actions formatting job.
+
+### Changed
+- **Runtime audit hardening:** Continued the unsafe panic/clone audit across core, gateway, LSP, Qdrant, and transaction paths, including production clippy suppression cleanup, lower-copy REST/event handling, LSP schema/document cache clone reductions, and safer owned-value conversion paths.
+- **Versioning/docs:** Bumped the Rust workspace crates and current install/docs references to `1.3.5`.
+
+## [1.3.4] - 2026-06-22
+
+### Security
+- **PostgreSQL io_uring transport is now explicit opt-in:** Linux `io_uring` plain-TCP transport no longer auto-enables just because the kernel and `qail-pg/io_uring` feature support it. Tokio remains the default backend unless `[postgres].io_uring = true`, `?io_uring=true`, `PoolConfig::io_uring(true)`, `ConnectOptions::with_io_uring(true)`, or `QAIL_PG_IO_BACKEND=io_uring` explicitly opts in.
+
+### Added
+- **Workflow payment origin metadata:** Charge workflow steps can now carry an `order_origin` such as `whatsapp`, `mcp`, `web`, `ios_app`, `android_app`, or `api` so providers and downstream order records keep channels separated.
+
+### Fixed
+- **Workflow charge idempotency and display safety:** Charge side effects now default their provider idempotency key to the stable workflow side-effect operation id when the app does not provide one, and stored charge context uses redacted display-safe payment payloads instead of provider raw data.
+
+### Changed
+- **Versioning/docs:** Bumped the Rust workspace crates and current install/docs references to `1.3.4`.
+
+## [1.3.3] - 2026-06-18
+
+### Added
+- **PostgreSQL workflow storage backend:** Added `qail-workflow-postgres` as the Flow Ledger storage layer for persisted workflow state, leases, operation idempotency, side-effect replay, and timeout due-row discovery.
+- **Workflow production documentation:** Expanded public crate and mdBook docs with the platform map, native access-policy semantics, tenant-first RLS boundaries, and Flow Engine/Flow Ledger operational guidance.
+
+### Fixed
+- **Workflow ledger invariants:** Hardened Postgres-backed workflow storage around stale started ledgers, failed side effects, timeout claim clocks, scheduler-scoped timeout operations, lease owner fencing, and timeout fallback checkpoint scheduling.
+- **Side-effect replay identity:** Scoped workflow side-effect operation IDs by state generation so workflows that revisit the same state/step path do not collide with completed work from an older generation.
+- **Timeout fallback execution:** Timeout fallback replay now respects deadline budgeting instead of overrunning caller-provided timeout windows.
+
+### Changed
+- **Repository hygiene:** Removed stale tracked local artifacts from the repository root, including the placeholder `qail.toml`, misplaced Grafana `log` dump, and ignored `.cargo` linker override. Refreshed `PERFORMANCE.md` as a current benchmark entry point instead of stale `v0.14.x` numbers.
+- **Versioning/docs:** Bumped the Rust workspace crates and current install/docs references to `1.3.3`.
+
+## [1.3.2] - 2026-06-12
+
+### Fixed
+- **PostgreSQL protocol hardening:** Tightened fast-path backend control-frame validation, frontend send/flush handling, prepared statement lifecycle checks, and pooled raw connection cleanup expectations so malformed or stale protocol state fails closed instead of re-entering the pool.
+- **Native AST and parser validation:** Hardened QAIL grammar, schema/query-file parsing, native MERGE processing, identifier handling, and expression encoding against malformed shapes, unsafe references, and drift-prone parser edge cases.
+- **MERGE live behavior:** Added real PostgreSQL coverage for complex MERGE expressions, CTE/query sources, RLS-scoped update/insert/delete flows, and invalid builder ASTs that must fail before mutating PostgreSQL.
+- **Panic-safety release gate:** Removed remaining runtime panics from legacy COPY/time helper paths, fixed redundant parser cloning flagged by the strict gate, and documented FFI output cleanup safety for the encoder crate.
+
+### Changed
+- **Release validation:** Re-verified the release with the full Rust workspace tests, Clippy, and live PostgreSQL 18 lab coverage for cursor cleanup, set operations, recursive CTEs, access-checked execution, MERGE, legacy integration, and seeded RLS behavior.
+
+## [1.3.1] - 2026-06-12
+
+### Note
+- Superseded by 1.3.2 before a complete workspace publish. The partial crates.io run published `qail-core` only; use 1.3.2 for the coherent workspace release.
+
+## [1.3.0] - 2026-06-04
+
+Detailed changelog: [QAIL.rs v1.3.0: Native Vertical Policy and the Audit Pass Behind It](https://qail.rs/blog/qail-rs-v1-3-0-deep-audit-hardening)
+
+### Added
+- **Native vertical access policies:** Added `qail_core::access` as a first-class policy layer for operation and column access before an AST reaches PostgreSQL. `AccessPolicy`/`AccessContext` support deny-by-default table policies, role and scope requirements, per-operation allow/deny rules, read/write/returning `ColumnRule`s, wildcard table fallback, super-admin bypass via `SuperAdminToken`, and TOML/JSON policy loading.
+- **Gateway native policy integration:** Added opt-in `[access]` configuration and `GatewayConfig::access_policy_path` support so the gateway can enforce native vertical policy across REST CRUD, nested/expanded reads, RPC probes, QAIL text/binary/batch endpoints, transaction queries, and WebSocket/live-query paths. This complements PostgreSQL RLS: RLS remains the horizontal row boundary, while QAIL native policy handles vertical table/operation/column boundaries.
+
+### Fixed
+- **PostgreSQL prepared statement correctness:** Hot statement promotion now happens only after successful parse, stale hot statements are evicted on preprepare failure, cached statements survive execute errors, stale prepared AST handles are reparsed, stale single-statement state is cleared, prepared statement identity is aligned, and NOTIFY flushes drain before returning.
+- **Migration and schema verification:** Composite foreign-key options are preserved through schema parse/diff/apply paths, strict migrations support composite foreign-key options, state diff rejects composite foreign-key drift, table constraints are verified after apply, and seeded RLS/auth fixtures now match the tenant GUC contract.
+- **Access-policy validation:** MERGE source subqueries and transaction subqueries are fully validated, policy numerics reject invalid values, and `ON CONFLICT`/MERGE value expressions require read access when they depend on existing row data.
+- **Gateway numeric and tenant safety:** Qdrant JSON integer drift is rejected, oversized REST integers and precise numeric responses are preserved, branch replay integers compare exactly, transaction subqueries are guarded, and REST write tenant-guard exemptions are honored only where explicitly allowed.
+- **Workflow runtime safety:** Transition guards are counted per run, charge amounts are validated before execution, and branch resume cursors reject drift instead of resuming against a mismatched workflow path.
+- **Encoder and vector protocol safety:** Null bind batch parameters and zero-parameter binds are preserved, and Qdrant vector floats are encoded little-endian for stable cross-platform binary payloads.
+- **SDK URL safety:** TypeScript, Kotlin, and Swift SDK builders now encode table and ID path segments so `/`, `?`, `#`, and similar characters cannot alter the generated REST route.
+
+### Changed
+- **Release validation:** The 1.3.0 line was verified with the full Rust workspace tests, Clippy, TypeScript/Kotlin/Swift SDK tests, and live PostgreSQL lab coverage for strict migrations, MERGE, access checks, seeded RLS, and gateway native vertical access policy behavior.
+
+## [1.2.1] - 2026-05-28
+
+### Fixed
+- **Schema parser compatibility:** Accept pulled PostgreSQL schema details including table-level `enable_rls`/`force_rls` directives, multi-word column types such as `DOUBLE PRECISION` and `TIMESTAMP WITH TIME ZONE`, and comment text containing quoted examples.
+
+## [1.2.0] - 2026-05-26
+
+### Fixed
+- **PostgreSQL protocol fail-closed behavior:** Hardened COPY, LISTEN/NOTIFY, replication streaming, pooled fetch, driver fetch, query, and pipeline paths so malformed backend ordering, bad stream frames, unexpected EOF, and corrupted protocol messages mark affected connections as desynchronized instead of returning them to normal reuse.
+- **PostgreSQL SQL boundary safety:** Tightened NUL and UTF-8 handling across savepoints, legacy string SQL rendering, AST-native SQL buffers, gateway explain SQL, COPY text decoding, backend wire decoding, and URL percent-decoding so invalid input fails closed instead of being silently stripped, replaced, or converted to empty SQL.
+- **PostgreSQL live regression coverage:** Re-ran real PostgreSQL 18 lab coverage for MERGE, set operations, recursive CTEs, cursor cleanup, COPY callback recovery, LISTEN/NOTIFY payloads, savepoint rejection, and NUL query rejection.
+
+## [1.1.1] - 2026-05-24
+
+### Fixed
+- **PostgreSQL live migration introspection:** Hardened CLI schema pulls and shadow verification against generated columns, identity defaults, expression indexes, enum extensions, and composite foreign-key drift.
+- **PostgreSQL migration replay safety:** Tightened migration risk and verification paths so live post-apply checks compare constraints, defaults, generated expressions, indexes, and extension dependencies against the real database state.
+- **Branch overlay and merge coverage:** Restored live PostgreSQL audit paths for merge/set-operation/recursive-CTE behavior and verified bad overlay replays fail closed instead of silently applying invalid rows.
+
+## [1.1.0] - 2026-05-23
+
+### Added
+- **Durable webhook outbox:** Gateway mutation triggers now persist webhook deliveries through an outbox path with bounded dispatch behavior.
+- **Tenant and policy regression coverage:** Added focused red-team coverage for tenant-guarded query surfaces, policy-filter injection, mutation column policies, branch overlays, Qdrant upserts, idempotency, transactions, and workflow resume/checkpoint behavior.
+- **Branch overlay sequencing:** Added monotonic branch row sequencing and live branch merge/read ordering coverage for deterministic copy-on-write behavior.
