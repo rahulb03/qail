@@ -1930,3 +1930,325 @@ mod tests {
         );
     }
 
+    #[test]
+    fn state_diff_checked_passes_for_table_index_only_schema() {
+        use super::super::types::ColumnType;
+        let old = Schema::default();
+        let mut new = Schema::default();
+        new.add_table(Table::new("users").column(Column::new("id", ColumnType::Serial)));
+        let cmds = diff_schemas_checked(&old, &new).expect("table/index-only schema should pass");
+        assert!(
+            cmds.iter().any(|c| matches!(c.action, Action::Make)),
+            "checked diff should still produce normal table commands"
+        );
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_invalid_target_schema() {
+        let mut old = Schema::default();
+        old.add_table(Table::new("users").column(Column::new("id", ColumnType::Int)));
+
+        let mut new = old.clone();
+        new.add_index(Index::new(
+            "idx_users_missing",
+            "users",
+            vec!["missing_col".to_string()],
+        ));
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("checked diff must reject invalid target schema");
+        assert!(err.contains("invalid target schema"));
+        assert!(err.contains("non-existent column 'users.missing_col'"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_unconfirmed_drop_hint() {
+        let mut old = Schema::default();
+        old.add_table(Table::new("users").column(Column::new("id", ColumnType::Int)));
+
+        let mut new = Schema::default();
+        new.add_hint(MigrationHint::Drop {
+            target: "users".to_string(),
+            confirmed: false,
+        });
+
+        let err =
+            diff_schemas_checked(&old, &new).expect_err("unconfirmed drop hint should fail closed");
+        assert!(err.contains("unconfirmed destructive drop hints"));
+        assert!(err.contains("users"));
+    }
+
+    fn schema_with_users_index(index: Index) -> Schema {
+        use super::super::types::ColumnType;
+
+        let mut schema = Schema::default();
+        schema.add_table(
+            Table::new("users")
+                .column(Column::new("email", ColumnType::Text))
+                .column(Column::new("username", ColumnType::Text))
+                .column(Column::new("deleted_at", ColumnType::Text)),
+        );
+        schema.add_table(
+            Table::new("audit_log")
+                .column(Column::new("impersonation_session_id", ColumnType::Text)),
+        );
+        schema.add_table(
+            Table::new("whatsapp_outbox")
+                .column(Column::new("next_attempt_at", ColumnType::Timestamp))
+                .column(Column::new("status", ColumnType::Text)),
+        );
+        schema.add_table(
+            Table::new("car_availability")
+                .column(Column::new("vehicle_id", ColumnType::Text))
+                .column(Column::new("service_date", ColumnType::Date))
+                .column(Column::new("start_time", ColumnType::Time))
+                .column(Column::new("end_time", ColumnType::Time))
+                .column(Column::new("status", ColumnType::Text)),
+        );
+        schema.add_index(index);
+        schema
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_same_name_index_unique_change() {
+        let old = schema_with_users_index(Index::new(
+            "idx_users_email",
+            "users",
+            vec!["email".to_string()],
+        ));
+        let new = schema_with_users_index(
+            Index::new("idx_users_email", "users", vec!["email".to_string()]).unique(),
+        );
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("same-name index unique change should fail closed");
+        assert!(err.contains("replace existing indexes"));
+        assert!(err.contains("idx_users_email"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_same_name_index_predicate_change() {
+        let old = schema_with_users_index(
+            Index::new("idx_users_email", "users", vec!["email".to_string()])
+                .partial(CheckExpr::Sql("deleted_at IS NULL".to_string())),
+        );
+        let new = schema_with_users_index(
+            Index::new("idx_users_email", "users", vec!["email".to_string()])
+                .partial(CheckExpr::Sql("deleted_at IS NOT NULL".to_string())),
+        );
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("same-name index predicate change should fail closed");
+        assert!(err.contains("replace existing indexes"));
+        assert!(err.contains("idx_users_email"));
+        assert!(err.contains("where:"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_same_name_index_method_change() {
+        let old = schema_with_users_index(Index::new(
+            "idx_users_email",
+            "users",
+            vec!["email".to_string()],
+        ));
+        let new = schema_with_users_index(
+            Index::new("idx_users_email", "users", vec!["email".to_string()])
+                .using(IndexMethod::Hash),
+        );
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("same-name index method change should fail closed");
+        assert!(err.contains("replace existing indexes"));
+        assert!(err.contains("idx_users_email"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_same_name_index_column_change() {
+        let old = schema_with_users_index(Index::new(
+            "idx_users_email",
+            "users",
+            vec!["email".to_string()],
+        ));
+        let new = schema_with_users_index(Index::new(
+            "idx_users_email",
+            "users",
+            vec!["username".to_string()],
+        ));
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("same-name index column change should fail closed");
+        assert!(err.contains("replace existing indexes"));
+        assert!(err.contains("idx_users_email"));
+    }
+
+    #[test]
+    fn state_diff_index_compare_ignores_concurrently_execution_option() {
+        let old = schema_with_users_index(Index::new(
+            "idx_users_email",
+            "users",
+            vec!["email".to_string()],
+        ));
+        let new = schema_with_users_index(
+            Index::new("idx_users_email", "users", vec!["email".to_string()]).concurrently(),
+        );
+
+        let cmds = diff_schemas_checked(&old, &new)
+            .expect("CONCURRENTLY is an execution option, not index definition drift");
+        assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn state_diff_index_compare_ignores_postgres_predicate_parentheses() {
+        let old = schema_with_users_index(
+            Index::new(
+                "audit_log_session",
+                "audit_log",
+                vec!["impersonation_session_id".to_string()],
+            )
+            .partial(CheckExpr::Sql(
+                "(impersonation_session_id IS NOT NULL)".to_string(),
+            )),
+        );
+        let new = schema_with_users_index(
+            Index::new(
+                "audit_log_session",
+                "audit_log",
+                vec!["impersonation_session_id".to_string()],
+            )
+            .partial(CheckExpr::Sql(
+                "impersonation_session_id IS NOT NULL".to_string(),
+            )),
+        );
+
+        let cmds = diff_schemas_checked(&old, &new)
+            .expect("equivalent partial index predicates should not fail closed");
+        assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn state_diff_index_compare_ignores_postgres_text_casts() {
+        let old = schema_with_users_index(
+            Index::expression(
+                "users_email_unique_ci",
+                "users",
+                vec!["lower((email)::text)".to_string()],
+            )
+            .unique(),
+        );
+        let new = schema_with_users_index(
+            Index::expression(
+                "users_email_unique_ci",
+                "users",
+                vec!["lower(email)".to_string()],
+            )
+            .unique(),
+        );
+
+        let cmds = diff_schemas_checked(&old, &new)
+            .expect("equivalent expression index casts should not fail closed");
+        assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn state_diff_index_compare_ignores_in_any_array_canonicalization() {
+        let old = schema_with_users_index(
+            Index::new(
+                "idx_outbox_due",
+                "whatsapp_outbox",
+                vec!["next_attempt_at".to_string()],
+            )
+            .partial(CheckExpr::Sql(
+                "status = ANY (ARRAY['pending'::text, 'failed'::text])".to_string(),
+            )),
+        );
+        let new = schema_with_users_index(
+            Index::new(
+                "idx_outbox_due",
+                "whatsapp_outbox",
+                vec!["next_attempt_at".to_string()],
+            )
+            .partial(CheckExpr::Sql(
+                "status IN ('pending', 'failed')".to_string(),
+            )),
+        );
+
+        let cmds = diff_schemas_checked(&old, &new)
+            .expect("equivalent IN predicate forms should not fail closed");
+        assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn state_diff_index_compare_ignores_not_equal_canonicalization() {
+        let old = schema_with_users_index(
+            Index::new(
+                "idx_car_availability_overlap",
+                "car_availability",
+                vec![
+                    "vehicle_id".to_string(),
+                    "service_date".to_string(),
+                    "start_time".to_string(),
+                    "end_time".to_string(),
+                ],
+            )
+            .partial(CheckExpr::Sql(
+                "((status)::text <> 'completed'::text)".to_string(),
+            )),
+        );
+        let new = schema_with_users_index(
+            Index::new(
+                "idx_car_availability_overlap",
+                "car_availability",
+                vec![
+                    "vehicle_id".to_string(),
+                    "service_date".to_string(),
+                    "start_time".to_string(),
+                    "end_time".to_string(),
+                ],
+            )
+            .partial(CheckExpr::Sql("status != 'completed'".to_string())),
+        );
+
+        let cmds = diff_schemas_checked(&old, &new)
+            .expect("equivalent not-equal predicates should not fail closed");
+        assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_existing_column_check_addition() {
+        use super::super::types::ColumnType;
+
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("inventory").column(Column::new("quantity", ColumnType::Int).not_null()),
+        );
+
+        let mut new = Schema::default();
+        new.add_table(
+            Table::new("inventory").column(
+                Column::new("quantity", ColumnType::Int).not_null().check(
+                    CheckExpr::GreaterOrEqual {
+                        column: "quantity".to_string(),
+                        value: 0,
+                    },
+                ),
+            ),
+        );
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("existing-column CHECK change should fail closed");
+        assert!(err.contains("CHECK constraints"));
+        assert!(err.contains("inventory.quantity"));
+    }
+
+    #[test]
+    fn state_diff_check_compare_is_table_scoped_not_column_anchor_scoped() {
+        use super::super::types::ColumnType;
+
+        let check = CheckExpr::Sql(
+            "((segment_id IS NOT NULL) AND (virtual_segment_id IS NULL)) OR ((segment_id IS NULL) AND (virtual_segment_id IS NOT NULL))"
+                .to_string(),
+        );
+
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("pricing_plans")
