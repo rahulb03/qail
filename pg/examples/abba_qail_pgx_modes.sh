@@ -369,3 +369,96 @@ for workload in ${WORKLOADS}; do
                 qail_rs_p99="${p99}"
                 qail_rs_p50_runs+=("${p50}")
                 qail_rs_p95_runs+=("${p95}")
+                qail_rs_p99_runs+=("${p99}")
+                ;;
+              qail_zig)
+                qail_zig_p50="${p50}"
+                qail_zig_p95="${p95}"
+                qail_zig_p99="${p99}"
+                qail_zig_p50_runs+=("${p50}")
+                qail_zig_p95_runs+=("${p95}")
+                qail_zig_p99_runs+=("${p99}")
+                ;;
+            esac
+          else
+            qps="${output}"
+            case "${runner}" in
+              pgx)
+                pgx_qps="${qps}"
+                pgx_runs+=("${qps}")
+                ;;
+              qail_rs)
+                qail_rs_qps="${qps}"
+                qail_rs_runs+=("${qps}")
+                ;;
+              qail_zig)
+                qail_zig_qps="${qps}"
+                qail_zig_runs+=("${qps}")
+                ;;
+            esac
+          fi
+        done
+
+        if [[ "${mode}" == "latency" ]]; then
+          for runner in "${active_runners[@]}"; do
+            case "${runner}" in
+              pgx) printf "      pgx      : p50=%8.3f ms | p95=%8.3f ms | p99=%8.3f ms\n" "${pgx_p50}" "${pgx_p95}" "${pgx_p99}" ;;
+              qail_rs) printf "      qail-rs  : p50=%8.3f ms | p95=%8.3f ms | p99=%8.3f ms\n" "${qail_rs_p50}" "${qail_rs_p95}" "${qail_rs_p99}" ;;
+              qail_zig) printf "      qail-zig : p50=%8.3f ms | p95=%8.3f ms | p99=%8.3f ms\n" "${qail_zig_p50}" "${qail_zig_p95}" "${qail_zig_p99}" ;;
+            esac
+          done
+        else
+          for runner in "${active_runners[@]}"; do
+            case "${runner}" in
+              pgx) printf "      pgx      : %8.0f q/s\n" "${pgx_qps}" ;;
+              qail_rs) printf "      qail-rs  : %8.0f q/s\n" "${qail_rs_qps}" ;;
+              qail_zig) printf "      qail-zig : %8.0f q/s\n" "${qail_zig_qps}" ;;
+            esac
+          done
+        fi
+      done
+
+      if [[ "${mode}" == "latency" ]]; then
+        unset pgx_p50_median pgx_p99_median qail_rs_p50_median qail_rs_p99_median qail_zig_p50_median qail_zig_p99_median
+        if [[ "${#pgx_p50_runs[@]}" -gt 0 ]]; then
+          pgx_p50_median="$(calc_median "${pgx_p50_runs[@]}")"
+          pgx_p99_median="$(calc_median "${pgx_p99_runs[@]}")"
+        fi
+        if [[ "${#qail_rs_p50_runs[@]}" -gt 0 ]]; then
+          qail_rs_p50_median="$(calc_median "${qail_rs_p50_runs[@]}")"
+          qail_rs_p99_median="$(calc_median "${qail_rs_p99_runs[@]}")"
+        fi
+        if [[ "${#qail_zig_p50_runs[@]}" -gt 0 ]]; then
+          qail_zig_p50_median="$(calc_median "${qail_zig_p50_runs[@]}")"
+          qail_zig_p99_median="$(calc_median "${qail_zig_p99_runs[@]}")"
+        fi
+
+        print_latency_summary "pgx" pgx_p50_runs pgx_p95_runs pgx_p99_runs
+        print_latency_summary "qail-rs" qail_rs_p50_runs qail_rs_p95_runs qail_rs_p99_runs
+        print_latency_summary "qail-zig" qail_zig_p50_runs qail_zig_p95_runs qail_zig_p99_runs
+        print_delta_summary "delta p50 (qail-rs vs pgx, median)" "${qail_rs_p50_median:-}" "${pgx_p50_median:-}"
+        print_delta_summary "delta p99 (qail-rs vs pgx, median)" "${qail_rs_p99_median:-}" "${pgx_p99_median:-}"
+        print_delta_summary "delta p50 (qail-zig vs pgx, median)" "${qail_zig_p50_median:-}" "${pgx_p50_median:-}"
+      else
+        unset pgx_median qail_rs_median qail_zig_median
+        if [[ "${#pgx_runs[@]}" -gt 0 ]]; then
+          pgx_median="$(calc_median "${pgx_runs[@]}")"
+        fi
+        if [[ "${#qail_rs_runs[@]}" -gt 0 ]]; then
+          qail_rs_median="$(calc_median "${qail_rs_runs[@]}")"
+        fi
+        if [[ "${#qail_zig_runs[@]}" -gt 0 ]]; then
+          qail_zig_median="$(calc_median "${qail_zig_runs[@]}")"
+        fi
+
+        print_runner_summary "pgx" pgx_runs
+        print_runner_summary "qail-rs" qail_rs_runs
+        print_runner_summary "qail-zig" qail_zig_runs
+        print_delta_summary "delta (qail-rs vs pgx, median)" "${qail_rs_median:-}" "${pgx_median:-}"
+        print_delta_summary "delta (qail-zig vs pgx, median)" "${qail_zig_median:-}" "${pgx_median:-}"
+        print_delta_summary "delta (qail-zig vs qail-rs, median)" "${qail_zig_median:-}" "${qail_rs_median:-}"
+      fi
+      echo
+    done
+  done
+done

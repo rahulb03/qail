@@ -531,3 +531,136 @@ pub fn validate_function_args(args: &[Expr]) -> Result<(), String> {
             return Err("VARIADIC must mark the last function argument".to_string());
         }
         match name {
+            Some(name) => {
+                if names.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
+                    return Err(format!("function argument `{name}` is named twice"));
+                }
+                names.push(name);
+                seen_named = true;
+            }
+            None if seen_named => {
+                return Err("positional function argument after a named one".to_string());
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+impl std::fmt::Display for Expr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Expr::Star => write!(f, "*"),
+            Expr::Named(name) => write!(f, "{}", name),
+            Expr::Aliased { name, alias } => write!(f, "{} AS {}", name, alias),
+            Expr::Aggregate {
+                col,
+                func,
+                distinct,
+                filter,
+                alias,
+                args,
+                order_by,
+                within_group,
+            } => {
+                write!(f, "{}(", func)?;
+                if *distinct {
+                    write!(f, "DISTINCT ")?;
+                }
+                if args.is_empty() {
+                    write!(f, "{}", col)?;
+                } else {
+                    for (i, arg) in args.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{}", arg)?;
+                    }
+                }
+                if !order_by.is_empty() {
+                    write!(f, " ORDER BY {}", sort_keys_text(order_by))?;
+                }
+                write!(f, ")")?;
+                if !within_group.is_empty() {
+                    write!(
+                        f,
+                        " WITHIN GROUP (ORDER BY {})",
+                        sort_keys_text(within_group)
+                    )?;
+                }
+                if let Some(conditions) = filter {
+                    write!(
+                        f,
+                        " FILTER (WHERE {})",
+                        conditions
+                            .iter()
+                            .map(|c| c.to_string())
+                            .collect::<Vec<_>>()
+                            .join(" AND ")
+                    )?;
+                }
+                if let Some(a) = alias {
+                    write!(f, " AS {}", a)?;
+                }
+                Ok(())
+            }
+            Expr::Cast {
+                expr,
+                target_type,
+                alias,
+            } => {
+                write!(f, "{}::{}", expr, target_type)?;
+                if let Some(a) = alias {
+                    write!(f, " AS {}", a)?;
+                }
+                Ok(())
+            }
+            Expr::Def {
+                name,
+                data_type,
+                constraints,
+            } => {
+                write!(f, "{}:{}", name, data_type)?;
+                for c in constraints {
+                    write!(f, "^{}", c)?;
+                }
+                Ok(())
+            }
+            Expr::Mod { kind, col } => match kind {
+                ModKind::Add => write!(f, "+{}", col),
+                ModKind::Drop => write!(f, "-{}", col),
+            },
+            Expr::Window {
+                name,
+                func,
+                params,
+                filter,
+                partition,
+                order,
+                frame,
+            } => {
+                write!(f, "{}:{}(", name, func)?;
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", p)?;
+                }
+                write!(f, ")")?;
+                if let Some(conditions) = filter {
+                    write!(
+                        f,
+                        " FILTER (WHERE {})",
+                        conditions
+                            .iter()
+                            .map(|c| c.to_string())
+                            .collect::<Vec<_>>()
+                            .join(" AND ")
+                    )?;
+                }
+
+                // Print partitions if any
+                if !partition.is_empty() {
+                    write!(f, "{{Part=")?;
+                    for (i, p) in partition.iter().enumerate() {
+                        if i > 0 {

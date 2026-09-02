@@ -210,3 +210,110 @@ impl ReturningAliases {
             parts.push(("OLD", before.as_str()));
         }
         if let Some(after) = &self.after {
+            parts.push(("NEW", after.as_str()));
+        }
+        if parts.is_empty() { None } else { Some(parts) }
+    }
+}
+
+/// Typed FROM item for a SELECT (PostgreSQL table expressions).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum FromSource {
+    /// `FROM (SELECT ...) AS alias [(col, ...)]`.
+    Subquery {
+        /// Derived-table query (read-only SELECT).
+        query: Box<Qail>,
+        /// Required alias.
+        alias: String,
+        /// Optional column renames.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        column_aliases: Vec<String>,
+    },
+    /// `FROM func(args) [WITH ORDINALITY] AS alias [(col, ...)]` for a
+    /// set-returning function such as `generate_series` or `unnest`.
+    Function {
+        /// Function name (optionally schema-qualified).
+        name: String,
+        /// Arguments.
+        args: Vec<Expr>,
+        /// Append an ordinality (`bigint`, 1-based) column.
+        #[serde(default)]
+        with_ordinality: bool,
+        /// Required alias.
+        alias: String,
+        /// Optional column renames.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        column_aliases: Vec<String>,
+    },
+}
+
+impl FromSource {
+    /// `FROM (query) AS alias`.
+    pub fn subquery(query: Qail, alias: impl Into<String>) -> Self {
+        FromSource::Subquery {
+            query: Box::new(query),
+            alias: alias.into(),
+            column_aliases: Vec::new(),
+        }
+    }
+
+    /// `FROM name(args) AS alias`.
+    pub fn function<I, E>(name: impl Into<String>, args: I, alias: impl Into<String>) -> Self
+    where
+        I: IntoIterator<Item = E>,
+        E: Into<Expr>,
+    {
+        FromSource::Function {
+            name: name.into(),
+            args: args.into_iter().map(Into::into).collect(),
+            with_ordinality: false,
+            alias: alias.into(),
+            column_aliases: Vec::new(),
+        }
+    }
+
+    /// Rename the source's columns: `AS alias (c1, c2, ...)`.
+    pub fn column_aliases<I, S>(mut self, columns: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let columns: Vec<String> = columns.into_iter().map(Into::into).collect();
+        match &mut self {
+            FromSource::Subquery { column_aliases, .. }
+            | FromSource::Function { column_aliases, .. } => *column_aliases = columns,
+        }
+        self
+    }
+
+    /// `WITH ORDINALITY` (functions only; a no-op on a subquery source).
+    pub fn with_ordinality(mut self) -> Self {
+        if let FromSource::Function {
+            with_ordinality, ..
+        } = &mut self
+        {
+            *with_ordinality = true;
+        }
+        self
+    }
+
+    /// The source alias.
+    pub fn alias(&self) -> &str {
+        match self {
+            FromSource::Subquery { alias, .. } | FromSource::Function { alias, .. } => alias,
+        }
+    }
+
+    /// Column renames after the alias.
+    pub fn column_alias_list(&self) -> &[String] {
+        match self {
+            FromSource::Subquery { column_aliases, .. }
+            | FromSource::Function { column_aliases, .. } => column_aliases,
+        }
+    }
+}
+
+/// ON CONFLICT clause for upsert.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OnConflict {
+    /// Conflict target columns.

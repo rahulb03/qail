@@ -850,3 +850,125 @@ fn find_matching_paren(text: &str, open_idx: usize) -> Option<usize> {
     while i < bytes.len() {
         let b = bytes[i];
 
+        if let Some(q) = in_quote {
+            if b == q {
+                if matches!(q, b'\'' | b'"') && bytes.get(i + 1).copied() == Some(q) {
+                    i += 2;
+                    continue;
+                }
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' | b'"' | b'`' => in_quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+
+        i += 1;
+    }
+
+    None
+}
+
+fn skip_ws(text: &str, mut idx: usize) -> usize {
+    let bytes = text.as_bytes();
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_simple_select() {
+        let sql = "SELECT id, name FROM users WHERE active = true ORDER BY name ASC";
+        let result = sql_to_qail(sql).unwrap();
+        assert!(result.contains("Qail::get(\"users\")"));
+        assert!(result.contains(".columns"));
+        assert!(result.contains(".filter"));
+        assert!(result.contains(".order_by"));
+    }
+
+    #[test]
+    fn test_select_with_limit() {
+        let sql = "SELECT * FROM users LIMIT 10";
+        let result = sql_to_qail(sql).unwrap();
+        assert!(result.contains(".limit(10)"));
+    }
+
+    #[test]
+    fn test_insert() {
+        let sql = "INSERT INTO users (name, email) VALUES ('test', 'test@example.com')";
+        let result = sql_to_qail(sql).unwrap();
+        assert!(result.contains("Qail::add"));
+    }
+
+    #[test]
+    fn test_update() {
+        let sql = "UPDATE users SET name = 'new' WHERE id = 1";
+        let result = sql_to_qail(sql).unwrap();
+        assert!(result.contains("Qail::set"));
+    }
+
+    #[test]
+    fn test_delete() {
+        let sql = "DELETE FROM users WHERE id = 1";
+        let result = sql_to_qail(sql).unwrap();
+        assert!(result.contains("Qail::del"));
+    }
+
+    #[test]
+    fn test_cte() {
+        let sql = "WITH stats AS (SELECT COUNT(*) FROM orders) SELECT * FROM stats";
+        let result = sql_to_qail(sql).unwrap();
+        assert!(result.contains("CTE"));
+    }
+
+    #[test]
+    fn test_quoted_identifiers() {
+        let sql = "SELECT \"id\" FROM \"public\".\"users\" WHERE \"users\".\"id\" = $1";
+        let result = sql_to_qail(sql).unwrap();
+        assert!(result.contains("Qail::get(\"users\")"), "{result}");
+        assert!(result.contains("param_1"), "{result}");
+    }
+
+    #[test]
+    fn test_drop_index_if_exists() {
+        let sql = "DROP INDEX IF EXISTS idx_users_email";
+        let result = sql_to_qail(sql).unwrap();
+        assert!(result.contains("DropIndex"), "{result}");
+        assert!(result.contains("idx_users_email"), "{result}");
+    }
+
+    #[test]
+    fn statement_keyword_detection_requires_token_boundary() {
+        let selected = sql_to_qail("SELECTED id FROM users").unwrap();
+        assert!(
+            selected.contains("not yet mapped"),
+            "SELECTED must not be treated as SELECT: {selected}"
+        );
+
+        let tablespace = sql_to_qail("CREATE TABLESPACE fastspace LOCATION '/data'").unwrap();
+        assert!(
+            tablespace.contains("not yet mapped"),
+            "CREATE TABLESPACE must not be treated as CREATE TABLE: {tablespace}"
+        );
+    }
+}
