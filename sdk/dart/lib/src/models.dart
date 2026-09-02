@@ -279,3 +279,144 @@ class BatchResult<T> {
   final bool success;
   final List<T>? rows;
   final int? count;
+  final String? error;
+}
+
+/// Delete confirmation.
+class DeleteResponse {
+  const DeleteResponse({required this.deleted});
+
+  factory DeleteResponse.fromJson(Map<String, dynamic> json) =>
+      DeleteResponse(deleted: json['deleted'] as bool);
+
+  final bool deleted;
+}
+
+/// Aggregate query response.
+class AggregateResponse {
+  const AggregateResponse({
+    required this.data,
+    required this.count,
+    this.metadata,
+  });
+
+  factory AggregateResponse.fromJson(Map<String, dynamic> json) =>
+      AggregateResponse(
+        data: (json['data'] as List).cast<Map<String, dynamic>>(),
+        count: _asInt(json['count']),
+        metadata: _metadataFromJson(json['metadata']),
+      );
+
+  final List<Map<String, dynamic>> data;
+  final int count;
+  final ResponseMetadata? metadata;
+}
+
+// ─── Transactions ───────────────────────────────────────────────────
+
+/// Transaction session start response.
+class TxnBeginResponse {
+  const TxnBeginResponse({required this.txnId});
+
+  factory TxnBeginResponse.fromJson(Map<String, dynamic> json) =>
+      TxnBeginResponse(txnId: json['txn_id'] as String);
+
+  final String txnId;
+}
+
+/// Transaction session end response.
+class TxnEndResponse {
+  const TxnEndResponse({required this.status});
+
+  factory TxnEndResponse.fromJson(Map<String, dynamic> json) =>
+      TxnEndResponse(status: json['status'] as String);
+
+  final String status;
+}
+
+/// Savepoint response.
+class SavepointResponse {
+  const SavepointResponse({required this.action, required this.name});
+
+  factory SavepointResponse.fromJson(Map<String, dynamic> json) =>
+      SavepointResponse(
+        action: json['action'] as String,
+        name: json['name'] as String,
+      );
+
+  final String action;
+  final String name;
+}
+
+// ─── Realtime ───────────────────────────────────────────────────────
+
+/// Subscription handle for WebSocket LISTEN/NOTIFY.
+abstract interface class QailSubscription {
+  /// Stop listening and close the underlying connection.
+  void unsubscribe();
+
+  /// Whether the subscription is still receiving messages.
+  bool get active;
+}
+
+// ─── Error ──────────────────────────────────────────────────────────
+
+/// Structured error body from the Qail Gateway.
+///
+/// Matches the gateway `ApiError` JSON shape including enriched
+/// `hint`, `table`, and `column` fields.
+class QailErrorBody {
+  const QailErrorBody({
+    required this.code,
+    required this.message,
+    this.details,
+    this.requestId,
+    this.hint,
+    this.table,
+    this.column,
+  });
+
+  factory QailErrorBody.fromJson(Map<String, dynamic> json) => QailErrorBody(
+        code: json['code'] as String,
+        message: json['message'] as String,
+        details: json['details'] as String?,
+        requestId: json['request_id'] as String?,
+        hint: json['hint'] as String?,
+        table: json['table'] as String?,
+        column: json['column'] as String?,
+      );
+
+  final String code;
+  final String message;
+  final String? details;
+  final String? requestId;
+  final String? hint;
+  final String? table;
+  final String? column;
+}
+
+/// Exception wrapping a structured gateway error.
+class QailError implements Exception {
+  const QailError({required this.status, required this.body});
+
+  final int status;
+  final QailErrorBody body;
+
+  String get code => body.code;
+  String get message => body.message;
+  String? get hint => body.hint;
+  String? get table => body.table;
+  String? get column => body.column;
+  String? get details => body.details;
+  String? get requestId => body.requestId;
+
+  @override
+  String toString() {
+    final parts = ['[${body.code}] ${body.message}'];
+    if (body.hint != null) parts.add('Hint: ${body.hint}');
+    if (body.table != null) parts.add('Table: ${body.table}');
+    if (body.column != null) parts.add('Column: ${body.column}');
+    if (body.details != null) parts.add('Details: ${body.details}');
+    return parts.join(' | ');
+  }
+}
