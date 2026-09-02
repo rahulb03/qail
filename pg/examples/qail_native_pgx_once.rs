@@ -492,3 +492,126 @@ fn build_many_params_insert_sql(start_slot: usize, end_slot: usize) -> String {
         start_slot, end_slot
     ));
     sql
+}
+
+async fn ensure_bench_payload(conn: &mut PgConnection) -> Result<(), Box<dyn std::error::Error>> {
+    conn.execute_simple(BENCH_SETUP_LOCK_SQL).await?;
+    let setup_result = async {
+        conn.execute_simple(CREATE_BENCH_PAYLOAD_SQL).await?;
+
+        let current_rows = parse_first_i64(
+            &conn
+                .query_rows_with_result_format(
+                    "SELECT COALESCE(MAX(id), 0) FROM qail_bench_payload",
+                    &[],
+                    0,
+                )
+                .await?,
+        )?;
+
+        if current_rows < BENCH_PAYLOAD_TARGET_ROWS as i64 {
+            let start_id = current_rows + 1;
+            let insert_sql = format!(
+                concat!(
+                    "INSERT INTO qail_bench_payload ",
+                    "(id, name, bio, region, visits, active, ratio, optional_note) ",
+                    "SELECT gs, ",
+                    "       ('harbor-' || gs)::text, ",
+                    "       repeat(md5(gs::text), 4), ",
+                    "       repeat(md5((gs * 17)::text), 3), ",
+                    "       (gs * 11), ",
+                    "       (gs % 2 = 0), ",
+                    "       round((gs::numeric / 7.0), 3), ",
+                    "       CASE WHEN gs % 5 = 0 THEN NULL ELSE repeat(md5((gs * 3)::text), 2) END ",
+                    "FROM generate_series({}, {}) AS gs ",
+                    "ON CONFLICT (id) DO NOTHING"
+                ),
+                start_id, BENCH_PAYLOAD_TARGET_ROWS
+            );
+            conn.execute_simple(&insert_sql).await?;
+            let _ = conn.execute_simple("ANALYZE qail_bench_payload").await;
+        }
+
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await;
+    let unlock_result = conn.execute_simple(BENCH_SETUP_UNLOCK_SQL).await;
+
+    setup_result?;
+    unlock_result?;
+    Ok(())
+}
+
+async fn ensure_bench_many_params(
+    conn: &mut PgConnection,
+) -> Result<(), Box<dyn std::error::Error>> {
+    conn.execute_simple(BENCH_SETUP_LOCK_SQL).await?;
+    let setup_result = async {
+        conn.execute_simple(&build_many_params_create_sql()).await?;
+        conn.execute_simple(&build_many_params_index_sql()).await?;
+
+        let current_rows = parse_first_i64(
+            &conn
+                .query_rows_with_result_format(
+                    "SELECT COALESCE(MAX(slot), 0) FROM qail_bench_many_params",
+                    &[],
+                    0,
+                )
+                .await?,
+        )?;
+
+        if current_rows < BENCH_MANY_PARAMS_TARGET_ROWS as i64 {
+            conn.execute_simple(&build_many_params_insert_sql(
+                current_rows as usize + 1,
+                BENCH_MANY_PARAMS_TARGET_ROWS,
+            ))
+            .await?;
+            let _ = conn.execute_simple("ANALYZE qail_bench_many_params").await;
+        }
+
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await;
+    let unlock_result = conn.execute_simple(BENCH_SETUP_UNLOCK_SQL).await;
+
+    setup_result?;
+    unlock_result?;
+    Ok(())
+}
+
+async fn ensure_workload_ready(
+    cfg: &BenchDbConfig,
+    spec: WorkloadSpec,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !spec.requires_payload && !spec.requires_many_params {
+        return Ok(());
+    }
+
+    let mut conn = connect_bench_connection(cfg).await?;
+    if spec.requires_payload {
+        ensure_bench_payload(&mut conn).await?;
+    }
+    if spec.requires_many_params {
+        ensure_bench_many_params(&mut conn).await?;
+    }
+    Ok(())
+}
+
+fn build_inputs(spec: WorkloadSpec) -> Vec<BenchInput> {
+    match spec.workload {
+        Workload::Point => (1..=spec.total_queries)
+            .map(|i| BenchInput::Id(((i % 10_000) + 1) as i64))
+            .collect(),
+        Workload::WideRows => {
+            const ROW_COUNTS: [i64; 4] = [128, 256, 384, 512];
+            (0..spec.total_queries)
+                .map(|i| BenchInput::Limit(ROW_COUNTS[i % ROW_COUNTS.len()]))
+                .collect()
+        }
+        Workload::LargeRows => {
+            const ROW_COUNTS: [i64; 4] = [10_000, 12_000, 14_000, 16_000];
+            (0..spec.total_queries)
+                .map(|i| BenchInput::Limit(ROW_COUNTS[i % ROW_COUNTS.len()]))
+                .collect()
+        }
+        Workload::ManyParams => (0..spec.total_queries)

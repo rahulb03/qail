@@ -439,3 +439,113 @@ fn ensure_up_has_down_pairing(up: &[MigrationFile], down: &[MigrationFile]) -> R
         return Ok(());
     }
     let down_index = index_down_by_group(down)?;
+    let mut missing = BTreeSet::<String>::new();
+    for up_mig in up {
+        if !down_index.contains_key(up_mig.group_key.as_str()) {
+            missing.insert(up_mig.group_key.clone());
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "Missing rollback migrations (*.down.qail or <dir>/down.qail) for group(s): {}",
+        missing.into_iter().collect::<Vec<_>>().join(", ")
+    );
+}
+
+fn validate_rollback_receipts(
+    versions_to_delete: &[String],
+    up_by_version: &HashMap<String, MigrationFile>,
+    applied_receipts: &HashMap<String, StoredMigrationReceipt>,
+    mode: ReceiptValidationMode,
+) -> Result<()> {
+    if versions_to_delete.is_empty() {
+        return Ok(());
+    }
+
+    for version in versions_to_delete {
+        let Some(up_migration) = up_by_version.get(version) else {
+            let msg = format!(
+                "Missing local migration metadata for version '{}'. Reconcile migrations before rollback.",
+                version
+            );
+            match mode {
+                ReceiptValidationMode::Warn => {
+                    eprintln!("  {} {}", "⚠".yellow(), msg.yellow());
+                    continue;
+                }
+                ReceiptValidationMode::Error => bail!("{}", msg),
+            }
+        };
+        let Some(stored_receipt) = applied_receipts.get(version) else {
+            let msg = format!(
+                "Missing receipt metadata in _qail_migrations for applied version '{}'.",
+                version
+            );
+            match mode {
+                ReceiptValidationMode::Warn => {
+                    eprintln!("  {} {}", "⚠".yellow(), msg.yellow());
+                    continue;
+                }
+                ReceiptValidationMode::Error => bail!("{}", msg),
+            }
+        };
+
+        let Some(stored_checksum) = stored_receipt.checksum.as_deref() else {
+            let msg = format!(
+                "Missing checksum in _qail_migrations for applied version '{}'.",
+                version
+            );
+            match mode {
+                ReceiptValidationMode::Warn => {
+                    eprintln!("  {} {}", "⚠".yellow(), msg.yellow());
+                    continue;
+                }
+                ReceiptValidationMode::Error => bail!("{}", msg),
+            }
+        };
+
+        match verify_stored_receipt_signature(stored_receipt) {
+            ReceiptSignatureStatus::DisabledNoKey | ReceiptSignatureStatus::Valid => {}
+            ReceiptSignatureStatus::Missing => {
+                let msg = format!(
+                    "Missing receipt signature for applied version '{}'. \
+                     Set migrations.policy.receipt_validation=warn to bypass temporarily while backfilling signatures.",
+                    version
+                );
+                match mode {
+                    ReceiptValidationMode::Warn => {
+                        eprintln!("  {} {}", "⚠".yellow(), msg.yellow());
+                    }
+                    ReceiptValidationMode::Error => bail!("{}", msg),
+                }
+            }
+            ReceiptSignatureStatus::Invalid => {
+                let msg = format!(
+                    "Receipt signature verification failed for applied version '{}'.",
+                    version
+                );
+                match mode {
+                    ReceiptValidationMode::Warn => {
+                        eprintln!("  {} {}", "⚠".yellow(), msg.yellow());
+                    }
+                    ReceiptValidationMode::Error => bail!("{}", msg),
+                }
+            }
+        }
+
+        let content = fs::read_to_string(&up_migration.path)
+            .with_context(|| format!("Failed to read {}", up_migration.path.display()))?;
+        let expected_checksum =
+            compute_expected_migration_checksums(&content, up_migration.phase, 5000)?;
+        if expected_checksum.current == *stored_checksum
+            || expected_checksum.legacy.as_deref() == Some(stored_checksum)
+            || qail_302_migration_checksums(&content, up_migration.phase, 5000)
+                .iter()
+                .any(|sum| sum == stored_checksum)
+        {
+            continue;
+        }
+        let msg = format!(
+            "Receipt checksum drift detected for '{}': stored={}, local={}. \

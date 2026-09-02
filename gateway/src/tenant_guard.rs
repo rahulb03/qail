@@ -255,3 +255,132 @@ fn tenant_filter_condition(column: String, tenant_id: &str) -> Condition {
         op: Operator::Eq,
         value: Value::String(tenant_id.to_string()),
         is_array_unnest: false,
+    }
+}
+
+fn payload_is_positional(cage: &Cage) -> bool {
+    cage.conditions.iter().all(|cond| {
+        matches!(
+            &cond.left,
+            Expr::Named(name)
+                if name.starts_with('$') && name[1..].chars().all(|c| c.is_ascii_digit())
+        )
+    })
+}
+
+fn expr_named_eq(expr: &Expr, name: &str) -> bool {
+    matches!(expr, Expr::Named(existing) if same_identifier(existing, name))
+}
+
+fn make_positional_payload_condition(index: usize, tenant_id: &str) -> Condition {
+    tenant_filter_condition(format!("${}", index + 1), tenant_id)
+}
+
+fn reject_insert_overriding_user_value(
+    cmd: &Qail,
+    tenant_column: &str,
+) -> Result<(), TenantProjectionError> {
+    if cmd.overriding == Some(OverridingKind::UserValue) {
+        // PostgreSQL discards supplied values for identity columns under
+        // USER VALUE, for VALUES and SELECT sources alike.
+        return Err(tenant_projection_error(
+            tenant_column,
+            format!(
+                "Tenant-scoped {:?} into '{}' cannot use OVERRIDING USER VALUE",
+                cmd.action, cmd.table
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn inject_tenant_payload(
+    cmd: &mut Qail,
+    tenant_column: &str,
+    tenant_id: &str,
+) -> Result<(), TenantProjectionError> {
+    reject_insert_overriding_user_value(cmd, tenant_column)?;
+
+    let payload_idx = cmd
+        .cages
+        .iter()
+        .position(|cage| matches!(cage.kind, CageKind::Payload));
+
+    let Some(idx) = payload_idx else {
+        cmd.cages.push(Cage {
+            kind: CageKind::Payload,
+            conditions: vec![tenant_filter_condition(
+                tenant_column.to_string(),
+                tenant_id,
+            )],
+            logical_op: LogicalOp::And,
+        });
+        return Ok(());
+    };
+
+    if payload_is_positional(&cmd.cages[idx]) {
+        if cmd.columns.is_empty() {
+            return Err(tenant_projection_error(
+                tenant_column,
+                format!(
+                    "Tenant-scoped {:?} requires explicit columns for positional payloads",
+                    cmd.action
+                ),
+            ));
+        }
+
+        if let Some(col_idx) = cmd
+            .columns
+            .iter()
+            .position(|expr| expr_named_eq(expr, tenant_column))
+        {
+            let placeholder = format!("${}", col_idx + 1);
+            let cage = &mut cmd.cages[idx];
+            if let Some(cond) = cage
+                .conditions
+                .iter_mut()
+                .find(|cond| expr_named_eq(&cond.left, &placeholder))
+            {
+                *cond = make_positional_payload_condition(col_idx, tenant_id);
+            } else {
+                cage.conditions
+                    .push(make_positional_payload_condition(col_idx, tenant_id));
+            }
+            return Ok(());
+        }
+
+        cmd.columns.push(Expr::Named(tenant_column.to_string()));
+        let col_idx = cmd.columns.len() - 1;
+        cmd.cages[idx]
+            .conditions
+            .push(make_positional_payload_condition(col_idx, tenant_id));
+        return Ok(());
+    }
+
+    let cage = &mut cmd.cages[idx];
+    cage.conditions
+        .retain(|cond| !expr_named_eq(&cond.left, tenant_column));
+    cage.conditions.push(tenant_filter_condition(
+        tenant_column.to_string(),
+        tenant_id,
+    ));
+    Ok(())
+}
+
+fn tenant_literal_projection(tenant_id: &str) -> Expr {
+    Expr::Literal(Value::String(tenant_id.to_string()))
+}
+
+fn ensure_explicit_insert_select_columns(
+    cmd: &Qail,
+    tenant_column: &str,
+) -> Result<(), TenantProjectionError> {
+    if cmd.columns.is_empty() {
+        return Err(tenant_projection_error(
+            tenant_column,
+            format!(
+                "Tenant-scoped {:?} with source query requires explicit target columns",
+                cmd.action
+            ),
+        ));
+    }

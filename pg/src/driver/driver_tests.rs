@@ -395,3 +395,103 @@ mod tests {
     fn parse_database_url_rejects_invalid_percent_encoded_utf8() {
         let err = crate::driver::PgDriver::parse_database_url("postgres://user:%FF@localhost/app")
             .expect_err("invalid percent-decoded UTF-8 must fail");
+
+        assert!(err.to_string().contains("percent-encoding"));
+    }
+
+    #[test]
+    fn parse_database_url_rejects_malformed_percent_encoding() {
+        let err =
+            crate::driver::PgDriver::parse_database_url("postgres://user:bad%XX@localhost/app")
+                .expect_err("malformed percent escape must fail");
+
+        assert!(err.to_string().contains("two hex digits"));
+
+        let err = crate::driver::PgDriver::parse_database_url("postgres://user:bad%@localhost/app")
+            .expect_err("trailing percent escape must fail");
+
+        assert!(err.to_string().contains("two hex digits"));
+    }
+
+    #[test]
+    fn connect_options_with_logical_replication_replaces_existing_key() {
+        let opts = crate::driver::ConnectOptions::default()
+            .with_startup_param("Replication", "true")
+            .with_startup_param("application_name", "qail")
+            .with_logical_replication();
+
+        assert!(
+            opts.startup_params
+                .iter()
+                .any(|(k, v)| k == "replication" && v == "database")
+        );
+        assert_eq!(
+            opts.startup_params
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("replication"))
+                .count(),
+            1
+        );
+        assert!(
+            opts.startup_params
+                .iter()
+                .any(|(k, v)| k == "application_name" && v == "qail")
+        );
+    }
+
+    #[test]
+    fn builder_logical_replication_sets_startup_param() {
+        let builder = crate::driver::PgDriverBuilder::new().logical_replication();
+        assert!(
+            builder
+                .connect_options
+                .startup_params
+                .iter()
+                .any(|(k, v)| k == "replication" && v == "database")
+        );
+    }
+
+    #[test]
+    fn connect_options_with_startup_param_replaces_existing_case_insensitively() {
+        let opts = crate::driver::ConnectOptions::default()
+            .with_startup_param("Application_Name", "qail-a")
+            .with_startup_param("application_name", "qail-b");
+
+        assert_eq!(
+            opts.startup_params
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("application_name"))
+                .count(),
+            1
+        );
+        assert!(
+            opts.startup_params
+                .iter()
+                .any(|(k, v)| k == "application_name" && v == "qail-b")
+        );
+    }
+
+    #[test]
+    fn builder_startup_param_replaces_existing_case_insensitively() {
+        let builder = crate::driver::PgDriverBuilder::new()
+            .startup_param("Application_Name", "qail-a")
+            .startup_param("application_name", "qail-b");
+
+        assert_eq!(
+            builder
+                .connect_options
+                .startup_params
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("application_name"))
+                .count(),
+            1
+        );
+        assert!(
+            builder
+                .connect_options
+                .startup_params
+                .iter()
+                .any(|(k, v)| k == "application_name" && v == "qail-b")
+        );
+    }
+}
