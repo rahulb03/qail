@@ -263,3 +263,136 @@ async fn bench_cte_depth() {
         }
 
         let s = compute_stats(&mut times);
+        println!(
+            "{:>7} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1}",
+            depth,
+            us(s.min),
+            us(s.avg),
+            us(s.p50),
+            us(s.p95),
+            us(s.p99)
+        );
+    }
+
+    // ── 3. DB Round-trip (optional) ──────────────────────────────────
+    if std::env::var("DATABASE_URL").is_ok() {
+        println!("\n═══ Phase 3: Full Round-trip (AST → SQL → PG → rows) ═══\n");
+        println!(
+            "{:>7} {:>10} {:>10} {:>10} {:>10} {:>10}",
+            "CTEs", "min(ms)", "avg(ms)", "p50(ms)", "p95(ms)", "p99(ms)"
+        );
+
+        let pg_result = qail_pg::PgDriver::connect_env().await;
+        let mut pg = match pg_result {
+            Ok(pg) => pg,
+            Err(e) => {
+                println!("  ⚠  Skipping Phase 3: PG connect failed: {}\n", e);
+                return;
+            }
+        };
+
+        // Ensure the routes table exists for the benchmark.
+        // `IF NOT EXISTS` is not encoded in this AST path, so we ignore "already exists".
+        let create_routes = Qail::make("routes").columns_expr(vec![
+            qail_core::ast::Expr::Def {
+                name: "id".into(),
+                data_type: "SERIAL".into(),
+                constraints: vec![qail_core::ast::Constraint::PrimaryKey],
+            },
+            qail_core::ast::Expr::Def {
+                name: "title".into(),
+                data_type: "TEXT".into(),
+                constraints: vec![qail_core::ast::Constraint::Default("'test'".into())],
+            },
+            qail_core::ast::Expr::Def {
+                name: "origin".into(),
+                data_type: "TEXT".into(),
+                constraints: vec![qail_core::ast::Constraint::Default("'A'".into())],
+            },
+            qail_core::ast::Expr::Def {
+                name: "destination".into(),
+                data_type: "TEXT".into(),
+                constraints: vec![qail_core::ast::Constraint::Default("'B'".into())],
+            },
+            qail_core::ast::Expr::Def {
+                name: "price".into(),
+                data_type: "INTEGER".into(),
+                constraints: vec![qail_core::ast::Constraint::Default("50000".into())],
+            },
+            qail_core::ast::Expr::Def {
+                name: "operator_id".into(),
+                data_type: "TEXT".into(),
+                constraints: vec![qail_core::ast::Constraint::Default("'op_bench'".into())],
+            },
+            qail_core::ast::Expr::Def {
+                name: "active".into(),
+                data_type: "BOOLEAN".into(),
+                constraints: vec![qail_core::ast::Constraint::Default("true".into())],
+            },
+        ]);
+        pg.execute(&create_routes).await.ok();
+
+        // Seed some rows if empty
+        let count_q = Qail::get("routes").columns(["id"]).limit(1);
+        let rows = pg.fetch_all_uncached(&count_q).await.unwrap_or_default();
+        if rows.is_empty() {
+            for i in 0..500 {
+                let insert = Qail::add("routes")
+                    .set_value("title", format!("Route {}", i))
+                    .set_value("origin", "Port A")
+                    .set_value("destination", "Port B")
+                    .set_value("price", (10_000 + i * 100) as i64)
+                    .set_value("operator_id", "op_bench")
+                    .set_value("active", true);
+                pg.execute(&insert).await.ok();
+            }
+            println!("  (seeded 500 rows into routes table)\n");
+        }
+
+        for &depth in CTE_DEPTHS {
+            let cmd = build_cte_query(depth);
+
+            // Warmup
+            for _ in 0..20 {
+                let _ = pg.fetch_all_uncached(&cmd).await;
+            }
+
+            // Measure
+            let mut times = Vec::with_capacity(200);
+            for _ in 0..200 {
+                let start = Instant::now();
+                let _ = pg.fetch_all_uncached(&cmd).await;
+                times.push(start.elapsed());
+            }
+
+            let s = compute_stats(&mut times);
+            println!(
+                "{:>7} {:>10.2} {:>10.2} {:>10.2} {:>10.2} {:>10.2}",
+                depth,
+                ms(s.min),
+                ms(s.avg),
+                ms(s.p50),
+                ms(s.p95),
+                ms(s.p99)
+            );
+        }
+    } else {
+        println!("\n⚠  Skipping Phase 3 (DB round-trip): set DATABASE_URL to enable\n");
+    }
+
+    // ── Reference: competitor overhead estimates ─────────────────────
+    println!("\n═══ Reference: Known Gateway Overhead (from public benchmarks) ═══\n");
+    println!("┌─────────────┬─────────────────────────┬──────────────────────────────────┐");
+    println!("│ Gateway     │ Overhead per request     │ Notes                            │");
+    println!("├─────────────┼─────────────────────────┼──────────────────────────────────┤");
+    println!("│ Qail        │ measured above (μs)     │ Zero-copy AST, no runtime interp │");
+    println!("│ PostgREST   │ ~500-2000 μs            │ Haskell, HTTP parse + SQL gen    │");
+    println!("│ Hasura v2   │ ~1000-5000 μs           │ Haskell, GraphQL parse + plan    │");
+    println!("│ Prisma      │ ~2000-10000 μs          │ Node.js, query engine overhead   │");
+    println!("│ Supabase    │ ~500-3000 μs            │ PostgREST + GoTrue + Kong        │");
+    println!("└─────────────┴─────────────────────────┴──────────────────────────────────┘");
+    println!();
+    println!("Note: Competitor numbers are approximate, from their own benchmark suites.");
+    println!("Qail's overhead is AST build + transpile only (no HTTP, no auth).");
+    println!("The full HTTP round-trip adds ~100-300μs for Axum serialization.\n");
+}

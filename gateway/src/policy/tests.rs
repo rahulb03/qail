@@ -2200,3 +2200,223 @@ fn test_expand_filter_tenant_id() {
         claims: std::collections::HashMap::new(),
     };
     let result = engine.expand_filter("operator_id = $tenant_id", &auth);
+    assert_eq!(result, "operator_id = 'tenant_abc'");
+}
+
+#[test]
+fn test_expand_filter_tenant_id_sql_injection() {
+    let engine = PolicyEngine::new();
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "user".to_string(),
+        tenant_id: Some("O'Brien".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+    let result = engine.expand_filter("operator_id = $tenant_id", &auth);
+    assert_eq!(result, "operator_id = 'O''Brien'");
+    assert!(
+        !result.contains("O'B"),
+        "Unescaped quote in tenant_id: {}",
+        result
+    );
+}
+
+#[test]
+fn test_parse_expanded_filter_unescapes_quoted_tenant_id() {
+    let engine = PolicyEngine::new();
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "user".to_string(),
+        tenant_id: Some("O'Brien".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let expanded = engine.expand_filter("operator_id = $tenant_id", &auth);
+    let condition = engine
+        .parse_filter_to_condition(&expanded)
+        .expect("expanded policy filter should parse");
+
+    assert_eq!(condition.value, Value::String("O'Brien".to_string()));
+}
+
+#[test]
+fn test_parse_expanded_filter_keeps_operator_outside_quoted_user_id() {
+    let engine = PolicyEngine::new();
+    let auth = AuthContext {
+        user_id: "alice != admin".to_string(),
+        role: "user".to_string(),
+        tenant_id: Some("tenant-1".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let expanded = engine.expand_filter("user_id = $user_id", &auth);
+    let condition = engine
+        .parse_filter_to_condition(&expanded)
+        .expect("expanded policy filter should parse");
+
+    assert_eq!(condition.op, Operator::Eq);
+    assert_eq!(condition.value, Value::String("alice != admin".to_string()));
+}
+
+#[test]
+fn test_parse_expanded_filter_keeps_equals_inside_quoted_inequality_value() {
+    let engine = PolicyEngine::new();
+    let condition = engine
+        .parse_filter_to_condition("status != 'role = admin'")
+        .expect("policy filter should parse");
+
+    assert_eq!(condition.op, Operator::Ne);
+    assert_eq!(condition.value, Value::String("role = admin".to_string()));
+}
+
+#[test]
+fn test_expand_filter_tenant_id_missing() {
+    let engine = PolicyEngine::new();
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims: std::collections::HashMap::new(),
+    };
+    // When tenant_id is None, $tenant_id should NOT be expanded (stays literal)
+    let result = engine.expand_filter("operator_id = $tenant_id", &auth);
+    assert_eq!(result, "operator_id = $tenant_id");
+}
+
+#[test]
+fn test_expand_filter_extra_tenant_id_claim_cannot_spoof_scope() {
+    let engine = PolicyEngine::new();
+    let mut claims = std::collections::HashMap::new();
+    claims.insert("tenant_id".to_string(), serde_json::json!("evil-tenant"));
+    let auth = AuthContext {
+        user_id: "user1".to_string(),
+        role: "user".to_string(),
+        tenant_id: None,
+        claims,
+    };
+
+    let result = engine.expand_filter("operator_id = $tenant_id", &auth);
+    assert_eq!(result, "operator_id = $tenant_id");
+}
+
+#[test]
+fn test_apply_policies_does_not_early_deny_when_later_policy_allows_operation() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "harbors_public_read".to_string(),
+        table: "harbors".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+    engine.add_policy(PolicyDef {
+        name: "harbors_operator_crud".to_string(),
+        table: "harbors".to_string(),
+        filter: None,
+        role: Some("operator".to_string()),
+        operations: vec![
+            OperationType::Read,
+            OperationType::Create,
+            OperationType::Update,
+            OperationType::Delete,
+        ],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "user-op".to_string(),
+        role: "operator".to_string(),
+        tenant_id: Some("tenant-op".to_string()),
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::set("harbors");
+    let result = engine.apply_policies(&auth, &mut cmd);
+    assert!(
+        result.is_ok(),
+        "expected update to be allowed by operator CRUD policy, got: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_apply_policies_denies_when_matching_policies_exist_but_none_allow_operation() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "harbors_public_read".to_string(),
+        table: "harbors".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "anon".to_string(),
+        role: "anonymous".to_string(),
+        tenant_id: None,
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::set("harbors");
+    let result = engine.apply_policies(&auth, &mut cmd);
+    assert!(
+        result.is_err(),
+        "expected update deny when only read policy matches"
+    );
+}
+
+#[test]
+fn test_apply_policies_denies_when_no_policy_matches_table() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "orders_read".to_string(),
+        table: "orders".to_string(),
+        filter: None,
+        role: None,
+        operations: vec![OperationType::Read],
+        allowed_columns: vec![],
+        denied_columns: vec![],
+    });
+
+    let auth = AuthContext {
+        user_id: "anon".to_string(),
+        role: "anonymous".to_string(),
+        tenant_id: None,
+        claims: std::collections::HashMap::new(),
+    };
+
+    let mut cmd = Qail::get("users");
+    let result = engine.apply_policies(&auth, &mut cmd);
+    assert!(
+        result.is_err(),
+        "expected deny when no policy matches target table"
+    );
+}
+
+#[test]
+fn test_apply_policies_allows_when_policy_engine_is_empty() {
+    let engine = PolicyEngine::new();
+    let auth = AuthContext {
+        user_id: "anon".to_string(),
+        role: "anonymous".to_string(),
+        tenant_id: None,
+        claims: std::collections::HashMap::new(),
+    };
+    let mut cmd = Qail::get("users");
+    let result = engine.apply_policies(&auth, &mut cmd);
+    assert!(
+        result.is_ok(),
+        "empty policy engine should preserve current behavior"
+    );
+}
+
+#[test]
+fn test_apply_policies_denies_unmapped_action_when_policies_exist() {
+    let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyDef {
+        name: "wildcard_read".to_string(),

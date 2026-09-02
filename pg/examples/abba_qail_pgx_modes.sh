@@ -276,3 +276,96 @@ for workload in ${WORKLOADS}; do
             if [[ "${stmt_mode}" != "prepared" ]]; then
               continue
             fi
+            ;;
+          qail_zig)
+            if [[ "${stmt_mode}" != "prepared" ]]; then
+              continue
+            fi
+            if [[ "${ZIG_AVAILABLE}" -ne 1 ]]; then
+              continue
+            fi
+            if [[ "${mode}" == "latency" ]]; then
+              continue
+            fi
+            ;;
+        esac
+        active_runners+=("${runner}")
+      done
+
+      if [[ "${#active_runners[@]}" -eq 0 ]]; then
+        echo "    no active runners for this slice"
+        echo
+        continue
+      fi
+
+      if [[ "${stmt_mode}" == "unprepared" ]]; then
+        if runner_enabled qail_rs || runner_enabled qail_zig; then
+          echo "    note: qail-rs and qail-zig use native DSL prepared paths; unprepared mode is pgx-only"
+        fi
+      fi
+      if [[ "${mode}" == "latency" ]] && runner_enabled qail_zig; then
+        echo "    note: qail-zig skipped for latency mode"
+      fi
+
+      qail_rs_runs=()
+      qail_zig_runs=()
+      pgx_runs=()
+      qail_rs_p50_runs=()
+      qail_rs_p95_runs=()
+      qail_rs_p99_runs=()
+      qail_zig_p50_runs=()
+      qail_zig_p95_runs=()
+      qail_zig_p99_runs=()
+      pgx_p50_runs=()
+      pgx_p95_runs=()
+      pgx_p99_runs=()
+
+      for ((i = 0; i < ROUNDS; i++)); do
+        case "${#active_runners[@]}" in
+          1)
+            order=("${active_runners[0]}")
+            ;;
+          2)
+            case $((i % 2)) in
+              0) order=("${active_runners[0]}" "${active_runners[1]}") ;;
+              1) order=("${active_runners[1]}" "${active_runners[0]}") ;;
+            esac
+            ;;
+          3)
+            case $((i % 3)) in
+              0) order=("${active_runners[0]}" "${active_runners[1]}" "${active_runners[2]}") ;;
+              1) order=("${active_runners[1]}" "${active_runners[2]}" "${active_runners[0]}") ;;
+              2) order=("${active_runners[2]}" "${active_runners[0]}" "${active_runners[1]}") ;;
+            esac
+            ;;
+          *)
+            echo "unsupported runner count: ${#active_runners[@]}" >&2
+            exit 1
+            ;;
+        esac
+
+        order_desc="$(printf '%s -> ' "${order[@]}")"
+        order_desc="${order_desc% -> }"
+        echo "    Round $((i + 1)) (${order_desc})"
+
+        unset pgx_qps qail_rs_qps qail_zig_qps
+        unset pgx_p50 pgx_p95 pgx_p99 qail_rs_p50 qail_rs_p95 qail_rs_p99 qail_zig_p50 qail_zig_p95 qail_zig_p99
+        for runner in "${order[@]}"; do
+          output="$(run_once "${runner}" "${mode}" "${workload}" "${stmt_mode}")"
+          if [[ "${mode}" == "latency" ]]; then
+            IFS=, read -r p50 p95 p99 _avg <<<"${output}"
+            case "${runner}" in
+              pgx)
+                pgx_p50="${p50}"
+                pgx_p95="${p95}"
+                pgx_p99="${p99}"
+                pgx_p50_runs+=("${p50}")
+                pgx_p95_runs+=("${p95}")
+                pgx_p99_runs+=("${p99}")
+                ;;
+              qail_rs)
+                qail_rs_p50="${p50}"
+                qail_rs_p95="${p95}"
+                qail_rs_p99="${p99}"
+                qail_rs_p50_runs+=("${p50}")
+                qail_rs_p95_runs+=("${p95}")

@@ -126,3 +126,132 @@ fn merge_tenant_guard_plan(plan: &mut Option<TenantGuardPlan>, next: TenantGuard
     });
 }
 
+fn normalize_identifier_part(part: &str) -> String {
+    part.trim_matches('"').to_ascii_lowercase()
+}
+
+fn same_identifier(left: &str, right: &str) -> bool {
+    normalize_identifier_part(left) == normalize_identifier_part(right)
+}
+
+fn projected_name_matches_tenant(name: &str, tenant_column: &str) -> bool {
+    normalize_identifier_part(name)
+        .rsplit('.')
+        .next()
+        .is_some_and(|last| last == normalize_identifier_part(tenant_column))
+}
+
+fn projects_all_columns(expr: &Expr) -> bool {
+    match expr {
+        Expr::Star => true,
+        Expr::Named(name) => {
+            let trimmed = name.trim();
+            trimmed == "*" || trimmed.ends_with(".*")
+        }
+        _ => false,
+    }
+}
+
+fn projection_qualifier<'a>(name: &'a str, tenant_column: &str) -> Option<&'a str> {
+    let trimmed = name.trim().trim_matches('"');
+    let (qualifier, column) = trimmed.rsplit_once('.')?;
+    same_identifier(column, tenant_column).then_some(qualifier.trim_matches('"'))
+}
+
+fn table_ref_qualifiers(cmd: &Qail) -> Vec<String> {
+    let (table_name, qualifier) = table_ref_name_and_qualifier(&cmd.table);
+    let mut qualifiers = Vec::with_capacity(3);
+
+    if !qualifier.is_empty() {
+        qualifiers.push(normalize_identifier_part(&qualifier));
+    }
+    if !table_name.is_empty() {
+        qualifiers.push(normalize_identifier_part(&table_name));
+        if let Some(last) = table_name.rsplit('.').next() {
+            qualifiers.push(normalize_identifier_part(last));
+        }
+    }
+
+    qualifiers.sort();
+    qualifiers.dedup();
+    qualifiers
+}
+
+fn projects_base_tenant_column(cmd: &Qail, expr: &Expr, tenant_column: &str) -> bool {
+    let Expr::Named(name) = expr else {
+        return false;
+    };
+
+    let trimmed = name.trim().trim_matches('"');
+    if same_identifier(trimmed, tenant_column) {
+        return cmd.joins.is_empty();
+    }
+
+    let Some(qualifier) = projection_qualifier(trimmed, tenant_column) else {
+        return false;
+    };
+    let normalized = normalize_identifier_part(qualifier);
+    table_ref_qualifiers(cmd)
+        .iter()
+        .any(|allowed| allowed == &normalized)
+}
+
+fn has_joined_wildcard_projection(cmd: &Qail) -> bool {
+    !cmd.joins.is_empty()
+        && (cmd.columns.is_empty() || cmd.columns.iter().any(projects_all_columns))
+}
+
+fn action_returns_rows_for_guard(action: Action) -> bool {
+    matches!(action, Action::Get | Action::With)
+}
+
+fn action_needs_tenant_filter_guard(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Cnt | Action::Export | Action::Set | Action::Del | Action::Over
+    )
+}
+
+fn action_needs_tenant_payload_guard(action: Action) -> bool {
+    matches!(action, Action::Add | Action::Put | Action::Upsert)
+}
+
+fn tenant_projection_error(
+    column: impl Into<String>,
+    reason: impl Into<String>,
+) -> TenantProjectionError {
+    TenantProjectionError {
+        column: column.into(),
+        reason: Some(reason.into()),
+    }
+}
+
+fn table_ref_name_and_qualifier(table_ref: &str) -> (String, String) {
+    let parts: Vec<&str> = table_ref.split_whitespace().collect();
+    match parts.as_slice() {
+        [] => (String::new(), String::new()),
+        [table] => (
+            table.trim_matches('"').to_string(),
+            table.trim_matches('"').to_string(),
+        ),
+        [table, alias] => (
+            table.trim_matches('"').to_string(),
+            alias.trim_matches('"').to_string(),
+        ),
+        [table, as_kw, alias, ..] if as_kw.eq_ignore_ascii_case("as") => (
+            table.trim_matches('"').to_string(),
+            alias.trim_matches('"').to_string(),
+        ),
+        [table, alias, ..] => (
+            table.trim_matches('"').to_string(),
+            alias.trim_matches('"').to_string(),
+        ),
+    }
+}
+
+fn tenant_filter_condition(column: String, tenant_id: &str) -> Condition {
+    Condition {
+        left: Expr::Named(column),
+        op: Operator::Eq,
+        value: Value::String(tenant_id.to_string()),
+        is_array_unnest: false,

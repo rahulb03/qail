@@ -885,3 +885,181 @@ fn parse_policy(input: &str) -> IResult<&str, RlsPolicy> {
         }
 
         // restrictive
+        if let Ok((rest, _)) =
+            tag_no_case::<_, _, nom::error::Error<&str>>("restrictive").parse(input)
+        {
+            if seen_restrictive {
+                return Err(nom::Err::Error(nom::error::Error::new(
+                    input,
+                    nom::error::ErrorKind::Verify,
+                )));
+            }
+            seen_restrictive = true;
+            policy.permissiveness = PolicyPermissiveness::Restrictive;
+            remaining = rest;
+            continue;
+        }
+
+        // to <role>
+        if let Ok((rest, _)) = tag_no_case::<_, _, nom::error::Error<&str>>("to").parse(input) {
+            // Make sure it's not "to_sql" or similar — needs whitespace after
+            if let Ok((rest, _)) = multispace1::<_, nom::error::Error<&str>>(rest) {
+                if seen_role {
+                    return Err(nom::Err::Error(nom::error::Error::new(
+                        input,
+                        nom::error::ErrorKind::Verify,
+                    )));
+                }
+                seen_role = true;
+                let (rest, role) = identifier(rest)?;
+                policy.role = Some(role.to_string());
+                remaining = rest;
+                continue;
+            }
+        }
+
+        // with check (<expr>)
+        if let Ok((rest, _)) = tag_no_case::<_, _, nom::error::Error<&str>>("with").parse(input) {
+            let (rest, _) = multispace1(rest)?;
+            if let Ok((rest, _)) = tag_no_case::<_, _, nom::error::Error<&str>>("check").parse(rest)
+            {
+                if seen_with_check {
+                    return Err(nom::Err::Error(nom::error::Error::new(
+                        input,
+                        nom::error::ErrorKind::Verify,
+                    )));
+                }
+                seen_with_check = true;
+                let (rest, _) = nom_ws0(rest)?;
+                let (rest, _) = char('(').parse(rest)?;
+                let (rest, _) = nom_ws0(rest)?;
+                let (rest, expr) = parse_policy_expr(rest)?;
+                let (rest, _) = nom_ws0(rest)?;
+                let (rest, _) = char(')').parse(rest)?;
+                policy.with_check = Some(expr);
+                remaining = rest;
+                continue;
+            }
+        }
+
+        // using (<expr>)
+        if let Ok((rest, _)) = tag_no_case::<_, _, nom::error::Error<&str>>("using").parse(input) {
+            if seen_using {
+                return Err(nom::Err::Error(nom::error::Error::new(
+                    input,
+                    nom::error::ErrorKind::Verify,
+                )));
+            }
+            seen_using = true;
+            let (rest, _) = nom_ws0(rest)?;
+            let (rest, _) = char('(').parse(rest)?;
+            let (rest, _) = nom_ws0(rest)?;
+            let (rest, expr) = parse_policy_expr(rest)?;
+            let (rest, _) = nom_ws0(rest)?;
+            let (rest, _) = char(')').parse(rest)?;
+            policy.using = Some(expr);
+            remaining = rest;
+            continue;
+        }
+
+        // No more clauses matched
+        remaining = input;
+        break;
+    }
+
+    Ok((remaining, policy))
+}
+
+/// Parse a policy expression: `left op right [AND/OR left op right ...]`
+///
+/// Produces typed `Expr::Binary` AST nodes — no raw SQL.
+///
+/// Handles:
+/// - `column = value`
+/// - `column = function('arg')::type`   (function call + cast)
+/// - `expr AND expr`, `expr OR expr`
+fn parse_policy_expr(input: &str) -> IResult<&str, Expr> {
+    parse_policy_or_expr(input)
+}
+
+fn parse_policy_or_expr(input: &str) -> IResult<&str, Expr> {
+    let (input, first) = parse_policy_and_expr(input)?;
+
+    let mut result = first;
+    let mut remaining = input;
+    loop {
+        let (input, _) = nom_ws0(remaining)?;
+
+        if let Ok((rest, _)) = tag_no_case::<_, _, nom::error::Error<&str>>("or").parse(input)
+            && let Ok((rest, _)) = multispace1::<_, nom::error::Error<&str>>(rest)
+        {
+            let (rest, right) = parse_policy_and_expr(rest)?;
+            result = Expr::Binary {
+                left: Box::new(result),
+                op: BinaryOp::Or,
+                right: Box::new(right),
+                alias: None,
+            };
+            remaining = rest;
+            continue;
+        }
+
+        remaining = input;
+        break;
+    }
+
+    Ok((remaining, result))
+}
+
+fn parse_policy_and_expr(input: &str) -> IResult<&str, Expr> {
+    let (input, first) = parse_policy_comparison(input)?;
+
+    let mut result = first;
+    let mut remaining = input;
+    loop {
+        let (input, _) = nom_ws0(remaining)?;
+
+        if let Ok((rest, _)) = tag_no_case::<_, _, nom::error::Error<&str>>("and").parse(input)
+            && let Ok((rest, _)) = multispace1::<_, nom::error::Error<&str>>(rest)
+        {
+            let (rest, right) = parse_policy_comparison(rest)?;
+            result = Expr::Binary {
+                left: Box::new(result),
+                op: BinaryOp::And,
+                right: Box::new(right),
+                alias: None,
+            };
+            remaining = rest;
+            continue;
+        }
+
+        remaining = input;
+        break;
+    }
+
+    Ok((remaining, result))
+}
+
+/// Parse a single comparison: `atom op atom`
+fn parse_policy_comparison(input: &str) -> IResult<&str, Expr> {
+    let (input, left) = parse_policy_atom(input)?;
+    let (input, _) = nom_ws0(input)?;
+
+    // Try to parse comparison operator
+    if let Ok((rest, op)) = parse_cmp_op(input) {
+        let (rest, _) = nom_ws0(rest)?;
+        let (rest, right) = parse_policy_atom(rest)?;
+        return Ok((
+            rest,
+            Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+                alias: None,
+            },
+        ));
+    }
+
+    // No operator — just an atom
+    Ok((input, left))
+}
