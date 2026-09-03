@@ -893,3 +893,152 @@ function examplesForConstruct(candidates: string[], limit: number): number[] {
     // shown the canonical form before the edge case.
     scored.sort((a, b) => b.rank - a.rank || CHUNKS[a.idx].tokens - CHUNKS[b.idx].tokens || a.idx - b.idx);
     return scored.slice(0, limit).map((s) => s.idx);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Tool: qail_examples                                                        */
+/* -------------------------------------------------------------------------- */
+
+function toolExamples(args: any): unknown {
+    const query = typeof args?.query === "string" ? args.query.trim() : "";
+    const construct = typeof args?.construct === "string" ? args.construct.trim() : "";
+    const polarityRaw = typeof args?.polarity === "string" ? args.polarity.toLowerCase() : "valid";
+    const polarity = ["valid", "invalid", "both"].includes(polarityRaw) ? polarityRaw : "valid";
+    const limit = clampInt(args?.limit, 5, 1, 20);
+
+    const validKinds = [...KINDS.keys()].filter((k) => isExampleKind(k));
+    const invalidKinds = [...KINDS.keys()].filter((k) => isInvalidKind(k));
+
+    const sections: string[] = [];
+
+    const collect = (kinds: string[], want: number): number[] => {
+        if (kinds.length === 0 || want <= 0) return [];
+        if (query) return search(query, { kind: kinds }, want).map((h) => h.idx);
+        if (construct) {
+            const picked = examplesForConstruct(normalizeConstruct(construct), want).filter((i) =>
+                kinds.includes(CHUNKS[i].kind),
+            );
+            if (picked.length) return picked;
+            // examplesForConstruct only ranks positive examples; for the
+            // negative corpus fall through to a plain construct search.
+            return search(construct, { kind: kinds }, want).map((h) => h.idx);
+        }
+        return VISIBLE.filter((i) => kinds.includes(CHUNKS[i].kind)).slice(0, want);
+    };
+
+    if (polarity === "valid" || polarity === "both") {
+        const hits = collect(validKinds, limit);
+        sections.push("## Verified examples (parsed and transpiled by the real pipeline)");
+        sections.push(
+            hits.length
+                ? hits.map((i) => CHUNKS[i].content.trim() + "\n(id: " + CHUNKS[i].id + ")").join("\n\n")
+                : "No verified example matched. Every example in this corpus was executed, so the set is exact rather than exhaustive — verify a candidate with qail_parse_query.",
+        );
+    }
+
+    if (polarity === "invalid" || polarity === "both") {
+        const hits = collect(invalidKinds, limit);
+        sections.push("## Negative examples (real parser / transpiler output)");
+        sections.push(
+            hits.length
+                ? hits.map((i) => CHUNKS[i].content.trim() + "\n(id: " + CHUNKS[i].id + ")").join("\n\n")
+                : "No negative example matched. The negative corpus is small and covers specific known traps only.",
+        );
+    }
+
+    const header = "# qail_examples" +
+        (query ? ": " + query : "") +
+        (construct ? " [construct: " + construct + "]" : "") +
+        " [polarity: " + polarity + "]";
+
+    return toolText(header + "\n\n" + sections.join("\n\n") + footer());
+}
+
+/* -------------------------------------------------------------------------- */
+/* Tool: qail_map                                                             */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Hand-written because a corpus cannot describe itself: the descriptions below
+ * are the crates' own Cargo.toml `description` fields, condensed. The
+ * per-area chunk counts underneath are computed, so the map stays honest about
+ * what is actually retrievable even as the corpus grows.
+ */
+const CRATE_MAP: [string, string][] = [
+    ["core", "AST kernel. Parser, transpiler, formatter, optimizer, RLS context, access policy, schema handling, migrations, typed codegen."],
+    ["pg", "PostgreSQL driver. Executes the typed AST over the wire protocol directly."],
+    ["gateway", "Access gateway. Schema-driven AutoREST, WebSocket, OpenAPI, RLS and policy enforcement."],
+    ["qdrant", "Vector bridge. Qdrant search driver with AST-compatible filters."],
+    ["workflow", "Flow engine. Declarative state-machine workflows with waits, retries, side-effect checkpoints."],
+    ["workflow-postgres", "Flow ledger. PostgreSQL storage for workflow state, leases, idempotency, timeouts."],
+    ["encoder", "Encoder ABI. Lightweight protocol and query encoding for non-Rust transports."],
+    ["cli", "SchemaOps CLI. Schema pull, drift diff, phased migrations, lint, AST query tooling."],
+    ["lsp", "Language Server Protocol implementation for QAIL."],
+    ["mcp", "This MCP server's dispatch logic: tools, resources, prompts."],
+    ["wasm", "WebAssembly build of the MCP server, which is what this endpoint runs."],
+    ["codegen", "Rust AST to Zig type definition generator."],
+    ["sdk/", "Client SDKs: dart, typescript, swift, kotlin."],
+];
+
+/** Where the subsystems an agent asks about actually live. */
+const SUBSYSTEM_MAP: [string, string][] = [
+    ["query parsing", "core/src/parser/ (grammar/ holds one file per clause family)"],
+    ["SQL generation", "core/src/transpiler/"],
+    ["migrations", "core/src/migrate/ - brace schema dialect, driven by parse_qail"],
+    ["typed codegen", "core/src/build/ - brace dialect too, plus ref: and protected"],
+    ["legacy paren schema", "core/src/parser/schema.rs - used only by cli migrations/backup; do not write new schemas in it"],
+    ["RLS and policy", "core/src/rls/, core/src/access/, enforced in gateway"],
+    ["formatter", "core/src/fmt/"],
+    ["optimizer / analyzer", "core/src/optimizer/, core/src/analyzer/"],
+    ["canonical schema sample", "examples/schema/single/schema.qail"],
+];
+
+function toolMap(args: any): unknown {
+    const area = typeof args?.area === "string" ? args.area.trim().toLowerCase() : "";
+
+    if (area) {
+        const indices = VISIBLE.filter((i) => CHUNKS[i].area.toLowerCase() === area);
+        if (indices.length === 0) {
+            return toolError(
+                "Unknown area \"" + area + "\". Areas in the corpus: " + [...AREAS.keys()].sort().join(", "),
+            );
+        }
+        const byPath = new Map<string, number>();
+        for (const i of indices) byPath.set(CHUNKS[i].path, (byPath.get(CHUNKS[i].path) ?? 0) + 1);
+
+        const lines = ["# Area: " + area, "", indices.length + " chunks across " + byPath.size + " documents.", ""];
+        for (const [path, count] of [...byPath.entries()].sort()) {
+            lines.push("- " + path + "  (" + count + " chunk" + (count === 1 ? "" : "s") + ")");
+        }
+        lines.push("");
+        lines.push("Fetch any of these with qail_doc { \"path\": \"...\", \"outline\": true }.");
+        return toolText(lines.join("\n") + footer());
+    }
+
+    const lines: string[] = [
+        "# qail.rs repository map",
+        "",
+        "QAIL is a typed query AST with its own surface syntax. A query is parsed into the AST,",
+        "validated against a schema, and transpiled to SQL; nothing here executes a database call.",
+        "",
+        "## Crates",
+    ];
+    for (const [name, desc] of CRATE_MAP) lines.push("- " + name + " - " + desc);
+
+    lines.push("");
+    lines.push("## Where subsystems live");
+    for (const [what, whereAt] of SUBSYSTEM_MAP) lines.push("- " + what + ": " + whereAt);
+
+    lines.push("");
+    lines.push("## Indexed documentation");
+    for (const [name, count] of [...AREAS.entries()].sort((a, b) => b[1] - a[1])) {
+        lines.push("- " + name + ": " + count + " chunk" + (count === 1 ? "" : "s"));
+    }
+
+    lines.push("");
+    lines.push("## Chunk kinds (use as the `kind` filter on qail_search)");
+    for (const [name, count] of [...KINDS.entries()].sort((a, b) => b[1] - a[1])) {
+        lines.push("- " + name + ": " + count);
+    }
+
+    lines.push("");

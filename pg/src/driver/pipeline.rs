@@ -983,3 +983,201 @@ impl PgConnection {
                     ) {
                         Ok(event) => event,
                         Err(err) => return return_with_desync(self, err),
+                    };
+                    match event {
+                        FastPipelineEvent::Continue => {}
+                        FastPipelineEvent::ReadyForQuery => {
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok(flow.completed_queries());
+                        }
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Simple query protocol pipeline - uses 'Q' message.
+    #[inline]
+    pub async fn pipeline_execute_count_simple_ast(
+        &mut self,
+        cmds: &[qail_core::ast::Qail],
+    ) -> PgResult<usize> {
+        if cmds.is_empty() {
+            return Ok(0);
+        }
+
+        let buf =
+            AstEncoder::encode_batch_simple(cmds).map_err(|e| PgError::Encode(e.to_string()))?;
+        self.write_all_with_timeout(&buf, "stream write").await?;
+        self.flush_with_timeout("stream flush").await?;
+
+        let mut error: Option<PgError> = None;
+        let mut flow = FastSimpleFlowTracker::new(cmds.len());
+
+        loop {
+            match self.recv_msg_type_fast().await {
+                Ok(msg_type) => {
+                    let event = match flow.validate_msg_type(
+                        msg_type,
+                        "pipeline_execute_count_simple_ast",
+                        error.is_some(),
+                    ) {
+                        Ok(event) => event,
+                        Err(err) => return return_with_desync(self, err),
+                    };
+                    match event {
+                        FastPipelineEvent::Continue => {}
+                        FastPipelineEvent::ReadyForQuery => {
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok(flow.completed_queries());
+                        }
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// FASTEST simple query pipeline - takes pre-encoded bytes.
+    #[inline]
+    pub async fn pipeline_execute_count_simple_wire(
+        &mut self,
+        wire_bytes: &[u8],
+        expected_queries: usize,
+    ) -> PgResult<usize> {
+        self.write_all_with_timeout(wire_bytes, "stream write")
+            .await?;
+        self.flush_with_timeout("stream flush").await?;
+
+        let mut error: Option<PgError> = None;
+        let mut flow = FastSimpleFlowTracker::new(expected_queries);
+
+        loop {
+            match self.recv_msg_type_fast().await {
+                Ok(msg_type) => {
+                    let event = match flow.validate_msg_type(
+                        msg_type,
+                        "pipeline_execute_count_simple_wire",
+                        error.is_some(),
+                    ) {
+                        Ok(event) => event,
+                        Err(err) => return return_with_desync(self, err),
+                    };
+                    match event {
+                        FastPipelineEvent::Continue => {}
+                        FastPipelineEvent::ReadyForQuery => {
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok(flow.completed_queries());
+                        }
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// CACHED PREPARED STATEMENT pipeline - Parse once, Bind+Execute many.
+    /// 1. Generate SQL template with $1, $2, etc. placeholders
+    /// 2. Parse template ONCE (cached in PostgreSQL)
+    /// 3. Send Bind+Execute for each instance (params differ per query)
+    #[inline]
+    pub async fn pipeline_execute_count_ast_cached(
+        &mut self,
+        cmds: &[qail_core::ast::Qail],
+    ) -> PgResult<usize> {
+        if cmds.is_empty() {
+            return Ok(0);
+        }
+
+        use super::connection::{RecordedName, StatementSlot};
+        use super::prepared::{sql_bytes_hash, stmt_name_from_hash};
+
+        let mut buf = BytesMut::with_capacity(cmds.len() * 64);
+        let mut sql_buf = BytesMut::with_capacity(256);
+        let mut params: Vec<Option<Vec<u8>>> = Vec::new();
+        let mut new_stmt_hashes: Vec<u64> = Vec::new();
+        // One entry per Parse sent, in wire order: the registered key, or
+        // None for an unnamed Parse (SQL whose key belongs to other SQL).
+        let mut parses: Vec<Option<u64>> = Vec::new();
+
+        for cmd in cmds {
+            if let Err(e) = AstEncoder::encode_cmd_sql_reuse(cmd, &mut sql_buf, &mut params) {
+                rollback_new_cached_statements(self, &new_stmt_hashes);
+                return Err(PgError::Encode(e.to_string()));
+            }
+
+            let sql_hash = sql_bytes_hash(sql_buf.as_ref());
+            let slot = self.resolve_cached_statement(
+                sql_hash,
+                sql_buf.as_ref(),
+                stmt_name_from_hash,
+                RecordedName::Reuse,
+            );
+
+            let stmt_name = match slot {
+                StatementSlot::Reuse(name) => name,
+                StatementSlot::Parse(_) | StatementSlot::Unnamed => {
+                    let sql = match std::str::from_utf8(sql_buf.as_ref()) {
+                        Ok(sql) => sql,
+                        Err(e) => {
+                            rollback_new_cached_statements(self, &new_stmt_hashes);
+                            return Err(PgError::Encode(format!(
+                                "encoded SQL is not UTF-8: {}",
+                                e
+                            )));
+                        }
+                    };
+                    let name = match &slot {
+                        StatementSlot::Parse(name) => name.as_str(),
+                        _ => "",
+                    };
+                    let parse_msg = match PgEncoder::try_encode_parse(name, sql, &[]) {
+                        Ok(msg) => msg,
+                        Err(e) => {
+                            rollback_new_cached_statements(self, &new_stmt_hashes);
+                            return Err(PgError::Encode(e.to_string()));
+                        }
+                    };
+                    buf.extend(parse_msg);
+                    if let StatementSlot::Parse(name) = slot {
+                        self.stmt_cache.put(sql_hash, name.clone());
+                        self.column_info_cache.remove(&sql_hash);
+                        self.prepared_statements
+                            .insert(name.clone(), sql.to_string());
+                        new_stmt_hashes.push(sql_hash);
+                        parses.push(Some(sql_hash));
+                        name
+                    } else {
+                        parses.push(None);
+                        String::new()
+                    }
+                }
+            };
+
+            if let Err(e) = PgEncoder::encode_bind_to(&mut buf, &stmt_name, &params) {
+                rollback_new_cached_statements(self, &new_stmt_hashes);
