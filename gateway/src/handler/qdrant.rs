@@ -1304,3 +1304,329 @@ fn payload_value_from_json(
         serde_json::Value::Object(values) => {
             let values = values
                 .into_iter()
+                .map(|(key, value)| {
+                    if key.trim().is_empty() {
+                        return Err(ApiError::bad_request(
+                            "INVALID_QDRANT_PAYLOAD",
+                            "Qdrant JSON payload object keys must not be empty",
+                        ));
+                    }
+                    Ok((key, payload_value_from_json(value)?))
+                })
+                .collect::<Result<HashMap<_, _>, ApiError>>()?;
+            Ok(qail_qdrant::PayloadValue::Object(values))
+        }
+    }
+}
+
+fn qdrant_upsert_filter_cages(cmd: &qail_core::ast::Qail) -> Vec<qail_core::ast::Cage> {
+    use qail_core::ast::CageKind;
+
+    cmd.cages
+        .iter()
+        .filter(|cage| matches!(cage.kind, CageKind::Filter))
+        .cloned()
+        .collect()
+}
+
+fn qdrant_request_filter_cages(
+    all_filter_cages: &[qail_core::ast::Cage],
+    update_policy_filter_cages: &[qail_core::ast::Cage],
+) -> Vec<qail_core::ast::Cage> {
+    let mut consumed_policy_filters = vec![false; update_policy_filter_cages.len()];
+    let mut request_filters = Vec::new();
+
+    all_filter_cages.iter().for_each(|cage| {
+        if let Some(policy_idx) = update_policy_filter_cages
+            .iter()
+            .enumerate()
+            .position(|(idx, policy_cage)| !consumed_policy_filters[idx] && policy_cage == cage)
+        {
+            consumed_policy_filters[policy_idx] = true;
+        } else {
+            request_filters.push(cage.clone());
+        }
+    });
+
+    request_filters
+}
+
+fn normalize_qdrant_field_name(raw: &str) -> &str {
+    raw.trim().trim_matches('"').trim()
+}
+
+fn qdrant_reserved_field_matches(raw: &str, reserved: &str) -> bool {
+    normalize_qdrant_field_name(raw).eq_ignore_ascii_case(normalize_qdrant_field_name(reserved))
+}
+
+fn qdrant_field_is_quoted(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"')
+}
+
+fn qdrant_upsert_filter_target(
+    condition: &qail_core::ast::Condition,
+) -> Result<QdrantUpsertFilterTarget<'_>, ApiError> {
+    use qail_core::ast::Expr;
+
+    let raw = match &condition.left {
+        Expr::Named(name) | Expr::Aliased { name, .. } => name.as_str(),
+        other => {
+            return Err(ApiError::forbidden(format!(
+                "Qdrant upsert filter cannot be safely enforced for expression {:?}",
+                other
+            )));
+        }
+    };
+    let field = normalize_qdrant_field_name(raw);
+    if field.is_empty() {
+        return Err(ApiError::forbidden(
+            "Qdrant upsert filter cannot be safely enforced for an empty payload field",
+        ));
+    }
+    if qdrant_reserved_field_matches(field, "id") {
+        return Ok(QdrantUpsertFilterTarget::Id);
+    }
+    if qdrant_reserved_field_matches(field, "vector") {
+        return Ok(QdrantUpsertFilterTarget::Vector);
+    }
+    Ok(QdrantUpsertFilterTarget::Payload {
+        field,
+        exact: qdrant_field_is_quoted(raw),
+    })
+}
+
+fn qdrant_upsert_filter_cages_have_enforceable_conditions(
+    cages: &[qail_core::ast::Cage],
+) -> Result<bool, ApiError> {
+    if let Some(condition) = cages.iter().flat_map(|cage| cage.conditions.iter()).next() {
+        qdrant_upsert_filter_target(condition)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn qdrant_upsert_filter_cages_need_vectors(
+    cages: &[qail_core::ast::Cage],
+) -> Result<bool, ApiError> {
+    for cage in cages {
+        for condition in &cage.conditions {
+            if qdrant_upsert_filter_target(condition)? == QdrantUpsertFilterTarget::Vector {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn validate_qdrant_upsert_filter_value(value: &qail_core::ast::Value) -> Result<(), ApiError> {
+    use qail_core::ast::Value;
+
+    match value {
+        Value::Null
+        | Value::NullUuid
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::String(_)
+        | Value::Timestamp(_)
+        | Value::Uuid(_) => Ok(()),
+        Value::Float(value) if value.is_finite() => Ok(()),
+        Value::Float(_) => Err(ApiError::forbidden(
+            "Qdrant upsert filters support only finite numeric values",
+        )),
+        Value::Json(json) => payload_value_from_json_str(json).map(|_| ()),
+        Value::Array(items) => {
+            for item in items {
+                validate_qdrant_upsert_filter_value(item)?;
+            }
+            Ok(())
+        }
+        _ => Err(ApiError::forbidden(
+            "Qdrant upsert filters support only literal equality values",
+        )),
+    }
+}
+
+fn validate_qdrant_upsert_filter_cages(cages: &[qail_core::ast::Cage]) -> Result<(), ApiError> {
+    use qail_core::ast::Operator;
+
+    for cage in cages {
+        for condition in &cage.conditions {
+            if condition.op != Operator::Eq {
+                return Err(ApiError::forbidden(
+                    "Qdrant upsert filters support only equality conditions",
+                ));
+            }
+            match qdrant_upsert_filter_target(condition)? {
+                QdrantUpsertFilterTarget::Id => {
+                    if point_id_from_value(&condition.value).is_none() {
+                        return Err(ApiError::forbidden(
+                            "Qdrant upsert id filters support only integer, string, or UUID equality values",
+                        ));
+                    }
+                }
+                QdrantUpsertFilterTarget::Vector => {
+                    let Some(vector) = vector_from_value(&condition.value) else {
+                        return Err(ApiError::forbidden(
+                            "Qdrant upsert vector filters support only vector equality values",
+                        ));
+                    };
+                    if vector.is_empty() {
+                        return Err(ApiError::forbidden(
+                            "Qdrant upsert vector filters must not be empty",
+                        ));
+                    }
+                }
+                QdrantUpsertFilterTarget::Payload { .. } => {
+                    validate_qdrant_upsert_filter_value(&condition.value)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ast_value_matches_qdrant_payload(
+    expected: &qail_core::ast::Value,
+    actual: &qail_qdrant::PayloadValue,
+) -> Result<bool, ApiError> {
+    use qail_core::ast::Value;
+    use qail_qdrant::PayloadValue;
+
+    let matches = match expected {
+        Value::Null | Value::NullUuid => matches!(actual, PayloadValue::Null),
+        Value::Bool(expected) => matches!(actual, PayloadValue::Bool(actual) if actual == expected),
+        Value::Int(expected) => match actual {
+            PayloadValue::Integer(actual) => actual == expected,
+            PayloadValue::Float(actual) => (*actual - *expected as f64).abs() < f64::EPSILON,
+            _ => false,
+        },
+        Value::Float(expected) => match actual {
+            PayloadValue::Float(actual) => (*actual - *expected).abs() < f64::EPSILON,
+            PayloadValue::Integer(actual) => (*actual as f64 - *expected).abs() < f64::EPSILON,
+            _ => false,
+        },
+        Value::String(expected) | Value::Timestamp(expected) => {
+            matches!(actual, PayloadValue::String(actual) if actual == expected)
+        }
+        Value::Json(expected) => payload_value_from_json_str(expected)? == *actual,
+        Value::Uuid(expected) => {
+            matches!(actual, PayloadValue::String(actual) if actual == &expected.to_string())
+        }
+        Value::Array(expected_items) => match actual {
+            PayloadValue::List(actual_items) if actual_items.len() == expected_items.len() => {
+                let mut all_match = true;
+                for (expected, actual) in expected_items.iter().zip(actual_items) {
+                    if !ast_value_matches_qdrant_payload(expected, actual)? {
+                        all_match = false;
+                        break;
+                    }
+                }
+                all_match
+            }
+            _ => false,
+        },
+        _ => {
+            return Err(ApiError::forbidden(
+                "Qdrant upsert filters support only literal equality values",
+            ));
+        }
+    };
+
+    Ok(matches)
+}
+
+fn qdrant_payload_get_field<'a>(
+    payload: &'a qail_qdrant::Payload,
+    field: &str,
+    exact: bool,
+) -> Option<&'a qail_qdrant::PayloadValue> {
+    let field = normalize_qdrant_field_name(field);
+    if exact {
+        return payload.get(field);
+    }
+    if !field.contains('.') {
+        return payload.get(field);
+    }
+
+    let mut segments = field.split('.').map(normalize_qdrant_field_name);
+    let first = segments.next()?;
+    if first.is_empty() {
+        return None;
+    }
+    let mut current = payload.get(first)?;
+    for segment in segments {
+        if segment.is_empty() {
+            return None;
+        }
+        let qail_qdrant::PayloadValue::Object(object) = current else {
+            return None;
+        };
+        current = object.get(segment)?;
+    }
+    Some(current)
+}
+
+fn qdrant_point_id_matches_filter_value(
+    id: &qail_qdrant::PointId,
+    payload: &qail_qdrant::Payload,
+    expected: &qail_core::ast::Value,
+) -> Result<bool, ApiError> {
+    if let Some(original_id) = payload.get(ORIGINAL_POINT_ID_PAYLOAD_KEY) {
+        return ast_value_matches_qdrant_payload(expected, original_id);
+    }
+    Ok(point_id_from_value(expected).is_some_and(|expected_id| expected_id == *id))
+}
+
+fn qdrant_vector_matches_filter_value(
+    actual: Option<&[f32]>,
+    expected: &qail_core::ast::Value,
+) -> Result<bool, ApiError> {
+    let Some(expected) = vector_from_value(expected) else {
+        return Err(ApiError::forbidden(
+            "Qdrant upsert vector filters support only vector equality values",
+        ));
+    };
+    let Some(actual) = actual else {
+        return Ok(false);
+    };
+    if actual.len() != expected.len() {
+        return Ok(false);
+    }
+    Ok(actual
+        .iter()
+        .zip(expected)
+        .all(|(actual, expected)| (*actual - expected).abs() <= f32::EPSILON))
+}
+
+fn qdrant_point_matches_filter_condition(
+    point: QdrantUpsertPointView<'_>,
+    condition: &qail_core::ast::Condition,
+) -> Result<Option<bool>, ApiError> {
+    use qail_core::ast::Operator;
+
+    if condition.op != Operator::Eq {
+        return Err(ApiError::forbidden(
+            "Qdrant upsert filters support only equality conditions",
+        ));
+    }
+
+    match qdrant_upsert_filter_target(condition)? {
+        QdrantUpsertFilterTarget::Id => Ok(Some(qdrant_point_id_matches_filter_value(
+            point.id,
+            point.payload,
+            &condition.value,
+        )?)),
+        QdrantUpsertFilterTarget::Vector => Ok(Some(qdrant_vector_matches_filter_value(
+            point.vector,
+            &condition.value,
+        )?)),
+        QdrantUpsertFilterTarget::Payload { field, exact } => {
+            validate_qdrant_upsert_filter_value(&condition.value)?;
+            let Some(actual) = qdrant_payload_get_field(point.payload, field, exact) else {
+                return Ok(Some(false));
+            };
+            Ok(Some(ast_value_matches_qdrant_payload(
+                &condition.value,
+                actual,
+            )?))

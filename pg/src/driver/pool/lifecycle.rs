@@ -362,3 +362,125 @@ impl PgPool {
             } else {
                 Vec::new()
             }
+        }; // RwLockReadGuard dropped here — safe across .await
+
+        if !missing.is_empty() {
+            use crate::protocol::PgEncoder;
+            let mut buf = bytes::BytesMut::new();
+            for (_, name, sql) in &missing {
+                let parse_msg = PgEncoder::try_encode_parse(name, sql, &[])?;
+                buf.extend_from_slice(&parse_msg);
+            }
+            PgEncoder::encode_sync_to(&mut buf);
+            let preprepare_timeout = self.inner.config.connect_timeout;
+            let preprepare_result: PgResult<()> = match tokio::time::timeout(
+                preprepare_timeout,
+                async {
+                    conn.send_bytes(&buf).await?;
+                    // Drain responses and fail closed on any parse error.
+                    let mut parse_complete_count = 0usize;
+                    let mut parse_error: Option<PgError> = None;
+                    loop {
+                        let msg = conn.recv().await?;
+                        if handle_hot_preprepare_message(
+                            &msg,
+                            &mut parse_complete_count,
+                            &mut parse_error,
+                        )? {
+                            if let Some(err) = parse_error {
+                                return Err(err);
+                            }
+                            if parse_complete_count != missing.len() {
+                                return Err(PgError::Protocol(format!(
+                                    "hot pre-prepare completed with {} ParseComplete messages (expected {})",
+                                    parse_complete_count,
+                                    missing.len()
+                                )));
+                            }
+                            break;
+                        }
+                    }
+                    Ok::<(), PgError>(())
+                },
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(PgError::Timeout(format!(
+                    "hot statement pre-prepare timeout after {:?} (pool config connect_timeout)",
+                    preprepare_timeout
+                ))),
+            };
+
+            if let Err(e) = preprepare_result {
+                let evicted_hot_statements =
+                    evict_failed_hot_preprepare_entries(&self.inner, &missing);
+                tracing::warn!(
+                    host = %self.inner.config.host,
+                    port = self.inner.config.port,
+                    user = %self.inner.config.user,
+                    db = %self.inner.config.database,
+                    timeout_ms = preprepare_timeout.as_millis() as u64,
+                    evicted_hot_statements,
+                    error = %e,
+                    "pool_hot_prepare_failed: replacing connection to avoid handing out uncertain protocol state"
+                );
+                pool_churn_record_destroy(&self.inner.config, "hot_prepare_failed");
+                conn = Self::create_connection(&self.inner.config).await?;
+                self.inner.total_created.fetch_add(1, Ordering::Relaxed);
+                created_at = Instant::now();
+            } else {
+                // Register in local cache
+                for (hash, name, sql) in &missing {
+                    conn.stmt_cache.put(*hash, name.clone());
+                    conn.column_info_cache.remove(hash);
+                    conn.prepared_statements.insert(name.clone(), sql.clone());
+                }
+            }
+        }
+
+        // No await between here and the handle: from now on the slot travels
+        // with the connection and goes back when the slot is dropped.
+        let slot = PoolSlot::checkout(&self.inner, permit, claim);
+
+        Ok(PooledConnection {
+            conn: Some(conn),
+            slot: Some(slot),
+            pool: std::sync::Arc::clone(&self.inner),
+            rls_dirty: false,
+            created_at,
+        })
+    }
+
+    /// Acquire a connection with RLS context pre-configured.
+    ///
+    /// Sets PostgreSQL session variables for tenant isolation before
+    /// returning the connection. When the connection is dropped, it
+    /// automatically clears the RLS context before returning to the pool.
+    ///
+    /// # Example
+    /// ```ignore
+    /// use qail_core::rls::RlsContext;
+    ///
+    /// let mut conn = pool.acquire_with_rls(
+    ///     RlsContext::tenant("550e8400-e29b-41d4-a716-446655440000")
+    /// ).await?;
+    /// // All queries through `conn` are now scoped to this tenant
+    /// ```
+    pub async fn acquire_with_rls(
+        &self,
+        ctx: qail_core::rls::RlsContext,
+    ) -> PgResult<PooledConnection> {
+        // SAFETY: RLS context is set immediately below via context_to_sql().
+        let mut conn = self.acquire_raw().await?;
+
+        // Set RLS context on the raw connection
+        let sql = crate::driver::rls::context_to_sql(&ctx);
+        let pg_conn = conn.get_mut()?;
+        if let Err(e) = execute_simple_with_timeout(
+            pg_conn,
+            &sql,
+            self.inner.config.connect_timeout,
+            "pool acquire_with_rls setup",
+        )
+        .await

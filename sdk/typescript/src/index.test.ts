@@ -374,3 +374,98 @@ describe('QailClient', () => {
     describe('generateTypes', () => {
         it('fetches TypeScript interfaces as text', async () => {
             const tsSource = `// Auto-generated\nexport interface Users {\n  id: string;\n}\n`;
+            const fetch = vi.fn().mockResolvedValue({
+                ok: true,
+                status: 200,
+                text: async () => tsSource,
+            });
+            const client = createClient(fetch);
+
+            const result = await client.generateTypes();
+            expect(result).toBe(tsSource);
+            expect(result).toContain('export interface Users');
+            const url = fetch.mock.calls[0][0] as string;
+            expect(url).toBe('http://localhost:8080/api/_schema/typescript');
+        });
+    });
+
+    describe('auth', () => {
+        it('includes Bearer token', async () => {
+            const fetch = mockFetch({ status: 'ok', version: '0.20.1' });
+            const client = createClient(fetch);
+            await client.health();
+
+            const headers = fetch.mock.calls[0][1].headers;
+            expect(headers['Authorization']).toBe('Bearer test-jwt-token');
+        });
+
+        it('supports token function (refresh)', async () => {
+            const fetch = mockFetch({ status: 'ok', version: '0.20.1' });
+            const client = new QailClient({
+                url: 'http://localhost:8080',
+                token: () => 'dynamic-token',
+                fetch: fetch as unknown as typeof fetch,
+            });
+
+            await client.health();
+            const headers = fetch.mock.calls[0][1].headers;
+            expect(headers['Authorization']).toBe('Bearer dynamic-token');
+        });
+    });
+
+    describe('realtime websocket', () => {
+        it('passes token via query param in subscribe()', async () => {
+            const fetch = mockFetch({ status: 'ok', version: '0.20.1' });
+            let created: MockWebSocket | undefined;
+
+            const client = new QailClient({
+                url: 'http://localhost:8080',
+                token: 'ws-jwt',
+                fetch: fetch as unknown as typeof fetch,
+                wsAuthMode: 'query',
+                webSocketFactory: (url) => {
+                    created = new MockWebSocket(url);
+                    return created as unknown as WebSocket;
+                },
+            });
+
+            const sub = client.subscribe('orders', () => { });
+            await vi.waitFor(() => expect(created).toBeDefined());
+            expect(created!.url).toContain('/ws?access_token=ws-jwt');
+
+            created!.open();
+            expect(created!.sent[0]).toBe(JSON.stringify({ type: 'subscribe', channel: 'orders' }));
+            sub.unsubscribe();
+            expect(created!.sent[1]).toBe(JSON.stringify({ type: 'unsubscribe', channel: 'orders' }));
+        });
+
+        it('unsubscribe() before open prevents listen and callbacks', async () => {
+            const fetch = mockFetch({ status: 'ok', version: '0.20.1' });
+            let created: MockWebSocket | undefined;
+            const onMessage = vi.fn();
+
+            const client = new QailClient({
+                url: 'http://localhost:8080',
+                token: 'ws-jwt',
+                fetch: fetch as unknown as typeof fetch,
+                webSocketFactory: (url) => {
+                    created = new MockWebSocket(url);
+                    return created as unknown as WebSocket;
+                },
+            });
+
+            const sub = client.subscribe('orders', onMessage);
+            await vi.waitFor(() => expect(created).toBeDefined());
+
+            sub.unsubscribe();
+            expect(created!.closeCalled).toBe(true);
+
+            created!.open();
+            created!.emitMessage(JSON.stringify({ channel: 'orders', payload: '{"ok":true}' }));
+
+            expect(created!.sent).toEqual([]);
+            expect(onMessage).not.toHaveBeenCalled();
+            expect(sub.active).toBe(false);
+        });
+    });
+});
