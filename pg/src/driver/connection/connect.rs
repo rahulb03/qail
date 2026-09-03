@@ -358,3 +358,123 @@ impl PgConnection {
             }
         }
     }
+
+    /// Attempt GSSAPI session encryption negotiation.
+    ///
+    /// Opens a fresh TCP connection, sends GSSENCRequest (80877104),
+    /// reads exactly one byte (CVE-2021-23222 safe), and returns
+    /// the result.  The entire operation is bounded by
+    /// `DEFAULT_CONNECT_TIMEOUT`.
+    async fn try_gssenc_request(host: &str, port: u16) -> PgResult<GssEncNegotiationResult> {
+        tokio::time::timeout(
+            DEFAULT_CONNECT_TIMEOUT,
+            Self::try_gssenc_request_inner(host, port),
+        )
+        .await
+        .map_err(|_| {
+            PgError::Connection(format!(
+                "GSSENCRequest timeout after {:?}",
+                DEFAULT_CONNECT_TIMEOUT
+            ))
+        })?
+    }
+
+    /// Inner GSSENCRequest logic without timeout wrapper.
+    async fn try_gssenc_request_inner(host: &str, port: u16) -> PgResult<GssEncNegotiationResult> {
+        use tokio::io::AsyncReadExt;
+
+        let addr = socket_addr(host, port);
+        let mut tcp_stream = TcpStream::connect(&addr).await?;
+        tcp_stream.set_nodelay(true)?;
+
+        // Send the 8-byte GSSENCRequest.
+        tcp_stream.write_all(&GSSENC_REQUEST).await?;
+        tcp_stream.flush().await?;
+
+        // CVE-2021-23222: Read exactly one byte.  The server must
+        // respond with a single 'G' or 'N'.  Any additional bytes
+        // in the buffer indicate a buffer-stuffing attack.
+        let mut response = [0u8; 1];
+        tcp_stream.read_exact(&mut response).await?;
+
+        match response[0] {
+            b'G' => {
+                // CVE-2021-23222 check: verify no extra bytes are buffered.
+                // Use a non-blocking peek to detect leftover data.
+                let mut peek_buf = [0u8; 1];
+                match tcp_stream.try_read(&mut peek_buf) {
+                    Ok(0) => {} // EOF — fine (shouldn't happen yet but harmless)
+                    Ok(_n) => {
+                        // Extra bytes after 'G' — possible buffer-stuffing.
+                        return Err(PgError::Connection(
+                            "Protocol violation: extra bytes after GSSENCRequest 'G' response \
+                             (possible CVE-2021-23222 buffer-stuffing attack)"
+                                .to_string(),
+                        ));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        // No extra data — this is the expected path.
+                    }
+                    Err(e) => {
+                        return Err(PgError::Io(e));
+                    }
+                }
+                Ok(GssEncNegotiationResult::Accepted(tcp_stream))
+            }
+            b'N' => Ok(GssEncNegotiationResult::Rejected),
+            b'E' => {
+                // Server sent an ErrorMessage.  Per CVE-2024-10977 we
+                // must NOT display this to users since the server has
+                // not been authenticated.  Log at trace only.
+                tracing::trace!(
+                    host = %host,
+                    port = %port,
+                    "gssenc_request_server_error (suppressed per CVE-2024-10977)"
+                );
+                Ok(GssEncNegotiationResult::ServerError)
+            }
+            other => Err(PgError::Connection(format!(
+                "Unexpected response to GSSENCRequest: 0x{:02X} \
+                     (expected 'G'=0x47 or 'N'=0x4E)",
+                other
+            ))),
+        }
+    }
+
+    #[cfg(all(feature = "enterprise-gssapi", target_os = "linux"))]
+    async fn connect_gssenc_accepted_with_timeout(
+        tcp_stream: TcpStream,
+        params: ConnectParams<'_>,
+    ) -> PgResult<Self> {
+        let gssenc_fut = async {
+            let gss_stream = super::super::gss::gssenc_handshake(tcp_stream, params.host)
+                .await
+                .map_err(PgError::Auth)?;
+            let mut conn = Self {
+                stream: PgStream::GssEnc(gss_stream),
+                buffer: BytesMut::with_capacity(BUFFER_CAPACITY),
+                write_buf: BytesMut::with_capacity(BUFFER_CAPACITY),
+                sql_buf: BytesMut::with_capacity(512),
+                params_buf: Vec::with_capacity(16),
+                prepared_statements: HashMap::new(),
+                stmt_cache: StatementCache::new(STMT_CACHE_CAPACITY),
+                column_info_cache: HashMap::new(),
+                process_id: 0,
+                cancel_key_bytes: Vec::new(),
+                requested_protocol_minor: params.protocol_minor,
+                negotiated_protocol_minor: params.protocol_minor,
+                notifications: VecDeque::new(),
+                replication_stream_active: false,
+                replication_mode_enabled: has_logical_replication_startup_mode(
+                    &params.startup_params,
+                ),
+                last_replication_wal_end: None,
+                io_desynced: false,
+                pending_statement_closes: Vec::new(),
+                draining_statement_closes: false,
+            };
+            conn.send(FrontendMessage::Startup {
+                user: params.user.to_string(),
+                database: params.database.to_string(),
+                protocol_version: protocol_version_from_minor(params.protocol_minor),
+                startup_params: params.startup_params.clone(),
