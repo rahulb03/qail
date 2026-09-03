@@ -764,3 +764,113 @@ fn validate_merge_shape(merge: &Merge) -> Option<String> {
             (_, MergeAction::Update { assignments }) => {
                 if let Some(error) = validate_merge_write_targets(
                     assignments.iter().map(|(column, _)| column.as_str()),
+                    "UPDATE",
+                ) {
+                    return Some(error);
+                }
+            }
+            (
+                _,
+                MergeAction::Insert {
+                    columns,
+                    values,
+                    overriding,
+                    default_values: true,
+                },
+            ) if !columns.is_empty() || !values.is_empty() || overriding.is_some() => {
+                return Some(
+                    "MERGE INSERT DEFAULT VALUES cannot have columns, values, or OVERRIDING"
+                        .to_string(),
+                );
+            }
+            (
+                _,
+                MergeAction::Insert {
+                    default_values: true,
+                    ..
+                },
+            ) => {}
+            (
+                _,
+                MergeAction::Insert {
+                    columns, values, ..
+                },
+            ) => {
+                if values.is_empty() {
+                    return Some("MERGE INSERT requires at least one value".to_string());
+                }
+                if !columns.is_empty() && columns.len() != values.len() {
+                    return Some("MERGE INSERT column count must match value count".to_string());
+                }
+                if let Some(error) =
+                    validate_merge_write_targets(columns.iter().map(String::as_str), "INSERT")
+                {
+                    return Some(error);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+/// Command-level INSERT flags have no single arm to apply to; they belong on the INSERT arm.
+fn validate_merge_command_flags(cmd: &Qail) -> Option<String> {
+    if cmd.default_values {
+        return Some(
+            "MERGE ignores command DEFAULT VALUES; use when_not_matched_insert_default_values"
+                .to_string(),
+        );
+    }
+    if cmd.overriding.is_some() {
+        return Some(
+            "MERGE ignores command OVERRIDING; use when_not_matched_insert_overriding".to_string(),
+        );
+    }
+    None
+}
+
+fn validate_merge_write_targets<'a>(
+    columns: impl Iterator<Item = &'a str>,
+    action: &str,
+) -> Option<String> {
+    let mut seen = HashSet::new();
+    for column in columns {
+        if !is_bare_identifier(column) {
+            return Some(format!(
+                "MERGE {action} target column must be a bare identifier: {column:?}"
+            ));
+        }
+        if !seen.insert(column.to_ascii_lowercase()) {
+            return Some(format!(
+                "MERGE {action} target column is assigned more than once: {column}"
+            ));
+        }
+    }
+    None
+}
+
+fn is_bare_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    matches!(chars.next(), Some(ch) if ch.is_ascii_alphabetic() || ch == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn validate_merge_source_query(query: &Qail) -> Option<String> {
+    if !matches!(query.action, Action::Get | Action::With) {
+        return Some(format!(
+            "MERGE source query must be read-only SELECT, got {}",
+            query.action
+        ));
+    }
+
+    if let Some(error) = validate_read_only_subquery(query) {
+        return Some(match error.strip_prefix("subquery ") {
+            Some(rest) => format!("MERGE source query {}", rest),
+            None => format!("MERGE source query is not read-only: {}", error),
+        });
+    }
+
+    None
+}

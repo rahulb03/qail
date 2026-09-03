@@ -121,3 +121,126 @@ fn owner_rows() -> Vec<Vec<String>> {
 
 fn victim_rows() -> Vec<Vec<String>> {
     vec![vec!["2".to_string(), "second".to_string()]]
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HandlePath {
+    Rows,
+    BinaryRows,
+    Count,
+    Reuse,
+    VisitRows,
+    VisitBytes,
+    VisitFirst,
+    VisitFour,
+}
+
+const HANDLE_PATHS: [HandlePath; 8] = [
+    HandlePath::Rows,
+    HandlePath::BinaryRows,
+    HandlePath::Count,
+    HandlePath::Reuse,
+    HandlePath::VisitRows,
+    HandlePath::VisitBytes,
+    HandlePath::VisitFirst,
+    HandlePath::VisitFour,
+];
+
+async fn execute_handle_path(
+    conn: &mut PgConnection,
+    stmt: &PreparedStatement,
+    params: &[Option<Vec<u8>>],
+    path: HandlePath,
+    callbacks: &mut usize,
+) -> PgResult<()> {
+    match path {
+        HandlePath::Rows => conn.query_prepared_single(stmt, params).await.map(|_| ()),
+        HandlePath::BinaryRows => conn
+            .query_prepared_single_with_result_format(stmt, params, PgEncoder::FORMAT_BINARY)
+            .await
+            .map(|_| ()),
+        HandlePath::Count => conn.query_prepared_single_count(stmt, params).await,
+        HandlePath::Reuse => conn
+            .query_prepared_single_reuse_with_result_format(stmt, params, PgEncoder::FORMAT_TEXT)
+            .await
+            .map(|_| ()),
+        HandlePath::VisitRows => conn
+            .query_prepared_single_reuse_visit_rows_with_result_format(
+                stmt,
+                params,
+                PgEncoder::FORMAT_TEXT,
+                |_| {
+                    *callbacks += 1;
+                    Ok(())
+                },
+            )
+            .await
+            .map(|_| ()),
+        HandlePath::VisitBytes => conn
+            .query_prepared_single_reuse_visit_bytes_rows_with_result_format(
+                stmt,
+                params,
+                PgEncoder::FORMAT_TEXT,
+                |_| {
+                    *callbacks += 1;
+                    Ok(())
+                },
+            )
+            .await
+            .map(|_| ()),
+        HandlePath::VisitFirst => conn
+            .query_prepared_single_reuse_visit_first_column_bytes_with_result_format(
+                stmt,
+                params,
+                PgEncoder::FORMAT_TEXT,
+                |_| {
+                    *callbacks += 1;
+                    Ok(())
+                },
+            )
+            .await
+            .map(|_| ()),
+        HandlePath::VisitFour => conn
+            .query_prepared_single_reuse_visit_first_four_columns_bytes_with_result_format(
+                stmt,
+                params,
+                PgEncoder::FORMAT_TEXT,
+                |_| {
+                    *callbacks += 1;
+                    Ok(())
+                },
+            )
+            .await
+            .map(|_| ()),
+    }
+}
+
+// ── Offline: wire trace against an in-process peer ─────────────────────
+
+#[cfg(unix)]
+mod offline {
+    use super::*;
+    use crate::driver::connection::StatementCache;
+    use crate::driver::stream::PgStream;
+    use std::collections::{HashMap, VecDeque};
+    use std::io::Read;
+    use std::num::NonZeroUsize;
+    use std::os::unix::net::UnixStream;
+
+    /// The peer end is a plain non-blocking std socket: tokio's `try_read`
+    /// reports WouldBlock until the reactor has seen readiness.
+    fn peer_driver() -> (PgDriver, UnixStream) {
+        let (unix_stream, peer) = UnixStream::pair().expect("unix stream pair");
+        unix_stream.set_nonblocking(true).expect("nonblocking");
+        peer.set_nonblocking(true).expect("nonblocking");
+        let unix_stream = tokio::net::UnixStream::from_std(unix_stream).expect("tokio stream");
+        let conn = PgConnection {
+            stream: PgStream::Unix(unix_stream),
+            buffer: BytesMut::with_capacity(1024),
+            write_buf: BytesMut::with_capacity(1024),
+            sql_buf: BytesMut::with_capacity(256),
+            params_buf: Vec::new(),
+            prepared_statements: HashMap::new(),
+            stmt_cache: StatementCache::new(NonZeroUsize::new(16).expect("non-zero")),
+            column_info_cache: HashMap::new(),
+            process_id: 0,
