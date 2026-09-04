@@ -553,3 +553,114 @@ impl QdrantDriver {
                 false,
             )?;
             encoded_requests.push(self.buffer.split().freeze());
+        }
+
+        let mut futures = Vec::with_capacity(encoded_requests.len());
+        for request in encoded_requests {
+            futures.push(self.client.search(request));
+        }
+
+        let responses = join_all(futures).await;
+        let mut results = Vec::with_capacity(responses.len());
+        for response in responses {
+            let decoded = decoder::decode_search_response(&response?)?;
+            results.push(decoded);
+        }
+
+        Ok(results)
+    }
+
+    /// Search using QAIL AST.
+    ///
+    /// Extracts vector, collection, limit from the Qail command.
+    /// If conditions are present in the AST, they are included as filters.
+    pub async fn search_ast(&mut self, cmd: &Qail) -> QdrantResult<Vec<ScoredPoint>> {
+        use qail_core::ast::LogicalOp;
+
+        validate_collection_name(&cmd.table)?;
+        let collection = &cmd.table;
+
+        let vector = cmd
+            .vector
+            .as_ref()
+            .ok_or_else(|| QdrantError::Encode("Vector required for search".to_string()))?;
+
+        let limit = search_limit_from_ast(cmd)?;
+        let with_vectors = qdrant_ast_should_request_vectors(cmd);
+
+        let score_threshold = cmd.score_threshold;
+
+        let mut must_conditions = Vec::new();
+        let mut should_groups = Vec::new();
+        for cage in cmd
+            .cages
+            .iter()
+            .filter(|c| matches!(c.kind, qail_core::ast::CageKind::Filter))
+        {
+            match cage.logical_op {
+                LogicalOp::And => must_conditions.extend(cage.conditions.iter().cloned()),
+                LogicalOp::Or => {
+                    if !cage.conditions.is_empty() {
+                        should_groups.push(cage.conditions.to_vec());
+                    }
+                }
+            }
+        }
+
+        if !must_conditions.is_empty() || !should_groups.is_empty() {
+            return self
+                .search_filtered_grouped_cages(
+                    encoder::SearchRequest {
+                        collection,
+                        vector,
+                        limit,
+                        score_threshold,
+                        vector_name: cmd.vector_name.as_deref(),
+                        with_vectors,
+                    },
+                    &must_conditions,
+                    &should_groups,
+                )
+                .await;
+        }
+
+        self.search_with_request(encoder::SearchRequest {
+            collection,
+            vector,
+            limit,
+            score_threshold,
+            vector_name: cmd.vector_name.as_deref(),
+            with_vectors,
+        })
+        .await
+    }
+
+    // ========================================================================
+    // Point Operations
+    // ========================================================================
+
+    /// Upsert points with zero-copy encoding.
+    pub async fn upsert(
+        &mut self,
+        collection: &str,
+        points: &[Point],
+        wait: bool,
+    ) -> QdrantResult<()> {
+        validate_collection_name(collection)?;
+        validate_points_finite(points)?;
+
+        self.buffer.clear();
+        encoder::encode_upsert_proto(&mut self.buffer, collection, points, wait)?;
+        let request_bytes = self.buffer.split().freeze();
+        let _response = self.client.upsert(request_bytes).await?;
+        Ok(())
+    }
+
+    /// Get points by ID (with payload and optional vectors).
+    pub async fn get_points(
+        &mut self,
+        collection: &str,
+        ids: &[PointId],
+        with_vectors: bool,
+    ) -> QdrantResult<Vec<ScoredPoint>> {
+        validate_collection_name(collection)?;

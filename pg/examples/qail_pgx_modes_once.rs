@@ -932,3 +932,120 @@ async fn run_single_mode(
         statement_mode,
     )
     .await?;
+    if warmup.completed != params.len() {
+        return Err(format!(
+            "warmup completed {} queries, expected {}",
+            warmup.completed,
+            params.len()
+        )
+        .into());
+    }
+
+    let mut total = Duration::ZERO;
+    let mut aggregate = BatchStats::default();
+    for _ in 0..spec.iterations {
+        let start = Instant::now();
+        let stats = run_single_iteration(
+            &mut conn,
+            spec.sql,
+            stmt.as_ref(),
+            params,
+            spec.result_mode,
+            statement_mode,
+        )
+        .await?;
+        total += start.elapsed();
+        if stats.completed != params.len() {
+            return Err(format!(
+                "run completed {} queries, expected {}",
+                stats.completed,
+                params.len()
+            )
+            .into());
+        }
+        aggregate.add(stats);
+    }
+
+    Ok(make_benchmark_result(aggregate, total))
+}
+
+async fn run_pipeline_mode(
+    cfg: &BenchDbConfig,
+    spec: WorkloadSpec,
+    statement_mode: StatementMode,
+    params: &[Vec<Option<Vec<u8>>>],
+) -> Result<BenchmarkResult, Box<dyn std::error::Error>> {
+    ensure_workload_ready(cfg, spec).await?;
+    let mut conn = connect_bench_connection(cfg).await?;
+    let stmt = match statement_mode {
+        StatementMode::Prepared => Some(conn.prepare(spec.sql).await?),
+        StatementMode::Unprepared => None,
+    };
+
+    let warmup = run_pipeline_iteration(
+        &mut conn,
+        spec.sql,
+        stmt.as_ref(),
+        params,
+        spec.result_mode,
+        statement_mode,
+    )
+    .await?;
+    if warmup.completed != params.len() {
+        return Err(format!(
+            "warmup completed {} queries, expected {}",
+            warmup.completed,
+            params.len()
+        )
+        .into());
+    }
+
+    let mut total = Duration::ZERO;
+    let mut aggregate = BatchStats::default();
+    for _ in 0..spec.iterations {
+        let start = Instant::now();
+        let stats = run_pipeline_iteration(
+            &mut conn,
+            spec.sql,
+            stmt.as_ref(),
+            params,
+            spec.result_mode,
+            statement_mode,
+        )
+        .await?;
+        total += start.elapsed();
+        if stats.completed != params.len() {
+            return Err(format!(
+                "run completed {} queries, expected {}",
+                stats.completed,
+                params.len()
+            )
+            .into());
+        }
+        aggregate.add(stats);
+    }
+
+    Ok(make_benchmark_result(aggregate, total))
+}
+
+async fn run_pool10_mode(
+    cfg: &BenchDbConfig,
+    spec: WorkloadSpec,
+    statement_mode: StatementMode,
+    worker_params: Vec<Vec<Vec<Option<Vec<u8>>>>>,
+) -> Result<BenchmarkResult, Box<dyn std::error::Error>> {
+    ensure_workload_ready(cfg, spec).await?;
+    let pool = connect_bench_pool(cfg).await?;
+
+    let start_barrier = Arc::new(Barrier::new(POOL_SIZE + 1));
+    let end_barrier = Arc::new(Barrier::new(POOL_SIZE + 1));
+    let mut tasks = JoinSet::new();
+
+    for params in worker_params {
+        let pool = pool.clone();
+        let start_barrier = Arc::clone(&start_barrier);
+        let end_barrier = Arc::clone(&end_barrier);
+
+        tasks.spawn(async move {
+            let mut local_err: Option<String> = None;
+            let mut measured = BatchStats::default();

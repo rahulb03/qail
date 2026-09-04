@@ -358,3 +358,123 @@ fn build_qdrant_delete(cmd: &Qail) -> Result<String, String> {
 }
 
 fn build_qdrant_search(cmd: &Qail) -> Result<String, String> {
+    // Target endpoint: POST /collections/{collection_name}/points/search
+    // Output: JSON Body
+
+    let mut parts = Vec::new();
+
+    // 1. Vector handling
+    // We look for a condition with the key "vector" or similar, usage: [vector~[0.1, 0.2]]
+    // Any array value with a Fuzzy match (~) is treated as the query vector.
+    let mut vector_json = cmd
+        .vector
+        .as_ref()
+        .map(|values| vector_values_to_json(values))
+        .transpose()?;
+
+    for cage in &cmd.cages {
+        if let CageKind::Filter = cage.kind {
+            for cond in &cage.conditions {
+                if cond.op == Operator::Fuzzy {
+                    let field = named_qdrant_field(&cond.left)?;
+                    if !qdrant_reserved_field_matches(field, "vector") {
+                        return Err(
+                            "Qdrant fuzzy search is only supported on the vector field".to_string()
+                        );
+                    }
+                    if vector_json.is_some() {
+                        return Err("Duplicate Qdrant search vectors are not supported".to_string());
+                    }
+                    // Vector Query found.
+                    // Case 1: [vector~[0.1, 0.2]] -> Explicit Vector (Already handled by Value::Array)
+                    // Case 2: [vector~"cute cat"] -> Semantic Search Intent
+                    let encoded = match &cond.value {
+                        Value::String(s) => {
+                            if s.trim().is_empty() {
+                                return Err(
+                                    "Qdrant semantic vector prompt cannot be empty".to_string()
+                                );
+                            }
+                            // Output Placeholder for Runtime Resolution
+                            // e.g. {{EMBED:cute cat}}
+                            json_string(&format!("{{{{EMBED:{}}}}}", s))
+                        }
+                        _ => vector_to_json(&cond.value)?,
+                    };
+                    vector_json = Some(encoded);
+                }
+            }
+        }
+    }
+
+    let vector_json = vector_json
+        .ok_or_else(|| "Qdrant search requires cmd.vector or a fuzzy vector filter".to_string())?;
+    parts.push(format!("\"vector\": {vector_json}"));
+
+    if let Some(threshold) = cmd.score_threshold {
+        if !threshold.is_finite() {
+            return Err("Qdrant score threshold must be finite".to_string());
+        }
+        parts.push(format!("\"score_threshold\": {threshold}"));
+    }
+
+    if let Some(vector_name) = &cmd.vector_name {
+        if vector_name.trim().is_empty() {
+            return Err("Qdrant vector name cannot be empty".to_string());
+        }
+        return Err(
+            "Qdrant JSON transpiler does not support named vector searches; use the qail-qdrant driver"
+                .to_string(),
+        );
+    }
+
+    // 2. Filters (Hybrid Search)
+    let filter = build_filter(cmd)?;
+    if !filter.is_empty() {
+        parts.push(format!("\"filter\": {}", filter));
+    }
+
+    // 3. Limit
+    let limit = qdrant_limit(cmd)?;
+    parts.push(format!("\"limit\": {}", limit));
+
+    // 4. With Payload (Projections)
+    append_qdrant_projection_options(cmd, &mut parts)?;
+
+    Ok(format!("{{ {} }}", parts.join(", ")))
+}
+
+fn build_qdrant_scroll(cmd: &Qail) -> Result<String, String> {
+    // Target endpoint: POST /collections/{collection_name}/points/scroll
+    // Output: JSON Body
+    if cmd.vector.is_some() {
+        return Err("Qdrant scroll does not accept a search vector".to_string());
+    }
+    if cmd.score_threshold.is_some() {
+        return Err("Qdrant scroll does not accept a score threshold".to_string());
+    }
+    if let Some(vector_name) = &cmd.vector_name {
+        if vector_name.trim().is_empty() {
+            return Err("Qdrant vector name cannot be empty".to_string());
+        }
+        return Err("Qdrant JSON transpiler does not support named vector scroll selectors; use the qail-qdrant driver".to_string());
+    }
+
+    let mut parts = Vec::new();
+    let filter = build_filter(cmd)?;
+    if !filter.is_empty() {
+        parts.push(format!("\"filter\": {}", filter));
+    }
+
+    let limit = qdrant_limit(cmd)?;
+    parts.push(format!("\"limit\": {}", limit));
+
+    if let Some(offset) = qdrant_offset(cmd)? {
+        parts.push(format!("\"offset\": {}", offset));
+    }
+
+    append_qdrant_projection_options(cmd, &mut parts)?;
+
+    Ok(format!("{{ {} }}", parts.join(", ")))
+}
+

@@ -654,3 +654,167 @@ fn decode_value_with_depth(data: &[u8], depth: usize) -> QdrantResult<PayloadVal
             }
             VALUE_INTEGER => {
                 // int64 (varint)
+                if wire_type != WIRE_VARINT {
+                    return Err(QdrantError::Decode(
+                        "Invalid wire type for payload integer value".to_string(),
+                    ));
+                }
+                let n = decode_varint(&mut buf)? as i64;
+                set_decoded_payload_value(
+                    &mut value,
+                    PayloadValue::Integer(n),
+                    "payload value kind",
+                )?;
+            }
+            VALUE_STRING => {
+                // string (len-delimited)
+                if wire_type != WIRE_LEN {
+                    return Err(QdrantError::Decode(
+                        "Invalid wire type for payload string value".to_string(),
+                    ));
+                }
+                let s_data = read_submessage(&mut buf)?;
+                let s = std::str::from_utf8(s_data)
+                    .map_err(|e| {
+                        QdrantError::Decode(format!("Invalid UTF-8 payload string: {}", e))
+                    })?
+                    .to_string();
+                set_decoded_payload_value(
+                    &mut value,
+                    PayloadValue::String(s),
+                    "payload value kind",
+                )?;
+            }
+            VALUE_BOOL => {
+                // bool (varint)
+                if wire_type != WIRE_VARINT {
+                    return Err(QdrantError::Decode(
+                        "Invalid wire type for payload bool value".to_string(),
+                    ));
+                }
+                let v = decode_varint(&mut buf)?;
+                if v > 1 {
+                    return Err(QdrantError::Decode(format!(
+                        "Invalid payload bool value: {v}"
+                    )));
+                }
+                set_decoded_payload_value(
+                    &mut value,
+                    PayloadValue::Bool(v != 0),
+                    "payload value kind",
+                )?;
+            }
+            VALUE_STRUCT => {
+                // Struct (len-delimited) — map<string, Value>
+                if wire_type != WIRE_LEN {
+                    return Err(QdrantError::Decode(
+                        "Invalid wire type for payload object value".to_string(),
+                    ));
+                }
+                let struct_data = read_submessage(&mut buf)?;
+                let map = decode_struct_fields_with_depth(struct_data, depth + 1)?;
+                set_decoded_payload_value(
+                    &mut value,
+                    PayloadValue::Object(map),
+                    "payload value kind",
+                )?;
+            }
+            VALUE_LIST => {
+                // ListValue (len-delimited) — repeated Value
+                if wire_type != WIRE_LEN {
+                    return Err(QdrantError::Decode(
+                        "Invalid wire type for payload list value".to_string(),
+                    ));
+                }
+                let list_data = read_submessage(&mut buf)?;
+                let items = decode_list_values_with_depth(list_data, depth + 1)?;
+                set_decoded_payload_value(
+                    &mut value,
+                    PayloadValue::List(items),
+                    "payload value kind",
+                )?;
+            }
+            _ => {
+                skip_field(&mut buf, wire_type)?;
+            }
+        }
+    }
+
+    value.ok_or_else(|| QdrantError::Decode("Missing payload value kind".to_string()))
+}
+
+/// Decode Struct.fields with depth tracking.
+fn decode_struct_fields_with_depth(
+    data: &[u8],
+    depth: usize,
+) -> QdrantResult<std::collections::HashMap<String, PayloadValue>> {
+    let mut map = std::collections::HashMap::new();
+    if depth > MAX_DECODE_DEPTH {
+        return Err(QdrantError::Decode(
+            "Payload object nesting exceeds maximum depth".to_string(),
+        ));
+    }
+    let mut buf = data;
+
+    while !buf.is_empty() {
+        let (field_number, wire_type) = decode_tag(&mut buf)?;
+        match field_number {
+            1 => {
+                // Struct.fields (field 1, repeated map entry)
+                if wire_type != WIRE_LEN {
+                    return Err(QdrantError::Decode(
+                        "Invalid wire type for payload object field".to_string(),
+                    ));
+                }
+                let entry_data = read_submessage(&mut buf)?;
+                let (key, value) = decode_map_entry(entry_data, depth)?;
+                insert_payload_entry(&mut map, key, value, "payload object")?;
+            }
+            _ => {
+                skip_field(&mut buf, wire_type)?;
+            }
+        }
+    }
+
+    Ok(map)
+}
+
+/// Decode ListValue.values with depth tracking.
+fn decode_list_values_with_depth(data: &[u8], depth: usize) -> QdrantResult<Vec<PayloadValue>> {
+    let mut items = Vec::new();
+    if depth > MAX_DECODE_DEPTH {
+        return Err(QdrantError::Decode(
+            "Payload list nesting exceeds maximum depth".to_string(),
+        ));
+    }
+    let mut buf = data;
+
+    while !buf.is_empty() {
+        let (field_number, wire_type) = decode_tag(&mut buf)?;
+        match field_number {
+            1 => {
+                // ListValue.values (field 1, repeated Value)
+                if wire_type != WIRE_LEN {
+                    return Err(QdrantError::Decode(
+                        "Invalid wire type for payload list item".to_string(),
+                    ));
+                }
+                let v_data = read_submessage(&mut buf)?;
+                let value = decode_value_with_depth(v_data, depth)?;
+                items.push(value);
+            }
+            _ => {
+                skip_field(&mut buf, wire_type)?;
+            }
+        }
+    }
+
+    Ok(items)
+}
+
+// ============================================================================
+// Vectors Decoder
+// ============================================================================
+
+/// Decode VectorsOutput message → Vec<f32>.
+///
