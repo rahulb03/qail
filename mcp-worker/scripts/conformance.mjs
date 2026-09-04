@@ -646,3 +646,111 @@ async function teachingOnFailure() {
     const oversize = await callTool("qail_parse_query", {
         query: "get users fields " + "id, ".repeat(20000),
     });
+    const oversizeText = toolText(oversize);
+    assert(
+        "a size-limit failure is not misdiagnosed as a construct error",
+        oversize.json?.result?.isError === true && !oversizeText.includes("trailing input quoted"),
+        "isError true with no trailing-content framing",
+        oversizeText.includes("trailing input quoted")
+            ? "teaching claims trailing content on an input-too-large error"
+            : "ok",
+    );
+}
+
+async function surfaceCounts() {
+    group("surface counts");
+
+    const tools = await rpc("tools/list", {});
+    assertEqual("tools/list count", tools.json?.result?.tools?.length, EXPECTED_TOOLS);
+
+    const resources = await rpc("resources/list", {});
+    assertEqual("resources/list count", resources.json?.result?.resources?.length, EXPECTED_RESOURCES);
+
+    const prompts = await rpc("prompts/list", {});
+    assertEqual("prompts/list count", prompts.json?.result?.prompts?.length, EXPECTED_PROMPTS);
+}
+
+/** Fire `n` concurrent pings; return statuses + Retry-After + elapsed ms. */
+async function burst(n) {
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
+    const started = Date.now();
+    const responses = await Promise.all(
+        Array.from({ length: n }, () =>
+            fetch(MCP_URL, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body,
+            }).then(
+                async (res) => {
+                    await res.text();
+                    return { status: res.status, retryAfter: res.headers.get("retry-after") };
+                },
+                (err) => ({ status: `network error: ${err?.message ?? err}`, retryAfter: null }),
+            ),
+        ),
+    );
+    return { responses, elapsed: Date.now() - started };
+}
+
+function distributionOf(responses) {
+    const distribution = new Map();
+    for (const r of responses) distribution.set(r.status, (distribution.get(r.status) ?? 0) + 1);
+    return [...distribution.entries()]
+        .sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+        .map(([status, n]) => `${status}: ${n}`)
+        .join(", ");
+}
+
+/**
+ * NAT-safe rate-limit check — the one CI runs unattended.
+ *
+ * Asserts only that the limiter limits *something*. It deliberately does not
+ * pin the 120/80 split, because a GitHub runner shares its egress IP and would
+ * see fewer than 120 allowed through no fault of the deploy. The inequality it
+ * does assert points the safe way: extra competing traffic can only produce
+ * MORE 429s, never fewer, so this cannot flake toward a false pass.
+ *
+ * What it still catches, and what --skip-ratelimit did not: a limiter that is
+ * not limiting at all.
+ */
+async function rateLimitProbe() {
+    group("rate limit (probe)");
+    console.log(
+        `     firing ${PROBE_SIZE} requests (budget is ${EXPECTED_ALLOWED}/${WINDOW_MS / 1000}s); ` +
+            `asserting only that the limiter engages`,
+    );
+
+    const { responses, elapsed } = await burst(PROBE_SIZE);
+    const distText = distributionOf(responses);
+    const denied = responses.filter((r) => r.status === 429).length;
+    const allowed = responses.filter(
+        (r) => typeof r.status === "number" && r.status >= 200 && r.status < 300,
+    ).length;
+
+    assert(
+        "limiter engages under a burst above the budget",
+        denied >= 1,
+        `at least one 429 among ${PROBE_SIZE} requests`,
+        `${denied} — distribution: ${distText}`,
+        `${PROBE_SIZE} requests exceed the ${EXPECTED_ALLOWED}-request budget, so zero 429s means the ` +
+            `limiter is not limiting: check the RATE_LIMITER Durable Object binding and the worker ` +
+            `logs for {"event":"ratelimit_bypass"}.`,
+    );
+
+    assert(
+        "at least one 429 carries Retry-After",
+        responses.some((r) => r.status === 429 && r.retryAfter !== null),
+        "a Retry-After header on some 429",
+        denied === 0 ? "no 429 responses at all" : "429s present but none carried Retry-After",
+        "without Retry-After a client cannot back off correctly",
+    );
+
+    console.log(
+        `     distribution: ${distText} (burst took ${elapsed} ms; ${allowed} allowed / ${denied} denied)`,
+    );
+}
+
+async function rateLimit() {
+    group("rate limit");
+
+    if (opts.fresh) {

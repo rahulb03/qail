@@ -478,3 +478,123 @@ impl PgConnection {
                 database: params.database.to_string(),
                 protocol_version: protocol_version_from_minor(params.protocol_minor),
                 startup_params: params.startup_params.clone(),
+            })
+            .await?;
+            conn.handle_startup(
+                params.user,
+                params.password,
+                params.auth_settings,
+                params.gss_token_provider,
+            )
+            .await?;
+            Ok(conn)
+        };
+        tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, gssenc_fut)
+            .await
+            .map_err(|_| {
+                PgError::Connection(format!(
+                    "GSSENC connection timeout after {:?} (handshake + auth)",
+                    DEFAULT_CONNECT_TIMEOUT
+                ))
+            })?
+    }
+
+    /// Connect to PostgreSQL server with optional password authentication and auth policy.
+    pub async fn connect_with_password_and_auth(
+        host: &str,
+        port: u16,
+        user: &str,
+        database: &str,
+        password: Option<&str>,
+        auth_settings: AuthSettings,
+    ) -> PgResult<Self> {
+        Self::connect_with_password_and_auth_and_gss(ConnectParams {
+            host,
+            port,
+            user,
+            database,
+            password,
+            auth_settings,
+            gss_token_provider: None,
+            io_uring: false,
+            protocol_minor: Self::default_protocol_minor(),
+            startup_params: Vec::new(),
+        })
+        .await
+    }
+
+    async fn connect_with_password_and_auth_and_gss(params: ConnectParams<'_>) -> PgResult<Self> {
+        let first = Self::connect_with_password_and_auth_and_gss_once(params.clone()).await;
+        if let Err(err) = &first
+            && params.protocol_minor > 0
+            && is_explicit_protocol_version_rejection(err)
+        {
+            let mut downgraded = params;
+            downgraded.protocol_minor = (PROTOCOL_VERSION_3_0 & 0xFFFF) as u16;
+            return Self::connect_with_password_and_auth_and_gss_once(downgraded).await;
+        }
+        first
+    }
+
+    async fn connect_with_password_and_auth_and_gss_once(
+        params: ConnectParams<'_>,
+    ) -> PgResult<Self> {
+        let connect_started = Instant::now();
+        let attempt_backend = plain_connect_attempt_backend(params.io_uring);
+        record_connect_attempt(CONNECT_TRANSPORT_PLAIN, attempt_backend);
+        let result = tokio::time::timeout(
+            DEFAULT_CONNECT_TIMEOUT,
+            Self::connect_with_password_inner(params),
+        )
+        .await
+        .map_err(|_| {
+            PgError::Connection(format!(
+                "Connection timeout after {:?} (TCP connect + handshake)",
+                DEFAULT_CONNECT_TIMEOUT
+            ))
+        })?;
+        let backend = result
+            .as_ref()
+            .map(|conn| connect_backend_for_stream(&conn.stream))
+            .unwrap_or(attempt_backend);
+        record_connect_result(
+            CONNECT_TRANSPORT_PLAIN,
+            backend,
+            &result,
+            connect_started.elapsed(),
+        );
+        result
+    }
+
+    /// Inner connection logic without timeout wrapper.
+    async fn connect_with_password_inner(params: ConnectParams<'_>) -> PgResult<Self> {
+        let ConnectParams {
+            host,
+            port,
+            user,
+            database,
+            password,
+            auth_settings,
+            gss_token_provider,
+            io_uring,
+            protocol_minor,
+            startup_params,
+        } = params;
+        let replication_mode_enabled = has_logical_replication_startup_mode(&startup_params);
+        let addr = socket_addr(host, port);
+        let stream = Self::connect_plain_stream(&addr, io_uring).await?;
+
+        let mut conn = Self {
+            stream,
+            buffer: BytesMut::with_capacity(BUFFER_CAPACITY),
+            write_buf: BytesMut::with_capacity(BUFFER_CAPACITY), // 64KB write buffer
+            sql_buf: BytesMut::with_capacity(512),
+            params_buf: Vec::with_capacity(16), // SQL encoding buffer
+            prepared_statements: HashMap::new(),
+            stmt_cache: StatementCache::new(STMT_CACHE_CAPACITY),
+            column_info_cache: HashMap::new(),
+            process_id: 0,
+            cancel_key_bytes: Vec::new(),
+            requested_protocol_minor: protocol_minor,
+            negotiated_protocol_minor: protocol_minor,
+            notifications: VecDeque::new(),

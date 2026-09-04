@@ -356,3 +356,122 @@ Detailed changelog: [QAIL.rs v1.3.0: Native Vertical Policy and the Audit Pass B
 - **Durable webhook outbox:** Gateway mutation triggers now persist webhook deliveries through an outbox path with bounded dispatch behavior.
 - **Tenant and policy regression coverage:** Added focused red-team coverage for tenant-guarded query surfaces, policy-filter injection, mutation column policies, branch overlays, Qdrant upserts, idempotency, transactions, and workflow resume/checkpoint behavior.
 - **Branch overlay sequencing:** Added monotonic branch row sequencing and live branch merge/read ordering coverage for deterministic copy-on-write behavior.
+
+### Changed
+- **Stable runtime surface:** Centered the supported execution surface on PostgreSQL and Qdrant while retaining SQLite, DynamoDB, and MongoDB transpiler compatibility symbols for 1.x consumers.
+- **Gateway mutation/event semantics:** REST create/upsert/update/delete paths now use stricter tenant, policy, trigger, cache invalidation, and branch-overlay handling, including conflict-update event classification.
+- **Query execution hardening:** Gateway text/binary/batch/transaction handlers now apply tenant guards, allow-list checks, cache behavior, branch context, and RLS policies more consistently across nested, CTE, source-query, and transaction paths.
+- **Driver and encoder behavior:** PostgreSQL DML/CTE/set-op encoding, pooled connection release behavior, cached pipeline reconciliation, branch SQL, and live integration coverage were tightened.
+- **LSP and analyzer behavior:** Completion and N+1 analysis paths now account for schema and semantic query context more accurately.
+
+### Fixed
+- **Workflow engine correctness:** Fixed nested `ForEach` context preservation, wait-event resume validation, timeout fallback execution, and transition checkpointing/idempotency risks.
+- **Tenant boundary enforcement:** Hardened tenant guards for `INSERT ... SELECT`, joins, CTEs, set ops, source queries, REST responses, and branch overlays.
+- **Policy enforcement gaps:** Enforced create/update requirements for upserts, write-side column policies, source-query create filters, branch overlay policy filters/projection, and Qdrant policy filters.
+- **Qdrant multi-tenant safety:** Tenant-scoped Qdrant upserts now namespace point IDs, preserve original IDs in hidden payload metadata, and enforce tenant/policy boundaries before mutation.
+- **Branch overlay correctness:** Branch list/get reads now apply overlay operations chronologically, enforce policy filters and post-policy projection, and branch merges now apply rows in global sequence order.
+- **Idempotency and transactions:** Transaction endpoints bypass response replay caching, and transaction/session limits, DDL guards, and cache fingerprints were tightened.
+- **Webhook consistency:** Mutation webhook payloads now better preserve old/new row state and avoid blind create semantics for conflict-update upserts.
+
+### Removed
+- **Obsolete PostgreSQL examples and live stress artifacts:** Pruned stale `qail-pg` examples and moved retained live coverage into focused ignored integration tests.
+
+## [1.0.0] - 2026-05-20
+
+### Added
+- **gRPC Connection State Machine**: Introduced concurrent reconnection protection in the Qdrant vector engine using a connection generation counter (`ConnectionState`). Added robust concurrent reconnection tests.
+- **Webhook Scaling**: Scale out webhook events with an increased semaphore limit from 64 to 512, paired with a timeout mechanism to prevent memory growth under load.
+
+### Changed
+- **Connection Pool Locking**: Replaced async-wait locking in the Qdrant connection pool with sync standard-library mutex `unwrap()` calls, improving reliability under load.
+- **Policy Filter Injection**: Shifted policy filters to a cleaner structured approach, allowing unrestricted and safe policy conditions.
+- **Gateway Overlays**: Shifted branch overlays to an index-based lookup, optimizing update and delete operation lookups.
+- **Release Stability**: Promoted QAIL to 1.0.0 Stable, declaring API complete and production-grade.
+
+### Fixed
+- **Gateway Dead Code**: Addressed and cleaned up dead code warnings in the gateway event engine.
+- **Event Engine Formatting**: Standardized and formatted code blocks inside the gateway event system.
+
+## [0.28.0] - 2026-04-27
+
+### Removed
+
+- **RLS builder compatibility alias:** removed `try_with_rls()`; `with_rls(&ctx)` is the fallible RLS builder API.
+- **Implicit relation join compatibility alias:** removed `try_join_on()`; `join_on(...)` now carries the fallible relation lookup contract directly.
+- **Binary command encoder alias:** removed `try_encode_cmd_binary()`; `encode_cmd_binary()` is the fallible binary AST encoder.
+- **Analyzer legacy mode:** removed unused `AnalysisMode::Regex`; non-Rust source scanning reports `TextSemantic`.
+- **String-only build validation wrapper:** removed `validate_against_schema()`; use `validate_against_schema_diagnostics()` for structured diagnostics.
+- **PostgreSQL cancel-key compatibility wrappers:** removed legacy `i32` cancel-key accessors and wrappers; use bytes-native cancel-key APIs.
+- **Build-error string conversion:** removed the broad `From<QailBuildError> for String` compatibility conversion.
+
+### Fixed
+
+- **Panic-safety surfaces:** builder and encoder runtime paths now keep malformed payloads, ambiguous relation metadata, and size-limit failures on structured fallible paths instead of compatibility wrappers.
+- **RLS positional insert handling:** positional insert payloads without explicit columns now return a build error when RLS cannot safely inject tenant scope.
+- **CLI timestamp fallback:** timestamp helpers no longer rely solely on the system `date` command in restricted environments.
+
+### Changed
+
+- **Tenant-first runtime docs:** gateway and driver documentation now consistently describe `tenant_id`, `current_user_id`, `current_agent_id`, and `is_super_admin`; legacy `operator_id` JWT claims are not mapped into tenant scope.
+- **PostgreSQL AST encoder naming:** count-query encoder helpers were renamed to match their actual behavior.
+- **Versioning/docs:** bumped Rust workspace crates and current docs/install/readme references to `0.28.0`.
+
+## [0.27.10] - 2026-04-23
+
+### Fixed
+
+- **LSP schema cache reload behavior:** schema resolution is now workspace-scoped and reload-aware, preventing stale schema diagnostics/completions when switching roots or editing `schema.qail`.
+- **LSP completion context gating:** completion suggestions are now constrained to active Rust builder/QAIL query contexts instead of returning broad static+schema results in unrelated cursor locations.
+- **LSP validation line parsing on Windows paths:** diagnostic line extraction now handles drive-letter and colon-rich message prefixes safely.
+- **LSP diagnostic ordering:** document lifecycle handling now tracks text document versions, ignores out-of-order `didChange` updates, and publishes diagnostics with explicit versions during schema-triggered refresh.
+- **LSP close lifecycle cleanup:** `didClose` removes in-memory document state and clears diagnostics for closed documents.
+- **LSP hover/range positioning:** embedded query hit-testing and literal query span mapping now consistently use UTF-16-safe ranges for non-ASCII text.
+
+### Changed
+
+- **LSP regression coverage:** added end-to-end coverage for out-of-order `didChange` handling, watched schema refresh behavior, and multi-workspace schema cache isolation/reload.
+- **Versioning/docs:** bumped Rust workspace crates and current docs/install/readme references to `0.27.10`.
+
+## [0.27.9] - 2026-04-17
+
+### Fixed
+
+- **Scanner inline comment handling:** migration scanner now correctly parses `const` column arrays that include inline comments, preventing scanner failures and preserving column extraction behavior.
+- **Explicit apply mixed command parsing:** `parse_qail_to_commands_strict` now accepts mixed command blocks (for example enum + `alter ... add` + partial index) in explicit apply mode instead of rejecting non-`alter` lines.
+
+### Changed
+
+- **Versioning/docs:** bumped Rust workspace crates and current docs/install/readme references to `0.27.9`.
+
+## [0.27.8] - 2026-04-07
+
+### Fixed
+
+- **Shadow migration database quoting:** `qail migrate shadow` now correctly quotes hyphenated database names when creating/dropping shadow databases (for example `qail-engine-db_shadow`).
+
+### Changed
+
+- **Versioning/docs:** bumped Rust workspace crates and current docs/install/readme references to `0.27.8`.
+
+## [0.27.7] - 2026-04-04
+
+### Changed
+
+- **Gateway auth contract:** platform scope now requires the explicit `platform_admin=true` claim; legacy aliases (`qail_platform_admin`, `is_platform_admin`) are rejected.
+- **Migration delta scanner:** build scanner now understands migration deltas and keeps helper-scoped tenant filters in an explicit AND cage.
+- **Driver docs positioning:** `qail-pg` docs and examples are now framed around the driver-first/native AST path.
+- **Versioning/docs:** bumped Rust workspace crates and current docs/install/readme references to `0.27.7`.
+
+## [0.27.6] - 2026-03-31
+
+### Changed
+
+- **Versioning/docs:** bumped Rust workspace crates and docs/install/readme references to `0.27.6`.
+- **Release surface:** this patch release is non-breaking; no API contract changes versus `0.27.5`.
+
+## [0.27.5] - 2026-03-30
+
+### Changed
+
+- **Docs/search guidance:** current root and crate READMEs now explicitly mark the old symbolic pre-1.0 syntax (`get::users•...`) and historical macro examples as legacy, and point users to the native `Qail` AST/DSL path.
+- **Versioning/docs:** bumped Rust workspace crates and current docs references to `0.27.5`, including stale install snippets that still referenced `0.26.3`.

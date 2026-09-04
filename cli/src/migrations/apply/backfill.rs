@@ -455,3 +455,118 @@ async fn inspect_backfill_pk_kind(
             "Backfill PK column '{}.{}' not found in '{}' schema",
             table,
             pk_column,
+            schema
+        );
+    };
+
+    let typ = backfill_pk_type_from_information_schema(row).with_context(|| {
+        format!(
+            "Failed to read backfill PK '{}.{}' type metadata",
+            table, pk_column
+        )
+    })?;
+    classify_backfill_pk_type(&typ).with_context(|| {
+        format!(
+            "Unsupported backfill PK '{}.{}' type '{}'",
+            table, pk_column, typ
+        )
+    })
+}
+
+fn backfill_pk_type_from_information_schema(row: &qail_pg::PgRow) -> Result<String> {
+    let data_type = row
+        .get_string(0)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("missing information_schema.columns.data_type"))?;
+    let udt_name = row
+        .get_string(1)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let max_len = row.get_i64(2);
+
+    let normalized = data_type.to_ascii_lowercase();
+    if matches!(normalized.as_str(), "user-defined" | "array") && !udt_name.is_empty() {
+        return Ok(udt_name);
+    }
+    if matches!(normalized.as_str(), "character varying" | "character")
+        && let Some(max_len) = max_len
+    {
+        return Ok(format!("{}({})", normalized, max_len));
+    }
+    Ok(normalized)
+}
+
+async fn update_backfill_checkpoint(
+    pg: &mut qail_pg::PgDriver,
+    migration_version: &str,
+    pk_kind: BackfillPkKind,
+    rows_updated: i64,
+    last_pk_int: i64,
+    last_pk_text: Option<String>,
+) -> Result<()> {
+    let mut checkpoint_cmd = Qail::set("_qail_backfill_checkpoints")
+        .set_value("rows_processed", rows_updated)
+        .set_value("updated_at", qail_core::ast::builders::now())
+        .where_eq("migration_version", migration_version);
+    checkpoint_cmd = match pk_kind {
+        BackfillPkKind::Integer => checkpoint_cmd
+            .set_value("last_pk", last_pk_int)
+            .set_value("last_pk_text", Option::<String>::None),
+        BackfillPkKind::TextComparable => checkpoint_cmd
+            .set_value("last_pk", 0i64)
+            .set_value("last_pk_text", last_pk_text),
+    };
+
+    pg.execute(&checkpoint_cmd)
+        .await
+        .context("Failed to update backfill checkpoint")?;
+    Ok(())
+}
+
+pub(super) async fn run_chunked_backfill(
+    pg: &mut qail_pg::PgDriver,
+    migration_version: &str,
+    spec: &BackfillSpec,
+) -> Result<BackfillRun> {
+    ensure_backfill_checkpoint_table(pg).await?;
+    let pk_kind = inspect_backfill_pk_kind(pg, &spec.table, &spec.pk_column).await?;
+
+    let init_cmd = Qail::add("_qail_backfill_checkpoints")
+        .set_value("migration_version", migration_version)
+        .set_value("table_name", spec.table.as_str())
+        .set_value("pk_column", spec.pk_column.as_str())
+        .set_value("chunk_size", spec.chunk_size as i64)
+        .on_conflict_nothing(&["migration_version"]);
+    pg.execute(&init_cmd)
+        .await
+        .context("Failed to initialize backfill checkpoint")?;
+
+    let status_cmd = Qail::get("_qail_backfill_checkpoints")
+        .columns(["last_pk", "last_pk_text", "rows_processed", "finished_at"])
+        .where_eq("migration_version", migration_version)
+        .limit(1);
+    let status_rows = pg
+        .fetch_all(&status_cmd)
+        .await
+        .context("Failed to read backfill checkpoint")?;
+    let Some(status_row) = status_rows.first() else {
+        bail!(
+            "Backfill checkpoint row missing after init for '{}'",
+            migration_version
+        );
+    };
+
+    let mut last_pk_int = status_row.get_i64(0).unwrap_or(0);
+    let mut last_pk_text = status_row.get_string(1);
+    let mut rows_updated = status_row.get_i64(2).unwrap_or(0);
+    let already_finished = status_row.get_string(3).is_some();
+    if already_finished {
+        println!(
+            "{}",
+            format!(
+                "↳ backfill checkpoint already complete (rows={})",
+                rows_updated
+            )
+            .dimmed()
+        );
