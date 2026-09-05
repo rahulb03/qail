@@ -456,3 +456,118 @@ async fn live_postgres_storage_runtime_guarantees() {
         "future_booking_recovery",
         scheduler_now,
         10,
+    )
+    .await
+    .unwrap();
+    assert!(
+        future_claimed_again.is_empty(),
+        "claim TTL must be relative to the scheduler timestamp used for due selection"
+    );
+
+    let failing_query = qail_core::wire::encode_cmd_text(&Qail::get("bookings").limit(1));
+    let timeout_checkpoint_workflow = WorkflowDefinition::new("timeout_checkpoint_live")
+        .initial_state("active")
+        .transition(
+            "active",
+            "done",
+            vec![WorkflowStep::wait_or(
+                "vendor.accepted",
+                std::time::Duration::from_secs(0),
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "vendor_timeout", "customer.email"),
+                    WorkflowStep::Query {
+                        cmd_json: failing_query,
+                        store_as: None,
+                    },
+                    WorkflowStep::transition("expired"),
+                ],
+            )],
+        );
+    let mut timeout_checkpoint = WorkflowContext::new("wf-timeout-checkpoint-live", "active");
+    timeout_checkpoint.set(
+        "customer",
+        serde_json::json!({"email": "guest@example.com"}),
+    );
+    qail_workflow::run_workflow(
+        &executor,
+        &timeout_checkpoint_workflow,
+        &mut timeout_checkpoint,
+    )
+    .await
+    .unwrap();
+    let outcomes = timeout_due_workflows(
+        &executor,
+        &timeout_checkpoint_workflow,
+        Utc::now() + chrono::Duration::seconds(1),
+        10,
+        WorkflowRunOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].workflow_id, "wf-timeout-checkpoint-live");
+    assert!(
+        outcomes[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("live storage test does not execute app queries")),
+        "timeout fallback query failure must be recorded, got {outcomes:?}"
+    );
+    let due_after_checkpoint = WorkflowExecutor::load_due_workflow_timeouts(
+        &executor,
+        "timeout_checkpoint_live",
+        Utc::now() + chrono::Duration::seconds(2),
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        due_after_checkpoint,
+        vec!["wf-timeout-checkpoint-live".to_string()],
+        "timeout fallback checkpoints must remain visible to the due-timeout scheduler"
+    );
+
+    let zero_ttl_executor = PgWorkflowExecutor::new(
+        NoopExecutor,
+        executor
+            .store()
+            .clone()
+            .with_timeout_claim_ttl(std::time::Duration::ZERO),
+    );
+    assert_error_contains(
+        WorkflowExecutor::load_due_workflow_timeouts(
+            &zero_ttl_executor,
+            "booking_recovery",
+            Utc::now(),
+            10,
+        )
+        .await,
+        "claim TTL",
+    );
+}
+
+#[tokio::test]
+async fn live_postgres_pool_storage_runtime_guarantees() {
+    let Ok(database_url) = std::env::var("QAIL_WORKFLOW_PG_DATABASE_URL") else {
+        eprintln!("skipping live test; QAIL_WORKFLOW_PG_DATABASE_URL is not set");
+        return;
+    };
+
+    let suffix = Utc::now()
+        .timestamp_nanos_opt()
+        .expect("timestamp should fit");
+    let tables = PgWorkflowTables {
+        states: format!("qail_workflow_pool_states_{suffix}"),
+        leases: format!("qail_workflow_pool_leases_{suffix}"),
+        operations: format!("qail_workflow_pool_operations_{suffix}"),
+        side_effects: format!("qail_workflow_pool_side_effects_{suffix}"),
+    };
+    let pool = PgPool::connect(
+        PoolConfig::from_url(&database_url)
+            .unwrap()
+            .max_connections(4)
+            .min_connections(0),
+    )
+    .await
+    .unwrap();
+    let store = PgWorkflowStore::from_pool(pool).with_tables(tables.clone());
