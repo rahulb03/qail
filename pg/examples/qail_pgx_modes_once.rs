@@ -1049,3 +1049,120 @@ async fn run_pool10_mode(
         tasks.spawn(async move {
             let mut local_err: Option<String> = None;
             let mut measured = BatchStats::default();
+            let mut stmt: Option<PreparedStatement> = None;
+            let mut pooled = match pool.acquire_system().await {
+                Ok(pooled) => Some(pooled),
+                Err(e) => {
+                    local_err = Some(e.to_string());
+                    None
+                }
+            };
+
+            if let Some(pooled) = pooled.as_mut() {
+                let warmup_result = async {
+                    let conn = pooled.get_mut().map_err(|e| e.to_string())?;
+                    if statement_mode == StatementMode::Prepared {
+                        stmt = Some(conn.prepare(spec.sql).await.map_err(|e| e.to_string())?);
+                    }
+                    let warmup = run_single_iteration(
+                        conn,
+                        spec.sql,
+                        stmt.as_ref(),
+                        &params,
+                        spec.result_mode,
+                        statement_mode,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    if warmup.completed != params.len() {
+                        return Err(format!(
+                            "warmup completed {} queries, expected {}",
+                            warmup.completed,
+                            params.len()
+                        ));
+                    }
+                    Ok::<(), String>(())
+                }
+                .await;
+
+                if let Err(err) = warmup_result {
+                    local_err = Some(err);
+                }
+            }
+
+            start_barrier.wait().await;
+
+            if local_err.is_none()
+                && let Some(pooled) = pooled.as_mut()
+            {
+                let measured_result = async {
+                    let conn = pooled.get_mut().map_err(|e| e.to_string())?;
+
+                    for _ in 0..spec.iterations {
+                        let stats = run_single_iteration(
+                            conn,
+                            spec.sql,
+                            stmt.as_ref(),
+                            &params,
+                            spec.result_mode,
+                            statement_mode,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                        if stats.completed != params.len() {
+                            return Err(format!(
+                                "run completed {} queries, expected {}",
+                                stats.completed,
+                                params.len()
+                            ));
+                        }
+                        measured.add(stats);
+                    }
+
+                    Ok::<(), String>(())
+                }
+                .await;
+
+                if let Err(err) = measured_result {
+                    local_err = Some(err);
+                }
+            }
+
+            end_barrier.wait().await;
+
+            if let Some(pooled) = pooled {
+                pooled.release().await;
+            }
+
+            match local_err {
+                Some(err) => Err(err),
+                None => Ok::<BatchStats, String>(measured),
+            }
+        });
+    }
+
+    start_barrier.wait().await;
+    let start = Instant::now();
+    end_barrier.wait().await;
+    let elapsed = start.elapsed();
+
+    let mut aggregate = BatchStats::default();
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Ok(stats)) => aggregate.add(stats),
+            Ok(Err(e)) => return Err(e.into()),
+            Err(e) => return Err(e.to_string().into()),
+        }
+    }
+
+    Ok(make_benchmark_result(aggregate, elapsed))
+}
+
+fn consume_scalar_value(value: Option<&[u8]>, stats: &mut BatchStats) {
+    stats.rows += 1;
+    if let Some(value) = value {
+        stats.bytes += value.len();
+        let parsed = std::str::from_utf8(value)
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(value.len() as i64);

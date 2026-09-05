@@ -678,3 +678,139 @@ table inv {
 trigger t_closure on inv after update execute capture('closure')
 "#;
         let err = parse_qail_to_commands_strict(input)
+            .expect_err("trigger arguments must not be dropped")
+            .to_string();
+        assert!(
+            err.contains("does not support trigger function arguments yet (trigger 't_closure')"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_supports_schema_objects() {
+        let input = r#"
+extension "uuid-ossp"
+enum status { active, inactive }
+sequence order_seq { start 1000 increment 1 }
+
+table users {
+  id uuid primary_key
+  tenant_id uuid not_null
+  status status not_null
+}
+
+view active_users $$ SELECT id FROM users WHERE status = 'active' $$
+function set_updated_at() returns trigger language plpgsql $$ BEGIN RETURN NEW; END; $$
+trigger trg_users_updated on users before update execute set_updated_at
+policy users_isolation on users for select
+  using $$ tenant_id = current_setting('app.current_tenant_id')::uuid $$
+grant select on users to app_role
+revoke insert on users from app_role
+comment on users "User accounts"
+"#;
+
+        let cmds =
+            parse_qail_to_commands_strict(input).expect("schema objects should compile strictly");
+
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c.action, qail_core::ast::Action::CreateExtension)),
+            "should include CREATE EXTENSION"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c.action, qail_core::ast::Action::CreateEnum)),
+            "should include CREATE ENUM"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c.action, qail_core::ast::Action::CreateSequence)),
+            "should include CREATE SEQUENCE"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c.action, qail_core::ast::Action::CreateView)),
+            "should include CREATE VIEW"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c.action, qail_core::ast::Action::CreateFunction)),
+            "should include CREATE FUNCTION"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c.action, qail_core::ast::Action::CreateTrigger)),
+            "should include CREATE TRIGGER"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c.action, qail_core::ast::Action::CreatePolicy)),
+            "should include CREATE POLICY"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c.action, qail_core::ast::Action::CommentOn)),
+            "should include COMMENT ON"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c.action, qail_core::ast::Action::Grant)),
+            "should include GRANT"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c.action, qail_core::ast::Action::Revoke)),
+            "should include REVOKE"
+        );
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_supports_extended_drop_hints() {
+        let input = r#"
+drop view active_users
+drop materialized view booking_stats
+drop extension pgcrypto
+drop sequence order_seq
+drop enum status
+drop function set_updated_at
+drop function price_quote(numeric(12,2), text[])
+drop trigger users.trg_users_updated
+drop policy users_isolation on users
+"#;
+
+        let cmds =
+            parse_qail_to_commands_strict(input).expect("extended drop hints should compile");
+        assert_eq!(cmds.len(), 9);
+        assert!(matches!(cmds[0].action, qail_core::ast::Action::DropView));
+        assert!(matches!(
+            cmds[1].action,
+            qail_core::ast::Action::DropMaterializedView
+        ));
+        assert!(matches!(
+            cmds[2].action,
+            qail_core::ast::Action::DropExtension
+        ));
+        assert!(matches!(
+            cmds[3].action,
+            qail_core::ast::Action::DropSequence
+        ));
+        assert!(matches!(cmds[4].action, qail_core::ast::Action::DropEnum));
+        assert!(matches!(
+            cmds[5].action,
+            qail_core::ast::Action::DropFunction
+        ));
+        assert!(matches!(
+            cmds[6].action,
+            qail_core::ast::Action::DropFunction
+        ));
+        assert_eq!(cmds[6].table, "price_quote");
+        assert_eq!(
+            cmds[6].payload.as_deref(),
+            Some("price_quote(numeric(12,2), text[])")
+        );
+        assert!(matches!(
+            cmds[7].action,
+            qail_core::ast::Action::DropTrigger
+        ));
+        assert_eq!(cmds[7].table, "users.trg_users_updated");
+        assert!(matches!(cmds[8].action, qail_core::ast::Action::DropPolicy));
