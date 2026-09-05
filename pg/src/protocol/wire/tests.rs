@@ -449,3 +449,116 @@ fn decode_row_description_single_field() {
         _ => panic!("Expected RowDescription"),
     }
 }
+
+#[test]
+fn decode_row_description_with_trailing_bytes_returns_error() {
+    let mut payload = 0i16.to_be_bytes().to_vec();
+    payload.push(0xAA);
+    let buf = wire_msg(b'T', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("trailing")
+    );
+}
+
+#[test]
+fn decode_row_description_invalid_format_code_returns_error() {
+    let mut payload = 1i16.to_be_bytes().to_vec();
+    payload.extend_from_slice(b"id\0"); // name
+    payload.extend_from_slice(&0u32.to_be_bytes()); // table_oid
+    payload.extend_from_slice(&0i16.to_be_bytes()); // column_attr
+    payload.extend_from_slice(&23u32.to_be_bytes()); // type_oid
+    payload.extend_from_slice(&4i16.to_be_bytes()); // type_size
+    payload.extend_from_slice(&(-1i32).to_be_bytes()); // type_modifier
+    payload.extend_from_slice(&7i16.to_be_bytes()); // invalid format
+    let buf = wire_msg(b'T', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("invalid format code")
+    );
+}
+
+// ========== BackendKeyData tests ==========
+
+#[test]
+fn decode_backend_key_data() {
+    let mut payload = 42i32.to_be_bytes().to_vec();
+    payload.extend_from_slice(&99i32.to_be_bytes());
+    let buf = wire_msg(b'K', &payload);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    match msg {
+        BackendMessage::BackendKeyData {
+            process_id,
+            secret_key,
+        } => {
+            assert_eq!(process_id, 42);
+            assert_eq!(secret_key, 99i32.to_be_bytes());
+        }
+        _ => panic!("Expected BackendKeyData"),
+    }
+}
+
+#[test]
+fn decode_backend_key_too_short() {
+    let buf = wire_msg(b'K', &[0, 0, 0, 42]); // only 4 bytes, need 8
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("too short")
+    );
+}
+
+#[test]
+fn decode_backend_key_rejects_non_positive_process_id() {
+    let mut zero_pid = 0i32.to_be_bytes().to_vec();
+    zero_pid.extend_from_slice(&99i32.to_be_bytes());
+    assert!(
+        BackendMessage::decode(&wire_msg(b'K', &zero_pid))
+            .unwrap_err()
+            .contains("invalid process id")
+    );
+
+    let mut negative_pid = (-7i32).to_be_bytes().to_vec();
+    negative_pid.extend_from_slice(&99i32.to_be_bytes());
+    assert!(
+        BackendMessage::decode(&wire_msg(b'K', &negative_pid))
+            .unwrap_err()
+            .contains("invalid process id")
+    );
+}
+
+#[test]
+fn decode_backend_key_extended_secret_key() {
+    let mut payload = 7i32.to_be_bytes().to_vec();
+    payload.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55]);
+    let buf = wire_msg(b'K', &payload);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    match msg {
+        BackendMessage::BackendKeyData {
+            process_id,
+            secret_key,
+        } => {
+            assert_eq!(process_id, 7);
+            assert_eq!(secret_key, vec![0x11, 0x22, 0x33, 0x44, 0x55]);
+        }
+        _ => panic!("Expected BackendKeyData"),
+    }
+}
+
+#[test]
+fn decode_backend_key_secret_key_too_small_or_too_large() {
+    let mut too_small = 1i32.to_be_bytes().to_vec();
+    too_small.extend_from_slice(&[0xAA, 0xBB, 0xCC]); // 3 bytes
+    let err_small = BackendMessage::decode(&wire_msg(b'K', &too_small)).unwrap_err();
+    assert!(err_small.contains("too short") || err_small.contains("invalid secret key length"));
+
+    let mut too_large = 1i32.to_be_bytes().to_vec();
+    too_large.extend_from_slice(&vec![0u8; 257]); // >256
+    let err_large = BackendMessage::decode(&wire_msg(b'K', &too_large)).unwrap_err();
+    assert!(err_large.contains("invalid secret key length"));
+}
+
+// ========== NegotiateProtocolVersion tests ==========
+

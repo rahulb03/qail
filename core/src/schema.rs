@@ -463,3 +463,119 @@ table comments {
         }
     }
 
+    #[test]
+    fn test_join_on_returns_error_when_no_relation() {
+        use crate::Qail;
+        let _guard = RELATION_TEST_LOCK.lock().expect("relation test lock");
+
+        {
+            let mut reg = super::RUNTIME_RELATIONS.write().unwrap();
+            *reg = RelationRegistry::new();
+        }
+
+        let err = Qail::get("users")
+            .join_on("nonexistent")
+            .expect_err("missing relation should error");
+        assert!(err.to_string().contains("No relation found"));
+    }
+
+    #[test]
+    fn test_from_qail_schema_supports_brace_table_blocks() {
+        let qail = r#"
+table users {
+    id uuid not null
+    email varchar
+}
+"#;
+        let schema = Schema::from_qail_schema(qail).expect("brace-style schema should parse");
+        assert_eq!(schema.tables.len(), 1);
+        assert_eq!(schema.tables[0].name, "users");
+        assert_eq!(schema.tables[0].columns.len(), 2);
+    }
+
+    #[test]
+    fn test_from_qail_schema_errors_on_malformed_column_line() {
+        let qail = r#"
+table users (
+    id uuid not null,
+    email,
+)
+"#;
+        let err = Schema::from_qail_schema(qail).expect_err("malformed column should error");
+        assert!(err.contains("Invalid column line"));
+        assert!(err.contains("users"));
+    }
+
+    #[test]
+    fn test_from_qail_schema_ignores_hash_and_inline_comments() {
+        let qail = r#"
+# top-level comment
+table users { -- inline table comment
+    id uuid not null, # id comment
+    # line comment inside table
+    email varchar -- email comment
+}
+"#;
+        let schema = Schema::from_qail_schema(qail).expect("schema with comments should parse");
+        assert_eq!(schema.tables.len(), 1);
+        assert_eq!(schema.tables[0].name, "users");
+        assert_eq!(schema.tables[0].columns.len(), 2);
+        assert_eq!(schema.tables[0].columns[0].name, "id");
+        assert_eq!(schema.tables[0].columns[1].name, "email");
+    }
+
+    #[test]
+    fn test_schema_comment_stripping_ignores_markers_inside_quotes() {
+        assert_eq!(
+            super::strip_schema_comments(r#"name text default 'a--b#c' -- real comment"#),
+            r#"name text default 'a--b#c'"#
+        );
+        assert_eq!(
+            super::strip_schema_comments(r#"name text default "a--b#c" # real comment"#),
+            r#"name text default "a--b#c""#
+        );
+    }
+
+    #[test]
+    fn test_replace_schema_relations_replaces_registry_state() {
+        use std::fs;
+        let _guard = RELATION_TEST_LOCK.lock().expect("relation test lock");
+
+        // Ensure clean global state for this test.
+        {
+            let mut reg = super::RUNTIME_RELATIONS.write().expect("registry lock");
+            *reg = RelationRegistry::new();
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "qail_schema_relations_reload_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).expect("mkdir temp");
+
+        let schema_with_fk = base.join("schema_with_fk.qail");
+        fs::write(
+            &schema_with_fk,
+            r#"
+table users {
+    id UUID primary_key
+}
+table posts {
+    id UUID primary_key
+    user_id UUID ref:users.id
+}
+"#,
+        )
+        .expect("write schema 1");
+
+        let schema_without_fk = base.join("schema_without_fk.qail");
+        fs::write(
+            &schema_without_fk,
+            r#"
+table users {
+    id UUID primary_key
+}
+table posts {
