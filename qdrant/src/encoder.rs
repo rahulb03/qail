@@ -1213,3 +1213,247 @@ pub fn encode_upsert_proto(
     }
 
     Ok(())
+}
+
+/// Encode a single PointStruct (with payload support).
+fn encode_point_struct(buf: &mut BytesMut, point: &crate::Point) -> QdrantResult<()> {
+    // We need to encode into a temp buffer first to get length,
+    // since PointStruct is length-delimited
+    let mut point_buf = BytesMut::with_capacity(point.vector.len() * 4 + 64);
+
+    // Field 1: id (PointId oneof)
+    encode_point_id_field(&mut point_buf, &point.id);
+
+    // Field 3: payload (map<string, Value>)
+    if !point.payload.is_empty() {
+        encode_payload_map(&mut point_buf, &point.payload)?;
+    }
+
+    // Field 4: vectors (Vectors -> Vector)
+    let vector_bytes_len = point.vector.len() * 4;
+    let vector_inner_len = 1 + varint_len(vector_bytes_len as u64) + vector_bytes_len;
+    let vectors_len = 1 + varint_len(vector_inner_len as u64) + vector_inner_len;
+
+    point_buf.put_u8(POINT_VECTORS);
+    encode_varint(&mut point_buf, vectors_len);
+    point_buf.put_u8(0x0A); // Vectors.vector (field 1)
+    encode_varint(&mut point_buf, vector_inner_len);
+    point_buf.put_u8(0x0A); // Vector.data (field 1, packed floats)
+    encode_varint(&mut point_buf, vector_bytes_len);
+    extend_f32_le_slice(&mut point_buf, &point.vector);
+
+    // Write to main buffer with length prefix
+    buf.put_u8(UPSERT_POINTS);
+    encode_varint(buf, point_buf.len());
+    buf.extend_from_slice(&point_buf);
+    Ok(())
+}
+
+/// Encode a PointId into a buffer as field 1 of PointStruct.
+fn encode_point_id_field(buf: &mut BytesMut, id: &crate::PointId) {
+    let id_buf = encode_point_id_message(id);
+    buf.put_u8(POINT_ID);
+    encode_varint(buf, id_buf.len());
+    buf.extend_from_slice(&id_buf);
+}
+
+/// Encode a payload map as protobuf map<string, Value>.
+///
+/// Protobuf maps are encoded as repeated field with key-value pair messages.
+fn encode_payload_map(buf: &mut BytesMut, payload: &crate::point::Payload) -> QdrantResult<()> {
+    for (key, value) in payload {
+        ensure_payload_key(key)?;
+        let mut entry_buf = BytesMut::with_capacity(key.len() + 32);
+
+        // Map entry field 1: key (string)
+        entry_buf.put_u8(0x0A);
+        encode_varint(&mut entry_buf, key.len());
+        entry_buf.extend_from_slice(key.as_bytes());
+
+        // Map entry field 2: value (Value message)
+        let value_buf = encode_payload_value(value)?;
+        entry_buf.put_u8(0x12);
+        encode_varint(&mut entry_buf, value_buf.len());
+        entry_buf.extend_from_slice(&value_buf);
+
+        // Write map entry as field 3 of PointStruct (payload)
+        buf.put_u8(POINT_PAYLOAD);
+        encode_varint(buf, entry_buf.len());
+        buf.extend_from_slice(&entry_buf);
+    }
+    Ok(())
+}
+
+/// Encode a single PayloadValue to protobuf Value message.
+///
+/// ```text
+/// message Value {
+///   oneof kind {
+///     NullValue null_value = 1;
+///     double double_value = 2;
+///     int64 integer_value = 3;
+///     string string_value = 4;
+///     bool bool_value = 5;
+///     Struct struct_value = 6;
+///     ListValue list_value = 7;
+///   }
+/// }
+/// ```
+fn encode_payload_value(value: &crate::point::PayloadValue) -> QdrantResult<BytesMut> {
+    use crate::point::PayloadValue;
+    let mut buf = BytesMut::with_capacity(32);
+
+    match value {
+        PayloadValue::Null => {
+            // field 1: null_value (enum, always 0)
+            buf.put_u8(0x08);
+            buf.put_u8(0x00);
+        }
+        PayloadValue::Float(f) => {
+            ensure_f64_finite(*f, "payload float")?;
+            // field 2: double_value (double, wire type 1 = fixed64)
+            buf.put_u8(0x11); // (2 << 3) | 1 = 0x11
+            buf.put_f64_le(*f);
+        }
+        PayloadValue::Integer(n) => {
+            // field 3: integer_value (int64, wire type 0 = varint)
+            buf.put_u8(0x18); // (3 << 3) | 0 = 0x18
+            encode_varint_u64(&mut buf, *n as u64);
+        }
+        PayloadValue::String(s) => {
+            // field 4: string_value (string, wire type 2 = len-delimited)
+            buf.put_u8(0x22); // (4 << 3) | 2 = 0x22
+            encode_varint(&mut buf, s.len());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        PayloadValue::Bool(b) => {
+            // field 5: bool_value (bool, wire type 0 = varint)
+            buf.put_u8(0x28); // (5 << 3) | 0 = 0x28
+            buf.put_u8(if *b { 1 } else { 0 });
+        }
+        PayloadValue::List(items) => {
+            // field 7: list_value (ListValue message)
+            let mut list_buf = BytesMut::with_capacity(items.len() * 16);
+            for item in items {
+                let val_buf = encode_payload_value(item)?;
+                // ListValue.values (field 1, repeated Value)
+                list_buf.put_u8(0x0A);
+                encode_varint(&mut list_buf, val_buf.len());
+                list_buf.extend_from_slice(&val_buf);
+            }
+            buf.put_u8(0x3A); // (7 << 3) | 2 = 0x3A
+            encode_varint(&mut buf, list_buf.len());
+            buf.extend_from_slice(&list_buf);
+        }
+        PayloadValue::Object(map) => {
+            // field 6: struct_value (Struct message)
+            // Struct.fields is map<string, Value> → repeated MapEntry
+            let mut struct_buf = BytesMut::with_capacity(map.len() * 32);
+            for (k, v) in map {
+                ensure_payload_key(k)?;
+                let val_buf = encode_payload_value(v)?;
+                let mut entry_buf = BytesMut::with_capacity(k.len() + val_buf.len() + 8);
+                // key (field 1)
+                entry_buf.put_u8(0x0A);
+                encode_varint(&mut entry_buf, k.len());
+                entry_buf.extend_from_slice(k.as_bytes());
+                // value (field 2)
+                entry_buf.put_u8(0x12);
+                encode_varint(&mut entry_buf, val_buf.len());
+                entry_buf.extend_from_slice(&val_buf);
+                // Struct.fields (field 1, repeated)
+                struct_buf.put_u8(0x0A);
+                encode_varint(&mut struct_buf, entry_buf.len());
+                struct_buf.extend_from_slice(&entry_buf);
+            }
+            buf.put_u8(0x32); // (6 << 3) | 2 = 0x32
+            encode_varint(&mut buf, struct_buf.len());
+            buf.extend_from_slice(&struct_buf);
+        }
+    }
+
+    Ok(buf)
+}
+
+// ============================================================================
+// GetPoints Encoder
+// ============================================================================
+
+/// Encode a GetPoints request to protobuf wire format.
+///
+/// ```text
+/// message GetPoints {
+///   string collection_name = 1;
+///   repeated PointId ids = 2;
+///   WithPayloadSelector with_payload = 4;
+///   WithVectorsSelector with_vectors = 5;
+/// }
+/// ```
+pub fn encode_get_points_proto(
+    buf: &mut BytesMut,
+    collection: &str,
+    ids: &[crate::PointId],
+    with_vectors: bool,
+) -> QdrantResult<()> {
+    ensure_collection_name(collection)?;
+    ensure_point_ids(ids, "get")?;
+
+    buf.clear();
+
+    // Field 1: collection_name
+    buf.put_u8(0x0A);
+    encode_varint(buf, collection.len());
+    buf.extend_from_slice(collection.as_bytes());
+
+    // Field 2: ids (repeated PointId)
+    for id in ids {
+        let id_buf = encode_point_id_message(id);
+        buf.put_u8(0x12); // field 2, wire LEN
+        encode_varint(buf, id_buf.len());
+        buf.extend_from_slice(&id_buf);
+    }
+
+    // Field 4: with_payload = true
+    buf.put_u8(0x22); // (4 << 3) | 2 = 0x22
+    encode_varint(buf, 2);
+    buf.put_u8(0x08); // enable = true
+    buf.put_u8(0x01);
+
+    // Field 5: with_vectors
+    if with_vectors {
+        buf.put_u8(0x2A); // (5 << 3) | 2 = 0x2A
+        encode_varint(buf, 2);
+        buf.put_u8(0x08); // enable = true
+        buf.put_u8(0x01);
+    }
+    Ok(())
+}
+
+// ============================================================================
+// ScrollPoints Encoder
+// ============================================================================
+
+/// Encode a ScrollPoints request to protobuf wire format.
+///
+/// ```text
+/// message ScrollPoints {
+///   string collection_name = 1;
+///   Filter filter = 2;
+///   optional PointId offset = 3;
+///   uint32 limit = 4;
+///   WithPayloadSelector with_payload = 6;
+///   WithVectorsSelector with_vectors = 7;
+/// }
+/// ```
+pub fn encode_scroll_points_proto(
+    buf: &mut BytesMut,
+    collection: &str,
+    limit: u32,
+    offset: Option<&crate::PointId>,
+    with_vectors: bool,
+) -> QdrantResult<()> {
+    ensure_collection_name(collection)?;
+    ensure_scroll_limit(limit)?;
+    if let Some(id) = offset {
+        ensure_point_id(id, "scroll offset")?;
+    }
