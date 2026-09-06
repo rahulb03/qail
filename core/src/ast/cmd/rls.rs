@@ -1612,3 +1612,326 @@ impl Qail {
         if let Some(source_col) = source_col {
             merge.on.push(Condition {
                 left: Expr::Named(target_col),
+                op: Operator::Eq,
+                value: Value::Column(source_col),
+                is_array_unnest: false,
+            });
+        }
+    }
+
+    fn scope_merge_clause_conditions(
+        &mut self,
+        tenant_col: &str,
+        target_condition: Condition,
+        source_condition: Option<Condition>,
+    ) {
+        let Some(merge) = &mut self.merge else {
+            return;
+        };
+
+        for clause in &mut merge.clauses {
+            clause
+                .condition
+                .retain(|cond| !condition_references_tenant_column(cond, tenant_col));
+
+            match clause.match_kind {
+                MergeMatchKind::Matched | MergeMatchKind::NotMatchedBySource => {
+                    clause.condition.push(target_condition.clone());
+                }
+                MergeMatchKind::NotMatchedByTarget => {
+                    if let Some(condition) = &source_condition {
+                        clause.condition.push(condition.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn scope_merge_insert_value(
+        &mut self,
+        tenant_col: &str,
+        tenant_expr: Expr,
+    ) -> QailBuildResult<()> {
+        let Some(merge) = &mut self.merge else {
+            return Ok(());
+        };
+
+        for clause in &mut merge.clauses {
+            let MergeAction::Insert {
+                columns,
+                values,
+                overriding,
+                default_values,
+            } = &mut clause.action
+            else {
+                continue;
+            };
+
+            if *overriding == Some(OverridingKind::UserValue) {
+                return Err(QailBuildError::RlsMergeOverridingUserValueDenied {
+                    table: self.table.clone(),
+                    tenant_column: tenant_col.to_string(),
+                });
+            }
+
+            if *default_values {
+                // `DEFAULT VALUES` and `(tenant) VALUES (stamp)` produce the same
+                // row apart from the stamp. A malformed arm (columns or values
+                // present) stays as is so both emitters reject it.
+                if columns.is_empty() && values.is_empty() {
+                    *default_values = false;
+                    columns.push(tenant_col.to_string());
+                    values.push(tenant_expr.clone());
+                }
+                continue;
+            }
+
+            if columns.is_empty() {
+                return Err(QailBuildError::RlsInsertRequiresExplicitColumns {
+                    table: self.table.clone(),
+                    tenant_column: tenant_col.to_string(),
+                });
+            }
+
+            if let Some(pos) = columns
+                .iter()
+                .position(|col| normalize_ident(col) == normalize_ident(tenant_col))
+            {
+                if let Some(value) = values.get_mut(pos) {
+                    *value = tenant_expr.clone();
+                } else {
+                    values.push(tenant_expr.clone());
+                }
+            } else {
+                columns.push(tenant_col.to_string());
+                values.push(tenant_expr.clone());
+            }
+        }
+
+        Ok(())
+    }
+
+    fn reject_merge_tenant_update_mutation(&self, tenant_col: &str) -> QailBuildResult<()> {
+        let assigns_tenant = self
+            .merge
+            .as_ref()
+            .is_some_and(|merge| {
+                merge.clauses.iter().any(|clause| {
+                    matches!(&clause.action, MergeAction::Update { assignments }
+                        if assignments
+                            .iter()
+                            .any(|(column, _)| normalize_ident(column) == normalize_ident(tenant_col)))
+                })
+            });
+
+        if assigns_tenant {
+            return Err(QailBuildError::RlsTenantColumnMutationDenied {
+                table: self.table.clone(),
+                tenant_column: tenant_col.to_string(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::JoinKind;
+    use crate::transpiler::ToSql;
+
+    // Each test uses a UNIQUE table name to avoid parallel-test interference
+    // on the global registries.
+    //
+    // Registration goes through the application-boundary API so the process
+    // is sealed `Initialized` the only way production can be: with at least
+    // one table registered. The low-level `register_*` helpers are
+    // mode-neutral and would leave `with_rls` at `RlsRegistryUninitialized`.
+
+    fn seal_tenant_table(table: &str, column: &str) {
+        crate::rls::init_scope_registries_from_tables(&[(table, column)], &[])
+            .expect("boundary registration");
+    }
+
+    fn seal_owner_table(table: &str, column: &str) {
+        crate::rls::init_scope_registries_from_tables(&[], &[(table, column)])
+            .expect("boundary registration");
+    }
+
+    /// `with_rls` on an unregistered table must be a no-op ONLY once the
+    /// process is sealed `Initialized` by a real registration.
+    fn ensure_initialized() {
+        seal_tenant_table("_rls_tests_sentinel", "tenant_id");
+    }
+
+    // ── Owner scope + fail-closed ────────────────────────────────────
+
+    #[test]
+    fn owner_scope_injects_user_filter_on_get() {
+        seal_owner_table("_rls_owner_listings", "seller_id");
+        let ctx = RlsContext::user("u-1");
+        let sql = Qail::get("_rls_owner_listings")
+            .with_rls(&ctx)
+            .expect("owner scope applies")
+            .to_sql();
+        assert!(sql.contains("seller_id = 'u-1'"), "{sql}");
+    }
+
+    #[test]
+    fn owner_scope_sets_payload_on_add_and_filters_set() {
+        seal_owner_table("_rls_owner_posts", "author_id");
+        let ctx = RlsContext::user("u-9");
+        let add = Qail::add("_rls_owner_posts")
+            .set_value("title", "hi")
+            .with_rls(&ctx)
+            .expect("add scoped")
+            .to_sql();
+        assert!(add.contains("'u-9'"), "{add}");
+
+        let set = Qail::set("_rls_owner_posts")
+            .set_value("title", "edited")
+            .with_rls(&ctx)
+            .expect("set scoped")
+            .to_sql();
+        assert!(set.contains("author_id = 'u-9'"), "{set}");
+
+        let err = Qail::set("_rls_owner_posts")
+            .set_value("author_id", "someone-else")
+            .with_rls(&ctx)
+            .expect_err("owner column mutation must be refused");
+        assert!(matches!(
+            err,
+            QailBuildError::RlsTenantColumnMutationDenied { .. }
+        ));
+    }
+
+    #[test]
+    fn tenant_and_owner_scopes_are_anded() {
+        seal_tenant_table("_rls_both_notes", "tenant_id");
+        seal_owner_table("_rls_both_notes", "user_id");
+        let ctx = RlsContext::tenant("t-1").with_user("u-1");
+        let sql = Qail::get("_rls_both_notes")
+            .with_rls(&ctx)
+            .expect("both scopes apply")
+            .to_sql();
+        assert!(sql.contains("tenant_id = 't-1'"), "{sql}");
+        assert!(sql.contains("user_id = 'u-1'"), "{sql}");
+        assert!(sql.contains(" AND "), "{sql}");
+    }
+
+    #[test]
+    fn registered_tenant_table_fails_closed_without_tenant() {
+        seal_tenant_table("_rls_fc_orders", "tenant_id");
+        let err = Qail::get("_rls_fc_orders")
+            .with_rls(&RlsContext::user("u-1"))
+            .expect_err("user-only context on a tenant table must not silently run unscoped");
+        assert!(
+            matches!(
+                &err,
+                QailBuildError::RlsScopeMissing {
+                    scope: "tenant",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let err = Qail::get("_rls_fc_orders")
+            .with_rls(&RlsContext::empty())
+            .expect_err("empty context must fail closed");
+        assert!(matches!(err, QailBuildError::RlsScopeMissing { .. }));
+    }
+
+    #[test]
+    fn registry_lookup_failure_maps_to_registry_unavailable_not_unscoped() {
+        // The process registries cannot be poisoned here without breaking
+        // sibling tests, so feed the mapping layer a real registry Err (the
+        // lock-level poison tests in rls::tests prove lookups produce one).
+        assert!(
+            matches!(super::tenant_column_for("_rls_probe_unreachable"), Ok(None)),
+            "healthy registry → unregistered"
+        );
+
+        let mapped =
+            super::map_registry_lookup("orders", Err("tenant registry lock poisoned".to_string()))
+                .expect_err("registry Err must never become Ok(None)");
+        match mapped {
+            QailBuildError::RlsRegistryUnavailable { table, reason } => {
+                assert_eq!(table, "orders");
+                assert!(reason.contains("poisoned"), "{reason}");
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+        assert_eq!(
+            super::map_registry_lookup("orders", Ok(Some("tenant_id".into()))).unwrap(),
+            Some("tenant_id".to_string())
+        );
+    }
+
+    #[test]
+    fn registered_owner_table_fails_closed_without_user() {
+        seal_owner_table("_rls_fc_listings", "seller_id");
+        let err = Qail::get("_rls_fc_listings")
+            .with_rls(&RlsContext::tenant("t-1"))
+            .expect_err("tenant-only context on an owner table must fail closed");
+        assert!(
+            matches!(&err, QailBuildError::RlsScopeMissing { scope: "user", .. }),
+            "{err:?}"
+        );
+        assert!(
+            Qail::get("_rls_fc_listings")
+                .with_rls(&RlsContext::global())
+                .is_err(),
+            "global context carries no user"
+        );
+    }
+
+    #[test]
+    fn owner_scope_rejects_merge_explicitly() {
+        seal_owner_table("_rls_owner_merge", "owner_id");
+        let ctx = RlsContext::user("u-1");
+        let err = Qail::merge_into("_rls_owner_merge")
+            .with_rls(&ctx)
+            .expect_err("owner-scoped merge is unsupported, not silently unscoped");
+        assert!(matches!(
+            err,
+            QailBuildError::RlsOwnerMergeUnsupported { .. }
+        ));
+    }
+
+    #[test]
+    fn unregistered_table_with_user_only_context_stays_no_op() {
+        ensure_initialized();
+        let ctx = RlsContext::user("u-1");
+        let sql = Qail::get("_rls_unregistered_reference")
+            .with_rls(&ctx)
+            .expect("no registry entry → untouched")
+            .to_sql();
+        assert!(!sql.contains("WHERE"), "{sql}");
+    }
+
+    #[test]
+    fn super_admin_bypasses_owner_scope() {
+        seal_owner_table("_rls_owner_admin", "seller_id");
+        let token = crate::rls::SuperAdminToken::for_system_process("owner_test");
+        let sql = Qail::get("_rls_owner_admin")
+            .with_rls(&RlsContext::super_admin(token))
+            .expect("bypass")
+            .to_sql();
+        assert!(!sql.contains("seller_id"), "{sql}");
+    }
+
+    // ── Nested / joined / upsert coverage ───────────────────────────
+
+    #[test]
+    fn owner_table_inside_cte_is_scoped_even_when_outer_is_unregistered() {
+        seal_owner_table("_rls_cte_inner_listings", "seller_id");
+        let ctx = RlsContext::user("u-1");
+        let inner = Qail::get("_rls_cte_inner_listings");
+        let sql = Qail::get("mine")
+            .with("mine", inner)
+            .with_rls(&ctx)
+            .expect("outer unregistered, inner owner table must still be scoped")
+            .to_sql();
+        assert!(sql.contains("seller_id = 'u-1'"), "{sql}");
+    }
