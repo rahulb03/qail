@@ -470,3 +470,121 @@ impl PgEncoder {
         Self::encode_extended_query_with_formats(sql, params, Self::FORMAT_TEXT, result_format)
     }
 
+    /// Encode a complete extended query pipeline with explicit parameter and result formats.
+    ///
+    /// `param_format` / `result_format` are PostgreSQL wire format codes:
+    /// `0 = text`, `1 = binary`.
+    pub fn encode_extended_query_with_formats(
+        sql: &str,
+        params: &[Option<Vec<u8>>],
+        param_format: i16,
+        result_format: i16,
+    ) -> Result<BytesMut, EncodeError> {
+        Self::validate_format_codes(param_format, result_format)?;
+        if Self::has_nul(sql) {
+            return Err(EncodeError::NullByte);
+        }
+        if params.len() > i16::MAX as usize {
+            return Err(EncodeError::TooManyParameters(params.len()));
+        }
+
+        // Calculate total size upfront to avoid reallocations
+        // Bind: 1 + 4 + 1 + 1 + param_formats + 2 + params_data + result_formats
+        // Execute: 1 + 4 + 1 + 4 = 10
+        // Sync: 5
+        let params_size = params.iter().try_fold(0usize, |acc, p| {
+            let field_size = 4usize
+                .checked_add(p.as_ref().map_or(0usize, |v| v.len()))
+                .ok_or(EncodeError::MessageTooLarge(usize::MAX))?;
+            acc.checked_add(field_size)
+                .ok_or(EncodeError::MessageTooLarge(usize::MAX))
+        })?;
+        let param_formats_size = Self::param_format_wire_len(param_format);
+        let result_formats_size = Self::result_format_wire_len(result_format);
+        let total_size = 9usize
+            .checked_add(sql.len())
+            .and_then(|v| v.checked_add(9))
+            .and_then(|v| v.checked_add(params_size))
+            .and_then(|v| v.checked_add(param_formats_size))
+            .and_then(|v| v.checked_add(result_formats_size))
+            .and_then(|v| v.checked_add(10))
+            .and_then(|v| v.checked_add(5))
+            .ok_or(EncodeError::MessageTooLarge(usize::MAX))?;
+
+        let mut buf = BytesMut::with_capacity(total_size);
+
+        // ===== PARSE =====
+        buf.extend_from_slice(b"P");
+        let parse_content_len = 1usize
+            .checked_add(sql.len())
+            .and_then(|v| v.checked_add(1))
+            .and_then(|v| v.checked_add(2))
+            .ok_or(EncodeError::MessageTooLarge(usize::MAX))?;
+        let parse_len = Self::content_len_to_wire_len(parse_content_len)?;
+        buf.extend_from_slice(&parse_len.to_be_bytes());
+        buf.extend_from_slice(&[0]); // Unnamed statement
+        buf.extend_from_slice(sql.as_bytes());
+        buf.extend_from_slice(&[0]); // Null terminator
+        buf.extend_from_slice(&0i16.to_be_bytes()); // No param types (infer)
+
+        // ===== BIND =====
+        buf.extend_from_slice(b"B");
+        let bind_content_len = 1usize
+            .checked_add(1)
+            .and_then(|v| v.checked_add(2))
+            .and_then(|v| v.checked_add(param_formats_size))
+            .and_then(|v| v.checked_add(params_size))
+            .and_then(|v| v.checked_add(result_formats_size))
+            .ok_or(EncodeError::MessageTooLarge(usize::MAX))?;
+        let bind_len = Self::content_len_to_wire_len(bind_content_len)?;
+        buf.extend_from_slice(&bind_len.to_be_bytes());
+        buf.extend_from_slice(&[0]); // Unnamed portal
+        buf.extend_from_slice(&[0]); // Unnamed statement
+        Self::encode_param_formats_bytesmut(&mut buf, param_format);
+        let param_count = Self::usize_to_i16(params.len())?;
+        buf.extend_from_slice(&param_count.to_be_bytes());
+        for param in params {
+            match param {
+                None => buf.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(data) => {
+                    let data_len = Self::usize_to_i32(data.len())?;
+                    buf.extend_from_slice(&data_len.to_be_bytes());
+                    buf.extend_from_slice(data);
+                }
+            }
+        }
+        Self::encode_result_formats_bytesmut(&mut buf, result_format);
+
+        // ===== EXECUTE =====
+        buf.extend_from_slice(b"E");
+        buf.extend_from_slice(&9i32.to_be_bytes()); // len = 4 + 1 + 4
+        buf.extend_from_slice(&[0]); // Unnamed portal
+        buf.extend_from_slice(&0i32.to_be_bytes()); // Unlimited rows
+
+        // ===== SYNC =====
+        buf.extend_from_slice(&[b'S', 0, 0, 0, 4]);
+
+        Ok(buf)
+    }
+
+    /// Fallible CopyFail encoder.
+    pub fn try_encode_copy_fail(reason: &str) -> Result<BytesMut, EncodeError> {
+        if Self::has_nul(reason) {
+            return Err(EncodeError::NullByte);
+        }
+
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(b"f");
+        let content_len = reason.len() + 1; // +1 for null terminator
+        let len = Self::content_len_to_wire_len(content_len)?;
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(reason.as_bytes());
+        buf.extend_from_slice(&[0]);
+        Ok(buf)
+    }
+
+    /// Fallible Close encoder.
+    pub fn try_encode_close(is_portal: bool, name: &str) -> Result<BytesMut, EncodeError> {
+        if Self::has_nul(name) {
+            return Err(EncodeError::NullByte);
+        }

@@ -1042,3 +1042,153 @@ function toolMap(args: any): unknown {
     }
 
     lines.push("");
+    lines.push("## Routing");
+    lines.push("- prose question -> qail_search, then qail_doc for the full section");
+    lines.push("- \"what is the syntax for X\" -> qail_syntax { construct: \"X\" }");
+    lines.push("- \"show me a working query\" -> qail_examples");
+    lines.push("- \"is this snippet valid\" -> qail_parse_query / qail_transpile_query (they run the real parser)");
+
+    return toolText(lines.join("\n") + footer());
+}
+
+/* -------------------------------------------------------------------------- */
+/* Argument coercion                                                          */
+/* -------------------------------------------------------------------------- */
+
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+    const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+/** Accepts an array or a single string, because clients disagree about both. */
+function stringArray(value: unknown): string[] | undefined {
+    if (typeof value === "string" && value.trim()) return [value.trim()];
+    if (!Array.isArray(value)) return undefined;
+    const out = value.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+    return out.length ? out : undefined;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Tool definitions                                                           */
+/* -------------------------------------------------------------------------- */
+
+/** Every tool here is a pure read over a baked-in bundle, hence the annotations. */
+const READ_ONLY = {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+};
+
+export const KNOWLEDGE_TOOLS: unknown[] = [
+    {
+        name: "qail_search",
+        title: "Search QAIL Documentation",
+        description:
+            "Full-text search across the QAIL documentation, crate READMEs, grammar productions and verified examples. " +
+            "Start here for any 'how do I ...' question. SQL vocabulary is accepted: select/insert/update/delete/upsert are mapped onto QAIL's get/add/set/del/conflict.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                query: {
+                    type: "string",
+                    description: "Natural-language or keyword query, e.g. \"how do I write an upsert\" or \"row level security policy\".",
+                },
+                kind: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "Restrict to chunk kinds, e.g. [\"example\"] or [\"production\"]. Call qail_map for the full list.",
+                },
+                area: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "Restrict to subsystem areas, e.g. [\"core\"], [\"gateway\"], [\"sdk\"].",
+                },
+                limit: {
+                    type: "integer",
+                    default: 5,
+                    minimum: 1,
+                    maximum: 20,
+                    description: "Number of results.",
+                },
+                snippetsOnly: {
+                    type: "boolean",
+                    default: true,
+                    description: "Return ~200-token snippets instead of full chunks. Keep true and follow up with qail_doc.",
+                },
+            },
+            required: ["query"],
+            additionalProperties: false,
+        },
+        annotations: READ_ONLY,
+    },
+    {
+        name: "qail_doc",
+        title: "Read QAIL Documentation",
+        description:
+            "Fetch a documentation chunk in full by id (from a qail_search result) or by repo-relative path. " +
+            "Use outline:true first on anything large - it returns the heading tree with token counts so you can fetch only the section you need.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                id: { type: "string", description: "Chunk id, as printed by qail_search." },
+                path: { type: "string", description: "Repo-relative path, e.g. \"docs/src/reference/queries.md\" or \"core/README.md\". A basename is accepted." },
+                section: { type: "string", description: "Case-insensitive heading filter within the document." },
+                outline: { type: "boolean", default: false, description: "Return the heading tree and token counts instead of the content." },
+            },
+            additionalProperties: false,
+        },
+        annotations: READ_ONLY,
+    },
+    {
+        name: "qail_syntax",
+        title: "QAIL Grammar Construct",
+        description:
+            "Grammar card for a QAIL construct (where, join, with, conflict, order, fields, ...) taken from the parser source, plus verified examples that use it. " +
+            "Call with no arguments to list every construct.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                construct: {
+                    type: "string",
+                    description: "Construct or keyword, e.g. \"where\", \"on conflict\", \"with\", \"join\". SQL names are aliased. Omit to list all constructs.",
+                },
+                examples: {
+                    type: "integer",
+                    default: 3,
+                    minimum: 0,
+                    maximum: 10,
+                    description: "How many verified examples to append.",
+                },
+            },
+            additionalProperties: false,
+        },
+        annotations: READ_ONLY,
+    },
+    {
+        name: "qail_examples",
+        title: "QAIL Query Examples",
+        description:
+            "Working QAIL queries paired with the SQL they actually transpile to, and - with polarity \"invalid\" or \"both\" - inputs that fail, together with the real parser error. " +
+            "Every example was executed through the parser and transpiler, so the pairs are known-correct rather than illustrative.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                query: { type: "string", description: "Free-text query to rank examples against." },
+                construct: { type: "string", description: "Restrict to examples exercising this construct, e.g. \"join\", \"order\"." },
+                polarity: {
+                    type: "string",
+                    enum: ["valid", "invalid", "both"],
+                    default: "valid",
+                    description: "\"invalid\" returns known-bad inputs with their real error text.",
+                },
+                limit: { type: "integer", default: 5, minimum: 1, maximum: 20, description: "Examples per polarity." },
+            },
+            additionalProperties: false,
+        },
+        annotations: READ_ONLY,
+    },
+    {
+        name: "qail_map",
+        title: "QAIL Repository Map",
+        description:

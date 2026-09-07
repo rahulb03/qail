@@ -305,3 +305,105 @@ final class QailTests: XCTestCase {
 
         let client = createClient()
         let res = try await client.delete("users").exec(id: "tenant/a?b#c")
+        XCTAssertTrue(res.deleted)
+    }
+
+    // MARK: Error Handling
+
+    func testErrorParsing() async throws {
+        MockURLProtocol.handler = { _ in
+            return jsonResponse([
+                "code": "NOT_FOUND",
+                "message": "Resource not found",
+                "hint": "Check the ID",
+                "table": "users",
+                "column": "id",
+            ], status: 404)
+        }
+
+        let client = createClient()
+        do {
+            let _: [User] = try await client.from("nonexistent").all()
+            XCTFail("Should have thrown")
+        } catch let error as QailError {
+            XCTAssertEqual(error.status, 404)
+            XCTAssertEqual(error.code, "NOT_FOUND")
+            XCTAssertEqual(error.message, "Resource not found")
+            XCTAssertEqual(error.hint, "Check the ID")
+            XCTAssertEqual(error.table, "users")
+            XCTAssertEqual(error.column, "id")
+        }
+    }
+
+    func testErrorFallback() async throws {
+        MockURLProtocol.handler = { _ in
+            let data = "Internal Server Error".data(using: .utf8)!
+            let response = HTTPURLResponse(
+                url: URL(string: "http://test")!,
+                statusCode: 500,
+                httpVersion: nil,
+                headerFields: nil
+            )!
+            return (data, response)
+        }
+
+        let client = createClient()
+        do {
+            let _: HealthResponse = try await client.health()
+            XCTFail("Should have thrown")
+        } catch let error as QailError {
+            XCTAssertEqual(error.status, 500)
+            XCTAssertEqual(error.code, "HTTP_500")
+            XCTAssert(error.message.contains("Internal Server Error"))
+        }
+    }
+
+    func testCompactErrorParsingAndLocalizedDescription() async throws {
+        MockURLProtocol.handler = { _ in
+            return jsonResponse([
+                "error": "ORDER_NOT_FOUND",
+                "message": "Order not found.",
+            ], status: 404)
+        }
+
+        let client = createClient()
+        do {
+            let _: HealthResponse = try await client.health()
+            XCTFail("Should have thrown")
+        } catch let error as QailError {
+            XCTAssertEqual(error.status, 404)
+            XCTAssertEqual(error.code, "ORDER_NOT_FOUND")
+            XCTAssertEqual(error.message, "Order not found.")
+            XCTAssertEqual(error.localizedDescription, "[ORDER_NOT_FOUND] Order not found.")
+        }
+    }
+
+    func testEmptyErrorBodyUsesStatusText() async throws {
+        MockURLProtocol.handler = { _ in
+            let response = HTTPURLResponse(
+                url: URL(string: "http://test")!,
+                statusCode: 404,
+                httpVersion: nil,
+                headerFields: nil
+            )!
+            return (Data(), response)
+        }
+
+        let client = createClient()
+        do {
+            let _: HealthResponse = try await client.health()
+            XCTFail("Should have thrown")
+        } catch let error as QailError {
+            XCTAssertEqual(error.status, 404)
+            XCTAssertEqual(error.code, "HTTP_404")
+            XCTAssertEqual(error.message, "not found")
+        }
+    }
+
+    func testSelectBuilderEncodesFilterValueSafely() async throws {
+        MockURLProtocol.handler = { request in
+            let url = request.url!.absoluteString
+            XCTAssert(url.contains("name.eq=A%26B%3D1"))
+            XCTAssertFalse(url.contains("name.eq=A&B=1"))
+            return jsonResponse([
+                "data": [["id": 1, "name": "Alice"]],
