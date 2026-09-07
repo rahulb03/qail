@@ -730,3 +730,370 @@ mod tests {
             matches!(err, EncodeError::InvalidAst(ref message) if message.contains("unresolved positional parameter $1")),
             "{err}"
         );
+
+        let named = qail_core::parser::parse(
+            "get users fields CASE WHEN name = :fallback THEN 1 ELSE 0 END",
+        )
+        .unwrap();
+        let err = AstEncoder::encode_cmd_sql(&named)
+            .expect_err("CASE named placeholder must not be emitted without a bind value");
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("unresolved named parameter :fallback")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn case_condition_string_literals_reject_null_bytes() {
+        let cmd = qail_core::parser::parse(
+            "get users fields CASE WHEN name = 'bad\0value' THEN 1 ELSE 0 END",
+        )
+        .unwrap();
+
+        let err = AstEncoder::encode_cmd_sql(&cmd)
+            .expect_err("CASE condition string literal with null byte must fail closed");
+        assert_eq!(err, EncodeError::NullByte);
+    }
+
+    #[test]
+    fn exists_condition_requires_subquery_value() {
+        use qail_core::ast::{Cage, CageKind, Condition, Expr, LogicalOp, Operator, Value};
+
+        let mut cmd = Qail::get("users");
+        cmd.cages.push(Cage {
+            kind: CageKind::Filter,
+            conditions: vec![Condition {
+                left: Expr::Named("ignored".to_string()),
+                op: Operator::Exists,
+                value: Value::Function("SELECT 1); DROP TABLE users; --".to_string()),
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::And,
+        });
+
+        let err = AstEncoder::encode_cmd_sql(&cmd)
+            .expect_err("EXISTS with raw non-subquery value must fail closed");
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("EXISTS condition requires a subquery value")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn between_condition_requires_exactly_two_values() {
+        use qail_core::ast::{Cage, CageKind, Condition, Expr, LogicalOp, Operator, Value};
+
+        let mut cmd = Qail::get("orders");
+        cmd.cages.push(Cage {
+            kind: CageKind::Filter,
+            conditions: vec![Condition {
+                left: Expr::Named("amount".to_string()),
+                op: Operator::Between,
+                value: Value::Array(vec![Value::Int(10)]),
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::And,
+        });
+
+        let err = AstEncoder::encode_cmd_sql(&cmd)
+            .expect_err("BETWEEN with the wrong arity must fail closed");
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("BETWEEN condition requires exactly two array values")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn in_condition_rejects_scalar_value() {
+        use qail_core::ast::{Cage, CageKind, Condition, Expr, LogicalOp, Operator, Value};
+
+        let mut cmd = Qail::get("users");
+        cmd.cages.push(Cage {
+            kind: CageKind::Filter,
+            conditions: vec![Condition {
+                left: Expr::Named("role".to_string()),
+                op: Operator::In,
+                value: Value::String("admin".to_string()),
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::And,
+        });
+
+        let err =
+            AstEncoder::encode_cmd_sql(&cmd).expect_err("IN with scalar value must fail closed");
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("IN condition requires a non-empty array or subquery value")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn in_condition_rejects_empty_array() {
+        use qail_core::ast::{Cage, CageKind, Condition, Expr, LogicalOp, Operator, Value};
+
+        let mut cmd = Qail::get("users");
+        cmd.cages.push(Cage {
+            kind: CageKind::Filter,
+            conditions: vec![Condition {
+                left: Expr::Named("role".to_string()),
+                op: Operator::NotIn,
+                value: Value::Array(vec![]),
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::And,
+        });
+
+        let err = AstEncoder::encode_cmd_sql(&cmd)
+            .expect_err("NOT IN with empty literal array must fail closed");
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("IN condition requires a non-empty array or subquery value")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_recursive_cte_parenthesizes_set_op_base_term() {
+        use qail_core::ast::{CTEDef, Expr, SetOp};
+
+        let mut base = Qail::get("employees");
+        base.columns.push(Expr::Named("id".to_string()));
+
+        let mut second_base = Qail::get("contractors");
+        second_base.columns.push(Expr::Named("id".to_string()));
+
+        base.set_ops.push((SetOp::UnionAll, Box::new(second_base)));
+
+        let mut recursive = Qail::get("tree");
+        recursive.columns.push(Expr::Named("id".to_string()));
+
+        let mut cmd = Qail::get("tree");
+        cmd.action = Action::With;
+        cmd.ctes = vec![CTEDef {
+            name: "tree".to_string(),
+            recursive: true,
+            columns: vec!["id".to_string()],
+            base_query: Box::new(base),
+            recursive_query: Some(Box::new(recursive)),
+            source_table: None,
+            materialization: None,
+            search: None,
+            cycle: None,
+        }];
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(params.is_empty());
+        assert_eq!(
+            sql,
+            "WITH RECURSIVE tree(id) AS ((SELECT id FROM employees UNION ALL SELECT id FROM contractors) UNION ALL SELECT id FROM tree) SELECT * FROM tree"
+        );
+    }
+
+    #[test]
+    fn test_encode_recursive_cte_parenthesizes_limited_base_term() {
+        use qail_core::ast::{CTEDef, Expr};
+
+        let base = Qail::get("roots").columns(["id"]).limit(1);
+
+        let mut recursive = Qail::get("tree");
+        recursive.columns.push(Expr::Named("id".to_string()));
+
+        let mut cmd = Qail::get("tree");
+        cmd.action = Action::With;
+        cmd.ctes = vec![CTEDef {
+            name: "tree".to_string(),
+            recursive: true,
+            columns: vec!["id".to_string()],
+            base_query: Box::new(base),
+            recursive_query: Some(Box::new(recursive)),
+            source_table: None,
+            materialization: None,
+            search: None,
+            cycle: None,
+        }];
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(params.is_empty());
+        assert_eq!(
+            sql,
+            "WITH RECURSIVE tree(id) AS ((SELECT id FROM roots LIMIT 1) UNION ALL SELECT id FROM tree) SELECT * FROM tree"
+        );
+    }
+
+    #[test]
+    fn test_encode_set_op_parenthesizes_limited_left_operand() {
+        use qail_core::ast::SetOp;
+
+        let mut q1 = Qail::get("employees").columns(["id"]).limit(5);
+        let q2 = Qail::get("contractors").columns(["id"]);
+
+        q1.set_ops.push((SetOp::Union, Box::new(q2)));
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&q1).unwrap();
+
+        assert!(params.is_empty());
+        assert_eq!(
+            sql,
+            "(SELECT id FROM employees LIMIT 5) UNION SELECT id FROM contractors"
+        );
+    }
+
+    #[test]
+    fn test_encode_set_op_parenthesizes_sorted_right_operand() {
+        use qail_core::ast::SetOp;
+
+        let mut q1 = Qail::get("employees").columns(["id"]);
+        let q2 = Qail::get("contractors")
+            .columns(["id"])
+            .order_desc("id")
+            .limit(5);
+
+        q1.set_ops.push((SetOp::Union, Box::new(q2)));
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&q1).unwrap();
+
+        assert!(params.is_empty());
+        assert_eq!(
+            sql,
+            "SELECT id FROM employees UNION (SELECT id FROM contractors ORDER BY id DESC LIMIT 5)"
+        );
+    }
+
+    #[test]
+    fn test_encode_fetch_first() {
+        let cmd = Qail::get("employees").columns(["id"]).fetch_first(5);
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(params.is_empty());
+        assert_eq!(sql, "SELECT id FROM employees FETCH FIRST 5 ROWS ONLY");
+    }
+
+    #[test]
+    fn test_encode_fetch_with_ties_requires_order_by() {
+        let cmd = Qail::get("employees").columns(["id"]).fetch_with_ties(5);
+
+        let err = AstEncoder::encode_cmd_sql(&cmd)
+            .expect_err("FETCH WITH TIES without ORDER BY must fail closed");
+
+        assert!(
+            err.to_string()
+                .contains("FETCH WITH TIES requires ORDER BY"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_select_sort_nulls_and_table_modifiers() {
+        use qail_core::ast::{Cage, CageKind, LogicalOp, SortOrder};
+
+        let cmd = Qail::get("events")
+            .only()
+            .tablesample_system(12.5)
+            .repeatable(7)
+            .columns(["id"])
+            .order_by("created_at", SortOrder::AscNullsLast);
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(params.is_empty());
+        assert_eq!(
+            sql,
+            "SELECT id FROM ONLY events TABLESAMPLE SYSTEM (12.5) REPEATABLE (7) ORDER BY created_at ASC NULLS LAST"
+        );
+
+        let mut legacy_sample = Qail::get("events").columns(["id"]);
+        legacy_sample.cages.push(Cage {
+            kind: CageKind::Sample(20),
+            conditions: Vec::new(),
+            logical_op: LogicalOp::And,
+        });
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&legacy_sample).unwrap();
+
+        assert!(params.is_empty());
+        assert_eq!(sql, "SELECT id FROM events TABLESAMPLE BERNOULLI (20)");
+    }
+
+    #[test]
+    fn test_encode_select_row_lock_modes() {
+        let cases = [
+            (Qail::get("jobs").columns(["id"]).for_update(), "FOR UPDATE"),
+            (
+                Qail::get("jobs").columns(["id"]).for_update_skip_locked(),
+                "FOR UPDATE SKIP LOCKED",
+            ),
+            (
+                Qail::get("jobs").columns(["id"]).for_no_key_update(),
+                "FOR NO KEY UPDATE",
+            ),
+            (Qail::get("jobs").columns(["id"]).for_share(), "FOR SHARE"),
+            (
+                Qail::get("jobs").columns(["id"]).for_key_share(),
+                "FOR KEY SHARE",
+            ),
+        ];
+
+        for (cmd, suffix) in cases {
+            let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+            assert!(params.is_empty());
+            assert_eq!(sql, format!("SELECT id FROM jobs {suffix}"));
+        }
+    }
+
+    #[test]
+    fn test_encode_select_rejects_invalid_table_sample_percent() {
+        let cmd = Qail::get("events")
+            .columns(["id"])
+            .tablesample_bernoulli(f64::NAN);
+
+        let err = AstEncoder::encode_cmd_sql(&cmd)
+            .expect_err("invalid table sample percent must fail closed");
+
+        assert!(
+            err.to_string()
+                .contains("TABLESAMPLE percent must be finite and between 0 and 100"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_select_rejects_unsupported_cages() {
+        use qail_core::ast::{Cage, CageKind, Condition, Expr, LogicalOp, Operator, Value};
+
+        let mut qualify = Qail::get("events").columns(["id"]);
+        qualify.cages.push(Cage {
+            kind: CageKind::Qualify,
+            conditions: vec![Condition {
+                left: Expr::Named("rn".to_string()),
+                op: Operator::Eq,
+                value: Value::Int(1),
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::And,
+        });
+        let err = AstEncoder::encode_cmd_sql(&qualify)
+            .expect_err("PostgreSQL encoder must reject QUALIFY");
+        assert!(
+            err.to_string()
+                .contains("QUALIFY is not supported by PostgreSQL"),
+            "unexpected error: {err}"
+        );
+
+        let payload = Qail::get("events").set_value("status", "closed");
+        let err = AstEncoder::encode_cmd_sql(&payload)
+            .expect_err("SELECT payload cages must fail closed");
+        assert!(
+            err.to_string()
+                .contains("SELECT cannot contain payload assignments"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_set_op_parenthesizes_fetch_left_operand() {
+        use qail_core::ast::SetOp;
+
+        let mut q1 = Qail::get("employees").columns(["id"]).fetch_first(5);
+        let q2 = Qail::get("contractors").columns(["id"]);

@@ -273,3 +273,141 @@ async fn gssenc_negotiate_malformed_response() {
 
 #[tokio::test]
 async fn gssenc_negotiate_buffer_stuffing_attack() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 8];
+        sock.read_exact(&mut buf).await.unwrap();
+        // Send 'G' immediately followed by extra bytes (attack payload)
+        sock.write_all(b"Gextra_attack_payload").await.unwrap();
+        sock.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    });
+
+    let opts = ConnectOptions {
+        gss_enc_mode: GssEncMode::Require,
+        tls_mode: TlsMode::Disable,
+        ..Default::default()
+    };
+
+    let result =
+        PgConnection::connect_with_options("127.0.0.1", port, "test", "testdb", None, opts).await;
+
+    assert!(result.is_err());
+    let msg = format!("{}", result.err().unwrap());
+    assert!(
+        msg.contains("buffer-stuffing") || msg.contains("CVE-2021-23222"),
+        "Expected buffer-stuffing detection, got: {msg}"
+    );
+
+    server.await.unwrap();
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// gssencmode=disable should skip GSSENCRequest entirely
+// ══════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn gssenc_disable_skips_negotiation() {
+    let (listener, port) = mock_listener().await;
+
+    // Mock server: expect a plain StartupMessage (no GSSENCRequest).
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut hdr = [0u8; 4];
+        sock.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_be_bytes(hdr) as usize;
+        let mut ver = [0u8; 4];
+        sock.read_exact(&mut ver).await.unwrap();
+        let version = i32::from_be_bytes(ver);
+        // Should be StartupMessage (not GSSENCRequest), using the default requested protocol version.
+        assert_eq!(
+            version, PROTOCOL_VERSION_3_2,
+            "Expected default protocol 3.2 StartupMessage, not GSSENCRequest"
+        );
+        assert!(len > 8, "StartupMessage should be longer than 8 bytes");
+        drop(sock);
+    });
+
+    let opts = ConnectOptions {
+        gss_enc_mode: GssEncMode::Disable,
+        tls_mode: TlsMode::Disable,
+        ..Default::default()
+    };
+
+    let result =
+        PgConnection::connect_with_options("127.0.0.1", port, "test", "testdb", None, opts).await;
+
+    // Will fail because mock doesn't complete handshake, but server
+    // assertion confirms no GSSENCRequest was sent.
+    assert!(result.is_err());
+    server.await.unwrap();
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// Server closes connection immediately after GSSENCRequest
+// ══════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn gssenc_negotiate_server_closes_immediately() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 8];
+        // Read GSSENCRequest then immediately close
+        let _ = sock.read_exact(&mut buf).await;
+        drop(sock);
+    });
+
+    let opts = ConnectOptions {
+        gss_enc_mode: GssEncMode::Prefer,
+        tls_mode: TlsMode::Disable,
+        ..Default::default()
+    };
+
+    // With prefer, connection error should fall through.
+    // Since no second server is listening, the plain path also fails.
+    let result =
+        PgConnection::connect_with_options("127.0.0.1", port, "test", "testdb", None, opts).await;
+
+    assert!(result.is_err());
+    server.await.unwrap();
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// Server closes immediately — require must fail
+// ══════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn gssenc_negotiate_server_closes_require_fails() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 8];
+        let _ = sock.read_exact(&mut buf).await;
+        drop(sock);
+    });
+
+    let opts = ConnectOptions {
+        gss_enc_mode: GssEncMode::Require,
+        tls_mode: TlsMode::Disable,
+        ..Default::default()
+    };
+
+    let result =
+        PgConnection::connect_with_options("127.0.0.1", port, "test", "testdb", None, opts).await;
+
+    assert!(result.is_err());
+    // With require, any network error is fatal
+    let msg = format!("{}", result.err().unwrap());
+    // Could be EOF or connection reset — either way it's an IO error
+    assert!(
+        !msg.contains("not yet implemented"),
+        "Should not reach Phase 4 placeholder on connection close"
+    );
+
+    server.await.unwrap();
+}

@@ -664,3 +664,136 @@ impl std::fmt::Display for Expr {
                     write!(f, "{{Part=")?;
                     for (i, p) in partition.iter().enumerate() {
                         if i > 0 {
+                            write!(f, ",")?;
+                        }
+                        write!(f, "{}", p)?;
+                    }
+                    if let Some(fr) = frame {
+                        write!(f, ", Frame={:?}", fr)?; // Debug format for now
+                    }
+                    write!(f, "}}")?;
+                } else if let Some(fr) = frame {
+                    write!(f, "{{Frame={:?}}}", fr)?;
+                }
+
+                // Print order cages
+                for _cage in order {
+                    // Order cages are sort cages - display format TBD
+                }
+                Ok(())
+            }
+            Expr::Case {
+                when_clauses,
+                else_value,
+                alias,
+            } => {
+                write!(f, "CASE")?;
+                for (cond, val) in when_clauses {
+                    // The whole predicate: printing only `cond.left` would
+                    // turn `status = 'paid'` into a bare `status`.
+                    write!(f, " WHEN {} {}", cond.left, cond.op.sql_symbol())?;
+                    match (&cond.op, &cond.value) {
+                        (crate::ast::Operator::IsNull | crate::ast::Operator::IsNotNull, _) => {}
+                        (
+                            crate::ast::Operator::Between | crate::ast::Operator::NotBetween,
+                            Value::Array(bounds),
+                        ) if bounds.len() == 2 => {
+                            write!(f, " {} AND {}", bounds[0], bounds[1])?;
+                        }
+                        (_, value) => write!(f, " {}", value)?,
+                    }
+                    write!(f, " THEN {}", val)?;
+                }
+                if let Some(e) = else_value {
+                    write!(f, " ELSE {}", e)?;
+                }
+                write!(f, " END")?;
+                if let Some(a) = alias {
+                    write!(f, " AS {}", a)?;
+                }
+                Ok(())
+            }
+            Expr::JsonAccess {
+                column,
+                path_segments,
+                alias,
+            } => {
+                write!(f, "{}", column)?;
+                for (segment, as_text) in path_segments {
+                    let op = if *as_text { "->>" } else { "->" };
+                    write!(f, "{}{}", op, segment)?;
+                }
+                if let Some(a) = alias {
+                    write!(f, " AS {}", a)?;
+                }
+                Ok(())
+            }
+            Expr::FunctionCall { name, args, alias } => {
+                let args_str: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                write!(f, "{}({})", name.to_uppercase(), args_str.join(", "))?;
+                if let Some(a) = alias {
+                    write!(f, " AS {}", a)?;
+                }
+                Ok(())
+            }
+            Expr::SpecialFunction { name, args, alias } => {
+                write!(f, "{}(", name.to_uppercase())?;
+                for (i, (keyword, expr)) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " ")?;
+                    }
+                    if let Some(kw) = keyword {
+                        write!(f, "{} ", kw)?;
+                    }
+                    write!(f, "{}", expr)?;
+                }
+                write!(f, ")")?;
+                if let Some(a) = alias {
+                    write!(f, " AS {}", a)?;
+                }
+                Ok(())
+            }
+            Expr::Binary {
+                left,
+                op,
+                right,
+                alias,
+            } => {
+                if op.is_postfix() {
+                    write!(f, "({} {})", left, op)?;
+                } else {
+                    write!(f, "{}", op.infix_sql(&left.to_string(), &right.to_string()))?;
+                }
+                if let Some(a) = alias {
+                    write!(f, " AS {}", a)?;
+                }
+                Ok(())
+            }
+            Expr::Literal(value) => write!(f, "{}", value),
+            Expr::ArrayConstructor { elements, alias } => {
+                write!(f, "ARRAY[")?;
+                for (i, elem) in elements.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", elem)?;
+                }
+                write!(f, "]")?;
+                if let Some(a) = alias {
+                    write!(f, " AS {}", a)?;
+                }
+                Ok(())
+            }
+            Expr::RowConstructor { elements, alias } => {
+                write!(f, "ROW(")?;
+                for (i, elem) in elements.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", elem)?;
+                }
+                write!(f, ")")?;
+                if let Some(a) = alias {
+                    write!(f, " AS {}", a)?;
+                }
+                Ok(())

@@ -932,3 +932,120 @@ mod tests {
             Some("7416469842679442267"),
             Some("1"),
             Some("0/16B6C50"),
+            Some("app"),
+        ]);
+        let parsed = parse_identify_system_row(&row).unwrap();
+        assert_eq!(parsed.system_id, "7416469842679442267");
+        assert_eq!(parsed.timeline, 1);
+        assert_eq!(parsed.xlog_pos, "0/16B6C50");
+        assert_eq!(parsed.dbname.as_deref(), Some("app"));
+    }
+
+    #[test]
+    fn parse_create_slot_row_happy_path() {
+        let row = text_row(&[
+            Some("slot_main"),
+            Some("0/16B6C88"),
+            Some("00000003-00000041-1"),
+            Some("pgoutput"),
+        ]);
+        let parsed = parse_create_slot_row(&row).unwrap();
+        assert_eq!(parsed.slot_name, "slot_main");
+        assert_eq!(parsed.consistent_point, "0/16B6C88");
+        assert_eq!(parsed.snapshot_name.as_deref(), Some("00000003-00000041-1"));
+        assert_eq!(parsed.output_plugin, "pgoutput");
+    }
+
+    #[test]
+    fn parse_copy_data_xlog_data() {
+        let mut payload = Vec::new();
+        payload.push(b'w');
+        payload.extend_from_slice(&0x10_u64.to_be_bytes());
+        payload.extend_from_slice(&0x20_u64.to_be_bytes());
+        payload.extend_from_slice(&123_i64.to_be_bytes());
+        payload.extend_from_slice(b"hello");
+
+        match parse_copy_data_message(&payload).unwrap() {
+            ReplicationStreamMessage::XLogData(x) => {
+                assert_eq!(x.wal_start, 0x10);
+                assert_eq!(x.wal_end, 0x20);
+                assert_eq!(x.server_time_micros, 123);
+                assert_eq!(x.data, b"hello");
+            }
+            _ => panic!("expected xlog data"),
+        }
+    }
+
+    #[test]
+    fn parse_copy_data_xlog_data_rejects_wal_end_before_start() {
+        let mut payload = Vec::new();
+        payload.push(b'w');
+        payload.extend_from_slice(&0x20_u64.to_be_bytes());
+        payload.extend_from_slice(&0x10_u64.to_be_bytes());
+        payload.extend_from_slice(&123_i64.to_be_bytes());
+        let err = parse_copy_data_message(&payload).unwrap_err();
+        assert!(err.to_string().contains("wal_end"));
+    }
+
+    #[test]
+    fn parse_copy_data_xlog_data_rejects_oversized_data() {
+        let mut payload = Vec::with_capacity(25 + MAX_REPLICATION_XLOGDATA_BYTES + 1);
+        payload.push(b'w');
+        payload.extend_from_slice(&0x10_u64.to_be_bytes());
+        payload.extend_from_slice(&0x20_u64.to_be_bytes());
+        payload.extend_from_slice(&123_i64.to_be_bytes());
+        payload.extend(std::iter::repeat_n(0u8, MAX_REPLICATION_XLOGDATA_BYTES + 1));
+        let err = parse_copy_data_message(&payload).unwrap_err();
+        assert!(err.to_string().contains("payload too large"));
+    }
+
+    #[test]
+    fn parse_copy_data_keepalive() {
+        let mut payload = Vec::new();
+        payload.push(b'k');
+        payload.extend_from_slice(&0xAB_u64.to_be_bytes());
+        payload.extend_from_slice(&456_i64.to_be_bytes());
+        payload.push(1);
+
+        match parse_copy_data_message(&payload).unwrap() {
+            ReplicationStreamMessage::Keepalive(k) => {
+                assert_eq!(k.wal_end, 0xAB);
+                assert_eq!(k.server_time_micros, 456);
+                assert!(k.reply_requested);
+            }
+            _ => panic!("expected keepalive"),
+        }
+    }
+
+    #[test]
+    fn parse_copy_data_keepalive_rejects_invalid_reply_requested() {
+        let mut payload = Vec::new();
+        payload.push(b'k');
+        payload.extend_from_slice(&0xAB_u64.to_be_bytes());
+        payload.extend_from_slice(&456_i64.to_be_bytes());
+        payload.push(2);
+        let err = parse_copy_data_message(&payload).unwrap_err();
+        assert!(err.to_string().contains("reply_requested must be 0 or 1"));
+    }
+
+    #[test]
+    fn parse_copy_data_unknown_tag_rejected() {
+        let payload = vec![b'x', 1, 2, 3];
+        let err = parse_copy_data_message(&payload).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Unsupported replication CopyData tag")
+        );
+    }
+
+    #[test]
+    fn build_standby_status_update_payload_layout() {
+        let payload = build_standby_status_update_payload(1, 2, 3, true);
+        assert_eq!(payload.len(), 34);
+        assert_eq!(payload[0], b'r');
+        assert_eq!(u64::from_be_bytes(payload[1..9].try_into().unwrap()), 1);
+        assert_eq!(u64::from_be_bytes(payload[9..17].try_into().unwrap()), 2);
+        assert_eq!(u64::from_be_bytes(payload[17..25].try_into().unwrap()), 3);
+        assert_eq!(payload[33], 1);
+    }
+}
