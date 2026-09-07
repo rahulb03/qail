@@ -513,3 +513,106 @@ export class SelectBuilder<T = Record<string, unknown>> {
 
     /** Sort ascending */
     asc(column: keyof T & string): this {
+        this._sort.push(`${column}:asc`);
+        return this;
+    }
+
+    /** Sort descending */
+    desc(column: keyof T & string): this {
+        this._sort.push(`${column}:desc`);
+        return this;
+    }
+
+    /** Limit results */
+    limit(n: number): this {
+        this._limit = n;
+        return this;
+    }
+
+    /** Offset results */
+    offset(n: number): this {
+        this._offset = n;
+        return this;
+    }
+
+    /** Expand a FK relation via LEFT JOIN */
+    expand(relation: string): this {
+        this._expand.push(relation);
+        return this;
+    }
+
+    /** Expand as nested JSON objects */
+    nested(relation: string): this {
+        this._expand.push(`nested:${relation}`);
+        return this;
+    }
+
+    /** Distinct on columns */
+    distinct(columns: string[]): this {
+        this._distinct = columns.join(',');
+        return this;
+    }
+
+    /** Full-text search */
+    search(term: string, columns?: string[]): this {
+        this._search = term;
+        if (columns) this._searchColumns = columns.join(',');
+        return this;
+    }
+
+    /** Enable NDJSON streaming */
+    stream(): this {
+        this._stream = true;
+        return this;
+    }
+
+    /** Execute and return the list response */
+    async exec(): Promise<ListResponse<T>> {
+        const params = new URLSearchParams();
+        if (this._columns) params.set('select', this._columns);
+        if (this._sort.length) params.set('sort', this._sort.join(','));
+        if (this._limit != null) params.set('limit', String(this._limit));
+        if (this._offset != null) params.set('offset', String(this._offset));
+        if (this._expand.length) params.set('expand', this._expand.join(','));
+        if (this._distinct) params.set('distinct', this._distinct);
+        if (this._search) params.set('search', this._search);
+        if (this._searchColumns) params.set('search_columns', this._searchColumns);
+        if (this._stream) params.set('stream', 'true');
+
+        // Append raw filters
+        const qs = params.toString();
+        const filterQs = this._filters.join('&');
+        const fullQs = [qs, filterQs].filter(Boolean).join('&');
+        const path = `/api/${encodePathSegment(this.table)}${fullQs ? '?' + fullQs : ''}`;
+
+        return this.client.request('GET', path);
+    }
+
+    /** Execute and return just the data array */
+    async all(): Promise<T[]> {
+        const res = await this.exec();
+        return res.data;
+    }
+
+    /** Get a single row by primary key */
+    async get(id: string | number): Promise<T> {
+        const res = await this.client.request<SingleResponse<T>>(
+            'GET', `/api/${encodePathSegment(this.table)}/${encodePathSegment(id)}`,
+        );
+        return res.data;
+    }
+
+    /** Aggregate query */
+    async aggregate(
+        func: 'count' | 'sum' | 'avg' | 'min' | 'max',
+        column?: string,
+        groupBy?: string[],
+    ): Promise<AggregateResponse> {
+        const params = new URLSearchParams();
+        params.set('func', func);
+        if (column) params.set('column', column);
+        if (groupBy) params.set('group_by', groupBy.join(','));
+
+        // Append raw filters
+        const qs = params.toString();
+        const filterQs = this._filters.join('&');
