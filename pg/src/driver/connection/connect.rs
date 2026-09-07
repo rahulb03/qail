@@ -598,3 +598,123 @@ impl PgConnection {
             requested_protocol_minor: protocol_minor,
             negotiated_protocol_minor: protocol_minor,
             notifications: VecDeque::new(),
+            replication_stream_active: false,
+            replication_mode_enabled,
+            last_replication_wal_end: None,
+            io_desynced: false,
+            pending_statement_closes: Vec::new(),
+            draining_statement_closes: false,
+        };
+
+        conn.send(FrontendMessage::Startup {
+            user: user.to_string(),
+            database: database.to_string(),
+            protocol_version: protocol_version_from_minor(protocol_minor),
+            startup_params,
+        })
+        .await?;
+
+        conn.handle_startup(user, password, auth_settings, gss_token_provider)
+            .await?;
+
+        Ok(conn)
+    }
+
+    async fn connect_plain_stream(addr: &str, io_uring: bool) -> PgResult<PgStream> {
+        let tcp_stream = TcpStream::connect(addr).await?;
+        tcp_stream.set_nodelay(true)?;
+
+        #[cfg(all(target_os = "linux", feature = "native-io-uring"))]
+        {
+            if should_try_uring_plain(io_uring) {
+                let std_stream = tcp_stream.into_std()?;
+                let fallback_std = std_stream.try_clone()?;
+                match super::super::uring::UringTcpStream::from_std(std_stream) {
+                    Ok(uring_stream) => {
+                        tracing::info!(
+                            addr = %addr,
+                            "qail-pg: using io_uring plain TCP transport"
+                        );
+                        return Ok(PgStream::Uring(uring_stream));
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            addr = %addr,
+                            error = %e,
+                            "qail-pg: io_uring stream conversion failed; falling back to tokio TCP"
+                        );
+                        fallback_std.set_nonblocking(true)?;
+                        let fallback = TcpStream::from_std(fallback_std)?;
+                        return Ok(PgStream::Tcp(fallback));
+                    }
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "linux", feature = "native-io-uring")))]
+        {
+            let _ = io_uring;
+        }
+
+        Ok(PgStream::Tcp(tcp_stream))
+    }
+
+    /// Connect to PostgreSQL server with TLS encryption.
+    /// Includes a default 10-second timeout covering TCP connect + TLS + handshake.
+    pub async fn connect_tls(
+        host: &str,
+        port: u16,
+        user: &str,
+        database: &str,
+        password: Option<&str>,
+    ) -> PgResult<Self> {
+        Self::connect_tls_with_auth(
+            host,
+            port,
+            user,
+            database,
+            password,
+            AuthSettings::default(),
+            None,
+        )
+        .await
+    }
+
+    /// Connect to PostgreSQL over TLS with explicit auth policy and optional custom CA bundle.
+    pub async fn connect_tls_with_auth(
+        host: &str,
+        port: u16,
+        user: &str,
+        database: &str,
+        password: Option<&str>,
+        auth_settings: AuthSettings,
+        ca_cert_pem: Option<&[u8]>,
+    ) -> PgResult<Self> {
+        Self::connect_tls_with_auth_and_gss(
+            ConnectParams {
+                host,
+                port,
+                user,
+                database,
+                password,
+                auth_settings,
+                gss_token_provider: None,
+                io_uring: false,
+                protocol_minor: Self::default_protocol_minor(),
+                startup_params: Vec::new(),
+            },
+            ca_cert_pem,
+        )
+        .await
+    }
+
+    async fn connect_tls_with_auth_and_gss(
+        params: ConnectParams<'_>,
+        ca_cert_pem: Option<&[u8]>,
+    ) -> PgResult<Self> {
+        let first = Self::connect_tls_with_auth_and_gss_once(params.clone(), ca_cert_pem).await;
+        if let Err(err) = &first
+            && params.protocol_minor > 0
+            && is_explicit_protocol_version_rejection(err)
+        {
+            let mut downgraded = params;
+            downgraded.protocol_minor = (PROTOCOL_VERSION_3_0 & 0xFFFF) as u16;

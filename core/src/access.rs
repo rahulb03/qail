@@ -572,3 +572,117 @@ impl AccessPolicy {
                 }
                 for cage in order {
                     for condition in &cage.conditions {
+                        self.check_condition_column_refs(
+                            table,
+                            rule,
+                            target_refs,
+                            condition,
+                            context,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Subquery { query, .. } | Expr::Exists { query, .. } => {
+                self.check_outer_command_column_refs(table, rule, target_refs, query)
+            }
+            Expr::Star | Expr::Def { .. } | Expr::Default => Ok(()),
+        }
+    }
+
+    fn check_value_column_refs(
+        &self,
+        table: &str,
+        rule: &ColumnRule,
+        target_refs: &BTreeSet<String>,
+        value: &Value,
+        context: &'static str,
+    ) -> Result<(), AccessError> {
+        match value {
+            Value::Column(name) => check_named_read_column(table, rule, target_refs, name, context),
+            Value::Expr(expr) => {
+                self.check_expr_column_refs(table, rule, target_refs, expr, context)
+            }
+            Value::Array(values) => {
+                for value in values {
+                    self.check_value_column_refs(table, rule, target_refs, value, context)?;
+                }
+                Ok(())
+            }
+            Value::Function(_) => Err(AccessError::new(
+                table.to_string(),
+                Some(AccessOperation::Read),
+                AccessErrorKind::UnsupportedColumnExpression { context },
+            )),
+            Value::Subquery(query) => {
+                self.check_outer_command_column_refs(table, rule, target_refs, query)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn check_outer_command_column_refs(
+        &self,
+        table: &str,
+        rule: &ColumnRule,
+        target_refs: &BTreeSet<String>,
+        cmd: &Qail,
+    ) -> Result<(), AccessError> {
+        for expr in &cmd.columns {
+            self.check_outer_expr_column_refs(table, rule, target_refs, expr)?;
+        }
+        if let Some(returning) = &cmd.returning {
+            for expr in returning {
+                self.check_outer_expr_column_refs(table, rule, target_refs, expr)?;
+            }
+        }
+        for cage in &cmd.cages {
+            for condition in &cage.conditions {
+                self.check_outer_condition_column_refs(table, rule, target_refs, condition)?;
+            }
+        }
+        for condition in &cmd.having {
+            self.check_outer_condition_column_refs(table, rule, target_refs, condition)?;
+        }
+        for join in &cmd.joins {
+            if let Some(conditions) = &join.on {
+                for condition in conditions {
+                    self.check_outer_condition_column_refs(table, rule, target_refs, condition)?;
+                }
+            }
+        }
+        if let Some(on_conflict) = &cmd.on_conflict
+            && let ConflictAction::DoUpdate { assignments } = &on_conflict.action
+        {
+            for (_, expr) in assignments {
+                self.check_outer_expr_column_refs(table, rule, target_refs, expr)?;
+            }
+        }
+        if let Some(merge) = &cmd.merge {
+            if let MergeSource::Query { query, .. } = &merge.source {
+                self.check_outer_command_column_refs(table, rule, target_refs, query)?;
+            }
+            for condition in &merge.on {
+                self.check_outer_condition_column_refs(table, rule, target_refs, condition)?;
+            }
+            for clause in &merge.clauses {
+                for condition in &clause.condition {
+                    self.check_outer_condition_column_refs(table, rule, target_refs, condition)?;
+                }
+                match &clause.action {
+                    MergeAction::Update { assignments } => {
+                        for (_, expr) in assignments {
+                            self.check_outer_expr_column_refs(table, rule, target_refs, expr)?;
+                        }
+                    }
+                    MergeAction::Insert { values, .. } => {
+                        for expr in values {
+                            self.check_outer_expr_column_refs(table, rule, target_refs, expr)?;
+                        }
+                    }
+                    MergeAction::Delete | MergeAction::DoNothing => {}
+                }
+            }
+        }
+        for cte in &cmd.ctes {
+            self.check_outer_command_column_refs(table, rule, target_refs, &cte.base_query)?;
