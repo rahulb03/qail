@@ -317,3 +317,109 @@ impl FromSource {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OnConflict {
     /// Conflict target columns.
+    pub columns: Vec<String>,
+    /// `ON CONFLICT ON CONSTRAINT <name>` target. Exclusive with `columns`.
+    #[serde(default)]
+    pub constraint: Option<String>,
+    /// What to do on conflict.
+    pub action: ConflictAction,
+    /// `DO UPDATE ... WHERE <conditions>` — predicates over the EXISTING row.
+    ///
+    /// This is how RLS scoping reaches the update arm of an upsert: the
+    /// insert payload is stamped with the scope, and the conflicting row
+    /// must satisfy the same scope or the update is skipped. Ignored for
+    /// `DO NOTHING`.
+    #[serde(default)]
+    pub where_conditions: Vec<Condition>,
+}
+
+/// Action to take on an INSERT conflict.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ConflictAction {
+    /// DO NOTHING.
+    DoNothing,
+    /// DO UPDATE SET.
+    DoUpdate {
+        /// Column = expression assignments.
+        assignments: Vec<(String, Expr)>,
+    },
+}
+
+/// PostgreSQL `MERGE` specification.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Merge {
+    /// Optional target table alias.
+    pub target_alias: Option<String>,
+    /// `USING` data source.
+    pub source: MergeSource,
+    /// `ON` join conditions.
+    pub on: Vec<Condition>,
+    /// Ordered `WHEN ... THEN ...` clauses.
+    pub clauses: Vec<MergeClause>,
+}
+
+/// PostgreSQL `MERGE USING` source.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum MergeSource {
+    /// Table or view source.
+    Table {
+        /// Source relation name.
+        name: String,
+        /// Optional source alias.
+        alias: Option<String>,
+        /// `USING ONLY name`: exclude inheritance children.
+        #[serde(default)]
+        only: bool,
+    },
+    /// Subquery source.
+    Query {
+        /// Source query.
+        query: Box<Qail>,
+        /// Optional source alias.
+        alias: Option<String>,
+    },
+}
+
+/// One ordered PostgreSQL `MERGE WHEN` clause.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MergeClause {
+    /// Match class for the candidate row.
+    pub match_kind: MergeMatchKind,
+    /// Optional `AND` conditions after the match class.
+    pub condition: Vec<Condition>,
+    /// Action to execute for this clause.
+    pub action: MergeAction,
+}
+
+/// PostgreSQL `MERGE WHEN` match class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MergeMatchKind {
+    /// `WHEN MATCHED`.
+    Matched,
+    /// `WHEN NOT MATCHED [BY TARGET]`.
+    NotMatchedByTarget,
+    /// `WHEN NOT MATCHED BY SOURCE`.
+    NotMatchedBySource,
+}
+
+/// PostgreSQL `MERGE THEN` action.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum MergeAction {
+    /// `UPDATE SET ...`.
+    Update {
+        /// Column = expression assignments.
+        assignments: Vec<(String, Expr)>,
+    },
+    /// `INSERT [(...)] [OVERRIDING ... VALUE] VALUES (...)` or `INSERT DEFAULT VALUES`.
+    Insert {
+        /// Optional target columns.
+        columns: Vec<String>,
+        /// Insert value expressions.
+        values: Vec<Expr>,
+        /// `OVERRIDING { SYSTEM | USER } VALUE`; not allowed with `default_values`.
+        #[serde(default)]
+        overriding: Option<OverridingKind>,
+        /// `INSERT DEFAULT VALUES`; requires empty `columns` and `values`.
+        #[serde(default)]
+        default_values: bool,
+    },

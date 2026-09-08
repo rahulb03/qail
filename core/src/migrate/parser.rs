@@ -608,3 +608,613 @@ fn parse_column(line: &str, enum_types: &[EnumType]) -> Result<Column, String> {
                     ));
                 }
             }
+            "check_name" => {
+                return Err(format!("check_name requires a name for column '{}'", name));
+            }
+            // Foreign-key state is consumed right after `references`; here the
+            // token belongs to the most recent CHECK.
+            state @ ("not_valid" | "not_enforced") => {
+                let Some(check) = last_column_check_mut(&mut col) else {
+                    return Err(format!(
+                        "{} requires a preceding check or foreign key for column '{}'",
+                        state, name
+                    ));
+                };
+                let flag = if state == "not_valid" {
+                    &mut check.not_valid
+                } else {
+                    &mut check.not_enforced
+                };
+                if *flag {
+                    return Err(format!("duplicate {} for column '{}'", state, name));
+                }
+                *flag = true;
+            }
+            _ => {
+                return Err(format!(
+                    "unknown column option '{}' for column '{}'",
+                    parts[i], name
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(col)
+}
+
+fn paren_delta_ignoring_quotes(raw: &str, quote: &mut Option<char>) -> i32 {
+    let mut delta = 0i32;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = *quote {
+            if ch == q {
+                if chars.peek().is_some_and(|next| *next == q) {
+                    chars.next();
+                } else {
+                    *quote = None;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => *quote = Some(ch),
+            '(' => delta += 1,
+            ')' => delta -= 1,
+            _ => {}
+        }
+    }
+
+    delta
+}
+
+/// Join `parts[*i..]` until the `keyword(...)` group is balanced; returns the
+/// trimmed text inside the parentheses and leaves `*i` on its last token.
+fn collect_paren_option(
+    parts: &[&str],
+    i: &mut usize,
+    keyword: &str,
+    column: &str,
+) -> Result<String, String> {
+    let first = parts[*i];
+    let mut text = first.to_string();
+    let mut quote = None;
+    let mut depth = paren_delta_ignoring_quotes(first, &mut quote);
+    while (depth > 0 || quote.is_some()) && *i + 1 < parts.len() {
+        *i += 1;
+        text.push(' ');
+        text.push_str(parts[*i]);
+        depth += paren_delta_ignoring_quotes(parts[*i], &mut quote);
+    }
+    if quote.is_some() {
+        return Err(format!(
+            "unterminated quote in {keyword} expression for column '{column}'"
+        ));
+    }
+    if depth != 0 {
+        return Err(format!(
+            "unclosed {keyword} expression for column '{column}'"
+        ));
+    }
+    let inner = text
+        .strip_prefix(keyword)
+        .and_then(|s| s.strip_prefix('('))
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or_else(|| format!("invalid {keyword} expression for column '{column}'"))?;
+    Ok(inner.trim().to_string())
+}
+
+/// `start N increment N minvalue N maxvalue N cache N cycle` (any order, each once).
+fn parse_identity_options(raw: &str, column: &str) -> Result<crate::ast::IdentityOptions, String> {
+    let mut options = crate::ast::IdentityOptions::default();
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let mut seen = HashSet::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let key = tokens[i];
+        if !seen.insert(key) {
+            return Err(format!(
+                "duplicate identity option '{key}' for column '{column}'"
+            ));
+        }
+        if key == "cycle" {
+            options.cycle = true;
+            i += 1;
+            continue;
+        }
+        let value = tokens
+            .get(i + 1)
+            .and_then(|v| v.parse::<i64>().ok())
+            .ok_or_else(|| {
+                format!("identity option '{key}' requires an integer for column '{column}'")
+            })?;
+        match key {
+            "start" => options.start = Some(value),
+            "increment" => options.increment = Some(value),
+            "minvalue" => options.min_value = Some(value),
+            "maxvalue" => options.max_value = Some(value),
+            "cache" => options.cache = Some(value),
+            _ => {
+                return Err(format!(
+                    "unknown identity option '{key}' for column '{column}'"
+                ));
+            }
+        }
+        i += 2;
+    }
+    if options.is_empty() {
+        return Err(format!("empty identity options for column '{column}'"));
+    }
+    Ok(options)
+}
+
+/// `"C"` (doubled quotes escape) or a bare `name` / `schema.name`.
+fn parse_collation_token(token: &str, column: &str) -> Result<String, String> {
+    if let Some(inner) = token.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        let mut out = String::new();
+        let mut chars = inner.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '"' && chars.next() != Some('"') {
+                return Err(format!("invalid collation '{token}' for column '{column}'"));
+            }
+            out.push(ch);
+        }
+        if out.is_empty() {
+            return Err(format!("empty collation for column '{column}'"));
+        }
+        return Ok(out);
+    }
+    let valid = !token.is_empty()
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if !valid {
+        return Err(format!("invalid collation '{token}' for column '{column}'"));
+    }
+    Ok(token.to_string())
+}
+
+fn parse_column_type_prefix(
+    parts: &[&str],
+    enum_types: &[EnumType],
+    column_name: &str,
+) -> Result<(ColumnType, usize), String> {
+    let max_end = parts.len().min(5);
+    for end in (2..=max_end).rev() {
+        let type_str = parts[1..end].join(" ");
+        if let Ok(data_type) = type_str.parse::<ColumnType>() {
+            return Ok((data_type, end));
+        }
+        if let Some(et) = enum_types.iter().find(|e| e.name == type_str) {
+            return Ok((
+                ColumnType::Enum {
+                    name: et.name.clone(),
+                    values: et.values.clone(),
+                },
+                end,
+            ));
+        }
+    }
+
+    Err(format!(
+        "Unknown column type '{}' for column '{}'",
+        parts[1], column_name
+    ))
+}
+
+/// Parse an index definition.
+fn parse_index(line: &str) -> Result<Index, String> {
+    let (is_unique, rest) = if let Some(rest) = line.strip_prefix("unique index ") {
+        (true, rest)
+    } else {
+        (
+            false,
+            line.strip_prefix("index ")
+                .ok_or("Expected 'index' prefix")?,
+        )
+    };
+    let (concurrently, rest) = if let Some(rest) = rest.strip_prefix("concurrently ") {
+        (true, rest)
+    } else {
+        (false, rest)
+    };
+
+    let parts: Vec<&str> = rest.splitn(2, " on ").collect();
+    if parts.len() != 2 {
+        return Err(format!("Invalid index: {}", line));
+    }
+
+    let name = parts[0].trim().to_string();
+    if name.is_empty() {
+        return Err("index name is required".to_string());
+    }
+    if !is_native_table_ref(&name) {
+        return Err(format!("invalid index name '{}'", name));
+    }
+    let rest = parts[1];
+
+    let paren_start = rest.find('(').ok_or("Missing ( in index")?;
+    let paren_end = find_matching_paren(rest, paren_start).ok_or("Missing ) in index")?;
+
+    let before_cols = rest[..paren_start].trim();
+    let (table, method) = if let Some((tbl, method)) = before_cols.split_once(" using ") {
+        (
+            tbl.trim().to_string(),
+            Some(parse_index_method_str(method)?),
+        )
+    } else {
+        (before_cols.to_string(), None)
+    };
+    if table.trim().is_empty() {
+        return Err("index table is required".to_string());
+    }
+    if !is_native_table_ref(&table) {
+        return Err(format!("invalid index table '{}'", table));
+    }
+    let cols_str = &rest[paren_start + 1..paren_end];
+    let columns: Vec<String> = split_top_level_csv(cols_str)?;
+    if columns.is_empty() {
+        return Err("index columns are required".to_string());
+    }
+
+    // Detect expression indexes: columns contain parentheses like "(lower(email))"
+    let has_expressions = columns
+        .iter()
+        .any(|c| c.starts_with('(') || c.contains("("));
+
+    let mut index = if has_expressions {
+        Index::expression(&name, &table, columns)
+    } else {
+        Index::new(&name, &table, columns)
+    };
+    if is_unique {
+        index.unique = true;
+    }
+    if let Some(method) = method {
+        index.method = method;
+    }
+    if concurrently {
+        index.concurrently = true;
+    }
+
+    let mut trailing = rest[paren_end + 1..].trim();
+    if let Some(include_rest) = trailing.strip_prefix("include ") {
+        let include_rest = include_rest.trim_start();
+        if !include_rest.starts_with('(') {
+            return Err("index include clause requires column list".to_string());
+        }
+        let include_end =
+            find_matching_paren(include_rest, 0).ok_or("Missing ) in index include")?;
+        let include_cols = split_top_level_csv(&include_rest[1..include_end])?;
+        if include_cols.is_empty() {
+            return Err("index include columns are required".to_string());
+        }
+        index.include = include_cols;
+        trailing = include_rest[include_end + 1..].trim();
+    }
+
+    if let Some(rest) = trailing.strip_prefix("nulls_not_distinct")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        if !index.unique {
+            return Err(format!(
+                "nulls_not_distinct requires a unique index: {}",
+                index.name
+            ));
+        }
+        index.nulls_not_distinct = true;
+        trailing = rest.trim();
+    }
+    // `with (...)` follows `nulls_not_distinct`, as in PostgreSQL's index syntax.
+    if let Some(with_rest) = trailing.strip_prefix("with ") {
+        let with_rest = with_rest.trim_start();
+        if !with_rest.starts_with('(') {
+            return Err("index with clause requires a parameter list".to_string());
+        }
+        let with_end = find_matching_paren(with_rest, 0).ok_or("Missing ) in index with")?;
+        let params = split_top_level_csv(&with_rest[1..with_end])?;
+        if params.is_empty() {
+            return Err("index with parameters are required".to_string());
+        }
+        for param in &params {
+            let valid = param.split_once('=').is_some_and(|(key, value)| {
+                is_native_identifier(key.trim()) && !value.trim().is_empty()
+            });
+            if !valid {
+                return Err(format!("invalid index storage parameter '{}'", param));
+            }
+        }
+        index.storage_params = params
+            .iter()
+            .map(|param| {
+                let (key, value) = param.split_once('=').unwrap_or((param, ""));
+                format!("{}={}", key.trim(), value.trim())
+            })
+            .collect();
+        trailing = with_rest[with_end + 1..].trim();
+    }
+
+    if let Some(pred) = trailing.strip_prefix("where ") {
+        let pred = pred.trim();
+        if pred.is_empty() {
+            return Err("index where clause is empty".to_string());
+        }
+        index.where_clause = Some(CheckExpr::Sql(pred.to_string()));
+    } else if !trailing.is_empty() {
+        return Err("trailing content after index definition".to_string());
+    }
+
+    Ok(index)
+}
+
+fn split_top_level_csv(s: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == q {
+                if chars.peek().is_some_and(|next| *next == q) {
+                    cur.push(ch);
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            '(' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                if depth == 0 {
+                    return Err("unbalanced parentheses in index columns".to_string());
+                }
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                let piece = cur.trim();
+                if piece.is_empty() {
+                    return Err("empty index column or expression".to_string());
+                }
+                out.push(piece.to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+
+    if quote.is_some() {
+        return Err("unterminated quote in index columns".to_string());
+    }
+    if depth != 0 {
+        return Err("unbalanced parentheses in index columns".to_string());
+    }
+    let tail = cur.trim();
+    if tail.is_empty() {
+        if !s.trim().is_empty() {
+            return Err("empty index column or expression".to_string());
+        }
+    } else {
+        out.push(tail.to_string());
+    }
+    Ok(out)
+}
+
+/// Parse a rename hint.
+fn parse_rename(line: &str) -> Result<MigrationHint, String> {
+    // rename users.username -> users.name
+    let rest = line
+        .strip_prefix("rename ")
+        .ok_or("Expected 'rename' prefix")?;
+    let (from, to) = rest
+        .split_once("->")
+        .ok_or_else(|| format!("Invalid rename: {}", line))?;
+    let from = from.trim();
+    let to = to.trim();
+    if from.is_empty() || to.is_empty() {
+        return Err(format!(
+            "rename requires non-empty source and target: {}",
+            line
+        ));
+    }
+
+    Ok(MigrationHint::Rename {
+        from: from.to_string(),
+        to: to.to_string(),
+    })
+}
+
+/// Parse a transform hint.
+fn parse_transform(line: &str) -> Result<MigrationHint, String> {
+    // transform age * 12 -> age_months
+    let rest = line
+        .strip_prefix("transform ")
+        .ok_or("Expected 'transform' prefix")?;
+    let (expression, target) = rest
+        .split_once("->")
+        .ok_or_else(|| format!("Invalid transform: {}", line))?;
+    let expression = expression.trim();
+    let target = target.trim();
+    if expression.is_empty() || target.is_empty() {
+        return Err(format!(
+            "transform requires non-empty expression and target: {}",
+            line
+        ));
+    }
+
+    Ok(MigrationHint::Transform {
+        expression: expression.to_string(),
+        target: target.to_string(),
+    })
+}
+
+/// Parse a drop hint.
+fn parse_drop(line: &str) -> Result<MigrationHint, String> {
+    // drop temp_table confirm
+    let rest = line.strip_prefix("drop ").ok_or("Expected 'drop' prefix")?;
+    let confirmed = rest.ends_with(" confirm");
+    let target = if confirmed {
+        rest.strip_suffix(" confirm")
+            .ok_or("Expected 'confirm' suffix")?
+            .trim()
+            .to_string()
+    } else {
+        rest.trim().to_string()
+    };
+    if target.is_empty() {
+        return Err("drop requires a target".to_string());
+    }
+
+    Ok(MigrationHint::Drop { target, confirmed })
+}
+
+/// Parse an extension definition.
+/// Syntax: `extension "uuid-ossp"` or `extension pgcrypto`
+///         `extension "uuid-ossp" schema public version "1.1"`
+fn parse_extension(line: &str) -> Result<Extension, String> {
+    let rest = line
+        .strip_prefix("extension ")
+        .ok_or("Expected 'extension' prefix")?
+        .trim();
+    let parts = split_extension_tokens(rest)?;
+
+    if parts.is_empty() {
+        return Err("extension requires a name".to_string());
+    }
+
+    let mut ext = Extension::new(&parts[0]);
+    let mut i = 1;
+    let mut seen_options = HashSet::new();
+    while i < parts.len() {
+        match parts[i].as_str() {
+            "schema" if i + 1 < parts.len() => {
+                if !seen_options.insert("schema") {
+                    return Err("duplicate extension option: schema".to_string());
+                }
+                ext = ext.schema(&parts[i + 1]);
+                i += 2;
+            }
+            "version" if i + 1 < parts.len() => {
+                if !seen_options.insert("version") {
+                    return Err("duplicate extension option: version".to_string());
+                }
+                ext = ext.version(&parts[i + 1]);
+                i += 2;
+            }
+            _ => return Err(format!("Unknown extension option: {}", parts[i])),
+        }
+    }
+
+    Ok(ext)
+}
+
+fn split_extension_tokens(rest: &str) -> Result<Vec<String>, String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = rest.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if in_quotes => {
+                if chars.peek().is_some_and(|next| *next == '"') {
+                    current.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            }
+            '"' => in_quotes = true,
+            c if c.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    parts.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if in_quotes {
+        return Err("unterminated quoted extension token".to_string());
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+
+    Ok(parts)
+}
+
+/// Parse a comment definition.
+/// Syntax: `comment on users "User accounts table"`
+///         `comment on users.email "Primary contact email"`
+fn parse_comment(line: &str) -> Result<Comment, String> {
+    let rest = line
+        .strip_prefix("comment on ")
+        .ok_or_else(|| "comment must use 'comment on <target> \"text\"'".to_string())?
+        .trim();
+
+    let quote_start = rest
+        .find('"')
+        .ok_or_else(|| "comment text must be quoted".to_string())?;
+    let target_str = rest[..quote_start].trim();
+    if target_str.is_empty() {
+        return Err("comment target is required".to_string());
+    }
+    let text = parse_comment_text(&rest[quote_start..])?;
+
+    if is_comment_raw_target(target_str) {
+        Ok(Comment::on_raw(target_str, text))
+    } else if target_str.contains('.') {
+        let (table, column) = target_str
+            .rsplit_once('.')
+            .ok_or_else(|| "invalid comment target".to_string())?;
+        let table = table.trim();
+        let column = column.trim();
+        if table.is_empty() || column.is_empty() {
+            return Err("invalid comment target".to_string());
+        }
+        if !is_native_table_ref(table) || !is_native_identifier(column) {
+            return Err("invalid comment target".to_string());
+        }
+        Ok(Comment::on_column(table, column, text))
+    } else {
+        if !is_native_table_ref(target_str) {
+            return Err("invalid comment target".to_string());
+        }
+        Ok(Comment::on_table(target_str, text))
+    }
+}
+
+fn parse_comment_text(raw: &str) -> Result<String, String> {
+    let mut chars = raw.char_indices().peekable();
+    match chars.next() {
+        Some((_, '"')) => {}
+        _ => return Err("comment text must be quoted".to_string()),
+    }
+
+    let mut text = String::new();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '"' {
+            if chars.peek().is_some_and(|(_, next)| *next == '"') {
+                text.push('"');
+                chars.next();
+                continue;
+            }
+
+            let after = idx + ch.len_utf8();
+            if !raw[after..].trim().is_empty() {
+                if raw[after..].contains('"') {

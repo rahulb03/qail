@@ -6023,3 +6023,605 @@ mod tests {
         }
         assert!(
             executor.notifications.lock().unwrap().is_empty(),
+            "persisted timeout fallback validation must run before notification"
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_timeout_fallback_before_deadline_does_not_execute() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("future_persisted_timeout_fallback")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![WorkflowStep::wait_or(
+                    "payment.success",
+                    std::time::Duration::from_secs(3600),
+                    vec![
+                        WorkflowStep::notify(
+                            ChannelKind::Email,
+                            "payment_timeout",
+                            "customer.email",
+                        ),
+                        WorkflowStep::transition("timed_out"),
+                    ],
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-future-persisted-timeout", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+        let wait = WorkflowPendingWait {
+            event: "payment.success".to_string(),
+            deadline_at: Utc::now() + chrono::Duration::hours(1),
+            on_timeout: vec![
+                WorkflowStep::notify(ChannelKind::Email, "payment_timeout", "customer.email"),
+                WorkflowStep::transition("timed_out"),
+            ],
+        };
+        ctx.set_cursor(WorkflowCursor {
+            state: "active".to_string(),
+            frames: vec![WorkflowCursorFrame::Steps { index: 1 }],
+            wait: Some(wait.clone()),
+        });
+        set_timeout_fallback(&mut ctx, &wait).unwrap();
+        executor.save_state(&ctx).await.unwrap();
+
+        let err = timeout_workflow(&executor, &wf, "wf-future-persisted-timeout")
+            .await
+            .expect_err("persisted timeout fallback must still respect the wait deadline");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("has not timed out"), "got: {msg}");
+            }
+            other => panic!("expected not-timed-out error, got {other:?}"),
+        }
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "future timeout fallback metadata must fail before notification"
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_timeout_wait_event_is_validated_before_side_effects() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("persisted_timeout_event_guard")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![WorkflowStep::wait_or(
+                    "payment.success",
+                    std::time::Duration::from_secs(0),
+                    vec![
+                        WorkflowStep::notify(ChannelKind::Email, "bad_timeout", "customer.email"),
+                        WorkflowStep::transition("timed_out"),
+                    ],
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-persisted-timeout-event", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+
+        {
+            let mut saved = executor.saved_state.lock().unwrap();
+            let saved = saved
+                .as_mut()
+                .expect("workflow should be saved while waiting for timeout");
+            let cursor = saved
+                .cursor
+                .as_mut()
+                .expect("saved workflow should have a wait cursor");
+            let wait = cursor
+                .wait
+                .as_mut()
+                .expect("saved workflow should be waiting for timeout");
+            wait.event = " payment.success ".to_string();
+        }
+
+        let err = timeout_workflow(&executor, &wf, "wf-persisted-timeout-event")
+            .await
+            .expect_err("invalid persisted wait event must fail before side effects");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("Wait event name must not have leading or trailing whitespace"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected wait event validation error, got {other:?}"),
+        }
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "persisted timeout wait validation must run before notification"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_due_workflows_drains_due_waits_with_generated_idempotency() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("wait_timeout_drain")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![WorkflowStep::wait_or(
+                    "payment.success",
+                    std::time::Duration::from_secs(0),
+                    vec![
+                        WorkflowStep::notify(
+                            ChannelKind::Email,
+                            "payment_timeout",
+                            "customer.email",
+                        ),
+                        WorkflowStep::transition("timed_out"),
+                    ],
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-timeout-drain", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+
+        executor.set_due_timeout_workflow_ids(vec!["wf-timeout-drain"]);
+        let now = Utc::now();
+        let outcomes =
+            timeout_due_workflows(&executor, &wf, now, 10, WorkflowRunOptions::default())
+                .await
+                .unwrap();
+
+        assert_eq!(
+            outcomes,
+            vec![WorkflowTimeoutOutcome {
+                workflow_id: "wf-timeout-drain".to_string(),
+                state: Some("timed_out".to_string()),
+                error: None,
+            }]
+        );
+        assert_eq!(
+            executor
+                .completed_workflow_operations
+                .lock()
+                .unwrap()
+                .as_slice(),
+            &[(
+                timeout_operation_idempotency_key("wait_timeout_drain", "wf-timeout-drain", now),
+                "timed_out".to_string(),
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_due_workflows_uses_batch_now_for_timeout_execution() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("future_wait_timeout_drain")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![WorkflowStep::wait_or(
+                    "payment.success",
+                    std::time::Duration::from_secs(3600),
+                    vec![WorkflowStep::transition("timed_out")],
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-future-timeout-drain", "active");
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+
+        executor.set_due_timeout_workflow_ids(vec!["wf-future-timeout-drain"]);
+        let outcomes = timeout_due_workflows(
+            &executor,
+            &wf,
+            Utc::now() + chrono::Duration::hours(2),
+            10,
+            WorkflowRunOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            outcomes,
+            vec![WorkflowTimeoutOutcome {
+                workflow_id: "wf-future-timeout-drain".to_string(),
+                state: Some("timed_out".to_string()),
+                error: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn timeout_batch_idempotency_key_is_scoped_per_workflow() {
+        let wf = WorkflowDefinition::new("wait_timeout_drain")
+            .initial_state("active")
+            .transition("active", "done", vec![]);
+        let options = WorkflowRunOptions::default().with_idempotency_key("batch-20260617");
+        let now = DateTime::parse_from_rfc3339("2026-06-17T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let first = timeout_options_for_workflow(&options, &wf, "wf-a", now);
+        let second = timeout_options_for_workflow(&options, &wf, "wf-b", now);
+        let first_key = first.idempotency_key.clone();
+        let second_key = second.idempotency_key.clone();
+
+        assert_eq!(
+            first_key,
+            Some(timeout_operation_idempotency_key(
+                "batch-20260617",
+                "wf-a",
+                now
+            ))
+        );
+        assert_eq!(
+            second_key,
+            Some(timeout_operation_idempotency_key(
+                "batch-20260617",
+                "wf-b",
+                now
+            ))
+        );
+        assert_ne!(first.idempotency_key, second.idempotency_key);
+    }
+
+    #[test]
+    fn timeout_batch_idempotency_key_does_not_collide_on_delimiters() {
+        let now = DateTime::parse_from_rfc3339("2026-06-17T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let first = timeout_operation_idempotency_key("tenant:batch", "wf-a", now);
+        let second = timeout_operation_idempotency_key("tenant", "batch:wf-a", now);
+
+        assert_ne!(
+            first, second,
+            "timeout operation idempotency keys must not collide when fields contain delimiters"
+        );
+    }
+
+    #[test]
+    fn timeout_batch_idempotency_key_changes_between_scheduler_runs() {
+        let first_run = DateTime::parse_from_rfc3339("2026-06-17T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let second_run = DateTime::parse_from_rfc3339("2026-06-17T12:01:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        assert_ne!(
+            timeout_operation_idempotency_key("batch", "wf-a", first_run),
+            timeout_operation_idempotency_key("batch", "wf-a", second_run),
+            "later timeout attempts for the same workflow must not collide with an old completed timeout operation"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_timeout_fallback_without_transition_does_not_run_success_path() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("wait_timeout_no_transition")
+            .initial_state("active")
+            .transition(
+                "active",
+                "confirmed",
+                vec![
+                    WorkflowStep::wait_or(
+                        "payment.success",
+                        std::time::Duration::from_secs(0),
+                        vec![WorkflowStep::notify(
+                            ChannelKind::Email,
+                            "payment_timeout",
+                            "customer.email",
+                        )],
+                    ),
+                    WorkflowStep::notify(ChannelKind::Email, "booking_confirmed", "customer.email"),
+                    WorkflowStep::transition("confirmed"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-timeout-no-transition", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+
+        let result = timeout_workflow(&executor, &wf, "wf-timeout-no-transition")
+            .await
+            .unwrap();
+        assert_eq!(result, "active");
+
+        let notifs = executor.notifications.lock().unwrap();
+        assert_eq!(
+            notifs.as_slice(),
+            &[(
+                "guest@example.com".to_string(),
+                "payment_timeout".to_string()
+            )],
+            "timeout fallback must not fall through into the post-wait success path"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_step_checkpoint_prevents_side_effect_replay_after_failure() {
+        let executor = MockExecutor::new();
+        let failing_query =
+            qail_core::wire::encode_cmd_text(&qail_core::Qail::get("bookings").limit(1));
+        executor.fail_query(failing_query.clone());
+
+        let wf = WorkflowDefinition::new("checkpoint_failure")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "charged", "customer.email"),
+                    WorkflowStep::Query {
+                        cmd_json: failing_query,
+                        store_as: None,
+                    },
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-checkpoint", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("legacy query should fail after notification checkpoint");
+        assert!(matches!(err, WorkflowError::QueryFailed(_)));
+        assert_eq!(executor.notifications.lock().unwrap().len(), 1);
+
+        let mut restored = executor
+            .saved_state
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("checkpoint should be saved after notification");
+        let cursor = restored.cursor.as_ref().expect("checkpoint cursor");
+        assert_eq!(cursor.frames, vec![WorkflowCursorFrame::Steps { index: 1 }]);
+        assert!(cursor.wait.is_none());
+        assert!(restored.get(TIMEOUT_FALLBACK_KEY).is_none());
+
+        let err = run_workflow(&executor, &wf, &mut restored)
+            .await
+            .expect_err("query should still fail on retry");
+        assert!(matches!(err, WorkflowError::QueryFailed(_)));
+        assert_eq!(
+            executor.notifications.lock().unwrap().len(),
+            1,
+            "retry must resume after the completed notification step"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_query_step_marks_side_effect_failed() {
+        let executor = MockExecutor::new();
+        let failing_query =
+            qail_core::wire::encode_cmd_text(&qail_core::Qail::get("bookings").limit(1));
+        executor.fail_query(failing_query.clone());
+
+        let wf = WorkflowDefinition::new("failed_side_effect")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![
+                    WorkflowStep::Query {
+                        cmd_json: failing_query,
+                        store_as: None,
+                    },
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-side-effect-fail", "active");
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("query should fail");
+        assert!(matches!(err, WorkflowError::QueryFailed(_)));
+
+        let expected_operation_id = side_effect_operation_id(
+            "wf-side-effect-fail",
+            "active",
+            0,
+            WorkflowSideEffectKind::Query,
+            "steps[0]",
+        );
+        let failed_side_effects = executor.failed_side_effects.lock().unwrap();
+        assert_eq!(failed_side_effects.len(), 1);
+        assert_eq!(failed_side_effects[0].0, expected_operation_id);
+        assert!(
+            failed_side_effects[0].1.contains("forced query failure"),
+            "failure hook must preserve the app/provider error"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_timeout_checkpoint_prevents_side_effect_replay_after_failure() {
+        let executor = MockExecutor::new();
+        let failing_query =
+            qail_core::wire::encode_cmd_text(&qail_core::Qail::get("bookings").limit(1));
+        executor.fail_query(failing_query.clone());
+
+        let wf = WorkflowDefinition::new("timeout_checkpoint_failure")
+            .initial_state("active")
+            .transition(
+                "active",
+                "done",
+                vec![WorkflowStep::wait_or(
+                    "payment.success",
+                    std::time::Duration::from_secs(0),
+                    vec![
+                        WorkflowStep::notify(
+                            ChannelKind::Email,
+                            "payment_timeout",
+                            "customer.email",
+                        ),
+                        WorkflowStep::Query {
+                            cmd_json: failing_query,
+                            store_as: None,
+                        },
+                        WorkflowStep::transition("timed_out"),
+                    ],
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-timeout-checkpoint", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+        assert_eq!(result, "active");
+
+        let err = timeout_workflow(&executor, &wf, "wf-timeout-checkpoint")
+            .await
+            .expect_err("legacy query should fail after timeout notification checkpoint");
+        assert!(matches!(err, WorkflowError::QueryFailed(_)));
+        assert_eq!(executor.notifications.lock().unwrap().len(), 1);
+
+        let saved = executor
+            .saved_state
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("timeout checkpoint should be saved after notification");
+        let cursor = saved.cursor.as_ref().expect("timeout checkpoint cursor");
+        assert_eq!(cursor.frames, vec![WorkflowCursorFrame::Steps { index: 1 }]);
+        let wait = cursor
+            .wait
+            .as_ref()
+            .expect("timeout fallback checkpoint must remain scheduler-visible");
+        assert_eq!(wait.event, "payment.success");
+        assert_eq!(wait.on_timeout.len(), 3);
+        assert!(
+            saved.get(TIMEOUT_FALLBACK_KEY).is_some(),
+            "timeout fallback cursor must retain internal on_timeout metadata"
+        );
+
+        let err = timeout_workflow(&executor, &wf, "wf-timeout-checkpoint")
+            .await
+            .expect_err("timeout fallback query should still fail on retry");
+        assert!(matches!(err, WorkflowError::QueryFailed(_)));
+        assert_eq!(
+            executor.notifications.lock().unwrap().len(),
+            1,
+            "timeout retry must resume after the completed notification step"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_workflow_errors_on_for_each_non_array() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("bad_for_each")
+            .initial_state("active")
+            .transition(
+                "active",
+                "resolved",
+                vec![WorkflowStep::for_each(
+                    "operators",
+                    vec![WorkflowStep::notify(
+                        ChannelKind::WhatsApp,
+                        "opportunity",
+                        "item.phone",
+                    )],
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-bad-for-each", "active");
+        ctx.set("operators", serde_json::json!({"phone": "+628111"}));
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("ForEach should reject non-array context values");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("Expected JSON array for ForEach list 'operators'"));
+                assert!(msg.contains("object"));
+            }
+            other => panic!("expected Other error, got: {other}"),
+        }
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "ForEach type errors must fail before running nested steps"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_workflow_with_charge() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("booking_payment")
+            .initial_state("created")
+            .transition(
+                "created",
+                "awaiting_payment",
+                vec![
+                    WorkflowStep::charge_with_origin(
+                        PaymentKind::Xendit,
+                        "order.total",
+                        "order.id",
+                        None,
+                        Some("order.payment_method"),
+                        Some("order.origin"),
+                        Some("charge"),
+                    ),
+                    WorkflowStep::wait("payment.success", std::time::Duration::from_secs(3600)),
+                ],
+            )
+            .transition(
+                "awaiting_payment",
+                "confirmed",
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "booking_confirmed", "customer.email"),
+                    WorkflowStep::transition("confirmed"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-payment-001", "created");
+        ctx.set(
+            "order",
+            serde_json::json!({
+                "id": "booking-789",
+                "total": 150000,
+                "payment_method": "QRIS",
+                "origin": "mcp"
+            }),
+        );
+        ctx.set(
+            "customer",
+            serde_json::json!({
+                "email": "guest@example.com"
+            }),
+        );
+
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+
+        // Should pause at Wait step (awaiting_payment webhook)
+        assert_eq!(result, "created");
+
