@@ -648,3 +648,112 @@ impl PooledConnection {
 
 impl PgPool {
     /// Execute checked commands with the pool auto strategy and return both count and plan.
+    pub async fn execute_count_auto_with_plan_checked(
+        &self,
+        cmds: &[Qail],
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<(usize, AutoCountPlan)> {
+        check_all_access(access_policy, access_ctx, cmds)?;
+        self.execute_count_auto_with_plan(cmds).await
+    }
+
+    /// Execute checked commands with the pool auto strategy.
+    pub async fn execute_count_auto_checked(
+        &self,
+        cmds: &[Qail],
+        access_ctx: &AccessContext,
+        access_policy: &AccessPolicy,
+    ) -> PgResult<usize> {
+        check_all_access(access_policy, access_ctx, cmds)?;
+        self.execute_count_auto(cmds).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use qail_core::access::{
+        AccessContext, AccessOperation, AccessPolicy, ColumnRule, TableAccessPolicy,
+    };
+    use qail_core::ast::{Expr, Qail};
+
+    use super::{check_access, check_all_access, copy_export_table_command};
+    use crate::driver::PgError;
+
+    #[test]
+    fn checked_pg_error_uses_existing_query_variant() {
+        let err = check_access(
+            &AccessPolicy::new(),
+            &AccessContext::anonymous(),
+            &Qail::get("orders"),
+        )
+        .expect_err("missing policy should fail closed");
+
+        match err {
+            PgError::Query(message) => {
+                assert!(message.contains("Access denied by policy"));
+                assert!(message.contains("orders"));
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn checked_batch_rejects_denied_later_command_before_execution() {
+        let policy = AccessPolicy::new().with_table(
+            "orders",
+            TableAccessPolicy::new()
+                .allow_operations([AccessOperation::Read])
+                .read_columns(ColumnRule::only(["id"])),
+        );
+        let cmds = vec![
+            Qail::get("orders").columns(["id"]),
+            Qail::get("orders").columns(["id", "private_note"]),
+        ];
+
+        let err = check_all_access(&policy, &AccessContext::anonymous(), &cmds)
+            .expect_err("second command should deny before any wrapper executes");
+
+        assert!(matches!(err, PgError::Query(_)));
+    }
+
+    #[test]
+    fn checked_policy_recurses_into_subqueries() {
+        let policy = AccessPolicy::new().with_table(
+            "orders",
+            TableAccessPolicy::new().allow_operations([AccessOperation::Read]),
+        );
+        let cmd = Qail::get("orders").columns_expr([Expr::Subquery {
+            query: Box::new(Qail::get("users").columns(["id"])),
+            alias: None,
+        }]);
+
+        let err = check_access(&policy, &AccessContext::anonymous(), &cmd)
+            .expect_err("subquery table should require its own policy");
+
+        match err {
+            PgError::Query(message) => assert!(message.contains("users")),
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn checked_copy_export_table_command_uses_read_column_policy() {
+        let policy = AccessPolicy::new().with_table(
+            "orders",
+            TableAccessPolicy::new()
+                .allow_operations([AccessOperation::Read])
+                .read_columns(ColumnRule::only(["id"])),
+        );
+        let columns = vec!["id".to_string(), "private_note".to_string()];
+        let cmd = copy_export_table_command("orders", &columns);
+
+        let err = check_access(&policy, &AccessContext::anonymous(), &cmd)
+            .expect_err("denied COPY export column should fail before execution");
+
+        match err {
+            PgError::Query(message) => assert!(message.contains("private_note")),
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+}
