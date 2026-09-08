@@ -274,3 +274,142 @@ fn to_pascal_case(s: &str) -> String {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|word| !word.is_empty())
         .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(c) => c.to_uppercase().chain(chars).collect(),
+            }
+        })
+        .collect();
+
+    let mut pascal = if pascal.is_empty() {
+        "QailGenerated".to_string()
+    } else {
+        pascal
+    };
+    if pascal
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_ascii_alphabetic() && c != '_')
+    {
+        pascal.insert_str(0, "Qail");
+    }
+    if is_rust_keyword(&pascal) {
+        pascal.insert_str(0, "Qail");
+    }
+    pascal
+}
+
+/// Escape Rust reserved keywords with r# prefix
+fn escape_keyword(name: &str) -> String {
+    if is_rust_keyword(name) {
+        format!("r#{}", name)
+    } else {
+        name.to_string()
+    }
+}
+
+fn is_rust_keyword(name: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn",
+        "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref",
+        "return", "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe",
+        "use", "where", "while", "async", "await", "dyn", "abstract", "become", "box", "do",
+        "final", "macro", "override", "priv", "try", "typeof", "unsized", "virtual", "yield",
+    ];
+
+    KEYWORDS.contains(&name)
+}
+
+fn sanitize_rust_ident(name: &str) -> String {
+    let mut ident: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+
+    if ident.is_empty() {
+        ident.push('_');
+    }
+    if ident
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_ascii_alphabetic() && c != '_')
+    {
+        ident.insert(0, '_');
+    }
+
+    ident
+}
+
+fn to_rust_ident(name: &str) -> String {
+    escape_keyword(&sanitize_rust_ident(name))
+}
+
+fn to_const_ident(name: &str) -> String {
+    to_rust_ident(&name.to_ascii_uppercase())
+}
+
+fn rust_string_literal(value: &str) -> String {
+    format!("{value:?}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pascal_case() {
+        assert_eq!(to_pascal_case("users"), "Users");
+        assert_eq!(to_pascal_case("user_profiles"), "UserProfiles");
+        assert_eq!(to_pascal_case("123_events"), "Qail123Events");
+        assert_eq!(to_pascal_case("self"), "QailSelf");
+    }
+
+    #[test]
+    fn test_rust_identifier_sanitizing() {
+        assert_eq!(to_rust_ident("type"), "r#type");
+        assert_eq!(to_rust_ident("123abc"), "_123abc");
+        assert_eq!(to_rust_ident("user-files"), "user_files");
+    }
+
+    #[test]
+    fn test_column_type_mapping() {
+        assert_eq!(column_type_to_rust(&ColumnType::Int), "i64");
+        assert_eq!(column_type_to_rust(&ColumnType::Text), "String");
+        assert_eq!(column_type_to_rust(&ColumnType::Uuid), "uuid::Uuid");
+        assert_eq!(column_type_to_rust(&ColumnType::Bool), "bool");
+        assert_eq!(column_type_to_rust(&ColumnType::Jsonb), "serde_json::Value");
+        assert_eq!(column_type_to_rust(&ColumnType::BigInt), "i64");
+        assert_eq!(column_type_to_rust(&ColumnType::Float), "f64");
+        assert_eq!(
+            column_type_to_rust(&ColumnType::Timestamp),
+            "chrono::DateTime<chrono::Utc>"
+        );
+        assert_eq!(column_type_to_rust(&ColumnType::Bytea), "Vec<u8>");
+    }
+
+    #[test]
+    fn test_generate_schema_code_sanitizes_rust_identifiers() {
+        let schema_content = r#"
+table type {
+    1st TEXT
+    match TEXT
+}
+"#;
+
+        let schema = Schema::parse(schema_content).unwrap();
+        let code = generate_schema_code(&schema);
+
+        assert!(code.contains("pub mod r#type {"));
+        assert!(code.contains("pub struct Type;"));
+        assert!(code.contains("pub fn _1st()"));
+        assert!(code.contains("pub fn r#match()"));
+        assert!(code.contains("TypedColumn::new(\"type\", \"1st\")"));
+    }
+}

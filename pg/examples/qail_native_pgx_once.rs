@@ -615,3 +615,127 @@ fn build_inputs(spec: WorkloadSpec) -> Vec<BenchInput> {
                 .collect()
         }
         Workload::ManyParams => (0..spec.total_queries)
+            .map(|i| {
+                let slot = ((i % BENCH_MANY_PARAMS_TARGET_ROWS) + 1) as i64;
+                BenchInput::ManyParams(
+                    (0..MANY_PARAMS_PARAM_COUNT)
+                        .map(|idx| slot * (idx as i64 + 1))
+                        .collect(),
+                )
+            })
+            .collect(),
+        Workload::Aggregate => {
+            const ROW_COUNTS: [i64; 4] = [8_000, 12_000, 16_000, 20_000];
+            (0..spec.total_queries)
+                .map(|i| BenchInput::Limit(ROW_COUNTS[i % ROW_COUNTS.len()]))
+                .collect()
+        }
+    }
+}
+
+fn build_qail_command(spec: WorkloadSpec, input: &BenchInput) -> Qail {
+    match (spec.workload, input) {
+        (Workload::Point, BenchInput::Id(id)) => {
+            Qail::get("harbors").columns(["id", "name"]).eq("id", *id)
+        }
+        (Workload::WideRows | Workload::LargeRows, BenchInput::Limit(limit)) => {
+            Qail::get("qail_bench_payload")
+                .columns([
+                    "id",
+                    "name",
+                    "bio",
+                    "region",
+                    "visits",
+                    "active",
+                    "ratio",
+                    "optional_note",
+                ])
+                .lte("id", *limit)
+                .order_asc("id")
+        }
+        (Workload::ManyParams, BenchInput::ManyParams(values)) => {
+            let mut cmd = Qail::get("qail_bench_many_params")
+                .columns(["total"])
+                .limit(1);
+            for (idx, value) in values.iter().enumerate() {
+                cmd = cmd.eq(many_param_column_name(idx), *value);
+            }
+            cmd
+        }
+        (Workload::Aggregate, BenchInput::Limit(limit)) => Qail::get("qail_bench_payload")
+            .select_exprs([
+                sum("visits").alias("sum_visits"),
+                max("visits").alias("max_visits"),
+                count().alias("row_count"),
+                count_filter(vec![cond_eq("active", true)]).alias("active_count"),
+            ])
+            .lte("id", *limit),
+        _ => unreachable!("invalid input for workload {:?}", spec.workload),
+    }
+}
+
+fn build_command_batch(spec: WorkloadSpec) -> Vec<Qail> {
+    build_inputs(spec)
+        .iter()
+        .map(|input| build_qail_command(spec, input))
+        .collect()
+}
+
+fn encode_prepared_batch(cmds: &[Qail]) -> Result<PreparedBatch, Box<dyn std::error::Error>> {
+    let mut sql_template: Option<String> = None;
+    let mut params_batch = Vec::with_capacity(cmds.len());
+
+    for cmd in cmds {
+        let (sql, params) =
+            AstEncoder::encode_cmd_sql(cmd).map_err(|e| format!("ast encode failed: {}", e))?;
+        if let Some(existing) = &sql_template {
+            if existing != &sql {
+                return Err(format!(
+                    "native benchmark expected one SQL template per batch; saw both '{}' and '{}'",
+                    existing, sql
+                )
+                .into());
+            }
+        } else {
+            sql_template = Some(sql);
+        }
+        params_batch.push(params);
+    }
+
+    Ok(PreparedBatch {
+        sql: sql_template.unwrap_or_default(),
+        params_batch,
+    })
+}
+
+fn encode_prepared_singles_wire_batch(
+    stmt: &qail_pg::driver::PreparedStatement,
+    params_batch: &[Vec<Option<Vec<u8>>>],
+    result_format: i16,
+) -> Result<PreparedSinglesWireBatch, Box<dyn std::error::Error>> {
+    let mut wires = Vec::with_capacity(params_batch.len());
+
+    for params in params_batch {
+        let needed = PgEncoder::bind_execute_sync_wire_len_with_formats(
+            stmt.name(),
+            params,
+            PgEncoder::FORMAT_TEXT,
+            result_format,
+        )
+        .map_err(|e| format!("failed to size prepared single wire: {}", e))?;
+
+        let mut wire = BytesMut::with_capacity(needed);
+        PgEncoder::encode_bind_to_with_result_format(&mut wire, stmt.name(), params, result_format)
+            .map_err(|e| format!("failed to encode prepared single wire: {}", e))?;
+        PgEncoder::encode_execute_to(&mut wire);
+        PgEncoder::encode_sync_to(&mut wire);
+        debug_assert_eq!(wire.len(), needed);
+        wires.push(wire.freeze());
+    }
+
+    Ok(PreparedSinglesWireBatch { wires })
+}
+
+fn split_commands_for_pool(cmds: &[Qail]) -> Result<Vec<Vec<Qail>>, Box<dyn std::error::Error>> {
+    if !cmds.len().is_multiple_of(POOL_SIZE) {
+        return Err(format!(
