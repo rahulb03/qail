@@ -111,3 +111,117 @@ pub fn build_window(cmd: &Qail, dialect: Dialect) -> String {
         .collect();
 
     sql.push_str(&cols.join(", "));
+    sql.push_str(" FROM ");
+    sql.push_str(&render_table_reference(&cmd.table, generator.as_ref()));
+
+    let mut where_groups: Vec<String> = Vec::new();
+    for cage in &cmd.cages {
+        if let CageKind::Filter = cage.kind
+            && !cage.conditions.is_empty()
+        {
+            let joiner = match cage.logical_op {
+                LogicalOp::And => " AND ",
+                LogicalOp::Or => " OR ",
+            };
+            let conditions: Vec<String> = cage
+                .conditions
+                .iter()
+                .map(|c| c.to_sql(generator.as_ref(), Some(cmd)))
+                .collect();
+            let group = conditions.join(joiner);
+            if cage.logical_op == LogicalOp::Or && cage.conditions.len() > 1 {
+                where_groups.push(format!("({})", group));
+            } else {
+                where_groups.push(group);
+            }
+        }
+    }
+
+    if !where_groups.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&where_groups.join(" AND "));
+    }
+
+    sql
+}
+
+fn render_window_expr(expr: &Expr, generator: &dyn SqlGenerator, cmd: &Qail) -> String {
+    match expr {
+        Expr::Star => "*".to_string(),
+        Expr::Named(name) => render_named_expr(name, generator),
+        Expr::Aliased { name, alias } => {
+            format!(
+                "{} AS {}",
+                render_named_expr(name, generator),
+                generator.quote_identifier(alias)
+            )
+        }
+        Expr::Literal(value) => value.to_string(),
+        Expr::Case {
+            when_clauses,
+            else_value,
+            ..
+        } => {
+            let mut case_sql = String::from("CASE");
+            for (cond, val) in when_clauses {
+                case_sql.push_str(&format!(
+                    " WHEN {} THEN {}",
+                    cond.to_sql(generator, Some(cmd)),
+                    render_window_expr(val, generator, cmd)
+                ));
+            }
+            if let Some(value) = else_value {
+                case_sql.push_str(&format!(
+                    " ELSE {}",
+                    render_window_expr(value, generator, cmd)
+                ));
+            }
+            case_sql.push_str(" END");
+            case_sql
+        }
+        Expr::Binary {
+            left, op, right, ..
+        } => {
+            let left_sql = render_window_expr(left, generator, cmd);
+            let right_sql = render_window_expr(right, generator, cmd);
+            match op {
+                op if op.is_postfix() => format!("({left_sql} {op})"),
+                _ => op.infix_sql(&left_sql, &right_sql),
+            }
+        }
+        Expr::FunctionCall { name, args, .. } => {
+            let Some(function) = render_function_name(name) else {
+                return "/* ERROR: Invalid function name */".to_string();
+            };
+            match crate::transpiler::render_function_args(args, generator, |arg| {
+                render_window_expr(arg, generator, cmd)
+            }) {
+                Ok(args) => format!("{function}({args})"),
+                Err(error) => error,
+            }
+        }
+        Expr::FunctionArg { .. } => crate::transpiler::MISPLACED_FUNCTION_ARG_SQL.to_string(),
+        Expr::Cast {
+            expr, target_type, ..
+        } => {
+            let Some(target_type) = checked_sql_type_fragment(target_type) else {
+                return "/* ERROR: Invalid cast target type */".to_string();
+            };
+            format!(
+                "{}::{}",
+                render_window_expr(expr, generator, cmd),
+                target_type
+            )
+        }
+        Expr::JsonAccess {
+            column,
+            path_segments,
+            ..
+        } => render_json_access(column, path_segments, generator),
+        Expr::Collate {
+            expr, collation, ..
+        } => format!(
+            "{} COLLATE {}",
+            render_window_expr(expr, generator, cmd),
+            render_qualified_identifier(collation, generator)
+        ),

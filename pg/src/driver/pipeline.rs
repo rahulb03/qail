@@ -1181,3 +1181,200 @@ impl PgConnection {
 
             if let Err(e) = PgEncoder::encode_bind_to(&mut buf, &stmt_name, &params) {
                 rollback_new_cached_statements(self, &new_stmt_hashes);
+                return Err(PgError::Encode(e.to_string()));
+            }
+            PgEncoder::encode_execute_to(&mut buf);
+        }
+
+        PgEncoder::encode_sync_to(&mut buf);
+
+        if let Err(err) = self.write_all_with_timeout(&buf, "stream write").await {
+            rollback_new_cached_statements(self, &new_stmt_hashes);
+            return Err(err);
+        }
+        if let Err(err) = self.flush_with_timeout("stream flush").await {
+            rollback_new_cached_statements(self, &new_stmt_hashes);
+            return Err(err);
+        }
+
+        let mut error: Option<PgError> = None;
+        let expected_parse_completes = parses.len();
+        let mut flow = FastExtendedFlowTracker::new(FastExtendedFlowConfig {
+            expected_queries: cmds.len(),
+            allow_parse_complete: true,
+            require_parse_before_bind: false,
+            no_data_counts_as_completion: true,
+            allow_no_data_nonterminal: false,
+            expected_parse_completes: Some(expected_parse_completes),
+        });
+
+        loop {
+            match self.recv_msg_type_fast().await {
+                Ok(msg_type) => {
+                    match flow.validate_msg_type(
+                        msg_type,
+                        "pipeline_execute_count_ast_cached",
+                        error.is_some(),
+                    ) {
+                        Ok(FastPipelineEvent::Continue) => {}
+                        Ok(FastPipelineEvent::ReadyForQuery) => {
+                            if let Some(err) = error {
+                                reconcile_new_cached_statements_after_server_error(
+                                    self,
+                                    &new_stmt_hashes,
+                                    &parses,
+                                    flow.parse_completes,
+                                    &err,
+                                );
+                                return Err(err);
+                            }
+                            enforce_prepared_statement_cache_limit(self);
+                            return Ok(flow.completed_queries());
+                        }
+                        Err(err) => {
+                            rollback_new_cached_statements(self, &new_stmt_hashes);
+                            return return_with_desync(self, err);
+                        }
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    rollback_new_cached_statements(self, &new_stmt_hashes);
+                    return Err(e);
+                }
+            }
+        }
+    }
+    /// ZERO-LOOKUP prepared statement pipeline.
+    /// - Hash computation per query
+    /// - HashMap lookup per query
+    /// - String allocation for stmt_name
+    /// # Example
+    /// ```ignore
+    /// // Prepare once (outside timing loop):
+    /// let stmt = PreparedStatement::from_sql("SELECT id, name FROM harbors LIMIT $1");
+    /// let params_batch: Vec<Vec<Option<Vec<u8>>>> = (1..=1000)
+    ///     .map(|i| vec![Some(i.to_string().into_bytes())])
+    ///     .collect();
+    /// // Execute many (no hash, no lookup!):
+    /// conn.pipeline_execute_prepared_count(&stmt, &params_batch).await?;
+    /// ```
+    #[inline]
+    pub async fn pipeline_execute_prepared_count(
+        &mut self,
+        stmt: &super::PreparedStatement,
+        params_batch: &[Vec<Option<Vec<u8>>>],
+    ) -> PgResult<usize> {
+        if params_batch.is_empty() {
+            return Ok(0);
+        }
+
+        let is_new = !self.records_prepared_statement(stmt);
+
+        if is_new {
+            return Err(PgError::Query(
+                "Statement not prepared. Call prepare() first.".to_string(),
+            ));
+        }
+
+        self.write_buf.clear();
+        for params in params_batch {
+            PgEncoder::encode_bind_to(&mut self.write_buf, &stmt.name, params)
+                .map_err(|e| PgError::Encode(e.to_string()))?;
+            PgEncoder::encode_execute_to(&mut self.write_buf);
+        }
+
+        PgEncoder::encode_sync_to(&mut self.write_buf);
+        self.flush_write_buf().await?;
+
+        let mut error: Option<PgError> = None;
+        let mut flow = FastExtendedFlowTracker::new(FastExtendedFlowConfig {
+            expected_queries: params_batch.len(),
+            allow_parse_complete: false,
+            require_parse_before_bind: false,
+            no_data_counts_as_completion: true,
+            allow_no_data_nonterminal: false,
+            expected_parse_completes: Some(0),
+        });
+
+        loop {
+            match self.recv_msg_type_fast().await {
+                Ok(msg_type) => {
+                    let event = match flow.validate_msg_type(
+                        msg_type,
+                        "pipeline_execute_prepared_count",
+                        error.is_some(),
+                    ) {
+                        Ok(event) => event,
+                        Err(err) => return return_with_desync(self, err),
+                    };
+                    match event {
+                        FastPipelineEvent::Continue => {}
+                        FastPipelineEvent::ReadyForQuery => {
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok(flow.completed_queries());
+                        }
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Prepare a statement and return a handle for fast execution.
+    /// PreparedStatement handle for use with pipeline_execute_prepared_count.
+    ///
+    /// The name is `s{hash}`; when this connection already holds that name
+    /// for other SQL (a 64-bit hash collision) it is `s{hash}_{n}` instead.
+    pub async fn prepare(&mut self, sql: &str) -> PgResult<super::PreparedStatement> {
+        match self.prepare_once(sql).await {
+            // The server holds the name with SQL this connection did not
+            // record; prepare_once queued a Close, so parse afresh.
+            Err(err) if err.is_prepared_statement_already_exists() => self.prepare_once(sql).await,
+            other => other,
+        }
+    }
+
+    async fn prepare_once(&mut self, sql: &str) -> PgResult<super::PreparedStatement> {
+        use super::prepared::sql_bytes_to_stmt_name;
+
+        let base_name = sql_bytes_to_stmt_name(sql.as_bytes());
+        let mut stmt_name = base_name.clone();
+        let mut suffix = 0usize;
+        let recorded = loop {
+            match self.prepared_statements.get(&stmt_name) {
+                Some(record) if record == sql => break true,
+                Some(_) => {
+                    suffix += 1;
+                    stmt_name = format!("{base_name}_{suffix}");
+                }
+                None => break false,
+            }
+        };
+
+        if !recorded {
+            self.evict_prepared_if_full();
+            let mut buf = BytesMut::with_capacity(sql.len() + 32);
+            buf.extend(PgEncoder::try_encode_parse(&stmt_name, sql, &[])?);
+            buf.extend(PgEncoder::encode_sync());
+
+            self.write_all_with_timeout(&buf, "stream write").await?;
+            self.flush_with_timeout("stream flush").await?;
+
+            // Wait for ParseComplete
+            let mut error: Option<PgError> = None;
+            let mut saw_parse_complete = false;
+            loop {
+                match self.recv_msg_type_fast().await {
+                    Ok(msg_type) => match msg_type {

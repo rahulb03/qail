@@ -466,3 +466,237 @@ mod tests {
             "CREATE INDEX idx_orders_cover ON orders USING btree (tenant_id) INCLUDE (status, total_cents)"
                 .to_string(),
         );
+
+        assert_eq!(covering_index.columns, vec!["tenant_id".to_string()]);
+        assert_eq!(
+            covering_index.include,
+            vec!["status".to_string(), "total_cents".to_string()]
+        );
+
+        let misleading_name = index_from_pg_indexdef(
+            "idx_unique_label".to_string(),
+            "orders".to_string(),
+            "CREATE INDEX idx_unique_label ON orders USING btree (label)".to_string(),
+        );
+        assert!(!misleading_name.unique);
+    }
+
+    #[test]
+    fn constraint_index_metadata_skips_owned_indexes_without_suffix_heuristics() {
+        let index_oid_to_name = std::collections::HashMap::from([
+            ("11".to_string(), "fishing_skaphos_pkey1".to_string()),
+            (
+                "12".to_string(),
+                "reseller_pricing_overrides_contract_tier_date_key".to_string(),
+            ),
+            ("13".to_string(), "idx_holds_idempotency_key".to_string()),
+            ("14".to_string(), "users_email_key".to_string()),
+        ]);
+        let constraint_indexes = vec![
+            ("11".to_string(), "p".to_string()),
+            ("14".to_string(), "u".to_string()),
+            ("0".to_string(), "c".to_string()),
+        ];
+
+        let names = constraint_index_names_from_metadata(&index_oid_to_name, &constraint_indexes);
+
+        assert!(names.contains("fishing_skaphos_pkey1"));
+        assert!(names.contains("users_email_key"));
+        assert!(!names.contains("reseller_pricing_overrides_contract_tier_date_key"));
+        assert!(
+            !names.contains("idx_holds_idempotency_key"),
+            "suffix-only _key names must not be treated as constraint-backed"
+        );
+    }
+
+    #[test]
+    fn live_shadow_diff_scope_prunes_non_table_families() {
+        use qail_core::migrate::{Comment, RlsPolicy, diff_schemas_checked};
+
+        let mut live = Schema::default();
+        live.add_table(Table::new("users"));
+
+        let mut target = live.clone();
+        target.add_comment(Comment::on_table("users", "profile rows"));
+        target.add_policy(RlsPolicy::create("users_isolation", "users"));
+
+        let err = diff_schemas_checked(&live, &target)
+            .expect_err("raw state diff should reject rich object families");
+        assert!(err.contains("Unsupported schema object families"), "{err}");
+
+        let (scoped_live, scoped_target, skipped) = prepare_live_shadow_diff_schemas(live, target);
+
+        assert!(scoped_target.comments.is_empty());
+        assert!(scoped_target.policies.is_empty());
+        assert_eq!(
+            skipped.into_iter().collect::<Vec<_>>(),
+            vec!["comments", "policies"]
+        );
+        diff_schemas_checked(&scoped_live, &scoped_target)
+            .expect("live shadow diff should stay scoped to tables/indexes");
+    }
+
+    #[test]
+    fn shadow_check_introspection_preserves_single_column_checks() {
+        let mut schema = Schema::default();
+        schema.tables.insert(
+            "transfer_bookings".to_string(),
+            Table {
+                name: "transfer_bookings".to_string(),
+                columns: vec![
+                    Column::new("status", ColumnType::Varchar(Some(20))),
+                    Column::new("pax_count", ColumnType::Int),
+                ],
+                multi_column_fks: vec![],
+                exclusions: vec![],
+                enable_rls: false,
+                force_rls: false,
+                temporal_keys: vec![],
+                owner_column: None,
+            },
+        );
+
+        apply_shadow_column_check(
+            &mut schema,
+            "transfer_bookings",
+            "status",
+            "chk_booking_status",
+            "(status)::text = ANY (ARRAY[('requested'::character varying)::text, ('confirmed'::character varying)::text])",
+        );
+        apply_shadow_column_check(
+            &mut schema,
+            "transfer_bookings",
+            "pax_count",
+            "chk_pax_positive",
+            "pax_count > 0",
+        );
+
+        let table = &schema.tables["transfer_bookings"];
+        assert!(matches!(
+            table.columns[0].check.as_ref().map(|check| &check.expr),
+            Some(CheckExpr::In { column, values })
+                if column == "status"
+                    && values == &["requested".to_string(), "confirmed".to_string()]
+        ));
+        assert_eq!(
+            table.columns[0]
+                .check
+                .as_ref()
+                .and_then(|check| check.name.as_deref()),
+            Some("chk_booking_status")
+        );
+        assert!(matches!(
+            table.columns[1].check.as_ref().map(|check| &check.expr),
+            Some(CheckExpr::GreaterThan { column, value })
+                if column == "pax_count" && *value == 0
+        ));
+    }
+
+    #[test]
+    fn shadow_check_introspection_skips_multi_column_and_trivial_checks() {
+        let attnums = std::collections::HashMap::from([
+            (("bookings".to_string(), 1), "start_date".to_string()),
+            (("bookings".to_string(), 2), "end_date".to_string()),
+        ]);
+        let single_expr = parse_check_expr("start_date <= end_date", "").unwrap();
+        assert_eq!(
+            check_constraint_anchor_column("bookings", &[1], &attnums, &single_expr),
+            Some("start_date".to_string())
+        );
+
+        let mut schema = Schema::default();
+        schema.tables.insert(
+            "bookings".to_string(),
+            Table {
+                name: "bookings".to_string(),
+                columns: vec![Column::new("start_date", ColumnType::Text)],
+                multi_column_fks: vec![],
+                exclusions: vec![],
+                enable_rls: false,
+                force_rls: false,
+                temporal_keys: vec![],
+                owner_column: None,
+            },
+        );
+
+        apply_shadow_column_check(
+            &mut schema,
+            "bookings",
+            "start_date",
+            "bookings_start_date_check",
+            "start_date IS NOT NULL",
+        );
+
+        assert!(schema.tables["bookings"].columns[0].check.is_none());
+    }
+
+    #[test]
+    fn shadow_check_introspection_preserves_multi_column_checks_on_participating_column() {
+        let attnums = std::collections::HashMap::from([
+            (("pricing_plans".to_string(), 1), "segment_id".to_string()),
+            (
+                ("pricing_plans".to_string(), 2),
+                "virtual_segment_id".to_string(),
+            ),
+        ]);
+        let raw_expr = "((segment_id IS NOT NULL) AND (virtual_segment_id IS NULL)) OR ((segment_id IS NULL) AND (virtual_segment_id IS NOT NULL))";
+        let expr = parse_check_expr(raw_expr, "").unwrap();
+
+        assert_eq!(
+            check_constraint_anchor_column("pricing_plans", &[1, 2], &attnums, &expr),
+            Some("segment_id".to_string())
+        );
+
+        let mut schema = Schema::default();
+        schema.tables.insert(
+            "pricing_plans".to_string(),
+            Table {
+                name: "pricing_plans".to_string(),
+                columns: vec![
+                    Column::new("segment_id", ColumnType::Uuid),
+                    Column::new("virtual_segment_id", ColumnType::Uuid),
+                ],
+                multi_column_fks: vec![],
+                exclusions: vec![],
+                enable_rls: false,
+                force_rls: false,
+                temporal_keys: vec![],
+                owner_column: None,
+            },
+        );
+
+        apply_shadow_column_check_expr(
+            &mut schema,
+            "pricing_plans",
+            "segment_id",
+            "pricing_plans_single_source_of_truth",
+            expr,
+        );
+
+        assert_eq!(
+            schema.tables["pricing_plans"].columns[0]
+                .check
+                .as_ref()
+                .and_then(|check| check.name.as_deref()),
+            Some("pricing_plans_single_source_of_truth")
+        );
+    }
+
+    #[test]
+    fn resolves_all_columns_for_composite_primary_key() {
+        let pk_constraints =
+            std::collections::HashSet::from([("orders".to_string(), "orders_pkey".to_string())]);
+        let constraint_columns = std::collections::HashMap::from([(
+            ("orders".to_string(), "orders_pkey".to_string()),
+            vec![
+                IntrospectedKeyColumn::new("orders".to_string(), "tenant_id".to_string(), 1),
+                IntrospectedKeyColumn::new("orders".to_string(), "order_no".to_string(), 2),
+            ],
+        )]);
+
+        let primary_key_columns =
+            resolve_introspected_primary_key_columns(&pk_constraints, &constraint_columns);
+
+        assert_eq!(
+            primary_key_columns,
+            std::collections::HashSet::from([
