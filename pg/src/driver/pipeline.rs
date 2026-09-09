@@ -1378,3 +1378,200 @@ impl PgConnection {
             loop {
                 match self.recv_msg_type_fast().await {
                     Ok(msg_type) => match msg_type {
+                        b'1' => {
+                            if saw_parse_complete {
+                                return Err(PgError::Protocol(
+                                    "prepare received duplicate ParseComplete".to_string(),
+                                ));
+                            }
+                            saw_parse_complete = true;
+                            self.prepared_statements
+                                .insert(stmt_name.clone(), sql.to_string());
+                        }
+                        b'Z' => {
+                            if let Some(err) = error {
+                                if err.is_prepared_statement_already_exists() {
+                                    self.release_unrecorded_statement(None, &stmt_name);
+                                }
+                                return Err(err);
+                            }
+                            if !saw_parse_complete {
+                                return Err(PgError::Protocol(
+                                    "prepare reached ReadyForQuery without ParseComplete"
+                                        .to_string(),
+                                ));
+                            }
+                            break;
+                        }
+                        msg_type if is_ignorable_session_msg_type(msg_type) => {}
+                        other => {
+                            return return_with_desync(
+                                self,
+                                unexpected_backend_msg_type("prepare", other),
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        if matches!(&e, PgError::QueryServer(_)) {
+                            capture_query_server_error(self, &mut error, e);
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        Ok(super::PreparedStatement {
+            name: stmt_name,
+            sql: std::sync::Arc::from(sql.as_bytes()),
+        })
+    }
+
+    /// Execute a prepared statement pipeline and return all row data.
+    pub async fn pipeline_execute_prepared_rows(
+        &mut self,
+        stmt: &super::PreparedStatement,
+        params_batch: &[Vec<Option<Vec<u8>>>],
+    ) -> PgResult<Vec<Vec<Vec<Option<Vec<u8>>>>>> {
+        if params_batch.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        if !self.records_prepared_statement(stmt) {
+            return Err(PgError::Query(
+                "Statement not prepared. Call prepare() first.".to_string(),
+            ));
+        }
+
+        self.write_buf.clear();
+        for params in params_batch {
+            PgEncoder::encode_bind_to(&mut self.write_buf, &stmt.name, params)
+                .map_err(|e| PgError::Encode(e.to_string()))?;
+            PgEncoder::encode_execute_to(&mut self.write_buf);
+        }
+
+        PgEncoder::encode_sync_to(&mut self.write_buf);
+        self.flush_write_buf().await?;
+
+        // Collect results using fast inline DataRow parsing
+        let mut all_results: Vec<Vec<Vec<Option<Vec<u8>>>>> =
+            Vec::with_capacity(params_batch.len());
+        let mut current_rows: Vec<Vec<Option<Vec<u8>>>> = Vec::new();
+        let mut error: Option<PgError> = None;
+        let mut flow = FastExtendedFlowTracker::new(FastExtendedFlowConfig {
+            expected_queries: params_batch.len(),
+            allow_parse_complete: false,
+            require_parse_before_bind: false,
+            no_data_counts_as_completion: true,
+            allow_no_data_nonterminal: false,
+            expected_parse_completes: Some(0),
+        });
+
+        loop {
+            match self.recv_with_data_fast().await {
+                Ok((msg_type, data)) => {
+                    if let Err(err) = flow.validate_msg_type(
+                        msg_type,
+                        "pipeline_execute_prepared_rows",
+                        error.is_some(),
+                    ) {
+                        return return_with_desync(self, err);
+                    }
+                    match msg_type {
+                        b'2' => {} // BindComplete
+                        b'T' => {} // RowDescription
+                        b'D' => {
+                            // DataRow
+                            if error.is_none()
+                                && let Some(row) = data
+                            {
+                                current_rows.push(row);
+                            }
+                        }
+                        b'C' => {
+                            // CommandComplete
+                            all_results.push(std::mem::take(&mut current_rows));
+                        }
+                        b'n' => {
+                            // NoData
+                            all_results.push(Vec::new());
+                        }
+                        b'Z' => {
+                            // ReadyForQuery
+                            if all_results.len() != params_batch.len() {
+                                return Err(error.unwrap_or_else(|| {
+                                    PgError::Protocol(format!(
+                                        "Pipeline completion mismatch: expected {}, got {}",
+                                        params_batch.len(),
+                                        all_results.len()
+                                    ))
+                                }));
+                            }
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok(all_results);
+                        }
+                        msg_type if is_ignorable_session_msg_type(msg_type) => {}
+                        other => {
+                            return return_with_desync(
+                                self,
+                                unexpected_backend_msg_type(
+                                    "pipeline_execute_prepared_rows",
+                                    other,
+                                ),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// ZERO-COPY pipeline execution with Bytes for column data.
+    pub async fn pipeline_execute_prepared_rows_bytes(
+        &mut self,
+        stmt: &super::PreparedStatement,
+        params_batch: &[Vec<Option<Vec<u8>>>],
+    ) -> PgResult<Vec<Vec<Vec<Option<bytes::Bytes>>>>> {
+        if params_batch.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        if !self.records_prepared_statement(stmt) {
+            return Err(PgError::Query(
+                "Statement not prepared. Call prepare() first.".to_string(),
+            ));
+        }
+
+        reserve_prepared_pipeline_write_buf(self, stmt, params_batch, PgEncoder::FORMAT_TEXT)?;
+
+        for params in params_batch {
+            PgEncoder::encode_bind_to(&mut self.write_buf, &stmt.name, params)
+                .map_err(|e| PgError::Encode(e.to_string()))?;
+            PgEncoder::encode_execute_to(&mut self.write_buf);
+        }
+
+        PgEncoder::encode_sync_to(&mut self.write_buf);
+        self.flush_write_buf().await?;
+
+        // Collect results using ZERO-COPY Bytes
+        let mut all_results: Vec<Vec<Vec<Option<bytes::Bytes>>>> =
+            Vec::with_capacity(params_batch.len());
+        let mut current_rows: Vec<Vec<Option<bytes::Bytes>>> = Vec::new();
+        let mut error: Option<PgError> = None;
+        let mut flow = FastExtendedFlowTracker::new(FastExtendedFlowConfig {
+            expected_queries: params_batch.len(),
+            allow_parse_complete: false,
+            require_parse_before_bind: false,
+            no_data_counts_as_completion: true,
+            allow_no_data_nonterminal: false,
+            expected_parse_completes: Some(0),

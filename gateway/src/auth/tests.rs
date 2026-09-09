@@ -596,3 +596,123 @@ fn empty_bearer_token_returns_denied() {
         auth.is_denied(),
         "empty bearer credentials must fail closed instead of falling through to anonymous"
     );
+}
+
+#[test]
+fn bearer_without_space_is_not_treated_as_jwt() {
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "Bearerabc.def.ghi".parse().unwrap());
+
+    let auth = extract_auth_from_headers_with_jwks(&headers, None, &[]);
+
+    assert!(
+        !auth.is_denied(),
+        "non-Bearer scheme text must not be parsed as a malformed bearer token"
+    );
+}
+
+#[test]
+fn authenticated_user_without_tenant_scope_is_rejected() {
+    let auth = AuthContext {
+        user_id: "user-without-tenant".to_string(),
+        role: "operator".to_string(),
+        tenant_id: None,
+        claims: HashMap::new(),
+    };
+
+    let err = ensure_request_auth(&auth, true).expect_err("tenant scope must be required");
+    assert_eq!(err.code, "AUTH_TENANT_REQUIRED");
+}
+
+#[test]
+fn legacy_agent_only_claim_does_not_satisfy_tenant_scope() {
+    let auth = AuthContext {
+        user_id: "agent-only-user".to_string(),
+        role: "operator".to_string(),
+        tenant_id: None,
+        claims: {
+            let mut claims = HashMap::new();
+            claims.insert("agent_id".to_string(), serde_json::json!("legacy-agent"));
+            claims
+        },
+    };
+
+    let err = ensure_request_auth(&auth, true).expect_err("agent_id is not a tenant scope");
+    assert_eq!(err.code, "AUTH_TENANT_REQUIRED");
+}
+
+#[test]
+fn agent_id_claim_cannot_alter_the_derived_rls_context() {
+    // 2.0: the agent identity plane is gone. A JWT `agent_id` claim is an
+    // ordinary flattened claim — with or without a tenant, the derived
+    // RlsContext must be identical to the same token without the claim.
+    let with_claim = |tenant: Option<&str>| AuthContext {
+        user_id: "claim-user".to_string(),
+        role: "operator".to_string(),
+        tenant_id: tenant.map(str::to_string),
+        claims: {
+            let mut claims = HashMap::new();
+            claims.insert("agent_id".to_string(), serde_json::json!("legacy-agent"));
+            claims
+        },
+    };
+    let without_claim = |tenant: Option<&str>| AuthContext {
+        user_id: "claim-user".to_string(),
+        role: "operator".to_string(),
+        tenant_id: tenant.map(str::to_string),
+        claims: HashMap::new(),
+    };
+
+    for tenant in [None, Some("tenant-123")] {
+        assert_eq!(
+            with_claim(tenant).to_rls_context(),
+            without_claim(tenant).to_rls_context(),
+            "agent_id claim must not change the derived RLS context (tenant={tenant:?})"
+        );
+    }
+    let rls = with_claim(Some("tenant-123")).to_rls_context();
+    assert_eq!(rls.tenant_id, "tenant-123");
+}
+
+#[test]
+fn platform_admin_without_tenant_scope_is_allowed() {
+    let auth = AuthContext {
+        user_id: "platform-admin".to_string(),
+        role: "administrator".to_string(),
+        tenant_id: None,
+        claims: platform_admin_claims(),
+    };
+
+    ensure_request_auth(&auth, true).expect("platform admins are explicitly tenantless");
+}
+
+#[test]
+fn anonymous_without_tenant_scope_is_allowed_when_auth_optional() {
+    let auth = AuthContext::anonymous();
+    ensure_request_auth(&auth, false).expect("public mode still allows anonymous requests");
+}
+
+#[test]
+fn detect_jwt_algorithm_rs256() {
+    // JWT header: {"alg":"RS256","typ":"JWT"}
+    // base64url: eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9
+    let token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig";
+    assert_eq!(detect_jwt_algorithm(token), Some(Algorithm::RS256));
+}
+
+#[test]
+fn detect_jwt_algorithm_hs256() {
+    // JWT header: {"alg":"HS256","typ":"JWT"}
+    // base64url: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9
+    let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig";
+    assert_eq!(detect_jwt_algorithm(token), Some(Algorithm::HS256));
+}
+
+#[test]
+fn detect_jwt_algorithm_malformed() {
+    assert_eq!(detect_jwt_algorithm("not-jwt"), None);
+    assert_eq!(detect_jwt_algorithm(""), None);
+}
+
+#[test]
+fn detect_jwt_algorithm_rejects_oversized_header_segment() {

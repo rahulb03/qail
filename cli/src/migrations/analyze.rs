@@ -338,3 +338,117 @@ fn build_json_report(
                 references: refs_to_json(references, code_path),
             },
         })
+        .collect::<Vec<_>>();
+
+    AnalyzeJsonReport {
+        schema_diff: schema_diff_path.to_string(),
+        codebase: codebase_path.to_string(),
+        ci_mode,
+        safe_to_run: impact.safe_to_run,
+        affected_files: impact.affected_files,
+        references_scanned: scan_result.refs.len(),
+        scanned_files,
+        breaking_changes,
+        warnings: warnings_to_json(&impact.warnings, code_path),
+    }
+}
+
+fn warnings_to_json(
+    warnings: &[qail_core::analyzer::Warning],
+    code_path: &std::path::Path,
+) -> Vec<WarningJson> {
+    warnings
+        .iter()
+        .map(|warning| match warning {
+            qail_core::analyzer::Warning::OrphanedReference { table, references } => WarningJson {
+                kind: "orphaned_reference".to_string(),
+                message: format!("Reference to table '{table}' no longer exists in schema"),
+                references: refs_to_json(references, code_path),
+            },
+            qail_core::analyzer::Warning::RawSqlUnverified { references } => WarningJson {
+                kind: "raw_sql_unverified".to_string(),
+                message: "Qail cannot prove migration safety for raw SQL; review manually or convert to native Qail AST for verified checks.".to_string(),
+                references: refs_to_json(references, code_path),
+            },
+        })
+        .collect()
+}
+
+fn refs_to_json(
+    refs: &[qail_core::analyzer::CodeReference],
+    code_path: &std::path::Path,
+) -> Vec<CodeRefJson> {
+    refs.iter()
+        .map(|r| CodeRefJson {
+            file: r
+                .file
+                .strip_prefix(code_path)
+                .unwrap_or(&r.file)
+                .display()
+                .to_string(),
+            line: r.line,
+            query_type: match r.query_type {
+                qail_core::analyzer::QueryType::Qail => "qail".to_string(),
+                qail_core::analyzer::QueryType::RawSql => "raw_sql".to_string(),
+            },
+            snippet: r.snippet.clone(),
+        })
+        .collect()
+}
+
+fn print_ci_breaking_changes(
+    impact: &qail_core::analyzer::MigrationImpact,
+    code_path: &std::path::Path,
+) {
+    // Find repo root
+    let repo_root = {
+        let mut current = code_path.to_path_buf();
+        loop {
+            if current.join(".git").exists() || current.join("Cargo.toml").exists() {
+                break current;
+            }
+            if !current.pop() {
+                break code_path.to_path_buf();
+            }
+        }
+    };
+
+    for change in &impact.breaking_changes {
+        match change {
+            qail_core::analyzer::BreakingChange::DroppedTable { table, references } => {
+                for r in references {
+                    let file_path = r.file.strip_prefix(&repo_root).unwrap_or(&r.file);
+                    println!(
+                        "::error file={},line={},title=Breaking Change::Table '{}' is being dropped but referenced here",
+                        file_path.display(),
+                        r.line,
+                        table
+                    );
+                }
+            }
+            qail_core::analyzer::BreakingChange::DroppedColumn {
+                table,
+                column,
+                references,
+            } => {
+                for r in references {
+                    let file_path = r.file.strip_prefix(&repo_root).unwrap_or(&r.file);
+                    println!(
+                        "::error file={},line={},title=Breaking Change::Column '{}.{}' is being dropped but referenced here in {}",
+                        file_path.display(),
+                        r.line,
+                        table,
+                        column,
+                        r.snippet
+                    );
+                }
+            }
+            qail_core::analyzer::BreakingChange::RenamedColumn {
+                table,
+                old_name,
+                new_name,
+                references,
+            } => {
+                for r in references {
+                    let file_path = r.file.strip_prefix(&repo_root).unwrap_or(&r.file);
+                    println!(
