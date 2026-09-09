@@ -801,3 +801,118 @@ Text syntax groups only implicitly: by the plain columns, when `fields` also hol
 | `DISTINCT` / `DISTINCT ON` | `get distinct` / `get distinct on (...)` | |
 | `LIKE '%x%'` | `~ "x"` | fuzzy → `ILIKE '%x%'` |
 | `= ANY(:p)` | `in :p` | |
+| `!= ALL(:p)` | `not in :p` | |
+| `col->>'k'` | `col.k` | |
+| `INTERVAL '6 months'` | `6mo` | |
+
+---
+
+## 8. Schema files
+
+Schema files use the **brace dialect**:
+
+```text
+table <name> {
+  <column> <type> [options...]
+  ...
+}
+```
+
+One declaration per line. **No commas.** Column options are space-separated. Top-level
+`extension "name"`, `index`, and `unique index` declarations sit outside table blocks.
+
+The canonical sample is `examples/schema/single/schema.qail`:
+
+```text
+extension "pgcrypto"
+
+table tenants {
+  id uuid primary_key default gen_random_uuid()
+  slug text unique not_null
+  name text not_null
+  active bool not_null default true
+  created_at timestamptz not_null default now()
+}
+
+table users {
+  id uuid primary_key default gen_random_uuid()
+  tenant_id uuid not_null references tenants(id) on_delete cascade
+  email text unique not_null
+  full_name text not_null
+  role text not_null default 'member'
+  created_at timestamptz not_null default now()
+  enable_rls
+  force_rls
+}
+
+table bookings {
+  id uuid primary_key default gen_random_uuid()
+  tenant_id uuid not_null references tenants(id) on_delete cascade
+  user_id uuid not_null references users(id) on_delete cascade
+  status text not_null default 'pending'
+  total_cents bigint not_null
+  travel_date date not_null
+  created_at timestamptz not_null default now()
+}
+
+unique index idx_users_tenant_email on users (tenant_id,email)
+index idx_bookings_tenant_date on bookings (tenant_id,travel_date)
+```
+
+### 8.1 Two brace parsers coexist — this matters
+
+There is no single schema parser. Two independent brace parsers read the same file shape for
+different purposes, and **they do not accept exactly the same options**:
+
+| Parser | File | Drives |
+|--------|------|--------|
+| `parse_qail` | `core/src/migrate/parser.rs` | migrations |
+| `Schema::parse` | `core/src/build/schema.rs` | typed codegen |
+
+Both accept: `primary_key`, `not_null`, `nullable`, `unique`, `default <expr>`,
+`references <table>(<col>)`, `on_delete` / `on_update` actions, `generated_identity`,
+`generated_by_default_identity`, plus the `enable_rls`, `force_rls`, and
+`owner <column>` table-block lines and the top-level `extension` / `index` /
+`unique index` forms. `owner <column>` declares user-shaped AST isolation and
+is never inferred from the column name.
+
+Two options are **codegen-only**:
+
+- `ref:table.column` — foreign-key shorthand, e.g. `user_id uuid ref:users.id`
+- `protected` — column access-policy marker, e.g. `password_hash text protected`
+
+`Schema::parse` accepts both. `parse_qail` rejects them with
+`unknown column option '<opt>' for column '<name>'`.
+
+**Consequence:** a schema block can be valid for one brace parser and rejected by the other.
+`ref:` and `protected` are *not* invalid syntax — they are valid for typed codegen and
+unavailable in the migration path. If a block must be consumed by both, write the long
+`references <table>(<col>)` form instead of `ref:`.
+
+### 8.2 `default(true)` is invalid everywhere
+
+The correct form is a space, not parentheses:
+
+```text
+active bool not_null default true
+```
+
+`default(true)` is a single token that matches no option in either parser and fails in both.
+`default` requires a following value token; the value may be a literal (`true`, `'member'`) or
+a function call (`gen_random_uuid()`, `now()`).
+
+### 8.3 The paren dialect is legacy — do not write it
+
+A third parser, `core/src/parser/schema.rs`, reads an older **parenthesised** dialect:
+
+```text
+table users ( id uuid primary_key, ... )
+```
+
+It survives only for `cli/src/migrations/mod.rs` and `cli/src/backup.rs`. It is not the schema
+language. Do not author new schemas in it and do not convert brace schemas to it.
+
+### 8.4 Authoring workflow
+
+Do not hand-edit a generated `schema.qail`. Author changes as deltas under `db/deltas` and
+regenerate. See the migrations documentation for the full workflow.

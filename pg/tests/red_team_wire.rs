@@ -275,3 +275,142 @@ fn redteam_row_description_declares_more_fields_than_data() {
     payload.extend_from_slice(&23u32.to_be_bytes()); // type_oid
     payload.extend_from_slice(&4i16.to_be_bytes()); // type_size
     // Missing type_modifier and format for field 0, and all of fields 1-2
+
+    let len = (payload.len() + 4) as i32;
+    let mut msg = vec![b'T'];
+    msg.extend_from_slice(&len.to_be_bytes());
+    msg.extend_from_slice(&payload);
+
+    let result = BackendMessage::decode(&msg);
+    assert!(
+        result.is_err(),
+        "Truncated RowDescription must return error"
+    );
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// TIER X: Extreme Wire Protocol Edge Cases
+// ══════════════════════════════════════════════════════════════════════
+
+/// Unknown message type byte — decoder must not panic
+#[test]
+fn tierx_unknown_message_type() {
+    // 0xFF is not a valid PostgreSQL backend message type
+    let msg = vec![0xFF, 0, 0, 0, 4]; // type=0xFF, length=4 (just the length field)
+    let result = BackendMessage::decode(&msg);
+    // Should either parse as unknown or return error — must NOT panic
+    assert!(result.is_ok() || result.is_err());
+}
+
+/// Negative column count in RowDescription (i16 = -1)
+#[test]
+fn tierx_negative_column_count_row_description() {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(-1i16).to_be_bytes()); // -1 columns
+    let len = (payload.len() + 4) as i32;
+    let mut msg = vec![b'T'];
+    msg.extend_from_slice(&len.to_be_bytes());
+    msg.extend_from_slice(&payload);
+
+    let result = BackendMessage::decode(&msg);
+    // Must not panic. Should return error or parse as 0 columns.
+    assert!(
+        result.is_ok() || result.is_err(),
+        "Negative column count must not panic"
+    );
+}
+
+/// DataRow with maximum i32 column length (claims 2GB column)
+#[test]
+fn tierx_data_row_gigantic_column_length() {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&1i16.to_be_bytes()); // 1 column
+    payload.extend_from_slice(&i32::MAX.to_be_bytes()); // claims 2GB data
+    // But we don't provide 2GB of data — only a few bytes
+    payload.extend_from_slice(b"tiny");
+
+    let len = (payload.len() + 4) as i32;
+    let mut msg = vec![b'D'];
+    msg.extend_from_slice(&len.to_be_bytes());
+    msg.extend_from_slice(&payload);
+
+    let result = BackendMessage::decode(&msg);
+    assert!(
+        result.is_err(),
+        "Oversized column length claim must error, not OOM"
+    );
+}
+
+/// ErrorResponse with extremely long message field (10KB)
+#[test]
+fn tierx_error_response_huge_message() {
+    let huge_msg = "X".repeat(10_000);
+    let mut payload = Vec::new();
+    payload.push(b'S');
+    payload.extend_from_slice(b"ERROR\0");
+    payload.push(b'C');
+    payload.extend_from_slice(b"99999\0");
+    payload.push(b'M');
+    payload.extend_from_slice(huge_msg.as_bytes());
+    payload.push(0); // null terminator for M field
+    payload.push(0); // terminator
+
+    let len = (payload.len() + 4) as i32;
+    let mut msg = vec![b'E'];
+    msg.extend_from_slice(&len.to_be_bytes());
+    msg.extend_from_slice(&payload);
+
+    let (decoded, _) = BackendMessage::decode(&msg).expect("Should handle large error");
+    match decoded {
+        BackendMessage::ErrorResponse(fields) => {
+            assert_eq!(fields.message.len(), 10_000);
+        }
+        _ => panic!("Expected ErrorResponse"),
+    }
+}
+
+/// FrontendMessage::Query with embedded NULL byte must fail closed.
+#[test]
+fn tierx_query_with_null_byte() {
+    let msg = FrontendMessage::Query("SELECT 1\0; DROP TABLE users".to_string());
+    let err = msg
+        .encode_checked()
+        .expect_err("interior NUL must be rejected");
+    assert!(
+        err.to_string().contains("interior NUL"),
+        "unexpected encode error: {}",
+        err
+    );
+}
+
+/// Bind with 32767 (i16::MAX) params
+#[test]
+fn tierx_bind_max_params() {
+    let params: Vec<Option<Vec<u8>>> = vec![Some(b"x".to_vec()); 32767];
+    let msg = FrontendMessage::Bind {
+        portal: String::new(),
+        statement: "bulk_stmt".to_string(),
+        params,
+    };
+    let bytes = msg
+        .encode_checked()
+        .expect("valid max-params bind must encode");
+    assert_eq!(bytes[0], b'B');
+    // Must not panic and must produce valid wire format
+    let len = i32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
+    assert_eq!(bytes.len(), len + 1);
+}
+
+/// Parse with empty query string
+#[test]
+fn tierx_parse_empty_query() {
+    let msg = FrontendMessage::Parse {
+        name: "empty_stmt".to_string(),
+        query: String::new(),
+        param_types: vec![],
+    };
+    let bytes = msg.encode_checked().expect("valid parse must encode");
+    assert_eq!(bytes[0], b'P');
+    let len = i32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
+    assert_eq!(bytes.len(), len + 1);
+}
