@@ -2836,3 +2836,409 @@ fn map_pg_column_type(
                 Some(raw) => match raw.trim().parse::<u8>() {
                     Ok(value) => Some(value),
                     Err(_) => {
+                        return qail_core::migrate::ColumnType::Range(format!(
+                            "DECIMAL({},{})",
+                            raw.trim(),
+                            numeric_scale.map(str::trim).unwrap_or("0")
+                        ));
+                    }
+                },
+                None => None,
+            };
+            let s = match numeric_scale {
+                Some(raw) => match raw.trim().parse::<u8>() {
+                    Ok(value) => Some(value),
+                    Err(_) => {
+                        return qail_core::migrate::ColumnType::Range(format!(
+                            "DECIMAL({},{})",
+                            numeric_precision.map(str::trim).unwrap_or("0"),
+                            raw.trim()
+                        ));
+                    }
+                },
+                None => None,
+            };
+            qail_core::migrate::ColumnType::Decimal(match (p, s) {
+                (Some(p), Some(s)) => Some((p, s)),
+                _ => None,
+            })
+        }
+        "float4" | "float8" | "real" => qail_core::migrate::ColumnType::Float,
+        "bool" | "boolean" => qail_core::migrate::ColumnType::Bool,
+        "json" | "jsonb" => qail_core::migrate::ColumnType::Jsonb,
+        "timestamp" | "timestamp without time zone" => qail_core::migrate::ColumnType::Timestamp,
+        "timestamptz" | "timestamp with time zone" => qail_core::migrate::ColumnType::Timestamptz,
+        "time" | "time without time zone" => qail_core::migrate::ColumnType::Time,
+        "date" => qail_core::migrate::ColumnType::Date,
+        "uuid" => qail_core::migrate::ColumnType::Uuid,
+        "text" => qail_core::migrate::ColumnType::Text,
+        "bytea" => qail_core::migrate::ColumnType::Bytea,
+        "interval" => qail_core::migrate::ColumnType::Interval,
+        "inet" => qail_core::migrate::ColumnType::Inet,
+        "cidr" => qail_core::migrate::ColumnType::Cidr,
+        "macaddr" => qail_core::migrate::ColumnType::MacAddr,
+        _ => {
+            let raw = map_pg_base_type_fallback(&lower_udt, &lower_data_type);
+            raw.parse()
+                .unwrap_or_else(|_| qail_core::migrate::ColumnType::Range(raw.to_uppercase()))
+        }
+    }
+}
+
+fn map_pg_base_type_fallback(udt_name_lower: &str, data_type_lower: &str) -> String {
+    match udt_name_lower {
+        "character" | "char" | "character varying" => "varchar".to_string(),
+        _ if data_type_lower == "character varying" => "varchar".to_string(),
+        _ => udt_name_lower.to_string(),
+    }
+}
+
+pub(crate) fn parse_index_parts(
+    def: &str,
+) -> (
+    Vec<String>,
+    Vec<String>,
+    Option<String>,
+    qail_core::migrate::schema::IndexMethod,
+) {
+    let Some(start) = find_sql_paren(def, '(') else {
+        return (
+            Vec::new(),
+            Vec::new(),
+            None,
+            qail_core::migrate::schema::IndexMethod::BTree,
+        );
+    };
+
+    let before_cols = &def[..start];
+    let method = if let Some(using_pos) = before_cols.to_ascii_uppercase().find(" USING ") {
+        let method_chunk = before_cols[using_pos + 7..].trim().to_ascii_lowercase();
+        match method_chunk.as_str() {
+            "hash" => qail_core::migrate::schema::IndexMethod::Hash,
+            "gin" => qail_core::migrate::schema::IndexMethod::Gin,
+            "gist" => qail_core::migrate::schema::IndexMethod::Gist,
+            "brin" => qail_core::migrate::schema::IndexMethod::Brin,
+            "spgist" => qail_core::migrate::schema::IndexMethod::SpGist,
+            "hnsw" => qail_core::migrate::schema::IndexMethod::Hnsw,
+            "ivfflat" => qail_core::migrate::schema::IndexMethod::IvfFlat,
+            _ => qail_core::migrate::schema::IndexMethod::BTree,
+        }
+    } else {
+        qail_core::migrate::schema::IndexMethod::BTree
+    };
+
+    let Some(end_idx) = find_matching_sql_paren(def, start) else {
+        return (Vec::new(), Vec::new(), None, method);
+    };
+
+    let trailing = def[end_idx + 1..].trim();
+    let where_pos = find_top_level_keyword(trailing, "WHERE");
+    let before_where = where_pos
+        .and_then(|pos| trailing.get(..pos))
+        .unwrap_or(trailing);
+    let include = find_top_level_keyword(before_where, "INCLUDE")
+        .and_then(|pos| {
+            let include_start = before_where[pos + "INCLUDE".len()..].trim_start();
+            let paren_start = find_sql_paren(include_start, '(')?;
+            let paren_end = find_matching_sql_paren(include_start, paren_start)?;
+            Some(split_top_level_csv(
+                &include_start[paren_start + 1..paren_end],
+            ))
+        })
+        .unwrap_or_default();
+    let where_clause = where_pos.map(|pos| trailing[pos + "WHERE".len()..].trim().to_string());
+
+    let inner = &def[start + 1..end_idx];
+    (split_top_level_csv(inner), include, where_clause, method)
+}
+
+pub(crate) fn is_unique_index_definition(def: &str) -> bool {
+    let mut tokens = def.split_whitespace();
+    matches!(
+        (tokens.next(), tokens.next(), tokens.next()),
+        (Some(create), Some(unique), Some(index))
+            if create.eq_ignore_ascii_case("CREATE")
+                && unique.eq_ignore_ascii_case("UNIQUE")
+                && index.eq_ignore_ascii_case("INDEX")
+    )
+}
+
+fn find_sql_paren(input: &str, target: char) -> Option<usize> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\'' if !in_double => {
+                if in_single && chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                    chars.next();
+                } else {
+                    in_single = !in_single;
+                }
+            }
+            '"' if !in_single => {
+                if in_double && chars.peek().is_some_and(|(_, next)| *next == '"') {
+                    chars.next();
+                } else {
+                    in_double = !in_double;
+                }
+            }
+            _ if ch == target && !in_single && !in_double => return Some(idx),
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn find_matching_sql_paren(input: &str, start: usize) -> Option<usize> {
+    let mut depth = 0_i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input[start..]
+        .char_indices()
+        .map(|(idx, ch)| (start + idx, ch))
+        .peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\'' if !in_double => {
+                if in_single && chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                    chars.next();
+                } else {
+                    in_single = !in_single;
+                }
+            }
+            '"' if !in_single => {
+                if in_double && chars.peek().is_some_and(|(_, next)| *next == '"') {
+                    chars.next();
+                } else {
+                    in_double = !in_double;
+                }
+            }
+            '(' if !in_single && !in_double => depth += 1,
+            ')' if !in_single && !in_double => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn find_top_level_keyword(input: &str, keyword: &str) -> Option<usize> {
+    let mut depth = 0_i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\'' if !in_double => {
+                if in_single && chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                    chars.next();
+                } else {
+                    in_single = !in_single;
+                }
+            }
+            '"' if !in_single => {
+                if in_double && chars.peek().is_some_and(|(_, next)| *next == '"') {
+                    chars.next();
+                } else {
+                    in_double = !in_double;
+                }
+            }
+            '(' if !in_single && !in_double => depth += 1,
+            ')' if !in_single && !in_double && depth > 0 => depth -= 1,
+            _ if !in_single
+                && !in_double
+                && depth == 0
+                && input
+                    .get(idx..idx + keyword.len())
+                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(keyword))
+                && input[..idx]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|prev| !is_ident_char(prev))
+                && input[idx + keyword.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|next| !is_ident_char(next)) =>
+            {
+                return Some(idx);
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn split_top_level_csv(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0_i32;
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == q {
+                if chars.peek().is_some_and(|next| *next == q) {
+                    cur.push(ch);
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            '(' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                let piece = cur.trim();
+                if !piece.is_empty() {
+                    out.push(piece.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+pub(crate) fn is_simple_index_column(s: &str) -> bool {
+    let t = s.trim();
+    let parts = split_index_column_tokens(t);
+    if parts.is_empty() {
+        return false;
+    }
+
+    let mut end = parts.len();
+    if end >= 2
+        && parts[end - 2].eq_ignore_ascii_case("NULLS")
+        && matches!(
+            parts[end - 1].to_ascii_uppercase().as_str(),
+            "FIRST" | "LAST"
+        )
+    {
+        end -= 2;
+    }
+    if end >= 1 && matches!(parts[end - 1].to_ascii_uppercase().as_str(), "ASC" | "DESC") {
+        end -= 1;
+    }
+
+    end == 1 && is_simple_index_identifier(&parts[0])
+}
+
+fn split_index_column_tokens(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                cur.push(ch);
+                if in_double && chars.peek().is_some_and(|next| *next == '"') {
+                    cur.push('"');
+                    chars.next();
+                } else {
+                    in_double = !in_double;
+                }
+            }
+            _ if !in_double && ch.is_whitespace() => {
+                let token = cur.trim();
+                if !token.is_empty() {
+                    out.push(token.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+
+    let token = cur.trim();
+    if !token.is_empty() {
+        out.push(token.to_string());
+    }
+    out
+}
+
+fn is_simple_index_identifier(input: &str) -> bool {
+    let mut segment = String::new();
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+    let mut saw_segment = false;
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                segment.push(ch);
+                if in_double && chars.peek().is_some_and(|next| *next == '"') {
+                    segment.push('"');
+                    chars.next();
+                } else {
+                    in_double = !in_double;
+                }
+            }
+            '.' if !in_double => {
+                if !is_identifier_segment(&segment) {
+                    return false;
+                }
+                saw_segment = true;
+                segment.clear();
+            }
+            _ => segment.push(ch),
+        }
+    }
+
+    !in_double && is_identifier_segment(&segment) && (saw_segment || !segment.is_empty())
+}
+
+fn is_identifier_segment(segment: &str) -> bool {
+    let segment = segment.trim();
+    if segment.is_empty() {
+        return false;
+    }
+    if segment.starts_with('"') && segment.ends_with('"') && segment.len() >= 2 {
+        return true;
+    }
+    segment
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_internal_qail_relation(name: &str) -> bool {
+    name.starts_with("_qail_")
+}
+
