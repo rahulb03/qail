@@ -4531,3 +4531,416 @@ mod tests {
 
     #[test]
     fn test_parse_sql_references_track_alter_table_column_operations() {
+        let sql = "ALTER TABLE users DROP COLUMN old_email, RENAME COLUMN legacy_name TO name, ALTER COLUMN status TYPE text USING status::text";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(
+            ref_columns(&refs, "users"),
+            vec!["old_email", "legacy_name", "status"]
+        );
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_alter_table_constraints() {
+        let sql = "ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email), ADD CONSTRAINT users_active_check CHECK (active OR status = 'pending')";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(
+            ref_columns(&refs, "users"),
+            vec!["email", "active", "status"]
+        );
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_alter_table_foreign_key_references() {
+        let sql = "ALTER TABLE users ADD CONSTRAINT users_org_fk FOREIGN KEY (org_id) REFERENCES orgs(id)";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(ref_columns(&refs, "users"), vec!["org_id"]);
+        assert_eq!(ref_columns(&refs, "orgs"), vec!["id"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_alter_policy_columns() {
+        let sql = "ALTER POLICY tenant_users ON users USING (tenant_id = current_setting('app.tenant_id')::uuid) WITH CHECK (tenant_id = current_setting('app.tenant_id')::uuid AND active = true)";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(ref_columns(&refs, "users"), vec!["tenant_id", "active"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_alter_publication_tables() {
+        let sql = "ALTER PUBLICATION tenant_pub SET TABLE users (email) WHERE (active), orders WHERE (status = 'paid')";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(ref_columns(&refs, "users"), vec!["email", "active"]);
+        assert_eq!(ref_columns(&refs, "orders"), vec!["status"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_alter_view_and_trigger_targets() {
+        let view_refs = parse_sql_references("ALTER VIEW active_users RENAME TO users_active");
+        let mat_view_refs =
+            parse_sql_references("ALTER MATERIALIZED VIEW active_orders SET SCHEMA reporting");
+        let trigger_refs =
+            parse_sql_references("ALTER TRIGGER sync_users ON users RENAME TO sync_users_v2");
+
+        assert!(has_table_ref(&view_refs, "active_users"), "{view_refs:?}");
+        assert!(
+            has_table_ref(&mat_view_refs, "active_orders"),
+            "{mat_view_refs:?}"
+        );
+        assert!(has_table_ref(&trigger_refs, "users"), "{trigger_refs:?}");
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_drop_table_like_objects() {
+        let table_refs = parse_sql_references("DROP TABLE IF EXISTS users, orders CASCADE");
+        let view_refs = parse_sql_references("DROP VIEW IF EXISTS active_users, stale_users");
+        let mat_view_refs =
+            parse_sql_references("DROP MATERIALIZED VIEW IF EXISTS active_orders RESTRICT");
+        let foreign_table_refs = parse_sql_references("DROP FOREIGN TABLE IF EXISTS remote_users");
+
+        assert!(has_table_ref(&table_refs, "users"), "{table_refs:?}");
+        assert!(has_table_ref(&table_refs, "orders"), "{table_refs:?}");
+        assert!(has_table_ref(&view_refs, "active_users"), "{view_refs:?}");
+        assert!(has_table_ref(&view_refs, "stale_users"), "{view_refs:?}");
+        assert!(
+            has_table_ref(&mat_view_refs, "active_orders"),
+            "{mat_view_refs:?}"
+        );
+        assert!(
+            has_table_ref(&foreign_table_refs, "remote_users"),
+            "{foreign_table_refs:?}"
+        );
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_drop_policy_trigger_rule_targets() {
+        let policy_refs = parse_sql_references("DROP POLICY IF EXISTS tenant_users ON users");
+        let trigger_refs = parse_sql_references("DROP TRIGGER IF EXISTS sync_users ON users");
+        let rule_refs = parse_sql_references("DROP RULE IF EXISTS active_users_update ON users");
+
+        assert!(has_table_ref(&policy_refs, "users"), "{policy_refs:?}");
+        assert!(has_table_ref(&trigger_refs, "users"), "{trigger_refs:?}");
+        assert!(has_table_ref(&rule_refs, "users"), "{rule_refs:?}");
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_comment_targets() {
+        let column_refs = parse_sql_references("COMMENT ON COLUMN users.email IS 'legacy email'");
+        let table_refs = parse_sql_references("COMMENT ON TABLE users IS 'tenant scoped'");
+
+        assert_eq!(ref_columns(&column_refs, "users"), vec!["email"]);
+        assert!(has_table_ref(&table_refs, "users"), "{table_refs:?}");
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_grant_and_revoke_columns() {
+        let grant_refs = parse_sql_references(
+            "GRANT SELECT (email), UPDATE (status) ON TABLE users TO app_role",
+        );
+        let revoke_refs = parse_sql_references("REVOKE UPDATE (status) ON users FROM app_role");
+
+        assert_eq!(ref_columns(&grant_refs, "users"), vec!["email", "status"]);
+        assert_eq!(ref_columns(&revoke_refs, "users"), vec!["status"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_multi_table_privileges() {
+        let refs = parse_sql_references("GRANT SELECT ON TABLE users, orders TO app_role");
+
+        assert!(has_table_ref(&refs, "users"), "{refs:?}");
+        assert!(has_table_ref(&refs, "orders"), "{refs:?}");
+    }
+
+    #[test]
+    fn test_parse_sql_references_skip_non_table_privilege_targets() {
+        let schema_refs = parse_sql_references("GRANT USAGE ON SCHEMA public TO app_role");
+        let all_tables_refs =
+            parse_sql_references("GRANT SELECT ON ALL TABLES IN SCHEMA public TO app_role");
+        let sequence_refs =
+            parse_sql_references("REVOKE USAGE ON SEQUENCE users_id_seq FROM app_role");
+
+        assert!(schema_refs.is_empty(), "{schema_refs:?}");
+        assert!(all_tables_refs.is_empty(), "{all_tables_refs:?}");
+        assert!(sequence_refs.is_empty(), "{sequence_refs:?}");
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_analyze_and_vacuum_columns() {
+        let analyze_refs = parse_sql_references("ANALYZE VERBOSE users (email, status)");
+        let vacuum_refs = parse_sql_references("VACUUM (VERBOSE, ANALYZE) users (deleted_at)");
+
+        assert_eq!(ref_columns(&analyze_refs, "users"), vec!["email", "status"]);
+        assert_eq!(ref_columns(&vacuum_refs, "users"), vec!["deleted_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_track_reindex_cluster_and_refresh_tables() {
+        let reindex_refs = parse_sql_references("REINDEX TABLE CONCURRENTLY users");
+        let cluster_refs = parse_sql_references("CLUSTER VERBOSE users USING users_email_idx");
+        let refresh_refs =
+            parse_sql_references("REFRESH MATERIALIZED VIEW CONCURRENTLY active_users");
+
+        assert!(has_table_ref(&reindex_refs, "users"), "{reindex_refs:?}");
+        assert!(has_table_ref(&cluster_refs, "users"), "{cluster_refs:?}");
+        assert!(
+            has_table_ref(&refresh_refs, "active_users"),
+            "{refresh_refs:?}"
+        );
+    }
+
+    #[test]
+    fn test_parse_sql_references_skip_set_returning_function_sources() {
+        let refs = parse_sql_references("SELECT value FROM unnest($1::int[]) AS value");
+
+        assert!(refs.is_empty(), "{refs:?}");
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_cte_base_table() {
+        let sql = "WITH active_users AS (SELECT id, email FROM users WHERE status = $1) SELECT id FROM active_users";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        let (kind, table, cols) = &refs[0];
+        assert_eq!(kind.as_str(), "SELECT");
+        assert_eq!(table, "users");
+        assert_eq!(cols, &vec!["id", "email", "status"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_supports_materialized_ctes() {
+        let sql = "WITH active_users AS NOT MATERIALIZED (SELECT id, email FROM users WHERE status = $1) SELECT id FROM ACTIVE_USERS";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(refs[0].1, "users");
+        assert_eq!(refs[0].2, vec!["id", "email", "status"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_skips_intermediate_cte_aliases() {
+        let sql = "WITH raw_users AS (SELECT id, email FROM users), active_users AS (SELECT id FROM raw_users WHERE email IS NOT NULL) SELECT id FROM active_users";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(refs[0].1, "users");
+        assert_eq!(refs[0].2, vec!["id", "email"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_joined_table_columns() {
+        let sql = "SELECT u.id, o.total FROM users u JOIN orders o ON o.user_id = u.id WHERE o.status = $1 ORDER BY o.created_at DESC";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 2, "{refs:?}");
+
+        let users = refs
+            .iter()
+            .find(|(_, table, _)| table == "users")
+            .expect("users reference");
+        assert_eq!(users.2, vec!["id"]);
+
+        let orders = refs
+            .iter()
+            .find(|(_, table, _)| table == "orders")
+            .expect("orders reference");
+        assert_eq!(orders.2, vec!["total", "user_id", "status", "created_at"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_select_star_columns() {
+        let sql = "SELECT * FROM users WHERE active = true";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(ref_columns(&refs, "users"), vec!["*", "active"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_all_star_columns() {
+        let sql = "SELECT ALL * FROM users WHERE active = true";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(ref_columns(&refs, "users"), vec!["*", "active"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_distinct_on_star_columns() {
+        let sql = "SELECT DISTINCT ON (tenant_id) * FROM users WHERE active = true";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(
+            ref_columns(&refs, "users"),
+            vec!["tenant_id", "*", "active"]
+        );
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_join_select_star_columns() {
+        let sql = "SELECT * FROM users u JOIN orders o ON o.user_id = u.id WHERE o.status = $1";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 2, "{refs:?}");
+        assert_eq!(ref_columns(&refs, "users"), vec!["id", "*"]);
+        assert_eq!(ref_columns(&refs, "orders"), vec!["user_id", "status", "*"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_distinct_on_and_filter_columns() {
+        let sql = "SELECT DISTINCT ON (tenant_id) id, COUNT(*) FILTER (WHERE active) AS active_count FROM users WHERE status = $1 ORDER BY tenant_id, created_at DESC";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(
+            ref_columns(&refs, "users"),
+            vec!["tenant_id", "id", "active", "status", "created_at"]
+        );
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_grouping_sets_without_syntax_keywords() {
+        let sql = "SELECT tenant_id, status, count(*) FROM orders GROUP BY GROUPING SETS ((tenant_id, status), (tenant_id), ()) HAVING count(*) > 0";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(ref_columns(&refs, "orders"), vec!["tenant_id", "status"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_rollup_cube_group_columns() {
+        let sql = "SELECT region, product, sum(total) FROM orders GROUP BY ROLLUP (region, product), CUBE (channel, status)";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(
+            ref_columns(&refs, "orders"),
+            vec!["region", "product", "total", "channel", "status"]
+        );
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_grouping_function_columns_without_keywords() {
+        let sql = "SELECT GROUPING(tenant_id), tenant_id FROM users GROUP BY GROUPING SETS ((tenant_id), ())";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(ref_columns(&refs, "users"), vec!["tenant_id"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_tablesample_columns_without_fake_source() {
+        let sql =
+            "SELECT id FROM users TABLESAMPLE BERNOULLI(10) REPEATABLE (42) WHERE active = true";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(ref_columns(&refs, "users"), vec!["id", "active"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_tablesample_alias_columns() {
+        let sql = "SELECT u.id FROM users TABLESAMPLE SYSTEM (25) AS u WHERE u.active = true";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(ref_columns(&refs, "users"), vec!["id", "active"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_alias_before_tablesample_columns() {
+        let sql = "SELECT u.id FROM users u TABLESAMPLE SYSTEM (25) WHERE u.active = true";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(ref_columns(&refs, "users"), vec!["id", "active"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_tablesample_join_columns() {
+        let sql = "SELECT u.id, o.total FROM users TABLESAMPLE SYSTEM (25) u JOIN orders TABLESAMPLE BERNOULLI(10) o ON o.user_id = u.id WHERE o.status = $1";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 2, "{refs:?}");
+        assert_eq!(ref_columns(&refs, "users"), vec!["id"]);
+        assert_eq!(
+            ref_columns(&refs, "orders"),
+            vec!["total", "user_id", "status"]
+        );
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_only_inheritance_star_alias_columns() {
+        let sql = "SELECT u.id FROM ONLY users * AS u WHERE u.active = true";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(ref_columns(&refs, "users"), vec!["id", "active"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_skips_rows_from_table_function_source() {
+        let sql = "SELECT u.id FROM ROWS FROM (jsonb_to_recordset($1) AS (id int)) AS r(id) JOIN users u ON u.id = r.id WHERE u.active = true";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert!(!has_table_ref(&refs, "ROWS"), "{refs:?}");
+        assert_eq!(ref_columns(&refs, "users"), vec!["id", "active"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_set_operation_rhs_table() {
+        let sql = "SELECT id FROM users WHERE active = true UNION ALL SELECT user_id FROM orders WHERE status = $1";
+        let refs = parse_sql_references(sql);
+
+        let orders = refs
+            .iter()
+            .find(|(_, table, _)| table == "orders")
+            .expect("orders reference");
+        assert_eq!(orders.2, vec!["user_id", "status"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_nested_subquery_table() {
+        let sql = "SELECT id FROM users WHERE id IN (SELECT user_id FROM orders WHERE total > $1)";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 2, "{refs:?}");
+
+        let users = refs
+            .iter()
+            .find(|(_, table, _)| table == "users")
+            .expect("users reference");
+        assert_eq!(users.2, vec!["id"]);
+
+        let orders = refs
+            .iter()
+            .find(|(_, table, _)| table == "orders")
+            .expect("orders reference");
+        assert_eq!(orders.2, vec!["user_id", "total"]);
+    }
+
+    #[test]
+    fn test_parse_sql_references_tracks_derived_table_and_nested_subquery_sources() {
+        let sql = "SELECT s.id FROM (SELECT id FROM users WHERE status = 'active') s WHERE s.id IN (SELECT user_id FROM orders WHERE total > $1)";
+        let refs = parse_sql_references(sql);
+
+        assert_eq!(refs.len(), 2, "{refs:?}");
+
+        let users = refs
+            .iter()
+            .find(|(_, table, _)| table == "users")
+            .expect("users reference");
+        assert_eq!(users.2, vec!["id", "status"]);
+
+        let orders = refs
+            .iter()
+            .find(|(_, table, _)| table == "orders")
+            .expect("orders reference");
+        assert_eq!(orders.2, vec!["user_id", "total"]);
+    }
+}
