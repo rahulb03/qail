@@ -1063,3 +1063,181 @@ fn parse_policy_comparison(input: &str) -> IResult<&str, Expr> {
     // No operator — just an atom
     Ok((input, left))
 }
+
+/// Parse comparison operators: =, !=, <>, >=, <=, >, <
+fn parse_cmp_op(input: &str) -> IResult<&str, BinaryOp> {
+    alt((
+        map(tag(">="), |_| BinaryOp::Gte),
+        map(tag("<="), |_| BinaryOp::Lte),
+        map(tag("<>"), |_| BinaryOp::Ne),
+        map(tag("!="), |_| BinaryOp::Ne),
+        map(tag("="), |_| BinaryOp::Eq),
+        map(tag(">"), |_| BinaryOp::Gt),
+        map(tag("<"), |_| BinaryOp::Lt),
+    ))
+    .parse(input)
+}
+
+/// Parse a policy expression atom:
+/// - identifier  (column name)
+/// - function_call(args)  with optional ::cast
+/// - 'string literal'
+/// - numeric literal
+/// - true/false
+/// - (sub_expr)  grouped
+fn parse_policy_atom(input: &str) -> IResult<&str, Expr> {
+    alt((
+        parse_policy_grouped,
+        parse_policy_bool,
+        parse_policy_string,
+        parse_policy_number,
+        parse_policy_func_or_ident, // function call or plain identifier, with optional ::cast
+    ))
+    .parse(input)
+}
+
+/// Parse grouped expression in parens
+fn parse_policy_grouped(input: &str) -> IResult<&str, Expr> {
+    let (input, _) = char('(').parse(input)?;
+    let (input, _) = nom_ws0(input)?;
+    let (input, expr) = parse_policy_expr(input)?;
+    let (input, _) = nom_ws0(input)?;
+    let (input, _) = char(')').parse(input)?;
+    Ok((input, expr))
+}
+
+/// Parse true / false
+fn parse_policy_bool(input: &str) -> IResult<&str, Expr> {
+    alt((
+        map(tag_no_case("true"), |_| Expr::Literal(AstValue::Bool(true))),
+        map(tag_no_case("false"), |_| {
+            Expr::Literal(AstValue::Bool(false))
+        }),
+    ))
+    .parse(input)
+}
+
+/// Parse a 'string literal'
+fn parse_policy_string(input: &str) -> IResult<&str, Expr> {
+    let (input, _) = char('\'').parse(input)?;
+    let mut content = String::new();
+    let mut iter = input.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if ch == '\'' {
+            if iter.peek().is_some_and(|(_, next)| *next == '\'') {
+                content.push('\'');
+                iter.next();
+                continue;
+            }
+            let rest = &input[idx + ch.len_utf8()..];
+            return Ok((rest, Expr::Literal(AstValue::String(content))));
+        }
+        content.push(ch);
+    }
+
+    Err(nom::Err::Error(nom::error::Error::new(
+        input,
+        nom::error::ErrorKind::Char,
+    )))
+}
+
+/// Parse numeric literal
+fn parse_policy_number(input: &str) -> IResult<&str, Expr> {
+    let original = input;
+    let (input, digits) = take_while1(|c: char| c.is_ascii_digit() || c == '.')(input)?;
+    // Make sure it starts with digit (not just '.')
+    if digits.starts_with('.') || digits.is_empty() {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            original,
+            nom::error::ErrorKind::Digit,
+        )));
+    }
+
+    if !digits.contains('.') {
+        return digits
+            .parse::<i64>()
+            .map(|n| (input, Expr::Literal(AstValue::Int(n))))
+            .map_err(|_| {
+                nom::Err::Error(nom::error::Error::new(
+                    original,
+                    nom::error::ErrorKind::Digit,
+                ))
+            });
+    }
+
+    if digits.matches('.').count() > 1 || policy_number_significant_digits(digits) > 15 {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            original,
+            nom::error::ErrorKind::Float,
+        )));
+    }
+
+    if let Ok(f) = digits.parse::<f64>() {
+        if f.is_finite() {
+            Ok((input, Expr::Literal(AstValue::Float(f))))
+        } else {
+            Err(nom::Err::Error(nom::error::Error::new(
+                original,
+                nom::error::ErrorKind::Float,
+            )))
+        }
+    } else {
+        Err(nom::Err::Error(nom::error::Error::new(
+            original,
+            nom::error::ErrorKind::Float,
+        )))
+    }
+}
+
+fn policy_number_significant_digits(value: &str) -> usize {
+    let mut count = 0;
+    let mut seen_non_zero = false;
+
+    for byte in value.bytes() {
+        if !byte.is_ascii_digit() {
+            continue;
+        }
+        if byte != b'0' {
+            seen_non_zero = true;
+        }
+        if seen_non_zero {
+            count += 1;
+        }
+    }
+
+    count
+}
+
+/// Parse function call or identifier, with optional ::cast
+fn parse_policy_func_or_ident(input: &str) -> IResult<&str, Expr> {
+    let original = input;
+    let (input, name) = identifier(input)?;
+    if name
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            original,
+            nom::error::ErrorKind::Alpha,
+        )));
+    }
+
+    // Check for function call: name(
+    let mut expr = if let Ok((rest, _)) = char::<_, nom::error::Error<&str>>('(').parse(input) {
+        // Parse args
+        let (rest, _) = nom_ws0(rest)?;
+        let (rest, args) =
+            separated_list0((nom_ws0, char(','), nom_ws0), parse_policy_atom).parse(rest)?;
+        let (rest, _) = nom_ws0(rest)?;
+        let (rest, _) = char(')').parse(rest)?;
+        let input = rest;
+        (
+            input,
+            Expr::FunctionCall {
+                name: name.to_string(),
+                args,
+                alias: None,
+            },
+        )
+    } else {
