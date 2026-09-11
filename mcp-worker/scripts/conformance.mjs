@@ -754,3 +754,111 @@ async function rateLimit() {
     group("rate limit");
 
     if (opts.fresh) {
+        console.log(
+            `     WARNING: --fresh skips the window wait, but the protocol checks above already spent\n` +
+                `     part of this window. Expect the allowed count to come in under ${EXPECTED_ALLOWED} and fail.`,
+        );
+    } else {
+        console.log(
+            `     waiting ${Math.round(WINDOW_WAIT_MS / 1000)}s for the ${WINDOW_MS / 1000}s window to clear ` +
+                `(the checks above consumed budget from this IP; pass --fresh to skip)`,
+        );
+        await sleep(WINDOW_WAIT_MS);
+    }
+
+    const { responses, elapsed } = await burst(BURST_SIZE);
+    const distText = distributionOf(responses);
+
+    const allowed = responses.filter((r) => typeof r.status === "number" && r.status >= 200 && r.status < 300).length;
+    const denied = responses.filter((r) => r.status === 429).length;
+
+    // The burst must complete inside one window or the fixed window rolls over
+    // mid-test and the counts are meaningless.
+    assert(
+        "burst completed within one window",
+        elapsed < WINDOW_MS,
+        `< ${WINDOW_MS} ms`,
+        `${elapsed} ms`,
+        "the window rolled over mid-burst; counts below are not trustworthy",
+    );
+
+    assert(
+        `exactly ${EXPECTED_ALLOWED} of ${BURST_SIZE} allowed`,
+        allowed === EXPECTED_ALLOWED,
+        EXPECTED_ALLOWED,
+        allowed,
+        `distribution: ${distText}. More than ${EXPECTED_ALLOWED} allowed means the limiter was bypassed ` +
+            `(check worker logs for {"event":"ratelimit_bypass"}); fewer means the window was already ` +
+            `partly consumed — re-run without --fresh, or wait 60s.`,
+    );
+
+    assert(
+        `exactly ${EXPECTED_DENIED} of ${BURST_SIZE} rejected with 429`,
+        denied === EXPECTED_DENIED,
+        EXPECTED_DENIED,
+        denied,
+        `distribution: ${distText}`,
+    );
+
+    assert(
+        "at least one 429 carries Retry-After",
+        responses.some((r) => r.status === 429 && r.retryAfter !== null),
+        "a Retry-After header on some 429",
+        denied === 0 ? "no 429 responses at all" : "429s present but none carried Retry-After",
+        "without Retry-After a client cannot back off correctly",
+    );
+
+    console.log(`     distribution: ${distText} (burst took ${elapsed} ms)`);
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+async function main() {
+    console.log(`QAIL MCP conformance suite`);
+    console.log(`  endpoint: ${MCP_URL}`);
+    console.log(`  health:   ${HEALTH_URL}`);
+    console.log(`  origin under test: ${ALLOWED_ORIGIN}`);
+
+    await awaitCleanWindow();
+
+    await transportSemantics();
+    await jsonRpcValidation();
+    await initializeLifecycle();
+    await originAndCors();
+    await protocolVersionNegotiation();
+    await toolInputSchemaEnforcement();
+    await contentCorrectness();
+    await teachingOnFailure();
+    await surfaceCounts();
+
+    if (opts.skipRateLimit) {
+        group("rate limit");
+        console.log("     skipped (--skip-ratelimit) — the limiter is NOT covered by this run");
+    } else if (opts.rateLimitProbe) {
+        await rateLimitProbe();
+    } else {
+        await rateLimit();
+    }
+
+    const total = passed + failures.length;
+    console.log(`\n${"=".repeat(58)}`);
+    if (failures.length === 0) {
+        console.log(`PASS — ${passed}/${total} checks passed`);
+        process.exit(0);
+    }
+    console.log(`FAIL — ${failures.length} of ${total} checks failed:`);
+    for (const f of failures) {
+        console.log(`  [${f.group}] ${f.name}`);
+        console.log(`      expected ${render(f.expected)}`);
+        console.log(`      got      ${render(f.actual)}`);
+        if (f.hint) console.log(`      ${f.hint}`);
+    }
+    process.exit(1);
+}
+
+main().catch((err) => {
+    console.error(`\nconformance: aborted — ${err?.stack ?? err}`);
+    process.exit(2);
+});
