@@ -221,3 +221,115 @@ fn count_column_values_cmd(table: &str, column: &str) -> Qail {
         func: AggregateFunc::Count,
         distinct: false,
         filter: None,
+        alias: None,
+        args: vec![],
+        order_by: vec![],
+        within_group: vec![],
+    })
+}
+
+fn alter_type_target(cmd: &Qail) -> Option<(String, String)> {
+    match cmd.columns.first() {
+        Some(Expr::Def {
+            name,
+            data_type,
+            constraints: _,
+        }) => Some((name.clone(), normalize_type_for_cast(data_type))),
+        _ => None,
+    }
+}
+
+fn normalize_type_for_cast(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "character varying" => "VARCHAR".to_string(),
+        "character" => "CHAR".to_string(),
+        "timestamp with time zone" => "TIMESTAMPTZ".to_string(),
+        "timestamp without time zone" => "TIMESTAMP".to_string(),
+        "double precision" => "DOUBLE PRECISION".to_string(),
+        "boolean" => "BOOLEAN".to_string(),
+        "integer" => "INT".to_string(),
+        "bigint" => "BIGINT".to_string(),
+        "smallint" => "SMALLINT".to_string(),
+        "numeric" => "NUMERIC".to_string(),
+        "uuid" => "UUID".to_string(),
+        "text" => "TEXT".to_string(),
+        "date" => "DATE".to_string(),
+        "time without time zone" => "TIME".to_string(),
+        "time with time zone" => "TIMETZ".to_string(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+fn is_narrowing_type_change(source: &str, target: &str) -> bool {
+    !is_safe_cast(source, target)
+}
+
+async fn column_data_type(
+    driver: &mut PgDriver,
+    table: &str,
+    column: &str,
+) -> Result<Option<String>> {
+    let cmd = Qail::get("information_schema.columns")
+        .column("data_type")
+        .filter("table_schema", Operator::Eq, "public")
+        .filter("table_name", Operator::Eq, table.to_string())
+        .filter("column_name", Operator::Eq, column.to_string())
+        .limit(1);
+    let rows = driver
+        .fetch_all(&cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to inspect type for {}.{}: {}", table, column, e))?;
+
+    Ok(rows
+        .first()
+        .and_then(|row| row.get_string(0))
+        .map(|raw| normalize_type_for_cast(&raw)))
+}
+
+/// Display impact analysis to user
+pub fn display_impact(impacts: &[MigrationImpact]) {
+    let destructive: Vec<_> = impacts.iter().filter(|i| i.is_destructive).collect();
+
+    if destructive.is_empty() {
+        println!("{}", "✓ No destructive operations detected".green());
+        return;
+    }
+
+    println!();
+    println!("{}", "🚨 Migration Impact Analysis".red().bold());
+    println!("{}", "━".repeat(40).dimmed());
+
+    let mut total_rows = 0u64;
+
+    for impact in &destructive {
+        let op_colored = if impact.operation == "DROP TABLE" {
+            impact.operation.red().bold()
+        } else if impact.operation == "DROP COLUMN"
+            || impact.operation == "ALTER SET NOT NULL"
+            || impact.operation.starts_with("ALTER TYPE (narrowing")
+        {
+            impact.operation.yellow().bold()
+        } else {
+            Painted {
+                text: impact.operation.clone(),
+                prefix: String::new(),
+            }
+        };
+
+        let display_columns = columns_requiring_snapshot(impact);
+        if !display_columns.is_empty() {
+            for col in display_columns {
+                println!(
+                    "  {} {}.{} → {} values at risk",
+                    op_colored,
+                    impact.table.cyan(),
+                    col.yellow(),
+                    impact.rows_affected.to_string().red().bold()
+                );
+            }
+        } else {
+            println!(
+                "  {} {} → {} rows affected",
+                op_colored,
+                impact.table.cyan(),
+                impact.rows_affected.to_string().red().bold()
