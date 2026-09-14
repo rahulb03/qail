@@ -292,3 +292,101 @@ async fn rls_bound_connection_rejects_outer_transaction_control() {
             "ROLLBACK",
             conn.rollback()
                 .await
+                .expect_err("ROLLBACK should be rejected"),
+        ),
+    ] {
+        let msg = err.to_string();
+        assert!(
+            msg.contains(operation) && msg.contains("RLS-bound pooled connection"),
+            "unexpected {operation} rejection message: {msg}"
+        );
+    }
+
+    conn.release().await;
+    pool.close().await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn fetch_all_with_rls_drains_extended_responses_after_setup_error() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let first = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(first.first().copied(), Some(b'Q'));
+        assert!(
+            first.contains(&b'S'),
+            "first RLS pipeline write must include extended Sync"
+        );
+
+        // Phase 1 (RLS setup) fails, but phase 2 responses are already in flight.
+        sock.write_all(&error_response("22012", "division by zero"))
+            .await
+            .unwrap();
+        sock.write_all(&ready_failed()).await.unwrap();
+        // Extended phase responses that must be drained before next command.
+        sock.write_all(&error_response(
+            "25P02",
+            "current transaction is aborted, commands ignored until end of transaction block",
+        ))
+        .await
+        .unwrap();
+        sock.write_all(&ready_failed()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, payload) = timeout(Duration::from_secs(2), read_frontend_frame(&mut sock))
+            .await
+            .expect("timed out waiting for follow-up simple query");
+        assert_eq!(msg_type, b'Q');
+        assert_eq!(payload_cstr(&payload), "SELECT 1");
+
+        sock.write_all(&command_complete("SELECT 1")).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, payload) = timeout(Duration::from_secs(2), read_frontend_frame(&mut sock))
+            .await
+            .expect("timed out waiting for release COMMIT");
+        assert_eq!(msg_type, b'Q');
+        assert_eq!(payload_cstr(&payload), release_commit_sql());
+
+        sock.write_all(&command_complete("COMMIT")).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let pool = PgPool::connect(pool_config(port)).await.unwrap();
+
+    let mut conn = pool.acquire_raw().await.unwrap();
+    let err = match conn
+        .fetch_all_with_rls(&Qail::get("users").limit(1), "BEGIN; SELECT 1/0")
+        .await
+    {
+        Ok(_) => panic!("expected setup error"),
+        Err(err) => err,
+    };
+    let msg = err.to_string().to_ascii_lowercase();
+    assert!(
+        msg.contains("division by zero"),
+        "unexpected error after setup failure: {err}"
+    );
+
+    conn.get_mut()
+        .unwrap()
+        .execute_simple("SELECT 1")
+        .await
+        .unwrap();
+    conn.release().await;
+
+    pool.close().await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn fetch_all_with_rls_retry_already_exists_rolls_back_before_retry() {

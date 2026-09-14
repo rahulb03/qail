@@ -475,3 +475,122 @@ Detailed changelog: [QAIL.rs v1.3.0: Native Vertical Policy and the Audit Pass B
 
 - **Docs/search guidance:** current root and crate READMEs now explicitly mark the old symbolic pre-1.0 syntax (`get::users•...`) and historical macro examples as legacy, and point users to the native `Qail` AST/DSL path.
 - **Versioning/docs:** bumped Rust workspace crates and current docs references to `0.27.5`, including stale install snippets that still referenced `0.26.3`.
+
+## [0.27.4] - 2026-03-30
+
+### Changed
+
+- **Native benchmark surface:** refreshed the canonical PostgreSQL benchmark harness around native `Qail` AST execution versus `pgx` SQL strings and updated the aggregate workload reporting to the corrected native-DSL path.
+- **PostgreSQL hot path:** tightened query/pipeline I/O buffer reuse and added a dedicated four-column zero-copy aggregate fast path for the scalar grouped-result path.
+- **Versioning/docs:** bumped Rust workspace crates and docs references to `0.27.4`.
+
+### Fixed
+
+- **Benchmark fairness:** aligned aggregate benchmark query shape and pooled prepare timing so the public Rust-vs-pgx report compares equivalent native workloads.
+- **Aggregate receive path:** removed remaining unnecessary row-materialization work on the native aggregate hot path and reduced write-buffer churn on repeated query execution.
+
+## [0.27.3] - 2026-03-28
+
+### Changed
+
+- **Versioning/docs:** bumped Rust workspace crates and installation/docs/readme references to `0.27.3`.
+
+### Fixed
+
+- **Filter-cage semantic parity:** reinforced qail.rs OR-filter cage behavior so chained `.or_filter(...)` intent is preserved as grouped `AND ( ... OR ... )` predicates across execution paths.
+- **Regression safety:** expanded parser/transpiler/encoder parity coverage to guard against accidental OR-to-AND degradation in future changes.
+
+## [0.27.2] - 2026-03-27
+
+### Added
+
+- **Branch validation contract:** added shared branch-name validation for branch management endpoints, including explicit rejection of reserved `main` and invalid branch identifiers.
+
+### Changed
+
+- **Idempotency fingerprint scope:** mutation replay fingerprints now include behavior-changing headers (`prefer`, `x-transaction-id`, `x-branch-id`, `x-qail-result-format`) to isolate txn/branch/request-mode semantics under the same idempotency key.
+- **Branch overlay semantics:** branch CoW update overlays now apply as patches over matching primary-key rows, while preserving PK identity when materializing branch-only rows.
+- **Branch lifecycle SQL guards:** branch overlay read/write/stats/merge SQL now targets `status='active'` branches only.
+- **Branch management behavior:** branch create now fails closed when parent branch is missing/inactive, and branch delete returns not found when no active branch matches.
+- **Versioning/docs:** bumped Rust workspace crates and installation/docs/readme references to `0.27.2`.
+
+### Fixed
+
+- **Replay isolation hardening:** prevented idempotency key collisions across transaction sessions, branch contexts, and mutation preference modes.
+- **Anonymous idempotency safety:** unauthenticated requests now bypass idempotency caching to avoid cross-client key collisions when auth is disabled.
+- **Branch read-path correctness:** REST get/list branch reads now enforce branch-admin authorization before database execution and correctly surface branch-only overlay rows.
+
+## [0.27.1] - 2026-03-26
+
+### Added
+
+- **Gateway binary benchmark flow:** added explicit text-vs-binary gateway benchmark coverage to validate strict QWB2 ingress behavior under the same endpoint shape.
+
+### Changed
+
+- **QWB2 parse-free ingress path:** `/qail/binary` now runs on strict QWB2 AST binary decode and rejects legacy QWB1/raw-text payloads on the binary endpoint.
+- **Release docs/version references:** updated crate/docs/readme version references to `0.27.1`.
+- **Versioning:** bumped Rust crates to `0.27.1`.
+
+### Fixed
+
+- **QWB2 decode allocation safety:** bounded bincode decode with explicit payload limits on the binary AST wire path to prevent unbounded allocation on malformed input.
+
+## [0.27.0] - 2026-03-25
+
+### Breaking Changes ⚠️
+
+- **Pipeline API naming consistency (qail-pg):** standardized public pipeline method names around `pipeline_execute_*`:
+  - `PgDriver::pipeline_batch` -> `PgDriver::pipeline_execute_count`
+  - `PgDriver::pipeline_fetch` -> `PgDriver::pipeline_execute_rows`
+  - `PgDriver::pipeline_prepared_fast` -> `PgDriver::pipeline_execute_prepared_count`
+  - `PooledConnection::pipeline_ast` -> `PooledConnection::pipeline_execute_rows_ast`
+  - connection-level pipeline helpers were likewise renamed to consistent `pipeline_execute_*_{ast|wire}` forms.
+
+### Added
+
+- **Pipeline strategy model:** added `AstPipelineMode` (`Auto`, `OneShot`, `Cached`) for explicit AST pipeline execution control.
+- **Auto planner APIs:** added `AutoCountPlan` and `AutoCountPath`, plus:
+  - `PgDriver::execute_count_auto_with_plan(...)`
+  - `PgDriver::execute_count_auto(...)`
+  - `PgPool::plan_auto_count(...)`
+  - `PgPool::execute_count_auto_with_plan(...)`
+  - `PgPool::execute_count_auto(...)`
+- **Prepared AST handle:** added `PreparedAstQuery` with:
+  - `PgDriver::prepare_ast_query(...)`
+  - `PgDriver::fetch_all_prepared_ast(...)`
+  - `PgDriver::fetch_all_prepared_ast_with_format(...)`
+- **AST encoder hot-path API:** added `AstEncoder::encode_cmd_sql_reuse(...)` for caller-buffer SQL/params reuse.
+- **Benchmark harness expansion:** added ABBA/mode benchmark helpers and new runtime comparison examples (`auto_mode_*`, `prepared_ast_vs_cached`, PGX comparison scripts).
+
+### Changed
+
+- **Pipeline/cache hardening:** cached AST pipeline now uses hash-first statement cache lookups and rolls back newly registered statement state on encode/protocol failures.
+- **AST select encoding fast path:** simple read shapes now take a specialized fast path; filter encoding avoids temporary allocation scans.
+- **Gateway policy behavior:** policy engine now denies when policies exist but none match target table/operation, while preserving allow behavior for an empty policy set.
+- **Docs and benchmark reporting:** refreshed benchmark docs/readme to emphasize pattern-cost under RTT with explicit reproducible run metadata.
+- **Versioning:** bumped Rust crates to `0.27.0`.
+
+### Fixed
+
+- **Prepared/cached pipeline desync resilience:** strengthened protocol-state handling and regression tests for parse/bind completion mismatches and encode-failure rollback.
+
+## [0.26.6] - 2026-03-24
+
+### Fixed
+
+- **Migration apply ordering:** strict AST compiler now schedules destructive/rename migration hints (`drop*`, `rename`) before declarative create paths so same-file replace patterns (for example `drop policy` + `policy ...`) execute in the intended order.
+- **Post-apply policy verification:** `migrate apply` policy verification now evaluates final expected state per `(table, policy)` after all commands in a migration, preventing false failures when a policy is dropped and recreated in the same migration.
+
+### Changed
+
+- **Versioning:** bumped Rust crates to `0.26.6`.
+
+## [0.26.5] - 2026-03-23
+
+### Added
+
+- **Linux io_uring backend smoke test:** added `qail-pg` startup-path smoke coverage for forced `QAIL_PG_IO_BACKEND=io_uring` backend selection.
+- **Cross-target check helper:** added `scripts/check-io-uring-linux-cross.sh` to validate Linux `x86_64-unknown-linux-gnu` build checks with a local zig fallback toolchain.
+- **Connection backend introspection:** added `PgConnection::transport_backend()` for runtime verification/telemetry assertions.
+

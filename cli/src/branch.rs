@@ -440,3 +440,113 @@ fn overlay_columns(row: &OverlayRow) -> Result<Vec<String>> {
     }
     Ok(columns)
 }
+
+fn quote_ident(name: &str) -> String {
+    name.split('.')
+        .map(|part| format!("\"{}\"", part.replace('\0', "").replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn parse_url(url: &str) -> Result<(String, u16, String, String, Option<String>)> {
+    let (host, port, user, password, database) = crate::util::parse_pg_url(url)?;
+    Ok((host, port, user, database, password))
+}
+
+async fn connect(
+    host: &str,
+    port: u16,
+    user: &str,
+    database: &str,
+    password: Option<&str>,
+) -> Result<qail_pg::driver::PgConnection> {
+    let conn =
+        qail_pg::driver::PgConnection::connect_with_password(host, port, user, database, password)
+            .await
+            .context("Failed to connect to database")?;
+    Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        OverlayRow, overlay_apply_sql, parse_url, quote_ident, require_branch_returning_row,
+    };
+    use anyhow::Result;
+    use qail_pg::driver::branch_sql;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn branch_parse_url_reuses_strict_cli_parser() {
+        let (host, port, user, database, password) =
+            parse_url("postgres://us%40er:p%40ss@db.example.com:15432/app").unwrap();
+        assert_eq!(host, "db.example.com");
+        assert_eq!(port, 15432);
+        assert_eq!(user, "us@er");
+        assert_eq!(database, "app");
+        assert_eq!(password, Some("p@ss".to_string()));
+    }
+
+    #[test]
+    fn branch_mutations_reject_empty_returning_rows() {
+        let err = require_branch_returning_row(0, "Branch 'missing' was not found".to_string())
+            .expect_err("zero RETURNING rows must fail");
+
+        assert!(err.to_string().contains("missing"));
+        require_branch_returning_row(1, "unused".to_string()).expect("returned row should pass");
+    }
+
+    #[test]
+    fn branch_merge_insert_overlay_sql_upserts_into_base_table() {
+        let row = OverlayRow {
+            table: "users".to_string(),
+            row_pk: "u1".to_string(),
+            operation: "insert".to_string(),
+            row_data: Some(r#"{"id":"u1","name":"Ada"}"#.to_string()),
+        };
+
+        let sql = overlay_apply_sql(&row, "id")
+            .expect("insert sql")
+            .expect("non-empty sql");
+
+        assert!(sql.starts_with(r#"INSERT INTO "users""#), "{sql}");
+        assert!(
+            sql.contains(r#"jsonb_populate_record(NULL::"users""#),
+            "{sql}"
+        );
+        assert!(sql.contains(r#"ON CONFLICT ("id") DO UPDATE SET"#), "{sql}");
+        assert!(sql.contains(r#""name" = EXCLUDED."name""#), "{sql}");
+    }
+
+    #[test]
+    fn branch_merge_insert_overlay_requires_matching_row_pk() {
+        let missing = OverlayRow {
+            table: "users".to_string(),
+            row_pk: "u1".to_string(),
+            operation: "insert".to_string(),
+            row_data: Some(r#"{"name":"Ada"}"#.to_string()),
+        };
+        let err =
+            overlay_apply_sql(&missing, "id").expect_err("insert overlay missing pk must fail");
+        assert!(err.to_string().contains("missing primary key"));
+
+        let mismatched = OverlayRow {
+            table: "users".to_string(),
+            row_pk: "u1".to_string(),
+            operation: "insert".to_string(),
+            row_data: Some(r#"{"id":"u2","name":"Ada"}"#.to_string()),
+        };
+        let err = overlay_apply_sql(&mismatched, "id")
+            .expect_err("insert overlay with mismatched pk must fail");
+        assert!(err.to_string().contains("does not match"));
+    }
+
+    #[test]
+    fn branch_merge_update_overlay_sql_uses_row_pk_filter() {
+        let row = OverlayRow {
+            table: "users".to_string(),
+            row_pk: "u'1".to_string(),
+            operation: "update".to_string(),
+            row_data: Some(r#"{"name":"Grace"}"#.to_string()),
+        };
+

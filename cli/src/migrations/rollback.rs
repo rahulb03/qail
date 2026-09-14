@@ -549,3 +549,113 @@ fn validate_rollback_receipts(
         }
         let msg = format!(
             "Receipt checksum drift detected for '{}': stored={}, local={}. \
+             Refusing rollback until migration history and local files are reconciled.",
+            version, stored_checksum, expected_checksum.current
+        );
+        match mode {
+            ReceiptValidationMode::Warn => {
+                eprintln!("  {} {}", "⚠".yellow(), msg.yellow());
+            }
+            ReceiptValidationMode::Error => bail!("{}", msg),
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_i64_field(value: Option<&String>) -> Option<i64> {
+    value.and_then(|v| v.parse::<i64>().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        RollbackPlan, execute_rollback_plan_atomic, plan_rollbacks, validate_rollback_receipts,
+    };
+    use crate::migrations::ReceiptValidationMode;
+    use crate::migrations::apply::MigrationFile;
+    use crate::migrations::apply::types::MigrationPhase;
+    use qail_core::prelude::Qail;
+    use std::collections::HashMap;
+    use std::fs;
+
+    #[test]
+    fn rollback_plan_dedupes_group_in_reverse_order() {
+        let applied = vec![
+            "001.expand".to_string(),
+            "001.backfill".to_string(),
+            "002.expand".to_string(),
+            "003.expand".to_string(),
+        ];
+        let mut groups = HashMap::new();
+        groups.insert("001.expand".to_string(), "001".to_string());
+        groups.insert("001.backfill".to_string(), "001".to_string());
+        groups.insert("002.expand".to_string(), "002".to_string());
+        groups.insert("003.expand".to_string(), "003".to_string());
+
+        let plan = plan_rollbacks(&applied, &groups, Some("001.backfill")).expect("valid plan");
+        assert_eq!(
+            plan.versions_to_delete,
+            vec!["002.expand".to_string(), "003.expand".to_string()]
+        );
+        assert_eq!(
+            plan.groups_to_rollback,
+            vec!["003".to_string(), "002".to_string()]
+        );
+    }
+
+    #[test]
+    fn rollback_plan_rejects_partial_group_target() {
+        let applied = vec![
+            "001.expand".to_string(),
+            "001.backfill".to_string(),
+            "001.contract".to_string(),
+        ];
+        let mut groups = HashMap::new();
+        groups.insert("001.expand".to_string(), "001".to_string());
+        groups.insert("001.backfill".to_string(), "001".to_string());
+        groups.insert("001.contract".to_string(), "001".to_string());
+
+        let err = plan_rollbacks(&applied, &groups, Some("001.expand"))
+            .expect_err("must reject partial group");
+        assert!(
+            err.to_string().contains("not at a rollback boundary"),
+            "error should mention boundary violation"
+        );
+    }
+
+    #[test]
+    fn rollback_receipt_validation_detects_checksum_drift() {
+        let root = std::env::temp_dir().join(format!(
+            "qail_rollback_receipt_validation_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&root);
+        let path = root.join("001_add_users.up.qail");
+        fs::write(&path, "table users (id int)\n").expect("write migration");
+
+        let mut up_by_version = HashMap::new();
+        up_by_version.insert(
+            "001_add_users.up.qail".to_string(),
+            MigrationFile {
+                group_key: "001_add_users".to_string(),
+                sort_key: "001_add_users.up.qail".to_string(),
+                display_name: "001_add_users.up.qail".to_string(),
+                path,
+                phase: MigrationPhase::Expand,
+            },
+        );
+
+        let mut receipts = HashMap::new();
+        receipts.insert(
+            "001_add_users.up.qail".to_string(),
+            crate::migrations::StoredMigrationReceipt {
+                version: "001_add_users.up.qail".to_string(),
+                name: Some("001_add_users.up.qail".to_string()),
+                checksum: Some("deadbeef".to_string()),
+                sql_up: Some("table users (id int)\n".to_string()),
+                git_sha: None,
+                qail_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                actor: None,
+                started_at_ms: None,
+                finished_at_ms: None,
