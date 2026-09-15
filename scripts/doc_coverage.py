@@ -370,3 +370,96 @@ def print_diff(results: dict[str, list[dict]]):
         if delta < 0:
             delta_str = f"{GREEN}{delta:>+8}{RESET}"
         elif delta > 0:
+            delta_str = f"{RED}{delta:>+8}{RESET}"
+        else:
+            delta_str = f"{DIM}{delta:>+8}{RESET}"
+
+        print(f"  {pkg_name:<18} {prev:>9} {current:>9} {delta_str}")
+
+    total_delta = total_after - total_before
+    if total_delta < 0:
+        delta_str = f"{GREEN}{total_delta:>+8}{RESET}"
+    elif total_delta > 0:
+        delta_str = f"{RED}{total_delta:>+8}{RESET}"
+    else:
+        delta_str = f"{DIM}{total_delta:>+8}{RESET}"
+
+    print(f"  {'─' * 46}")
+    print(f"  {BOLD}{'TOTAL':<18} {total_before:>9} {total_after:>9} {delta_str}{RESET}\n")
+
+
+def output_json(results: dict[str, list[dict]], incomplete: dict[str, list[dict]]):
+    """Output machine-readable JSON."""
+    output = {
+        "timestamp": datetime.now().isoformat(),
+        "crates": {},
+    }
+    for short_name in CRATES:
+        output["crates"][short_name] = {
+            "missing": results.get(short_name, []),
+            "incomplete": incomplete.get(short_name, []),
+            "total_missing": len(results.get(short_name, [])),
+            "total_incomplete": len(incomplete.get(short_name, [])),
+        }
+    print(json.dumps(output, indent=2))
+
+
+# ── Main ───────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(description="Qail Documentation Coverage Tracker")
+    parser.add_argument("--crate", "-c", help="Scan a single crate (pg, core, gateway, ...)")
+    parser.add_argument("--json", action="store_true", help="JSON output")
+    parser.add_argument("--brief", action="store_true", help="Summary only")
+    parser.add_argument("--diff", action="store_true", help="Compare with saved baseline")
+    parser.add_argument("--save", action="store_true", help="Save current state as baseline")
+    parser.add_argument("--no-incomplete", action="store_true", help="Skip incomplete doc check")
+    args = parser.parse_args()
+
+    crates_to_scan = CRATES
+    if args.crate:
+        if args.crate not in CRATES:
+            print(f"{RED}Unknown crate '{args.crate}'. Available: {', '.join(CRATES.keys())}{RESET}")
+            sys.exit(1)
+        crates_to_scan = {args.crate: CRATES[args.crate]}
+
+    # Scan for missing docs
+    results: dict[str, list[dict]] = {}
+    incomplete: dict[str, list[dict]] = {}
+
+    for short_name, pkg_name in crates_to_scan.items():
+        if not args.json:
+            print(f"{DIM}Scanning {pkg_name}...{RESET}", end=" ", flush=True)
+
+        items = scan_crate(pkg_name)
+        results[short_name] = items
+
+        if not args.no_incomplete:
+            inc = scan_incomplete_docs(short_name)
+            incomplete[short_name] = inc
+
+        if not args.json:
+            color = GREEN if len(items) == 0 else YELLOW if len(items) < 20 else RED
+            print(f"{color}{len(items)} missing{RESET}", end="")
+            if not args.no_incomplete:
+                print(f", {len(incomplete.get(short_name, []))} incomplete", end="")
+            print()
+
+    # Output
+    if args.json:
+        output_json(results, incomplete)
+    elif args.diff:
+        print_diff(results)
+    elif args.save:
+        print_report(results, incomplete, brief=True)
+        save_baseline(results)
+    else:
+        print_report(results, incomplete, brief=args.brief)
+
+    # Exit code: non-zero if any missing docs
+    total = sum(len(v) for v in results.values())
+    sys.exit(1 if total > 0 else 0)
+
+
+if __name__ == "__main__":
+    main()
