@@ -2252,3 +2252,325 @@ mod tests {
         let mut old = Schema::default();
         old.add_table(
             Table::new("pricing_plans")
+                .column(
+                    Column::new("segment_id", ColumnType::Uuid)
+                        .check_named("pricing_plans_single_source_of_truth", check.clone()),
+                )
+                .column(Column::new("virtual_segment_id", ColumnType::Uuid)),
+        );
+
+        let mut new = Schema::default();
+        new.add_table(
+            Table::new("pricing_plans")
+                .column(Column::new("segment_id", ColumnType::Uuid))
+                .column(
+                    Column::new("virtual_segment_id", ColumnType::Uuid)
+                        .check_named("pricing_plans_single_source_of_truth", check),
+                ),
+        );
+
+        let cmds = diff_schemas_checked(&old, &new)
+            .expect("same table-level CHECK should not depend on inline column anchor");
+        assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn state_diff_check_compare_normalizes_sql_and_ast_equivalent_checks() {
+        let mut old = Schema::default();
+        old.add_table(Table::new("inventory").column(
+            Column::new("quantity", ColumnType::Int).check_named(
+                "inventory_quantity_check",
+                CheckExpr::Sql("((quantity >= 0))".to_string()),
+            ),
+        ));
+
+        let mut new = Schema::default();
+        new.add_table(Table::new("inventory").column(
+            Column::new("quantity", ColumnType::Int).check(CheckExpr::GreaterOrEqual {
+                column: "quantity".to_string(),
+                value: 0,
+            }),
+        ));
+
+        let cmds = diff_schemas_checked(&old, &new)
+            .expect("equivalent SQL and AST-native CHECK predicates should not fail closed");
+        assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn state_diff_check_compare_ignores_lowercase_identifier_quotes() {
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("schedule_patterns").column(
+                Column::new("interval", ColumnType::Int)
+                    .check(CheckExpr::Sql("\"interval\" > 0".to_string())),
+            ),
+        );
+
+        let mut new = Schema::default();
+        new.add_table(Table::new("schedule_patterns").column(
+            Column::new("interval", ColumnType::Int).check(CheckExpr::GreaterThan {
+                column: "interval".to_string(),
+                value: 0,
+            }),
+        ));
+
+        let cmds = diff_schemas_checked(&old, &new)
+            .expect("quoted lowercase identifier should match unquoted column reference");
+        assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn state_diff_check_error_reports_directional_signatures() {
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("charters_diathesi")
+                .column(
+                    Column::new("current_bookings", ColumnType::Int).check(CheckExpr::Sql(
+                        "current_bookings <= max_bookings".to_string(),
+                    )),
+                )
+                .column(Column::new("max_bookings", ColumnType::Int)),
+        );
+
+        let mut new = Schema::default();
+        new.add_table(
+            Table::new("charters_diathesi")
+                .column(Column::new("current_bookings", ColumnType::Int))
+                .column(Column::new("max_bookings", ColumnType::Int)),
+        );
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("missing target CHECK should fail closed with details");
+        assert!(err.contains("charters_diathesi.current_bookings"), "{err}");
+        assert!(err.contains("old CHECK not present in new schema"), "{err}");
+        assert!(err.contains("current_bookings<=max_bookings"), "{err}");
+    }
+
+    #[test]
+    fn state_diff_preserves_multiple_checks_on_one_column() {
+        use super::super::schema::CheckComparisonOp;
+
+        let column = Column::new("module", ColumnType::Text)
+            .check_named(
+                "tenant_modules_no_legacy_fastboat",
+                CheckExpr::TextCompare {
+                    column: "module".to_string(),
+                    op: CheckComparisonOp::NotEqual,
+                    value: "fastboat".to_string(),
+                },
+            )
+            .additional_check_named(
+                "tenant_modules_no_legacy_charter",
+                CheckExpr::TextCompare {
+                    column: "module".to_string(),
+                    op: CheckComparisonOp::NotEqual,
+                    value: "charter".to_string(),
+                },
+            );
+
+        let mut old = Schema::default();
+        old.add_table(Table::new("tenant_modules").column(column.clone()));
+
+        let mut new = Schema::default();
+        new.add_table(Table::new("tenant_modules").column(column));
+
+        let cmds = diff_schemas_checked(&old, &new)
+            .expect("matching multi-check columns should not drift");
+        assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_existing_column_unique_addition() {
+        use super::super::types::ColumnType;
+
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("users").column(Column::new("email", ColumnType::Text).not_null()),
+        );
+
+        let mut new = Schema::default();
+        new.add_table(
+            Table::new("users").column(Column::new("email", ColumnType::Text).not_null().unique()),
+        );
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("existing-column UNIQUE change should fail closed");
+        assert!(err.contains("UNIQUE constraints"));
+        assert!(err.contains("users.email"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_existing_column_primary_key_addition() {
+        use super::super::types::ColumnType;
+
+        let mut old = Schema::default();
+        old.add_table(Table::new("api_keys").column(Column::new("key", ColumnType::Text)));
+
+        let mut new = Schema::default();
+        new.add_table(
+            Table::new("api_keys").column(Column::new("key", ColumnType::Text).primary_key()),
+        );
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("existing-column PRIMARY KEY addition should fail closed");
+        assert!(err.contains("PRIMARY KEY constraints"));
+        assert!(err.contains("api_keys.key"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_existing_column_primary_key_removal() {
+        use super::super::types::ColumnType;
+
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("api_keys").column(Column::new("key", ColumnType::Text).primary_key()),
+        );
+
+        let mut new = Schema::default();
+        new.add_table(Table::new("api_keys").column(Column::new("key", ColumnType::Text)));
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("existing-column PRIMARY KEY removal should fail closed");
+        assert!(err.contains("PRIMARY KEY constraints"));
+        assert!(err.contains("api_keys.key"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_existing_column_set_not_null() {
+        let mut old = Schema::default();
+        old.add_table(Table::new("users").column(Column::new("email", ColumnType::Text)));
+
+        let mut new = Schema::default();
+        new.add_table(
+            Table::new("users").column(Column::new("email", ColumnType::Text).not_null()),
+        );
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("SET NOT NULL should require explicit backfill/validation");
+        assert!(err.contains("set NOT NULL"));
+        assert!(err.contains("users.email"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_new_primary_key_column_on_existing_table() {
+        let mut old = Schema::default();
+        old.add_table(Table::new("api_keys").column(Column::new("label", ColumnType::Text)));
+
+        let mut new = old.clone();
+        new.tables
+            .get_mut("api_keys")
+            .expect("api_keys table should exist")
+            .columns
+            .push(Column::new("key", ColumnType::Text).primary_key());
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("new PRIMARY KEY column on existing table should fail closed");
+        assert!(err.contains("add PRIMARY KEY columns"));
+        assert!(err.contains("api_keys.key"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_new_required_column_without_value_source() {
+        let mut old = Schema::default();
+        old.add_table(Table::new("users").column(Column::new("id", ColumnType::Int)));
+
+        let mut new = old.clone();
+        new.tables
+            .get_mut("users")
+            .expect("users table should exist")
+            .columns
+            .push(Column::new("email", ColumnType::Text).not_null());
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("required column without default should require explicit migration");
+        assert!(err.contains("required columns"));
+        assert!(err.contains("users.email"));
+    }
+
+    #[test]
+    fn state_diff_checked_allows_new_required_column_with_default() {
+        use crate::transpiler::ToSql;
+
+        let mut old = Schema::default();
+        old.add_table(Table::new("users").column(Column::new("id", ColumnType::Int)));
+
+        let mut new = old.clone();
+        new.tables
+            .get_mut("users")
+            .expect("users table should exist")
+            .columns
+            .push(
+                Column::new("status", ColumnType::Text)
+                    .not_null()
+                    .default("'active'"),
+            );
+
+        let cmds = diff_schemas_checked(&old, &new)
+            .expect("required column with default should be auto-planned");
+        let add_col = cmds
+            .iter()
+            .find(|cmd| cmd.action == Action::Alter && cmd.table == "users")
+            .expect("add-column command should be present");
+
+        let sql = add_col.to_sql();
+        assert!(
+            sql.contains("ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"),
+            "add-column SQL should preserve default-backed NOT NULL, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_new_unique_column_with_default() {
+        let mut old = Schema::default();
+        old.add_table(Table::new("users").column(Column::new("id", ColumnType::Int)));
+
+        let mut new = old.clone();
+        new.tables
+            .get_mut("users")
+            .expect("users table should exist")
+            .columns
+            .push(
+                Column::new("external_id", ColumnType::Text)
+                    .unique()
+                    .default("'same-for-existing-rows'"),
+            );
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("UNIQUE column with default can duplicate existing rows");
+        assert!(err.contains("UNIQUE columns"));
+        assert!(err.contains("users.external_id"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_new_foreign_key_column_with_default() {
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("tenants").column(Column::new("id", ColumnType::Uuid).primary_key()),
+        );
+        old.add_table(Table::new("orders").column(Column::new("id", ColumnType::Uuid)));
+
+        let mut new = old.clone();
+        new.tables
+            .get_mut("orders")
+            .expect("orders table should exist")
+            .columns
+            .push(
+                Column::new("tenant_id", ColumnType::Uuid)
+                    .references("tenants", "id")
+                    .default("'00000000-0000-0000-0000-000000000000'::uuid"),
+            );
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("FK column with default can violate existing references");
+        assert!(err.contains("FOREIGN KEY columns"));
+        assert!(err.contains("orders.tenant_id"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_new_column_with_raw_sql_check() {
+        let mut old = Schema::default();
+        old.add_table(Table::new("users").column(Column::new("id", ColumnType::Int)));
+
+        let mut new = old.clone();
+        new.tables
