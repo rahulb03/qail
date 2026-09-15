@@ -1630,3 +1630,330 @@ fn qdrant_point_matches_filter_condition(
                 &condition.value,
                 actual,
             )?))
+        }
+    }
+}
+
+fn qdrant_point_matches_filter_cages(
+    point: QdrantUpsertPointView<'_>,
+    cages: &[qail_core::ast::Cage],
+) -> Result<bool, ApiError> {
+    use qail_core::ast::LogicalOp;
+
+    for cage in cages {
+        match cage.logical_op {
+            LogicalOp::And => {
+                for condition in &cage.conditions {
+                    if qdrant_point_matches_filter_condition(point, condition)?
+                        .is_some_and(|matches| !matches)
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            LogicalOp::Or => {
+                if cage.conditions.is_empty() {
+                    continue;
+                }
+                let mut cage_matches = false;
+                for condition in &cage.conditions {
+                    if let Some(matches) = qdrant_point_matches_filter_condition(point, condition)?
+                        && matches
+                    {
+                        cage_matches = true;
+                        break;
+                    }
+                }
+                if !cage_matches {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    Ok(true)
+}
+
+#[cfg(test)]
+fn qdrant_payload_matches_filter_cages(
+    payload: &qail_qdrant::Payload,
+    cages: &[qail_core::ast::Cage],
+) -> Result<bool, ApiError> {
+    let fallback_id = qail_qdrant::PointId::Num(0);
+    qdrant_point_matches_filter_cages(
+        QdrantUpsertPointView {
+            id: &fallback_id,
+            vector: None,
+            payload,
+        },
+        cages,
+    )
+}
+
+fn enforce_qdrant_upsert_point_filters(
+    point: QdrantUpsertPointView<'_>,
+    cages: &[qail_core::ast::Cage],
+    collection: &str,
+    context: &str,
+) -> Result<(), ApiError> {
+    if qdrant_point_matches_filter_cages(point, cages)? {
+        return Ok(());
+    }
+
+    tracing::warn!(
+        collection = %collection,
+        context = %context,
+        "Qdrant upsert rejected by point filter enforcement"
+    );
+    Err(ApiError::forbidden(
+        "Qdrant upsert violates policy filter constraints",
+    ))
+}
+
+#[cfg(test)]
+fn enforce_qdrant_upsert_payload_filters(
+    payload: &qail_qdrant::Payload,
+    cages: &[qail_core::ast::Cage],
+    collection: &str,
+    context: &str,
+) -> Result<(), ApiError> {
+    if qdrant_payload_matches_filter_cages(payload, cages)? {
+        return Ok(());
+    }
+
+    tracing::warn!(
+        collection = %collection,
+        context = %context,
+        "Qdrant upsert rejected by payload filter enforcement"
+    );
+    Err(ApiError::forbidden(
+        "Qdrant upsert violates policy filter constraints",
+    ))
+}
+
+fn enforce_qdrant_upsert_outgoing_filters(
+    point: &qail_qdrant::Point,
+    upsert_filter_cages: &[qail_core::ast::Cage],
+    create_policy_filter_cages: &[qail_core::ast::Cage],
+    update_policy_filter_cages: &[qail_core::ast::Cage],
+    collection: &str,
+    is_create: bool,
+) -> Result<(), ApiError> {
+    let point = QdrantUpsertPointView {
+        id: &point.id,
+        vector: Some(&point.vector),
+        payload: &point.payload,
+    };
+    enforce_qdrant_upsert_point_filters(point, upsert_filter_cages, collection, "outgoing")?;
+    if is_create {
+        enforce_qdrant_upsert_point_filters(
+            point,
+            create_policy_filter_cages,
+            collection,
+            "create_policy",
+        )
+    } else {
+        enforce_qdrant_upsert_point_filters(
+            point,
+            update_policy_filter_cages,
+            collection,
+            "update_policy_outgoing",
+        )
+    }
+}
+
+/// Convert a Qdrant error into an ApiError.
+fn qdrant_err(e: qail_qdrant::QdrantError, op: &str) -> ApiError {
+    tracing::error!("Qdrant {} error: {}", op, e);
+    ApiError::with_code("QDRANT_ERROR", format!("Qdrant {} failed", op))
+}
+
+/// Convert a `ScoredPoint` to a JSON value for the response.
+fn scored_point_to_json(pt: &qail_qdrant::ScoredPoint) -> serde_json::Value {
+    scored_point_to_json_projected(pt, None)
+}
+
+fn qdrant_points_to_json(
+    points: &[qail_qdrant::ScoredPoint],
+    projection: Option<&QdrantResponseProjection>,
+) -> Vec<serde_json::Value> {
+    points
+        .iter()
+        .map(|point| match projection {
+            Some(projection) => scored_point_to_json_projected(point, Some(projection)),
+            None => scored_point_to_json(point),
+        })
+        .collect()
+}
+
+fn scored_point_to_json_projected(
+    pt: &qail_qdrant::ScoredPoint,
+    projection: Option<&QdrantResponseProjection>,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    let response_id = pt
+        .payload
+        .get(ORIGINAL_POINT_ID_PAYLOAD_KEY)
+        .map(payload_value_to_json)
+        .unwrap_or_else(|| qdrant_point_id_to_json(&pt.id));
+    if projection.is_none_or(|projection| projection.contains("id")) {
+        obj.insert("id".to_string(), response_id);
+    }
+    obj.insert("score".to_string(), serde_json::json!(pt.score));
+
+    if !pt.payload.is_empty() {
+        let payload: serde_json::Map<String, serde_json::Value> = pt
+            .payload
+            .iter()
+            .filter(|(k, _)| k.as_str() != ORIGINAL_POINT_ID_PAYLOAD_KEY)
+            .filter(|(k, _)| projection.is_none_or(|projection| projection.contains(k)))
+            .map(|(k, v)| (k.clone(), payload_value_to_json(v)))
+            .collect();
+        if !payload.is_empty() {
+            obj.insert("payload".to_string(), serde_json::Value::Object(payload));
+        }
+    }
+
+    if let Some(vector) = &pt.vector
+        && projection.is_none_or(|projection| projection.contains("vector"))
+    {
+        obj.insert("vector".to_string(), serde_json::json!(vector));
+    }
+
+    serde_json::Value::Object(obj)
+}
+
+/// Convert a `PayloadValue` to JSON.
+fn payload_value_to_json(v: &qail_qdrant::PayloadValue) -> serde_json::Value {
+    match v {
+        qail_qdrant::PayloadValue::String(s) => serde_json::json!(s),
+        qail_qdrant::PayloadValue::Integer(i) => serde_json::json!(i),
+        qail_qdrant::PayloadValue::Float(f) => serde_json::json!(f),
+        qail_qdrant::PayloadValue::Bool(b) => serde_json::json!(b),
+        qail_qdrant::PayloadValue::Null => serde_json::Value::Null,
+        qail_qdrant::PayloadValue::List(arr) => {
+            serde_json::Value::Array(arr.iter().map(payload_value_to_json).collect())
+        }
+        qail_qdrant::PayloadValue::Object(map) => {
+            let obj: serde_json::Map<String, serde_json::Value> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), payload_value_to_json(v)))
+                .collect();
+            serde_json::Value::Object(obj)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ORIGINAL_POINT_ID_PAYLOAD_KEY, enforce_qdrant_upsert_outgoing_filters,
+        enforce_qdrant_upsert_payload_filters, ensure_qdrant_collection_management_allowed,
+        ensure_qdrant_collection_name, ensure_qdrant_conditions_finite,
+        ensure_qdrant_score_threshold_finite, ensure_qdrant_vector_finite,
+        ensure_qdrant_vector_name, ensure_qdrant_vector_size, extract_upsert_point,
+        extract_upsert_point_with_filter_fallback, inject_qdrant_tenant_scope,
+        prepare_tenant_scoped_qdrant_upsert_point, qdrant_limit_from_cmd,
+        qdrant_payload_matches_filter_cages, qdrant_point_id_to_json, qdrant_request_filter_cages,
+        qdrant_response_projection_from_cmd, qdrant_scroll_limit_from_cmd, qdrant_scroll_metadata,
+        qdrant_scroll_offset_from_cmd, qdrant_should_request_vectors, qdrant_upsert_filter_cages,
+        rewrite_tenant_scoped_qdrant_read_id_filters, scored_point_to_json,
+        scored_point_to_json_projected, split_filter_conditions, tenant_scoped_qdrant_point_id,
+        validate_qdrant_read_filters, validate_qdrant_upsert_filter_cages,
+        verify_existing_qdrant_points_tenant_boundary,
+    };
+    use crate::auth::AuthContext;
+    use qail_core::ast::{
+        Action, Cage, CageKind, Condition, Expr, LogicalOp, Operator, Qail, Value,
+    };
+
+    fn cond(name: &str, value: &str) -> Condition {
+        value_cond(name, Value::String(value.to_string()))
+    }
+
+    fn value_cond(name: &str, value: Value) -> Condition {
+        Condition {
+            left: Expr::Named(name.to_string()),
+            op: Operator::Eq,
+            value,
+            is_array_unnest: false,
+        }
+    }
+
+    #[test]
+    fn split_filter_conditions_keeps_or_groups_separate() {
+        let cmd = Qail {
+            cages: vec![
+                Cage {
+                    kind: CageKind::Filter,
+                    conditions: vec![cond("tenant_id", "t1")],
+                    logical_op: LogicalOp::And,
+                },
+                Cage {
+                    kind: CageKind::Filter,
+                    conditions: vec![cond("city", "London"), cond("city", "Paris")],
+                    logical_op: LogicalOp::Or,
+                },
+                Cage {
+                    kind: CageKind::Filter,
+                    conditions: vec![cond("country", "UK"), cond("country", "FR")],
+                    logical_op: LogicalOp::Or,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let (must, should_groups) = split_filter_conditions(&cmd);
+        assert_eq!(must.len(), 1);
+        assert_eq!(should_groups.len(), 2);
+        assert_eq!(should_groups[0].len(), 2);
+        assert_eq!(should_groups[1].len(), 2);
+    }
+
+    #[test]
+    fn scored_point_json_includes_returned_vector() {
+        let point = qail_qdrant::ScoredPoint {
+            id: qail_qdrant::PointId::Num(7),
+            score: 0.95,
+            payload: qail_qdrant::Payload::new(),
+            vector: Some(vec![0.1, 0.2, 0.3]),
+        };
+
+        let json = scored_point_to_json(&point);
+
+        let vector = json
+            .get("vector")
+            .and_then(serde_json::Value::as_array)
+            .expect("vector array");
+        assert_eq!(vector.len(), 3);
+        for (actual, expected) in vector.iter().zip([0.1_f64, 0.2, 0.3]) {
+            let actual = actual.as_f64().expect("numeric vector component");
+            assert!((actual - expected).abs() < 0.000_001);
+        }
+    }
+
+    #[test]
+    fn scored_point_projection_hides_unselected_payload_and_vector() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "title".to_string(),
+            qail_qdrant::PayloadValue::String("Visible".to_string()),
+        );
+        payload.insert(
+            "secret".to_string(),
+            qail_qdrant::PayloadValue::String("hidden".to_string()),
+        );
+        let point = qail_qdrant::ScoredPoint {
+            id: qail_qdrant::PointId::Num(7),
+            score: 0.95,
+            payload,
+            vector: Some(vec![0.1, 0.2, 0.3]),
+        };
+        let cmd = Qail::search("embeddings")
+            .vector(vec![0.3, 0.2, 0.1])
+            .with_vectors()
+            .columns(["id", "title"]);
+        let projection = qdrant_response_projection_from_cmd(&cmd)
+            .expect("projection should parse")
+            .expect("projection should be explicit");
+

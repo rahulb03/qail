@@ -2121,3 +2121,215 @@ impl PolicyEngine {
     ///
     /// SECURITY: All string values are SQL-escaped (single quotes doubled)
     /// before interpolation to prevent injection via crafted JWT claims.
+    pub(super) fn expand_filter(&self, template: &str, auth: &AuthContext) -> String {
+        let mut replacements = vec![
+            (
+                "$user_id".to_string(),
+                Self::quote_policy_string(&auth.user_id),
+            ),
+            ("$role".to_string(), Self::quote_policy_string(&auth.role)),
+        ];
+
+        // SECURITY (H1): only canonical auth.tenant_id may expand $tenant_id.
+        // Extra JWT claims must not spoof tenant scope when tenant_id is missing.
+        if let Some(ref tid) = auth.tenant_id {
+            replacements.push(("$tenant_id".to_string(), Self::quote_policy_string(tid)));
+        }
+
+        for (key, value) in &auth.claims {
+            if matches!(key.as_str(), "user_id" | "role" | "tenant_id") {
+                continue;
+            }
+            let placeholder = format!("${}", key);
+            replacements.push((placeholder, Self::policy_claim_replacement(value)));
+        }
+
+        Self::expand_policy_placeholders(template, &replacements)
+    }
+
+    fn quote_policy_string(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "''"))
+    }
+
+    fn policy_claim_replacement(value: &serde_json::Value) -> String {
+        match value {
+            serde_json::Value::String(s) => Self::quote_policy_string(s),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Bool(b) => b.to_string(),
+            _ => Self::quote_policy_string(&value.to_string()),
+        }
+    }
+
+    fn expand_policy_placeholders(template: &str, replacements: &[(String, String)]) -> String {
+        let mut result = String::with_capacity(template.len());
+        let mut idx = 0;
+        while idx < template.len() {
+            if template.as_bytes()[idx] == b'$' {
+                let token_len = Self::policy_placeholder_token_len(&template[idx..]);
+                let token = &template[idx..idx + token_len];
+                if let Some((_, replacement)) = replacements
+                    .iter()
+                    .find(|(placeholder, _)| placeholder == token)
+                {
+                    result.push_str(replacement);
+                } else {
+                    result.push_str(token);
+                }
+                idx += token_len;
+                continue;
+            }
+
+            let Some(ch) = template[idx..].chars().next() else {
+                break;
+            };
+            result.push(ch);
+            idx += ch.len_utf8();
+        }
+
+        result
+    }
+
+    fn policy_placeholder_token_len(input: &str) -> usize {
+        let mut len = 1;
+        for ch in input[1..].chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
+                len += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        len
+    }
+
+    fn parse_policy_quoted_string(value: &str) -> Option<String> {
+        if !(value.starts_with('\'') && value.ends_with('\'')) || value.len() < 2 {
+            return None;
+        }
+
+        let inner = &value[1..value.len() - 1];
+        let mut parsed = String::with_capacity(inner.len());
+        let mut chars = inner.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' && chars.peek() == Some(&'\'') {
+                parsed.push('\'');
+                chars.next();
+            } else {
+                parsed.push(ch);
+            }
+        }
+        Some(parsed)
+    }
+
+    fn split_policy_filter(filter_expr: &str) -> Option<(&str, Operator, &str)> {
+        let mut in_quote = false;
+        let mut iter = filter_expr.char_indices().peekable();
+
+        while let Some((idx, ch)) = iter.next() {
+            if ch == '\'' {
+                if in_quote && iter.peek().is_some_and(|(_, next)| *next == '\'') {
+                    iter.next();
+                } else {
+                    in_quote = !in_quote;
+                }
+                continue;
+            }
+
+            if in_quote {
+                continue;
+            }
+
+            if filter_expr[idx..].starts_with(" != ") {
+                return Some((
+                    filter_expr[..idx].trim(),
+                    Operator::Ne,
+                    filter_expr[idx + 4..].trim(),
+                ));
+            }
+            if filter_expr[idx..].starts_with(" = ") {
+                return Some((
+                    filter_expr[..idx].trim(),
+                    Operator::Eq,
+                    filter_expr[idx + 3..].trim(),
+                ));
+            }
+        }
+
+        None
+    }
+
+    /// Parse a filter string into an AST Condition.
+    pub(super) fn parse_filter_to_condition(
+        &self,
+        filter_expr: &str,
+    ) -> Result<Condition, GatewayError> {
+        let Some((column, op, value_str)) = Self::split_policy_filter(filter_expr) else {
+            return Err(GatewayError::Config(format!(
+                "Unsupported filter expression: {}. Use 'column = value' format.",
+                filter_expr
+            )));
+        };
+
+        if column.is_empty() || value_str.is_empty() {
+            return Err(GatewayError::Config(format!(
+                "Invalid filter expression: {}",
+                filter_expr
+            )));
+        }
+
+        let value = if let Some(parsed) = Self::parse_policy_quoted_string(value_str) {
+            Value::String(parsed)
+        } else if value_str == "true" {
+            Value::Bool(true)
+        } else if value_str == "false" {
+            Value::Bool(false)
+        } else if let Ok(n) = value_str.parse::<i64>() {
+            Value::Int(n)
+        } else {
+            Value::String(value_str.to_string())
+        };
+
+        Ok(Condition {
+            left: Expr::Named(column.to_string()),
+            op,
+            value,
+            is_array_unnest: false,
+        })
+    }
+
+    /// Inject a filter expression into the query (legacy wrapper)
+    #[cfg(test)]
+    pub(super) fn inject_filter(
+        &self,
+        cmd: &mut Qail,
+        filter_expr: &str,
+    ) -> Result<(), GatewayError> {
+        let condition = self.parse_filter_to_condition(filter_expr)?;
+
+        // Inject as a filter cage
+        cmd.cages.push(Cage {
+            kind: CageKind::Filter,
+            conditions: vec![condition],
+            logical_op: LogicalOp::And,
+        });
+
+        Ok(())
+    }
+
+    fn is_star_projection(columns: &[Expr]) -> bool {
+        columns.is_empty() || (columns.len() == 1 && Self::projects_all_columns(&columns[0]))
+    }
+
+    fn projection_column_name(expr: &Expr) -> Option<&str> {
+        match expr {
+            Expr::Named(name) => Some(name.as_str()),
+            Expr::Aliased { name, .. } => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    fn is_safe_policy_column_name(name: &str) -> bool {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    }

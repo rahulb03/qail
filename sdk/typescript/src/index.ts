@@ -616,3 +616,106 @@ export class SelectBuilder<T = Record<string, unknown>> {
         // Append raw filters
         const qs = params.toString();
         const filterQs = this._filters.join('&');
+        const fullQs = [qs, filterQs].filter(Boolean).join('&');
+
+        return this.client.request('GET', `/api/${encodePathSegment(this.table)}/aggregate?${fullQs}`);
+    }
+}
+
+// ─── Insert Builder ─────────────────────────────────────────────────
+
+export class InsertBuilder<T = Record<string, unknown>> {
+    private _data: Record<string, unknown> | Record<string, unknown>[] = {};
+    private _returning?: string;
+    private _onConflict?: string;
+    private _onConflictAction?: string;
+
+    constructor(
+        private client: QailClient,
+        private table: string,
+    ) { }
+
+    /** Set the data to insert (single row or batch) */
+    values(data: Partial<T> | Partial<T>[]): this {
+        this._data = data as Record<string, unknown> | Record<string, unknown>[];
+        return this;
+    }
+
+    /** Return specific columns after insert */
+    returning(columns: '*' | (keyof T & string)[]): this {
+        this._returning = columns === '*' ? '*' : columns.join(',');
+        return this;
+    }
+
+    /** Upsert: on conflict column */
+    onConflict(column: string, action: 'update' | 'nothing' = 'update'): this {
+        this._onConflict = column;
+        this._onConflictAction = action;
+        return this;
+    }
+
+    /** Execute the insert */
+    async exec(): Promise<MutationResponse<T>> {
+        const params = new URLSearchParams();
+        if (this._returning) params.set('returning', this._returning);
+        if (this._onConflict) params.set('on_conflict', this._onConflict);
+        if (this._onConflictAction) params.set('on_conflict_action', this._onConflictAction);
+
+        const qs = params.toString();
+        const path = `/api/${encodePathSegment(this.table)}${qs ? '?' + qs : ''}`;
+
+        return this.client.request('POST', path, JSON.stringify(this._data));
+    }
+}
+
+// ─── Update Builder ─────────────────────────────────────────────────
+
+export class UpdateBuilder<T = Record<string, unknown>> {
+    private _data: Record<string, unknown> = {};
+    private _returning?: string;
+
+    constructor(
+        private client: QailClient,
+        private table: string,
+    ) { }
+
+    /** Set the fields to update */
+    set(data: Partial<T>): this {
+        this._data = data as Record<string, unknown>;
+        return this;
+    }
+
+    /** Return columns after update */
+    returning(columns: '*' | (keyof T & string)[]): this {
+        this._returning = columns === '*' ? '*' : columns.join(',');
+        return this;
+    }
+
+    /** Execute the update on a specific row */
+    async exec(id: string | number): Promise<MutationResponse<T>> {
+        const params = new URLSearchParams();
+        if (this._returning) params.set('returning', this._returning);
+
+        const qs = params.toString();
+        const path = `/api/${encodePathSegment(this.table)}/${encodePathSegment(id)}${qs ? '?' + qs : ''}`;
+
+        return this.client.request('PATCH', path, JSON.stringify(this._data));
+    }
+}
+
+// ─── Delete Builder ─────────────────────────────────────────────────
+
+export class DeleteBuilder {
+    constructor(
+        private client: QailClient,
+        private table: string,
+    ) { }
+
+    /** Delete a row by primary key */
+    async exec(id: string | number): Promise<{ deleted: boolean }> {
+        return this.client.request(
+            'DELETE',
+            `/api/${encodePathSegment(this.table)}/${encodePathSegment(id)}`,
+        );
+    }
+}

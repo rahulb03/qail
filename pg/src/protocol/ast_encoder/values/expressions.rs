@@ -490,3 +490,126 @@ fn encode_column_expr_inner(
             encode_column_expr_inner(expr, buf, params.as_deref_mut())?;
             buf.extend_from_slice(b" COLLATE ");
             push_identifier_ref(buf, collation, false);
+        }
+        Expr::FieldAccess { expr, field, .. } => {
+            buf.extend_from_slice(b"(");
+            encode_column_expr_inner(expr, buf, params.as_deref_mut())?;
+            buf.extend_from_slice(b").");
+            push_identifier_ref(buf, field, false);
+        }
+        Expr::Subquery { query, .. } => {
+            // Encode scalar subquery: (SELECT ... LIMIT 1)
+            // When params is available, share it so $N numbering is continuous.
+            buf.extend_from_slice(b"(");
+            match params {
+                Some(ref mut p) => {
+                    super::super::dml::encode_select(query, buf, p)?;
+                }
+                None => {
+                    let mut sub_buf = BytesMut::with_capacity(128);
+                    let mut sub_params: Vec<Option<Vec<u8>>> = Vec::new();
+                    super::super::dml::encode_select(query, &mut sub_buf, &mut sub_params)?;
+                    if !sub_params.is_empty() {
+                        return Err(crate::protocol::EncodeError::InvalidAst(
+                            "subquery expression requires a parameter context".to_string(),
+                        ));
+                    }
+                    buf.extend_from_slice(&sub_buf);
+                }
+            }
+            buf.extend_from_slice(b")");
+        }
+        Expr::Exists { query, negated, .. } => {
+            // Encode EXISTS or NOT EXISTS subquery
+            if *negated {
+                buf.extend_from_slice(b"NOT ");
+            }
+            buf.extend_from_slice(b"EXISTS (");
+            match params {
+                Some(ref mut p) => {
+                    super::super::dml::encode_select(query, buf, p)?;
+                }
+                None => {
+                    let mut sub_buf = BytesMut::with_capacity(128);
+                    let mut sub_params: Vec<Option<Vec<u8>>> = Vec::new();
+                    super::super::dml::encode_select(query, &mut sub_buf, &mut sub_params)?;
+                    if !sub_params.is_empty() {
+                        return Err(crate::protocol::EncodeError::InvalidAst(
+                            "exists expression requires a parameter context".to_string(),
+                        ));
+                    }
+                    buf.extend_from_slice(&sub_buf);
+                }
+            }
+            buf.extend_from_slice(b")");
+        }
+        Expr::FunctionArg { .. } => {
+            return Err(crate::protocol::EncodeError::InvalidAst(
+                "named/VARIADIC argument outside a function call".to_string(),
+            ));
+        }
+        Expr::Def {
+            name,
+            data_type,
+            constraints,
+        } => {
+            push_identifier_ref(buf, name, false);
+            buf.extend_from_slice(b" ");
+            buf.extend_from_slice(data_type.to_uppercase().as_bytes());
+            for c in constraints {
+                match c {
+                    Constraint::PrimaryKey => buf.extend_from_slice(b" PRIMARY KEY"),
+                    Constraint::Unique => buf.extend_from_slice(b" UNIQUE"),
+                    Constraint::Nullable => buf.extend_from_slice(b" NULL"),
+                    Constraint::Default(val) => {
+                        buf.extend_from_slice(b" DEFAULT ");
+                        buf.extend_from_slice(val.as_bytes());
+                    }
+                    Constraint::Check(vals) => {
+                        buf.extend_from_slice(b" CHECK (");
+                        buf.extend_from_slice(vals.join(", ").as_bytes());
+                        buf.extend_from_slice(b")");
+                    }
+                    Constraint::References(target) => {
+                        buf.extend_from_slice(b" REFERENCES ");
+                        buf.extend_from_slice(target.as_bytes());
+                    }
+                    _ => {
+                        buf.extend_from_slice(b" ");
+                        buf.extend_from_slice(c.to_string().as_bytes());
+                    }
+                }
+            }
+        }
+        Expr::Mod { kind, col } => match kind {
+            ModKind::Add => {
+                buf.extend_from_slice(b"ADD COLUMN ");
+                encode_column_expr_inner(col, buf, params)?;
+            }
+            ModKind::Drop => {
+                buf.extend_from_slice(b"DROP COLUMN ");
+                encode_column_expr_inner(col, buf, params)?;
+            }
+        },
+        Expr::Default => {
+            return Err(crate::protocol::EncodeError::InvalidAst(
+                super::super::dml::DEFAULT_POSITION_ERROR.to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Base of `[...]`, parenthesized when PostgreSQL cannot subscript it directly.
+fn encode_subscript_base(
+    expr: &Expr,
+    buf: &mut BytesMut,
+    params: Option<&mut Vec<Option<Vec<u8>>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    let wrap = expr.needs_parens_for_subscript();
+    if wrap {
+        buf.extend_from_slice(b"(");
+    }
+    encode_column_expr_inner(expr, buf, params)?;
+    if wrap {
+        buf.extend_from_slice(b")");
