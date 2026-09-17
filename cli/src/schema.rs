@@ -810,3 +810,120 @@ fn demo() {
     let _query = Qail::get("usres").columns(["id", "email"]);
 }
 "#,
+        )
+        .expect("write source");
+
+        let err = check_schema(
+            schema_path.to_str().expect("schema path should be utf8"),
+            Some(src_dir.to_str().expect("source path should be utf8")),
+            dir.join("migrations")
+                .to_str()
+                .expect("migration path should be utf8"),
+            false,
+        )
+        .expect_err("source schema errors should fail qail check");
+
+        assert!(err.to_string().contains("Source validation"));
+        fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[test]
+    fn check_schema_fails_when_multi_column_fk_is_invalid() {
+        let dir = unique_temp_dir("invalid_composite_fk");
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let schema_path = dir.join("schema.qail");
+        fs::write(
+            &schema_path,
+            r#"
+table trips {
+  route_id text
+  foreign_key (route_id, schedule_id) references schedules(route_id, schedule_id)
+}
+"#,
+        )
+        .expect("write schema");
+
+        let err = check_schema(
+            schema_path.to_str().expect("schema path should be utf8"),
+            None,
+            dir.join("migrations")
+                .to_str()
+                .expect("migration path should be utf8"),
+            false,
+        )
+        .expect_err("invalid composite FK should fail qail check");
+
+        assert!(err.to_string().contains("Schema validation failed"));
+        assert!(err.to_string().contains("non-existent table 'schedules'"));
+        assert!(
+            err.to_string()
+                .contains("non-existent source column 'trips.schedule_id'")
+        );
+        fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[test]
+    fn check_schema_fails_when_source_dir_is_missing() {
+        let dir = unique_temp_dir("missing_source_dir");
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let schema_path = dir.join("schema.qail");
+        fs::write(&schema_path, "table users {\n  id uuid primary_key\n}\n").expect("write schema");
+        let missing_src = dir.join("missing-src");
+
+        let err = check_schema(
+            schema_path.to_str().expect("schema path should be utf8"),
+            Some(missing_src.to_str().expect("source path should be utf8")),
+            dir.join("migrations")
+                .to_str()
+                .expect("migration path should be utf8"),
+            false,
+        )
+        .expect_err("missing explicit --src should fail");
+
+        assert!(err.to_string().contains("Source directory"));
+        fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[test]
+    fn check_schema_fails_when_source_path_is_file() {
+        let dir = unique_temp_dir("source_path_file");
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let schema_path = dir.join("schema.qail");
+        let src_path = dir.join("main.rs");
+        fs::write(&schema_path, "table users {\n  id uuid primary_key\n}\n").expect("write schema");
+        fs::write(&src_path, r#"let q = Qail::get("users");"#).expect("write source file");
+
+        let err = check_schema(
+            schema_path.to_str().expect("schema path should be utf8"),
+            Some(src_path.to_str().expect("source path should be utf8")),
+            dir.join("migrations")
+                .to_str()
+                .expect("migration path should be utf8"),
+            false,
+        )
+        .expect_err("file-valued explicit --src should fail");
+
+        assert!(err.to_string().contains("not a directory"));
+        fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[test]
+    fn source_audit_fails_when_migration_merge_fails() {
+        let mut build_schema =
+            qail_core::build::Schema::parse("table users {\n  id uuid primary_key\n}\n")
+                .expect("base schema should parse");
+        let dir = unique_temp_dir("bad_migration");
+        let migration_dir = dir.join("001_bad");
+        fs::create_dir_all(&migration_dir).expect("create migration dir");
+        fs::write(migration_dir.join("up.qail"), "table {\n").expect("write invalid migration");
+
+        let err = merge_migrations_for_source_audit(
+            &mut build_schema,
+            dir.to_str().expect("temp path should be utf8"),
+        )
+        .expect_err("invalid migration should fail source audit");
+
+        assert!(err.to_string().contains("Failed to merge migrations"));
+        fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+}

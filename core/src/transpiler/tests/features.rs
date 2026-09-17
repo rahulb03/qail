@@ -1382,3 +1382,280 @@ fn test_merge_postgres_rejects_invalid_builder_write_targets_and_aliases() {
             .merge_on_column("users.id", Operator::Eq, "s.id")
             .when_matched_do_nothing(),
     ];
+
+    assert_eq!(invalids.len(), 30);
+    for (idx, cmd) in invalids.drain(..).enumerate() {
+        let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+        assert!(
+            sql.starts_with("/* ERROR:"),
+            "invalid MERGE builder shape #{idx} rendered as SQL: {sql}"
+        );
+    }
+}
+
+#[test]
+fn test_merge_postgres_rejects_mutating_source_query_to_sql() {
+    let cmd = Qail::merge_into("users")
+        .using_query_as(Qail::del("staging_users"), "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update(&[("name", Expr::Named("s.name".to_string()))]);
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert_eq!(
+        sql,
+        "/* ERROR: MERGE source query must be read-only SELECT, got DEL */"
+    );
+}
+
+#[test]
+fn test_merge_postgres_rejects_mutating_source_cte_to_sql() {
+    let source = Qail::get("incoming").with("incoming", Qail::add("staging_users"));
+    let cmd = Qail::merge_into("users")
+        .using_query_as(source, "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update(&[("name", Expr::Named("s.name".to_string()))]);
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert_eq!(
+        sql,
+        "/* ERROR: MERGE source query must be read-only SELECT, got ADD */"
+    );
+}
+
+#[test]
+fn test_merge_postgres_rejects_mutating_source_expression_subquery_to_sql() {
+    let mut source = Qail::get("incoming").columns(["id"]);
+    source.columns.push(Expr::Subquery {
+        query: Box::new(Qail::add("audit_log")),
+        alias: Some("audit_id".to_string()),
+    });
+    let cmd = Qail::merge_into("users")
+        .using_query_as(source, "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update(&[("name", Expr::Named("s.name".to_string()))]);
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert_eq!(
+        sql,
+        "/* ERROR: MERGE source query must be read-only SELECT, got ADD */"
+    );
+}
+
+#[test]
+fn test_merge_postgres_renders_complex_action_expressions() {
+    let cmd = Qail::merge_into("users")
+        .target_alias("u")
+        .using_table_as("staging_users", "s")
+        .merge_on_condition(Condition {
+            left: Expr::Cast {
+                expr: Box::new(Expr::JsonAccess {
+                    column: "u.profile".to_string(),
+                    path_segments: vec![("external_id".into(), true)],
+                    alias: None,
+                }),
+                target_type: "integer".to_string(),
+                alias: None,
+            },
+            op: Operator::Eq,
+            value: Value::Column("s.external_id".to_string()),
+            is_array_unnest: false,
+        })
+        .when_matched_update_if(
+            vec![
+                Condition {
+                    left: Expr::JsonAccess {
+                        column: "s.profile".to_string(),
+                        path_segments: vec![("tier".into(), true)],
+                        alias: None,
+                    },
+                    op: Operator::Eq,
+                    value: Value::String("gold".to_string()),
+                    is_array_unnest: false,
+                },
+                Condition {
+                    left: Expr::Named("s.score".to_string()),
+                    op: Operator::Gt,
+                    value: Value::Expr(Box::new(Expr::Binary {
+                        left: Box::new(Expr::Named("u.score".to_string())),
+                        op: BinaryOp::Add,
+                        right: Box::new(Expr::Literal(Value::Int(5))),
+                        alias: None,
+                    })),
+                    is_array_unnest: false,
+                },
+            ],
+            &[
+                (
+                    "name",
+                    Expr::FunctionCall {
+                        name: "coalesce".to_string(),
+                        args: vec![
+                            Expr::Named("s.name".to_string()),
+                            Expr::Named("u.name".to_string()),
+                        ],
+                        alias: None,
+                    },
+                ),
+                (
+                    "score",
+                    Expr::Binary {
+                        left: Box::new(Expr::Named("s.score".to_string())),
+                        op: BinaryOp::Add,
+                        right: Box::new(Expr::Literal(Value::Int(1))),
+                        alias: None,
+                    },
+                ),
+                (
+                    "tier",
+                    Expr::JsonAccess {
+                        column: "s.profile".to_string(),
+                        path_segments: vec![("tier".into(), true)],
+                        alias: None,
+                    },
+                ),
+                (
+                    "status",
+                    Expr::Case {
+                        when_clauses: vec![(
+                            Condition {
+                                left: Expr::Cast {
+                                    expr: Box::new(Expr::JsonAccess {
+                                        column: "s.profile".to_string(),
+                                        path_segments: vec![("active".into(), true)],
+                                        alias: None,
+                                    }),
+                                    target_type: "integer".to_string(),
+                                    alias: None,
+                                },
+                                op: Operator::Gt,
+                                value: Value::Int(0),
+                                is_array_unnest: false,
+                            },
+                            Box::new(Expr::Literal(Value::String("active".to_string()))),
+                        )],
+                        else_value: Some(Box::new(Expr::Literal(Value::String(
+                            "archived".to_string(),
+                        )))),
+                        alias: None,
+                    },
+                ),
+            ],
+        )
+        .when_not_matched_insert_if(
+            vec![Condition {
+                left: Expr::Cast {
+                    expr: Box::new(Expr::Named("s.external_id".to_string())),
+                    target_type: "integer".to_string(),
+                    alias: None,
+                },
+                op: Operator::Gt,
+                value: Value::Int(0),
+                is_array_unnest: false,
+            }],
+            &["id", "name", "score", "tier", "status"],
+            &[
+                Expr::Cast {
+                    expr: Box::new(Expr::Named("s.external_id".to_string())),
+                    target_type: "integer".to_string(),
+                    alias: None,
+                },
+                Expr::FunctionCall {
+                    name: "coalesce".to_string(),
+                    args: vec![
+                        Expr::Named("s.name".to_string()),
+                        Expr::Literal(Value::String("unknown".to_string())),
+                    ],
+                    alias: None,
+                },
+                Expr::Binary {
+                    left: Box::new(Expr::Named("s.score".to_string())),
+                    op: BinaryOp::Add,
+                    right: Box::new(Expr::Literal(Value::Int(1))),
+                    alias: None,
+                },
+                Expr::JsonAccess {
+                    column: "s.profile".to_string(),
+                    path_segments: vec![("tier".into(), true)],
+                    alias: None,
+                },
+                Expr::Literal(Value::String("new".to_string())),
+            ],
+        );
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert_eq!(
+        sql,
+        "MERGE INTO users AS u USING staging_users AS s ON (u.profile->>'external_id')::integer = s.external_id \
+         WHEN MATCHED AND s.profile->>'tier' = 'gold' AND s.score > (u.score + 5) \
+         THEN UPDATE SET name = COALESCE(s.name, u.name), score = (s.score + 1), tier = s.profile->>'tier', status = CASE WHEN (s.profile->>'active')::integer > 0 THEN 'active' ELSE 'archived' END \
+         WHEN NOT MATCHED BY TARGET AND s.external_id::integer > 0 \
+         THEN INSERT (id, name, score, tier, status) VALUES (s.external_id::integer, COALESCE(s.name, 'unknown'), (s.score + 1), s.profile->>'tier', 'new')"
+    );
+}
+
+#[test]
+fn test_merge_postgres_schema_qualified_alias_refs_prefer_alias() {
+    let cmd = Qail::merge_into("public.orders")
+        .target_alias("o")
+        .using_table_as("staging.orders", "s")
+        .merge_on_column("public.orders.id", Operator::Eq, "staging.orders.id")
+        .when_matched_update_if(
+            vec![Condition {
+                left: Expr::Named("staging.orders.updated_at".to_string()),
+                op: Operator::Gt,
+                value: Value::Column("public.orders.updated_at".to_string()),
+                is_array_unnest: false,
+            }],
+            &[("status", Expr::Named("staging.orders.status".to_string()))],
+        )
+        .when_not_matched_insert(
+            &["id", "status"],
+            &[
+                Expr::Named("staging.orders.id".to_string()),
+                Expr::Named("staging.orders.status".to_string()),
+            ],
+        )
+        .returning(["public.orders.id"]);
+
+    assert_eq!(
+        cmd.to_sql_with_dialect(Dialect::Postgres),
+        "MERGE INTO public.orders AS o USING staging.orders AS s ON o.id = s.id \
+         WHEN MATCHED AND s.updated_at > o.updated_at THEN UPDATE SET status = s.status \
+         WHEN NOT MATCHED BY TARGET THEN INSERT (id, status) VALUES (s.id, s.status) \
+         RETURNING o.id"
+    );
+}
+
+#[test]
+fn test_merge_postgres_inline_source_alias_json_refs_prefer_alias() {
+    let cmd = Qail::merge_into("public.orders")
+        .using_table("staging.orders s")
+        .merge_on_column("public.orders.id", Operator::Eq, "staging.orders.order_id")
+        .when_matched_update_if(
+            vec![Condition {
+                left: Expr::JsonAccess {
+                    column: "staging.orders.payload".to_string(),
+                    path_segments: vec![("tier".into(), true)],
+                    alias: None,
+                },
+                op: Operator::Eq,
+                value: Value::String("gold".to_string()),
+                is_array_unnest: false,
+            }],
+            &[(
+                "status",
+                Expr::JsonAccess {
+                    column: "staging.orders.payload".to_string(),
+                    path_segments: vec![("status".into(), true)],
+                    alias: None,
+                },
+            )],
+        );
+
+    assert_eq!(
+        cmd.to_sql_with_dialect(Dialect::Postgres),
+        "MERGE INTO public.orders USING staging.orders s ON public.orders.id = s.order_id \
+         WHEN MATCHED AND s.payload->>'tier' = 'gold' THEN UPDATE SET status = s.payload->>'status'"
+    );
+}
+
