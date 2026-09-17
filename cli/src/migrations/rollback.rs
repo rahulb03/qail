@@ -659,3 +659,114 @@ mod tests {
                 actor: None,
                 started_at_ms: None,
                 finished_at_ms: None,
+                duration_ms: None,
+                affected_rows_est: None,
+                risk_summary: None,
+                shadow_checksum: None,
+                receipt_sig: None,
+            },
+        );
+
+        let err = validate_rollback_receipts(
+            &["001_add_users.up.qail".to_string()],
+            &up_by_version,
+            &receipts,
+            ReceiptValidationMode::Error,
+        )
+        .expect_err("drift must fail");
+        assert!(
+            err.to_string().contains("checksum drift"),
+            "error should mention checksum drift"
+        );
+    }
+
+    async fn version_exists(pg: &mut qail_pg::PgDriver, version: &str) -> bool {
+        let cmd = Qail::get("_qail_migrations")
+            .column("version")
+            .where_eq("version", version)
+            .limit(1);
+        match pg.query_ast(&cmd).await {
+            Ok(result) => !result.rows.is_empty(),
+            Err(_) => false,
+        }
+    }
+
+    async fn receipt_name_exists(pg: &mut qail_pg::PgDriver, name: &str) -> bool {
+        let cmd = Qail::get("_qail_migrations")
+            .column("name")
+            .where_eq("name", name)
+            .limit(1);
+        match pg.query_ast(&cmd).await {
+            Ok(result) => !result.rows.is_empty(),
+            Err(_) => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_failpoint_before_history_delete_preserves_history_in_real_db() {
+        let Some(url) = std::env::var("QAIL_TEST_DB_URL").ok() else {
+            eprintln!("Skipping rollback failpoint DB test (set QAIL_TEST_DB_URL)");
+            return;
+        };
+
+        let mut pg = qail_pg::PgDriver::connect_url(&url)
+            .await
+            .expect("connect QAIL_TEST_DB_URL");
+        crate::migrations::ensure_migration_table(&mut pg)
+            .await
+            .expect("bootstrap _qail_migrations");
+
+        let suffix = format!(
+            "{}_{}",
+            std::process::id(),
+            crate::time::timestamp_version()
+        );
+        let applied_version = format!("fp_rollback_applied_{}.up.qail", suffix);
+        let target_label = format!("fp_target_{}", suffix);
+        let rollback_name = format!("rollback_to_{}", target_label);
+
+        let cleanup_applied =
+            Qail::del("_qail_migrations").where_eq("version", applied_version.as_str());
+        let cleanup_receipt =
+            Qail::del("_qail_migrations").where_eq("name", rollback_name.as_str());
+        let _ = pg.execute(&cleanup_applied).await;
+        let _ = pg.execute(&cleanup_receipt).await;
+
+        let seed_cmd = Qail::add("_qail_migrations")
+            .set_value("version", applied_version.as_str())
+            .set_value("name", "fp_rollback_seed")
+            .set_value("checksum", "fp_rollback_seed_checksum")
+            .set_value("sql_up", "-- rollback seed");
+        pg.execute(&seed_cmd)
+            .await
+            .expect("seed applied version row");
+
+        let plan = RollbackPlan {
+            groups_to_rollback: Vec::new(),
+            versions_to_delete: vec![applied_version.clone()],
+        };
+        let down_by_group = HashMap::new();
+        let err = execute_rollback_plan_atomic(
+            &mut pg,
+            &plan,
+            &down_by_group,
+            target_label.as_str(),
+            Some("rollback.after_down_before_history_delete"),
+        )
+        .await
+        .expect_err("failpoint should abort rollback transaction");
+
+        assert!(
+            err.to_string().contains("Injected failpoint triggered"),
+            "unexpected failpoint error: {err}"
+        );
+        assert!(
+            version_exists(&mut pg, applied_version.as_str()).await,
+            "applied migration history should remain after failpoint rollback"
+        );
+        assert!(
+            !receipt_name_exists(&mut pg, rollback_name.as_str()).await,
+            "rollback receipt should not be recorded when failpoint triggers"
+        );
+    }
+}

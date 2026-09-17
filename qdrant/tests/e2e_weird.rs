@@ -214,3 +214,111 @@ async fn weird_score_threshold() {
     let all = d
         .search("weird_threshold", &[1.0, 0.0, 0.0], 10, None)
         .await
+        .unwrap();
+    assert_eq!(all.len(), 3);
+
+    // With high threshold: only exact + partial
+    let filtered = d
+        .search("weird_threshold", &[1.0, 0.0, 0.0], 10, Some(0.5))
+        .await
+        .unwrap();
+    println!(
+        "  Filtered results (threshold=0.5): {:?}",
+        filtered
+            .iter()
+            .map(|p| (&p.id, p.score))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        filtered.len() <= 2,
+        "Threshold 0.5 should filter orthogonal"
+    );
+    assert!(
+        filtered.iter().all(|p| p.score >= 0.5),
+        "All scores should be >= 0.5"
+    );
+
+    // With very high threshold: only exact
+    let strict = d
+        .search("weird_threshold", &[1.0, 0.0, 0.0], 10, Some(0.99))
+        .await
+        .unwrap();
+    assert_eq!(
+        strict.len(),
+        1,
+        "Only exact match should pass 0.99 threshold"
+    );
+    println!("  ✓ Score threshold works correctly");
+
+    d.delete_collection("weird_threshold").await.ok();
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 6. QAIL AST id filter — should target point IDs, not payload key "id"
+// ═══════════════════════════════════════════════════════════════════
+#[tokio::test]
+#[ignore = "Requires live Qdrant server"]
+async fn weird_qail_ast_search_filters_by_point_id() {
+    println!("▸ QAIL AST point-id filter...");
+    let mut d = driver().await;
+    ensure_collection(&mut d, "weird_id_filter", 3).await;
+
+    let points = vec![
+        Point::new(1u64, vec![1.0, 0.0, 0.0]).with_payload("label", "wrong"),
+        Point::new(2u64, vec![0.9, 0.1, 0.0]).with_payload("label", "right"),
+    ];
+    d.upsert("weird_id_filter", &points, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let cmd = Qail::search("weird_id_filter")
+        .vector(vec![1.0, 0.0, 0.0])
+        .filter("id", Operator::Eq, 2)
+        .limit(10);
+    let results = d
+        .search_ast(&cmd)
+        .await
+        .expect("QAIL AST point-id filter should search");
+
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].id, PointId::Num(2));
+    assert_eq!(
+        results[0].payload.get("label"),
+        Some(&PayloadValue::String("right".to_string()))
+    );
+    println!("  ✓ QAIL AST id filter targets physical point IDs");
+
+    d.delete_collection("weird_id_filter").await.ok();
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 7. Concurrent pool access — 10 searches in parallel
+// ═══════════════════════════════════════════════════════════════════
+#[tokio::test]
+#[ignore = "Requires live Qdrant server"]
+async fn weird_concurrent_pool() {
+    println!("▸ Concurrent pool access (10 parallel searches)...");
+    let mut d = driver().await;
+    ensure_collection(&mut d, "weird_concurrent", 3).await;
+
+    // Seed some data
+    let points: Vec<Point> = (0..20)
+        .map(|i| {
+            let angle = (i as f32) * std::f32::consts::PI / 10.0;
+            Point::new((i + 1) as u64, vec![angle.cos(), angle.sin(), 0.0])
+                .with_payload("idx", i as i64)
+        })
+        .collect();
+    d.upsert("weird_concurrent", &points, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    // Create a pool with 3 connections
+    let cfg = PoolConfig::new("localhost", 6334);
+    let pool = QdrantPool::new(cfg).await.unwrap();
+
+    // Fire 10 parallel searches
+    let mut handles = Vec::new();
+    for i in 0..10u32 {
+        let pool = pool.clone();
+        handles.push(tokio::spawn(async move {
+            let mut conn = pool.get().await.expect("pool.get failed");
+            let angle = (i as f32) * std::f32::consts::PI / 5.0;
