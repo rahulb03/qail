@@ -550,3 +550,114 @@ mod tests {
             row_data: Some(r#"{"name":"Grace"}"#.to_string()),
         };
 
+        let sql = overlay_apply_sql(&row, "id")
+            .expect("update sql")
+            .expect("non-empty sql");
+
+        assert!(sql.starts_with(r#"UPDATE "users" AS target"#), "{sql}");
+        assert!(sql.contains(r#"SET "name" = src."name""#), "{sql}");
+        assert!(sql.contains(r#"WHERE target."id"::text = 'u''1'"#), "{sql}");
+    }
+
+    #[test]
+    fn branch_merge_delete_overlay_sql_deletes_from_base_table() {
+        let row = OverlayRow {
+            table: "users".to_string(),
+            row_pk: "u1".to_string(),
+            operation: "delete".to_string(),
+            row_data: None,
+        };
+
+        let sql = overlay_apply_sql(&row, "id")
+            .expect("delete sql")
+            .expect("non-empty sql");
+
+        assert_eq!(sql, r#"DELETE FROM "users" WHERE "id"::text = 'u1';"#);
+    }
+
+    #[test]
+    fn branch_merge_rejects_malformed_overlay_json() {
+        let row = OverlayRow {
+            table: "users".to_string(),
+            row_pk: "u1".to_string(),
+            operation: "insert".to_string(),
+            row_data: Some("[]".to_string()),
+        };
+
+        let err = overlay_apply_sql(&row, "id").expect_err("array overlay must fail closed");
+        assert!(err.to_string().contains("row_data must be a JSON object"));
+    }
+
+    #[tokio::test]
+    async fn branch_merge_applies_overlay_rows_in_live_db_when_configured() -> Result<()> {
+        let Ok(db_url) = std::env::var("QAIL_TEST_DB_URL") else {
+            eprintln!("Skipping branch merge live DB test (set QAIL_TEST_DB_URL)");
+            return Ok(());
+        };
+
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let table = format!("qail_branch_merge_cli_{}", suffix);
+        let branch = format!("qail_branch_merge_cli_{}", suffix);
+        let (host, port, user, database, password) = parse_url(&db_url)?;
+        let mut conn = super::connect(&host, port, &user, &database, password.as_deref()).await?;
+
+        let setup_result: Result<()> = async {
+            conn.execute_simple(&format!("DROP TABLE IF EXISTS {}", quote_ident(&table)))
+                .await?;
+            conn.execute_simple(&format!(
+                "CREATE TABLE {} (id text PRIMARY KEY, name text)",
+                quote_ident(&table)
+            ))
+            .await?;
+            conn.execute_simple(branch_sql::create_branch_tables_sql())
+                .await?;
+            conn.execute_simple(&branch_sql::create_branch_sql(&branch, None))
+                .await?;
+            conn.execute_simple(&format!(
+                "INSERT INTO _qail_branch_rows (branch_id, table_name, row_pk, operation, row_data) \
+                 SELECT id, {}, 'u1', 'insert', {}::jsonb \
+                 FROM _qail_branches WHERE name = {};",
+                branch_sql::escape_literal(&table),
+                branch_sql::escape_literal(r#"{"id":"u1","name":"Ada"}"#),
+                branch_sql::escape_literal(&branch)
+            ))
+            .await?;
+
+            super::branch_merge(&branch, &db_url).await?;
+
+            let rows = conn
+                .simple_query(&format!(
+                    "SELECT name FROM {} WHERE id = 'u1'",
+                    quote_ident(&table)
+                ))
+                .await?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_string(0).as_deref(), Some("Ada"));
+
+            let status_rows = conn
+                .simple_query(&format!(
+                    "SELECT status FROM _qail_branches WHERE name = {}",
+                    branch_sql::escape_literal(&branch)
+                ))
+                .await?;
+            assert_eq!(status_rows[0].get_string(0).as_deref(), Some("merged"));
+            Ok(())
+        }
+        .await;
+
+        let _ = conn
+            .execute_simple(&format!("DROP TABLE IF EXISTS {}", quote_ident(&table)))
+            .await;
+        let _ = conn
+            .execute_simple(&format!(
+                "DELETE FROM _qail_branches WHERE name = {}",
+                branch_sql::escape_literal(&branch)
+            ))
+            .await;
+
+        setup_result
+    }
+}

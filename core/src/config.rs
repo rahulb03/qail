@@ -797,3 +797,117 @@ pub fn expand_env(input: &str) -> ConfigResult<String> {
                     // Plain `$` not followed by `{` or `$`, keep as-is
                     result.push('$');
                 }
+            }
+        } else {
+            result.push(ch);
+        }
+    }
+
+    Ok(result)
+}
+
+// ────────────────────────────────────────────────────────────
+// Tests
+// ────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Helper: safely set and remove env vars in tests.
+    /// SAFETY: Tests run with `--test-threads=1` or use unique var names.
+    unsafe fn set_env(key: &str, val: &str) {
+        unsafe { std::env::set_var(key, val) };
+    }
+
+    unsafe fn unset_env(key: &str) {
+        unsafe { std::env::remove_var(key) };
+    }
+
+    #[test]
+    fn test_expand_env_required_var() {
+        unsafe { set_env("QAIL_TEST_VAR", "hello") };
+        let result = expand_env("prefix_${QAIL_TEST_VAR}_suffix").unwrap();
+        assert_eq!(result, "prefix_hello_suffix");
+        unsafe { unset_env("QAIL_TEST_VAR") };
+    }
+
+    #[test]
+    fn test_expand_env_missing_required() {
+        unsafe { unset_env("QAIL_MISSING_VAR_XYZ") };
+        let result = expand_env("${QAIL_MISSING_VAR_XYZ}");
+        assert!(result.is_err());
+        assert!(
+            matches!(result, Err(ConfigError::MissingEnvVar(ref v)) if v == "QAIL_MISSING_VAR_XYZ")
+        );
+    }
+
+    #[test]
+    fn test_expand_env_default_value() {
+        unsafe { unset_env("QAIL_OPT_VAR") };
+        let result = expand_env("${QAIL_OPT_VAR:-fallback}").unwrap();
+        assert_eq!(result, "fallback");
+    }
+
+    #[test]
+    fn test_expand_env_default_empty() {
+        unsafe { unset_env("QAIL_OPT_EMPTY") };
+        let result = expand_env("${QAIL_OPT_EMPTY:-}").unwrap();
+        assert_eq!(result, "");
+    }
+
+    #[test]
+    fn test_expand_env_set_overrides_default() {
+        unsafe { set_env("QAIL_SET_VAR", "real") };
+        let result = expand_env("${QAIL_SET_VAR:-fallback}").unwrap();
+        assert_eq!(result, "real");
+        unsafe { unset_env("QAIL_SET_VAR") };
+    }
+
+    #[test]
+    fn test_expand_env_escaped_dollar() {
+        let result = expand_env("price: $$100").unwrap();
+        assert_eq!(result, "price: $100");
+    }
+
+    #[test]
+    fn test_expand_env_no_expansion() {
+        let result = expand_env("plain text no vars").unwrap();
+        assert_eq!(result, "plain text no vars");
+    }
+
+    #[test]
+    fn test_expand_env_postgres_url() {
+        unsafe { set_env("QAIL_DB_USER", "admin") };
+        unsafe { set_env("QAIL_DB_PASS", "s3cret") };
+        let result =
+            expand_env("postgres://${QAIL_DB_USER}:${QAIL_DB_PASS}@localhost:5432/mydb").unwrap();
+        assert_eq!(result, "postgres://admin:s3cret@localhost:5432/mydb");
+        unsafe { unset_env("QAIL_DB_USER") };
+        unsafe { unset_env("QAIL_DB_PASS") };
+    }
+
+    #[test]
+    fn test_parse_minimal_toml() {
+        let toml_str = r#"
+[project]
+name = "test"
+mode = "postgres"
+
+[postgres]
+url = "postgres://localhost/test"
+"#;
+        let config = QailConfig::from_toml_str(toml_str).unwrap();
+        assert_eq!(config.project.name, "test");
+        assert_eq!(config.postgres.url, "postgres://localhost/test");
+        assert_eq!(config.postgres.max_connections, 10); // default
+        assert!(config.qdrant.is_none());
+        assert!(config.gateway.is_none());
+    }
+
+    #[test]
+    fn test_parse_full_toml() {
+        let toml_str = r#"
+[project]
+name = "fulltest"
+mode = "hybrid"
