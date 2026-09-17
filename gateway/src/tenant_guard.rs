@@ -384,3 +384,131 @@ fn ensure_explicit_insert_select_columns(
             ),
         ));
     }
+
+    if cmd
+        .columns
+        .iter()
+        .any(|expr| !matches!(expr, Expr::Named(name) if !projects_all_columns(expr) && !name.trim().is_empty()))
+    {
+        return Err(tenant_projection_error(
+            tenant_column,
+            format!(
+                "Tenant-scoped {:?} with source query requires simple named target columns",
+                cmd.action
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+fn ensure_source_projection_can_be_rewritten(
+    source_query: &Qail,
+    expected_len: usize,
+    tenant_column: &str,
+) -> Result<(), TenantProjectionError> {
+    if source_query.columns.is_empty() || source_query.columns.iter().any(projects_all_columns) {
+        return Err(tenant_projection_error(
+            tenant_column,
+            "Tenant-scoped INSERT ... SELECT requires an explicit source projection",
+        ));
+    }
+
+    if source_query.columns.len() != expected_len {
+        return Err(tenant_projection_error(
+            tenant_column,
+            format!(
+                "Tenant-scoped INSERT ... SELECT target/source column count mismatch: target has {}, source has {}",
+                expected_len,
+                source_query.columns.len()
+            ),
+        ));
+    }
+
+    for (_, set_query) in &source_query.set_ops {
+        ensure_source_projection_can_be_rewritten(set_query, expected_len, tenant_column)?;
+    }
+
+    Ok(())
+}
+
+fn rewrite_source_projection_tenant_column(
+    source_query: &mut Qail,
+    tenant_index: usize,
+    append_tenant_column: bool,
+    tenant_id: &str,
+) {
+    if append_tenant_column {
+        source_query
+            .columns
+            .push(tenant_literal_projection(tenant_id));
+    } else {
+        source_query.columns[tenant_index] = tenant_literal_projection(tenant_id);
+    }
+
+    for (_, set_query) in &mut source_query.set_ops {
+        rewrite_source_projection_tenant_column(
+            set_query,
+            tenant_index,
+            append_tenant_column,
+            tenant_id,
+        );
+    }
+}
+
+fn inject_tenant_payload_from_source_query(
+    cmd: &mut Qail,
+    tenant_column: &str,
+    tenant_id: &str,
+) -> Result<(), TenantProjectionError> {
+    reject_insert_overriding_user_value(cmd, tenant_column)?;
+    ensure_explicit_insert_select_columns(cmd, tenant_column)?;
+
+    let tenant_column_count = cmd
+        .columns
+        .iter()
+        .filter(|expr| expr_named_eq(expr, tenant_column))
+        .count();
+    if tenant_column_count > 1 {
+        return Err(tenant_projection_error(
+            tenant_column,
+            format!(
+                "Tenant-scoped {:?} cannot use duplicate tenant target columns",
+                cmd.action
+            ),
+        ));
+    }
+
+    let append_tenant_column = tenant_column_count == 0;
+    let tenant_index = cmd
+        .columns
+        .iter()
+        .position(|expr| expr_named_eq(expr, tenant_column))
+        .unwrap_or(cmd.columns.len());
+    let expected_source_len = cmd.columns.len();
+
+    let Some(source_query) = cmd.source_query.as_deref() else {
+        return Ok(());
+    };
+    ensure_source_projection_can_be_rewritten(source_query, expected_source_len, tenant_column)?;
+
+    if append_tenant_column {
+        cmd.columns.push(Expr::Named(tenant_column.to_string()));
+    }
+
+    if let Some(source_query) = cmd.source_query.as_deref_mut() {
+        rewrite_source_projection_tenant_column(
+            source_query,
+            tenant_index,
+            append_tenant_column,
+            tenant_id,
+        );
+    }
+
+    Ok(())
+}
+
+fn inject_join_tenant_filter(
+    cmd: &mut Qail,
+    join: &mut Join,
+    qualifier: &str,

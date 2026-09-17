@@ -594,3 +594,123 @@ Detailed changelog: [QAIL.rs v1.3.0: Native Vertical Policy and the Audit Pass B
 - **Cross-target check helper:** added `scripts/check-io-uring-linux-cross.sh` to validate Linux `x86_64-unknown-linux-gnu` build checks with a local zig fallback toolchain.
 - **Connection backend introspection:** added `PgConnection::transport_backend()` for runtime verification/telemetry assertions.
 
+### Changed
+
+- **Native io_uring feature wiring:** `qail-pg` now uses native Linux `io-uring` dependency wiring (removed stale `tokio-uring` feature coupling).
+- **Feature aliasing:** added `native-io-uring` feature alias while keeping `io_uring` backward-compatible.
+- **CI io_uring gate:** Linux io_uring workflow now executes smoke test coverage and updated metrics grep assertions to current source paths.
+- **Versioning:** bumped Rust crates to `0.26.5`.
+
+### Fixed
+
+- **Linux-target compile hardening:** fixed Linux-only typing/import/dead-code regressions surfaced by cross-target checks.
+- **Workspace hygiene guard:** ignore editor swap/backup artifacts (`*.swp`, `*.swo`, `*.swx`, `*.swn`, `*~`, `.#*`) to prevent accidental commits.
+
+## [0.26.3] - 2026-03-21
+
+### Changed
+
+- **Versioning:** bumped Rust crates to `0.26.3`.
+- **Docs/readmes:** refreshed installation snippets and version references to `0.26.3`.
+
+## [0.26.2] - 2026-03-20
+
+### Added
+
+- **PG protocol 3.2 negotiation:** `qail-pg` now decodes backend `NegotiateProtocolVersion` (`'v'`) during startup and tracks negotiated protocol minor on `PgConnection`.
+- **PG cancel key bytes APIs:** added bytes-native cancellation interfaces:
+  - `PgConnection::get_cancel_key_bytes()`
+  - `CancelToken::get_cancel_key_bytes()`
+  - `PgConnection::cancel_query_bytes(...)`
+
+### Changed
+
+- **PG startup default:** StartupMessage now requests protocol `3.2` by default (`196610`) instead of `3.0` (`196608`).
+- **PG compatibility fallback:** on explicit protocol-version rejection during startup, the driver performs one reconnect retry with protocol `3.0`; non-protocol startup failures do not trigger downgrade retry.
+- **PG cancel model:** backend cancel secret key handling now supports variable-length keys (`4..=256` bytes) for protocol 3.2 compatibility.
+- **Legacy cancel wrappers retained:** i32 cancel access/call APIs remain available for source compatibility, but are compatibility-only for 4-byte keys.
+- **Versioning:** bumped Rust crates to `0.26.2`.
+- **Docs/readmes:** refreshed installation snippets and version references to `0.26.2`.
+
+## [0.26.1] - 2026-03-20
+
+### Fixed
+
+- **Release CI gate:** fixed publish workflow test breakage caused by removed `RlsContext::operator(...)` usage in examples/tests by migrating remaining call sites to `RlsContext::tenant(...)`.
+- **Gateway binary examples:** updated gateway examples to use QAIL wire-binary (`QWB1`) encoding instead of legacy postcard serialization.
+
+### Changed
+
+- **Crate metadata/readme parity:** all release-track crates now declare explicit `readme` metadata and ship crate-local `README.md` files:
+  - `qail-core`, `qail-pg`, `qail-qdrant`, `qail`, `qail-gateway`, `qail-encoder`, `qail-lsp`, `qail-workflow`
+- **Versioning:** bumped Rust crates to `0.26.1`.
+- **Docs/readmes:** refreshed installation snippets and version references to `0.26.1` across root/docs/crate README files.
+
+## [0.26.0] - 2026-03-20
+
+### Breaking Changes ⚠️
+
+- **Tenant-only runtime semantics:** removed runtime compatibility aliases for `operator` scoping:
+  - `RlsContext::operator(...)` removed in favor of `RlsContext::tenant(...)`.
+  - `RlsContext::operator_and_agent(...)` removed in favor of `RlsContext::tenant_and_agent(...)`.
+  - `RlsContext::operator_id` and `has_operator()` removed from runtime paths.
+- **Gateway JWT tenant resolution:** tenant scope is now resolved from `tenant_id` only in runtime auth flows. Legacy `operator_id` JWT claim no longer maps to tenant scope.
+- **Workflow query payload cutover:** runtime execution now requires `WorkflowStep::Query.cmd_json` to use QAIL wire text (`QAIL-CMD/1`). Legacy persisted payloads are rejected until migrated/purged.
+- **Migration apply strictness:** folder-based `migrate apply` now enforces strict AST execution paths and rejects infrastructure resource declarations (`bucket/queue/topic`) in migration deltas.
+- **Binary query wire contract:** `/qail/binary` requires QAIL wire-binary (`QWB1`) payloads; legacy postcard-like payloads are rejected.
+
+### Added
+
+- **Workflow cutover audit helper:** added legacy payload detection/reporting for workflow definitions:
+  - `collect_legacy_query_payload_issues(...)`
+  - nested step-path reporting and payload preview diagnostics
+- **Strict migration hint support:** `migrate apply` strict compiler now supports and validates:
+  - `rename <table>.<column> -> <table>.<column>` hints
+  - expanded `drop` hint coverage (index/table/view/materialized view/function/trigger/policy/sequence/enum/extension/column)
+  - canonicalization for `drop ... if exists ...` forms
+- **Chunked backfill capability:** improved backfill runner support for semantic transforms and non-integer cursors:
+  - transform pipelines (`lower|trim` and nested function parse)
+  - `initcap` transform
+  - uuid/text/varchar/char PK checkpoint cursor support (`last_pk_text`)
+- **Migration correctness gates:** added post-apply transactional verification in `migrate apply` for key AST effects (table/index/column/rename/RLS/policy checks) before receipt commit.
+- **CI safety gate:** added DB-backed UUID backfill runtime test into CI migration gate lane.
+
+### Changed
+
+- **Tenant terminology standardization:** `tenant_id` is now the canonical identity across gateway/runtime docs and APIs.
+- **Analyzer hardening:** continued shift from syntax-only scanning toward QAIL semantic scanning for query diagnostics and N+1 analysis.
+- **SDK scope:** direct SDK support is documented for TypeScript (`@qail/client`), Swift (`sdk/swift`), and Kotlin (`sdk/kotlin`); Node.js native binding/WASM remain deferred.
+- **Migration docs/tooling:** mdBook and CLI guidance were updated for tenant-first terminology and strict migration apply behavior.
+- **Versioning:** bumped Rust crates to `0.26.0` (`qail-core`, `qail-pg`, `qail-gateway`, `qail`, `qail-qdrant`, `qail-workflow`, `qail-encoder`, `qail-lsp`).
+
+### Fixed
+
+- **Gateway policy evaluation:** fixed policy handling so applicable allow policies are not prematurely denied during evaluation.
+- **Gateway execution pipeline:** expanded `optimize_qail_for_execution(&mut cmd)` usage across handlers to avoid inconsistent execution planning.
+- **SQL/query diagnostics:** reduced false positives by ignoring comment/string-literal noise in source scanning and improving text-literal classification.
+- **Migration drop/index behavior:** fixed strict drop hint handling around `IF EXISTS` normalization and aligned drop-index SQL rendering with runtime encoder semantics.
+- **Workflow execution diagnostics:** improved failure messaging for legacy/invalid workflow query payloads with explicit migration guidance.
+
+## [0.25.1] - 2026-03-18
+
+### Added
+
+- **CLI migration controls:** added `migrate down --force` with explicit non-TTY unsafe guard and wait-for-lock mode support for migration commands.
+- **CLI output and rollback UX:** added JSON output mode for `migrate analyze` and a version-driven migrate rollback command.
+- **Migration receipt integrity:** added optional HMAC signing support for migration receipts.
+- **Tests:** added DB-gated apply/rollback failpoint coverage, lock contention coverage, and timeout assertion hardening for migration flows.
+
+### Changed
+
+- **Migration locking:** moved advisory lock behavior from global scope to database-scoped locking, with lock timeout controls and scoped timeout diagnostics.
+- **Migration policy enforcement:** strengthened apply/analyze pipeline checks with up/down pairing validation and receipt drift policy enforcement.
+- **Versioning:** bumped Rust crates to `0.25.1` (`qail-core`, `qail-pg`, `qail-gateway`, `qail`, `qail-qdrant`, `qail-workflow`, `qail-encoder`, `qail-lsp`).
+- **README snippets:** updated root version badge to `0.25.1`.
+
+### Fixed
+
+- **CLI migration safety:** fixed down-direction apply handling, corrected watch apply execution and rollback receipt recording, and tightened reset/down/status/apply safety checks.
+- **Migration reliability:** fixed atomicity and checksum verification behavior for apply flows, and removed incorrect contract-guard blocking on already-applied migrations.
+- **Receipt verification:** enforce migration receipt signature verification on apply/rollback paths.
+
+## [0.25.0] - 2026-03-12

@@ -1,0 +1,122 @@
+use std::collections::HashSet;
+use std::path::Path;
+
+#[cfg(test)]
+use crate::ast::CageKind;
+use crate::ast::{Action, Cage, Condition, ConflictAction, Expr, MergeAction, Value};
+
+use super::{CodeReference, QueryType};
+
+#[derive(Clone, Copy)]
+struct ColumnScope<'a> {
+    table: &'a str,
+    alias: Option<&'a str>,
+    include_unqualified: bool,
+}
+
+impl<'a> ColumnScope<'a> {
+    fn target(table: &'a str, alias: Option<&'a str>) -> Self {
+        Self {
+            table,
+            alias,
+            include_unqualified: true,
+        }
+    }
+
+    fn related(table: &'a str, alias: Option<&'a str>) -> Self {
+        Self {
+            table,
+            alias,
+            include_unqualified: false,
+        }
+    }
+
+    fn matches_qualifier(&self, qualifier: &str) -> bool {
+        self.alias.is_some_and(|alias| ident_eq(alias, qualifier))
+            || ident_eq(self.table, qualifier)
+            || ident_eq(bare_ident(self.table), qualifier)
+    }
+}
+
+fn command_to_reference(path: &Path, line: usize, cmd: &crate::Qail) -> Option<CodeReference> {
+    if cmd.table.trim().is_empty() {
+        return None;
+    }
+
+    let snippet = match cmd.action {
+        Action::Get => format!("get {} fields ...", cmd.table),
+        Action::Set => format!("set {} values ...", cmd.table),
+        Action::Del => format!("del {}", cmd.table),
+        Action::Add => format!("add {} fields ...", cmd.table),
+        Action::Merge => format!("merge {} ...", cmd.table),
+        _ => return None,
+    };
+    let (table, table_alias) = split_table_reference(&cmd.table);
+    let target_alias = cmd
+        .merge
+        .as_ref()
+        .and_then(|merge| merge.target_alias.as_deref())
+        .or(table_alias);
+    let columns =
+        collect_reference_columns_for_scope(cmd, ColumnScope::target(table, target_alias));
+
+    Some(CodeReference {
+        file: path.to_path_buf(),
+        line,
+        table: table.to_string(),
+        columns,
+        query_type: QueryType::Qail,
+        snippet,
+    })
+}
+
+pub(super) fn command_to_references(
+    path: &Path,
+    line: usize,
+    cmd: &crate::Qail,
+) -> Vec<CodeReference> {
+    command_to_references_with_cte_aliases(path, line, cmd, &[])
+}
+
+fn command_to_references_with_cte_aliases(
+    path: &Path,
+    line: usize,
+    cmd: &crate::Qail,
+    inherited_cte_aliases: &[String],
+) -> Vec<CodeReference> {
+    let mut refs = Vec::new();
+    let mut local_cte_aliases = inherited_cte_aliases.to_vec();
+    local_cte_aliases.extend(cmd.ctes.iter().map(|cte| cte.name.clone()));
+
+    // A typed FROM source's alias names a derived relation, not a table.
+    let derived_primary = cmd.from_source.is_some();
+    if !derived_primary
+        && !is_cte_alias(&cmd.table, &local_cte_aliases)
+        && let Some(reference) = command_to_reference(path, line, cmd)
+    {
+        refs.push(reference);
+    }
+    collect_related_table_references(path, line, cmd, &local_cte_aliases, &mut refs);
+    collect_subquery_references(path, line, cmd, &local_cte_aliases, &mut refs);
+    refs
+}
+
+fn collect_related_table_references(
+    path: &Path,
+    line: usize,
+    cmd: &crate::Qail,
+    cte_aliases: &[String],
+    refs: &mut Vec<CodeReference>,
+) {
+    for join in &cmd.joins {
+        if is_cte_alias(&join.table, cte_aliases) {
+            continue;
+        }
+        push_scoped_reference(
+            path,
+            line,
+            cmd,
+            &join.table,
+            None,
+            format!("join {} ...", join.table),
+            refs,

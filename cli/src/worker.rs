@@ -679,3 +679,117 @@ async fn process_item(
                 .delete_points_by_id(&rule.target_collection, &[point_id])
                 .await?;
         }
+        _ => {
+            anyhow::bail!("Unknown operation: {}", item.operation);
+        }
+    }
+
+    Ok(())
+}
+
+async fn mark_processed(pg: &mut qail_pg::PgDriver, id: i64) -> Result<()> {
+    let cmd = Qail::set("_qail_queue")
+        .set_value("status", "processed")
+        .set_value("processed_at", now())
+        .where_eq("id", id);
+    pg.execute(&cmd).await?;
+    Ok(())
+}
+
+async fn mark_failed(pg: &mut qail_pg::PgDriver, id: i64, error: &str) -> Result<()> {
+    let retry_plus_one = binary(col("retry_count"), BinaryOp::Add, int(1)).build();
+    let cmd = Qail::set("_qail_queue")
+        .set_value("status", "failed")
+        .set_value("retry_count", retry_plus_one)
+        .set_value("error_message", error)
+        .where_eq("id", id);
+    pg.execute(&cmd).await?;
+    Ok(())
+}
+
+/// Janitor: Recover zombie jobs (crashed workers left jobs in 'processing' state)
+/// This runs periodically to reset stale jobs back to 'pending' for retry.
+async fn recover_stale_jobs(pg: &mut qail_pg::PgDriver) -> Result<u64> {
+    // Reset jobs that have been 'processing' for more than 10 minutes
+    // These are likely from crashed workers
+    let retry_plus_one = binary(col("retry_count"), BinaryOp::Add, int(1)).build();
+    let recover_cmd = Qail::set("_qail_queue")
+        .set_value("status", "pending")
+        .set_value("retry_count", retry_plus_one)
+        .where_eq("status", "processing")
+        .lt("processed_at", now_minus("10 minutes"));
+    pg.execute(&recover_cmd).await?;
+
+    // Count how many were recovered (for logging)
+    let count_cmd = Qail::get("_qail_queue")
+        .select_expr(count().alias("count"))
+        .where_eq("status", "pending")
+        .gt("retry_count", 0)
+        .gte("processed_at", now_minus("1 minute"));
+    let rows = pg.fetch_all(&count_cmd).await.unwrap_or_default();
+    let recovered = rows
+        .first()
+        .and_then(|r| r.get_i64_by_name("count").or_else(|| r.get_i64(0)))
+        .unwrap_or(0) as u64;
+
+    Ok(recovered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        parse_grpc_url, parse_postgres_url, parse_queue_ref_point_id, queue_item_from_row,
+    };
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn queue_row(values: &[(&str, Option<&str>)]) -> qail_pg::PgRow {
+        let mut name_to_index = HashMap::new();
+        let mut columns = Vec::with_capacity(values.len());
+
+        for (idx, (name, value)) in values.iter().enumerate() {
+            name_to_index.insert((*name).to_string(), idx);
+            columns.push(value.map(|v| v.as_bytes().to_vec()));
+        }
+
+        qail_pg::PgRow {
+            columns,
+            column_info: Some(Arc::new(qail_pg::driver::ColumnInfo {
+                name_to_index,
+                oids: vec![0; values.len()],
+                formats: vec![0; values.len()],
+            })),
+        }
+    }
+
+    #[test]
+    fn queue_item_from_row_decodes_required_fields() {
+        let row = queue_row(&[
+            ("id", Some("7")),
+            ("ref_table", Some("products")),
+            ("ref_id", Some("42")),
+            ("operation", Some("UPSERT")),
+            ("payload", Some(r#"{"name":"chair"}"#)),
+        ]);
+
+        let item = queue_item_from_row(&row).expect("decode queue row");
+        assert_eq!(item.id, 7);
+        assert_eq!(item.ref_table, "products");
+        assert_eq!(item.ref_id, "42");
+        assert_eq!(item.operation, "UPSERT");
+        assert_eq!(
+            item.payload,
+            Some(serde_json::json!({
+                "name": "chair"
+            }))
+        );
+    }
+
+    #[test]
+    fn queue_item_from_row_rejects_missing_required_fields() {
+        let row = queue_row(&[
+            ("id", Some("0")),
+            ("ref_table", Some("products")),
+            ("ref_id", Some("42")),
+            ("operation", Some("UPSERT")),
+            ("payload", None),
