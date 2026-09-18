@@ -478,3 +478,123 @@ fn build_qdrant_scroll(cmd: &Qail) -> Result<String, String> {
     Ok(format!("{{ {} }}", parts.join(", ")))
 }
 
+fn build_filter(cmd: &Qail) -> Result<String, String> {
+    // Qdrant Filter structure: { "must": [ { "key": "city", "match": { "value": "London" } } ] }
+    let mut musts = Vec::new();
+    let mut should_groups: Vec<Vec<String>> = Vec::new();
+
+    for cage in &cmd.cages {
+        if let CageKind::Filter = cage.kind {
+            let mut cage_clauses = Vec::new();
+            for cond in &cage.conditions {
+                let col_str = named_qdrant_field(&cond.left)?;
+
+                if qdrant_reserved_field_matches(col_str, "id") {
+                    let clause = match cond.op {
+                        Operator::Eq => {
+                            let ids = point_id_to_json(&cond.value)?;
+                            format!("{{ \"has_id\": [{ids}] }}")
+                        }
+                        Operator::In => {
+                            let ids = point_id_array_to_json(&cond.value)?;
+                            format!("{{ \"has_id\": [{ids}] }}")
+                        }
+                        Operator::Ne => {
+                            let ids = point_id_to_json(&cond.value)?;
+                            negated_qdrant_clause(format!("{{ \"has_id\": [{ids}] }}"))
+                        }
+                        Operator::NotIn => {
+                            let ids = point_id_array_to_json(&cond.value)?;
+                            negated_qdrant_clause(format!("{{ \"has_id\": [{ids}] }}"))
+                        }
+                        _ => {
+                            return Err(
+                                "Qdrant id filters support equality, inequality, IN, or NOT IN against integer, string, or UUID values"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    cage_clauses.push(clause);
+                    continue;
+                }
+
+                let clause = match cond.op {
+                    Operator::Eq => format!(
+                        "{{ \"key\": {}, \"match\": {{ \"value\": {} }} }}",
+                        json_string(col_str),
+                        filter_match_value_to_json(&cond.value)?
+                    ),
+                    Operator::Ne => negated_qdrant_clause(format!(
+                        "{{ \"key\": {}, \"match\": {{ \"value\": {} }} }}",
+                        json_string(col_str),
+                        filter_match_value_to_json(&cond.value)?
+                    )),
+                    Operator::In => format!(
+                        "{{ \"key\": {}, \"match\": {{ \"any\": [{}] }} }}",
+                        json_string(col_str),
+                        filter_array_values_to_json(&cond.value)?
+                    ),
+                    Operator::NotIn => negated_qdrant_clause(format!(
+                        "{{ \"key\": {}, \"match\": {{ \"any\": [{}] }} }}",
+                        json_string(col_str),
+                        filter_array_values_to_json(&cond.value)?
+                    )),
+                    // Qdrant range: { "key": "price", "range": { "gt": 10.0 } }
+                    Operator::Gt => format!(
+                        "{{ \"key\": {}, \"range\": {{ \"gt\": {} }} }}",
+                        json_string(col_str),
+                        numeric_filter_value(&cond.value)?
+                    ),
+                    Operator::Gte => format!(
+                        "{{ \"key\": {}, \"range\": {{ \"gte\": {} }} }}",
+                        json_string(col_str),
+                        numeric_filter_value(&cond.value)?
+                    ),
+                    Operator::Lt => format!(
+                        "{{ \"key\": {}, \"range\": {{ \"lt\": {} }} }}",
+                        json_string(col_str),
+                        numeric_filter_value(&cond.value)?
+                    ),
+                    Operator::Lte => format!(
+                        "{{ \"key\": {}, \"range\": {{ \"lte\": {} }} }}",
+                        json_string(col_str),
+                        numeric_filter_value(&cond.value)?
+                    ),
+                    Operator::IsNull => {
+                        if !matches!(cond.value, Value::Null | Value::NullUuid) {
+                            return Err("Qdrant IS NULL filters require a null value".to_string());
+                        }
+                        format!("{{ \"is_null\": {{ \"key\": {} }} }}", json_string(col_str))
+                    }
+                    Operator::IsNotNull => {
+                        if !matches!(cond.value, Value::Null | Value::NullUuid) {
+                            return Err(
+                                "Qdrant IS NOT NULL filters require a null value".to_string()
+                            );
+                        }
+                        negated_qdrant_clause(format!(
+                            "{{ \"is_null\": {{ \"key\": {} }} }}",
+                            json_string(col_str)
+                        ))
+                    }
+                    Operator::Fuzzy => {
+                        if qdrant_reserved_field_matches(col_str, "vector") {
+                            continue;
+                        }
+                        return Err(
+                            "Qdrant fuzzy filters are only supported on the vector field"
+                                .to_string(),
+                        );
+                    }
+                    Operator::Contains | Operator::Like => {
+                        let Value::String(value) = &cond.value else {
+                            return Err("Qdrant text filters require a string value".to_string());
+                        };
+                        if value.trim().is_empty() {
+                            return Err("Qdrant text filter value cannot be empty".to_string());
+                        }
+                        format!(
+                            "{{ \"key\": {}, \"match\": {{ \"text\": {} }} }}",
+                            json_string(col_str),
+                            json_string(value)
+                        )

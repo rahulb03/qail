@@ -1470,3 +1470,213 @@ fn encode_set_operand(
     let wrap = set_operand_needs_wrapper(query);
     if wrap {
         buf.extend_from_slice(b"(");
+    }
+
+    encode_select(query, buf, params)?;
+
+    if wrap {
+        buf.extend_from_slice(b")");
+    }
+
+    Ok(())
+}
+
+fn set_operand_needs_wrapper(query: &Qail) -> bool {
+    !query.set_ops.is_empty() || set_operand_has_branch_clauses(query)
+}
+
+fn set_operand_has_branch_clauses(query: &Qail) -> bool {
+    query.fetch.is_some()
+        || query.lock_mode.is_some()
+        || query.cages.iter().any(|cage| {
+            matches!(
+                cage.kind,
+                CageKind::Sort(_) | CageKind::Limit(_) | CageKind::Offset(_)
+            )
+        })
+}
+
+fn wrap_sql_range_in_parens(buf: &mut BytesMut, start: usize) {
+    let suffix = buf.split_off(start);
+    buf.extend_from_slice(b"(");
+    buf.extend_from_slice(&suffix);
+    buf.extend_from_slice(b")");
+}
+
+fn append_fetch_clause(cmd: &Qail, buf: &mut BytesMut) {
+    if let Some((count, with_ties)) = cmd.fetch {
+        buf.extend_from_slice(b" FETCH FIRST ");
+        buf.extend_from_slice(count.to_string().as_bytes());
+        if with_ties {
+            buf.extend_from_slice(b" ROWS WITH TIES");
+        } else {
+            buf.extend_from_slice(b" ROWS ONLY");
+        }
+    }
+}
+
+fn append_sort_order(order: SortOrder, buf: &mut BytesMut) {
+    match order {
+        SortOrder::Asc => {}
+        SortOrder::Desc => buf.extend_from_slice(b" DESC"),
+        SortOrder::AscNullsFirst => buf.extend_from_slice(b" ASC NULLS FIRST"),
+        SortOrder::AscNullsLast => buf.extend_from_slice(b" ASC NULLS LAST"),
+        SortOrder::DescNullsFirst => buf.extend_from_slice(b" DESC NULLS FIRST"),
+        SortOrder::DescNullsLast => buf.extend_from_slice(b" DESC NULLS LAST"),
+    }
+}
+
+fn append_table_sample_clause(cmd: &Qail, buf: &mut BytesMut) {
+    let sample = cmd.sample.or_else(|| {
+        cmd.cages.iter().find_map(|cage| match cage.kind {
+            CageKind::Sample(percent) => Some((SampleMethod::Bernoulli, percent as f64, None)),
+            _ => None,
+        })
+    });
+    let Some((method, percent, seed)) = sample else {
+        return;
+    };
+
+    match method {
+        SampleMethod::Bernoulli => buf.extend_from_slice(b" TABLESAMPLE BERNOULLI ("),
+        SampleMethod::System => buf.extend_from_slice(b" TABLESAMPLE SYSTEM ("),
+    }
+    buf.extend_from_slice(percent.to_string().as_bytes());
+    buf.extend_from_slice(b")");
+    if let Some(seed) = seed {
+        buf.extend_from_slice(b" REPEATABLE (");
+        buf.extend_from_slice(seed.to_string().as_bytes());
+        buf.extend_from_slice(b")");
+    }
+}
+
+fn append_lock_clause(cmd: &Qail, buf: &mut BytesMut) {
+    let Some(lock_mode) = cmd.lock_mode else {
+        return;
+    };
+
+    match lock_mode {
+        LockMode::Update => buf.extend_from_slice(b" FOR UPDATE"),
+        LockMode::NoKeyUpdate => buf.extend_from_slice(b" FOR NO KEY UPDATE"),
+        LockMode::Share => buf.extend_from_slice(b" FOR SHARE"),
+        LockMode::KeyShare => buf.extend_from_slice(b" FOR KEY SHARE"),
+    }
+
+    for (i, name) in cmd.lock_of.iter().enumerate() {
+        buf.extend_from_slice(if i == 0 { b" OF " } else { b", " });
+        push_identifier_ref(buf, name, false);
+    }
+
+    // validate_dml_command rejects NOWAIT together with SKIP LOCKED.
+    if cmd.lock_nowait {
+        buf.extend_from_slice(b" NOWAIT");
+    } else if cmd.skip_locked {
+        buf.extend_from_slice(b" SKIP LOCKED");
+    }
+}
+
+/// Fast path for the dominant read shape:
+/// `SELECT <columns> FROM <table> [LIMIT n] [OFFSET n]`
+///
+/// This bypasses the generic cage scans and grouping/order machinery when the
+/// AST shape is simple enough, reducing branch and allocation overhead.
+#[inline]
+fn try_encode_simple_select_fast(
+    cmd: &Qail,
+    columns: &[Expr],
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<bool, crate::protocol::EncodeError> {
+    if !cmd.ctes.is_empty()
+        || cmd.distinct
+        || !cmd.distinct_on.is_empty()
+        || !cmd.joins.is_empty()
+        || !cmd.set_ops.is_empty()
+        || !cmd.having.is_empty()
+        || cmd.fetch.is_some()
+        || cmd.lock_mode.is_some()
+        || cmd.sample.is_some()
+        || cmd
+            .cages
+            .iter()
+            .any(|cage| matches!(cage.kind, CageKind::Sample(_)))
+        || cmd.only_table
+        || cmd.from_source.is_some()
+        || !matches!(cmd.group_by_mode, GroupByMode::Simple)
+    {
+        return Ok(false);
+    }
+
+    if columns
+        .iter()
+        .any(|expr| matches!(expr, Expr::Aggregate { .. }))
+    {
+        return Ok(false);
+    }
+
+    let mut limit: Option<usize> = None;
+    let mut offset: Option<usize> = None;
+
+    for cage in &cmd.cages {
+        if !cage.conditions.is_empty() {
+            return Ok(false);
+        }
+
+        match cage.kind {
+            CageKind::Limit(n) => {
+                if limit.is_none() {
+                    limit = Some(n);
+                }
+            }
+            CageKind::Offset(n) => {
+                if offset.is_none() {
+                    offset = Some(n);
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+
+    buf.extend_from_slice(b"SELECT ");
+    encode_columns_with_params(columns, buf, Some(params))?;
+    buf.extend_from_slice(b" FROM ");
+    push_table_ref(buf, &cmd.table);
+
+    if let Some(n) = limit {
+        buf.extend_from_slice(b" LIMIT ");
+        write_usize(buf, n);
+    }
+
+    if let Some(n) = offset {
+        buf.extend_from_slice(b" OFFSET ");
+        write_usize(buf, n);
+    }
+
+    Ok(true)
+}
+
+/// Encode the CTE prefix (`WITH [RECURSIVE] cte1 AS (...), cte2 AS (...)`).
+///
+/// # Arguments
+///
+/// * `cmd` — Qail AST command containing CTE definitions.
+/// * `buf` — Output buffer to append the WITH clause to.
+/// * `params` — Accumulator for parameterized bind values.
+pub fn encode_cte_prefix(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), super::super::EncodeError> {
+    encode_cte_prefix_scoped(cmd, buf, params, WithScope::Nested)
+}
+
+fn encode_cte_prefix_scoped(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+    with_scope: WithScope,
+) -> Result<(), super::super::EncodeError> {
+    if cmd.ctes.is_empty() {
+        return Ok(());
+    }
+

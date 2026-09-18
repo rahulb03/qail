@@ -664,3 +664,114 @@ impl QdrantDriver {
         with_vectors: bool,
     ) -> QdrantResult<Vec<ScoredPoint>> {
         validate_collection_name(collection)?;
+        validate_point_ids_non_empty(ids.len(), "get")?;
+        self.buffer.clear();
+        encoder::encode_get_points_proto(&mut self.buffer, collection, ids, with_vectors)?;
+        let request_bytes = self.buffer.split().freeze();
+        let response = self.client.get(request_bytes).await?;
+        decoder::decode_get_response(&response)
+    }
+
+    /// Scroll through points (paginated iteration).
+    pub async fn scroll(
+        &mut self,
+        collection: &str,
+        limit: u32,
+        offset: Option<&PointId>,
+        with_vectors: bool,
+    ) -> QdrantResult<decoder::ScrollResult> {
+        validate_collection_name(collection)?;
+        validate_scroll_limit(limit)?;
+
+        self.buffer.clear();
+        encoder::encode_scroll_points_proto(
+            &mut self.buffer,
+            collection,
+            limit,
+            offset,
+            with_vectors,
+        )?;
+        let request_bytes = self.buffer.split().freeze();
+        let response = self.client.scroll(request_bytes).await?;
+        decoder::decode_scroll_response(&response)
+    }
+
+    /// Scroll through points with QAIL AST filters.
+    pub async fn scroll_filtered_grouped_cages(
+        &mut self,
+        collection: &str,
+        limit: u32,
+        offset: Option<&PointId>,
+        with_vectors: bool,
+        must_conditions: &[qail_core::ast::Condition],
+        should_groups: &[Vec<qail_core::ast::Condition>],
+    ) -> QdrantResult<decoder::ScrollResult> {
+        validate_collection_name(collection)?;
+        validate_scroll_limit(limit)?;
+        validate_conditions_finite(must_conditions, "filter condition")?;
+        validate_condition_groups_finite(should_groups, "filter condition")?;
+
+        self.buffer.clear();
+        encoder::encode_scroll_points_with_filter_grouped_cages_proto(
+            &mut self.buffer,
+            collection,
+            limit,
+            offset,
+            with_vectors,
+            must_conditions,
+            should_groups,
+        )?;
+        let request_bytes = self.buffer.split().freeze();
+        let response = self.client.scroll(request_bytes).await?;
+        decoder::decode_scroll_response(&response)
+    }
+
+    /// Delete points by numeric IDs.
+    pub async fn delete_points(
+        &mut self,
+        collection_name: &str,
+        point_ids: &[u64],
+    ) -> QdrantResult<()> {
+        validate_collection_name(collection_name)?;
+        validate_point_ids_non_empty(point_ids.len(), "delete")?;
+        self.buffer.clear();
+        encoder::encode_delete_points_proto(&mut self.buffer, collection_name, point_ids)?;
+        let request = self.buffer.split().freeze();
+        self.client.delete(request).await?;
+        Ok(())
+    }
+
+    /// Delete points by PointId (supports both numeric and UUID).
+    pub async fn delete_points_by_id(
+        &mut self,
+        collection_name: &str,
+        ids: &[PointId],
+    ) -> QdrantResult<()> {
+        validate_collection_name(collection_name)?;
+        validate_point_ids_non_empty(ids.len(), "delete")?;
+        self.buffer.clear();
+        encoder::encode_delete_points_mixed_proto(&mut self.buffer, collection_name, ids)?;
+        let request = self.buffer.split().freeze();
+        self.client.delete(request).await?;
+        Ok(())
+    }
+
+    /// Update payload on existing points.
+    pub async fn update_payload(
+        &mut self,
+        collection: &str,
+        point_ids: &[PointId],
+        payload: &Payload,
+        wait: bool,
+    ) -> QdrantResult<()> {
+        validate_collection_name(collection)?;
+        validate_point_ids_non_empty(point_ids.len(), "payload update")?;
+        if payload.is_empty() {
+            return Err(encode_error("Qdrant payload update must not be empty"));
+        }
+        validate_payload_finite(payload, "payload update")?;
+
+        self.buffer.clear();
+        encoder::encode_set_payload_proto(&mut self.buffer, collection, point_ids, payload, wait)?;
+        let request = self.buffer.split().freeze();
+        self.client.update_payload(request).await?;

@@ -739,3 +739,127 @@ fn encode_prepared_singles_wire_batch(
 fn split_commands_for_pool(cmds: &[Qail]) -> Result<Vec<Vec<Qail>>, Box<dyn std::error::Error>> {
     if !cmds.len().is_multiple_of(POOL_SIZE) {
         return Err(format!(
+            "workload produced {} commands, not divisible by pool size {}",
+            cmds.len(),
+            POOL_SIZE
+        )
+        .into());
+    }
+
+    let per_worker = cmds.len() / POOL_SIZE;
+    Ok((0..POOL_SIZE)
+        .map(|idx| {
+            let start = idx * per_worker;
+            cmds[start..start + per_worker].to_vec()
+        })
+        .collect())
+}
+
+fn consume_point_row(row: &PgBytesRow, stats: &mut BatchStats) {
+    stats.rows += 1;
+    let mut row_hash = FNV_OFFSET;
+    if let Some(id) = row.get_bytes(0) {
+        stats.bytes += id.len();
+        let parsed = std::str::from_utf8(id)
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(id.len() as i64);
+        row_hash = row_hash.wrapping_add(parsed as u64);
+    }
+    if let Some(name) = row.get_bytes(1) {
+        stats.bytes += name.len();
+        row_hash = mix_hash(row_hash, name);
+    }
+    stats.checksum = stats.checksum.wrapping_add(row_hash);
+}
+
+fn consume_scalar_value(value: Option<&[u8]>, stats: &mut BatchStats) {
+    stats.rows += 1;
+    if let Some(value) = value {
+        stats.bytes += value.len();
+        let parsed = std::str::from_utf8(value)
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(value.len() as i64);
+        stats.checksum = stats.checksum.wrapping_add(parsed as u64);
+    } else {
+        stats.checksum = stats.checksum.wrapping_add(1);
+    }
+}
+
+fn consume_aggregate_columns(columns: [Option<&[u8]>; 4], stats: &mut BatchStats) {
+    stats.rows += 1;
+    let mut row_hash = FNV_OFFSET;
+    for value in columns.into_iter().flatten() {
+        stats.bytes += value.len();
+        let parsed = std::str::from_utf8(value)
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(value.len() as i64);
+        row_hash = row_hash.wrapping_add(parsed as u64);
+    }
+    stats.checksum = stats.checksum.wrapping_add(row_hash);
+}
+
+fn consume_wide_cell(idx: usize, value: Option<&[u8]>, row_hash: &mut u64, stats: &mut BatchStats) {
+    match value {
+        Some(bytes) => {
+            stats.bytes += bytes.len();
+            match idx {
+                0 | 4 => {
+                    let parsed = std::str::from_utf8(bytes)
+                        .ok()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(bytes.len() as i64);
+                    *row_hash = row_hash.wrapping_add(parsed as u64);
+                }
+                5 => {
+                    *row_hash = row_hash.wrapping_add(usize::from(
+                        bytes.first().is_some_and(|b| matches!(*b, b't' | b'T')),
+                    ) as u64);
+                }
+                6 => {
+                    let parsed = std::str::from_utf8(bytes)
+                        .ok()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.0);
+                    *row_hash = row_hash.wrapping_add((parsed * 1000.0) as u64);
+                }
+                _ => *row_hash = mix_hash(*row_hash, bytes),
+            }
+        }
+        None => {
+            *row_hash = mix_hash(*row_hash, b"NULL");
+            *row_hash = row_hash.wrapping_add(idx as u64);
+        }
+    }
+}
+
+fn consume_wide_row(row: &PgBytesRow, stats: &mut BatchStats) {
+    stats.rows += 1;
+    let mut row_hash = FNV_OFFSET;
+    for idx in 0..row.len() {
+        consume_wide_cell(idx, row.get_bytes(idx), &mut row_hash, stats);
+    }
+    stats.checksum = stats.checksum.wrapping_add(row_hash);
+}
+
+fn consume_bytes_row(row: &PgBytesRow, result_mode: ResultMode, stats: &mut BatchStats) {
+    match result_mode {
+        ResultMode::PointRows => consume_point_row(row, stats),
+        ResultMode::WideRows => consume_wide_row(row, stats),
+        ResultMode::ScalarInt => unreachable!("scalar mode uses first-column visitor"),
+        ResultMode::AggregateScalars => unreachable!("aggregate mode uses four-column visitor"),
+    }
+}
+
+async fn run_single_iteration(
+    conn: &mut PgConnection,
+    stmt: &qail_pg::driver::PreparedStatement,
+    params_batch: &[Vec<Option<Vec<u8>>>],
+    result_mode: ResultMode,
+) -> Result<BatchStats, Box<dyn std::error::Error>> {
+    let mut stats = BatchStats::default();
+    for params in params_batch {
+        match result_mode {
+            ResultMode::ScalarInt => {
