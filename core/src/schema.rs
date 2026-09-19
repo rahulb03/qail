@@ -579,3 +579,120 @@ table users {
     id UUID primary_key
 }
 table posts {
+    id UUID primary_key
+}
+"#,
+        )
+        .expect("write schema 2");
+
+        let count1 = replace_schema_relations(schema_with_fk.to_str().expect("path utf8")).unwrap();
+        assert_eq!(count1, 1);
+        assert!(lookup_relation("posts", "users").is_some());
+
+        let count2 =
+            replace_schema_relations(schema_without_fk.to_str().expect("path utf8")).unwrap();
+        assert_eq!(count2, 0);
+        assert!(lookup_relation("posts", "users").is_none());
+
+        {
+            let mut reg = super::RUNTIME_RELATIONS.write().expect("registry lock");
+            *reg = RelationRegistry::new();
+        }
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn test_load_schema_relations_merges_registry_state() {
+        use std::fs;
+        let _guard = RELATION_TEST_LOCK.lock().expect("relation test lock");
+
+        {
+            let mut reg = super::RUNTIME_RELATIONS.write().expect("registry lock");
+            *reg = RelationRegistry::new();
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "qail_schema_relations_merge_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).expect("mkdir temp");
+
+        let schema_with_fk = base.join("schema_with_fk.qail");
+        fs::write(
+            &schema_with_fk,
+            r#"
+table users {
+    id UUID primary_key
+}
+table posts {
+    id UUID primary_key
+    user_id UUID ref:users.id
+}
+"#,
+        )
+        .expect("write schema 1");
+
+        let schema_without_fk = base.join("schema_without_fk.qail");
+        fs::write(
+            &schema_without_fk,
+            r#"
+table invoices {
+    id UUID primary_key
+    user_id UUID ref:users.id
+}
+"#,
+        )
+        .expect("write schema 2");
+
+        let count1 = load_schema_relations(schema_with_fk.to_str().expect("path utf8")).unwrap();
+        assert_eq!(count1, 1);
+        assert!(lookup_relation("posts", "users").is_some());
+
+        let count2 = load_schema_relations(schema_without_fk.to_str().expect("path utf8")).unwrap();
+        assert_eq!(count2, 1);
+        assert!(lookup_relation("posts", "users").is_some());
+        assert!(lookup_relation("invoices", "users").is_some());
+
+        {
+            let mut reg = super::RUNTIME_RELATIONS.write().expect("registry lock");
+            *reg = RelationRegistry::new();
+        }
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn test_merge_schema_relations_merges_registry_state() {
+        use std::fs;
+        let _guard = RELATION_TEST_LOCK.lock().expect("relation test lock");
+
+        {
+            let mut reg = super::RUNTIME_RELATIONS.write().expect("registry lock");
+            *reg = RelationRegistry::new();
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "qail_schema_relations_merge_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).expect("mkdir temp");
+
+        let schema_with_fk = base.join("schema_with_fk.qail");
+        fs::write(
+            &schema_with_fk,
+            r#"
+table users {
+    id UUID primary_key
+}
+table posts {
+    id UUID primary_key
+    user_id UUID ref:users.id
+}
+"#,
+        )
+        .expect("write schema 1");

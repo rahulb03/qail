@@ -337,3 +337,117 @@ pub async fn execute_batch(
                     index,
                     success: true,
                     rows: Some(json_rows),
+                    count: Some(count),
+                    error: None,
+                });
+                success_count += 1;
+            }
+            Err(e) => {
+                timer.finish(false);
+                tracing::error!("Batch query [{}] error: {}", index, e);
+                results.push(BatchQueryResult {
+                    index,
+                    success: false,
+                    rows: None,
+                    count: None,
+                    error: Some("Query execution failed".to_string()),
+                });
+                if request.transaction {
+                    had_error = true;
+                    break;
+                }
+                if let Some(ref savepoint) = query_savepoint {
+                    rollback_query_savepoint(conn_ref, savepoint).await;
+                }
+            }
+        }
+    }
+
+    if let Some(mut conn) = conn {
+        let invalidate_after_close =
+            batch_should_invalidate_after_close(batch_has_write, request.transaction, had_error);
+        if request.transaction {
+            if had_error {
+                if let Err(e) = conn.rollback_to(BATCH_SAVEPOINT).await {
+                    tracing::error!("Batch transaction rollback failed: {}", e);
+                    let _ = conn.rollback_and_release().await;
+                    return Err(ApiError::with_code(
+                        "TXN_ERROR",
+                        "Transaction rollback failed",
+                    ));
+                }
+                if let Err(e) = conn.release_savepoint(BATCH_SAVEPOINT).await {
+                    tracing::warn!(
+                        "Batch transaction savepoint release after rollback failed: {}",
+                        e
+                    );
+                }
+                tracing::warn!("Batch transaction rolled back due to error");
+                mark_transaction_results_rolled_back(&mut results);
+                success_count = 0;
+            } else if let Err(e) = conn.release_savepoint(BATCH_SAVEPOINT).await {
+                tracing::error!("Batch transaction savepoint commit failed: {}", e);
+                let _ = conn.rollback_and_release().await;
+                return Err(ApiError::with_code(
+                    "TXN_ERROR",
+                    "Transaction commit failed",
+                ));
+            }
+        }
+        if batch_has_write {
+            conn.release_checked()
+                .await
+                .map_err(|e| ApiError::from_pg_driver_error(&e, None))?;
+        } else {
+            conn.release().await;
+        }
+        if invalidate_after_close {
+            for cache_table in pending_cache_invalidations {
+                state.cache.invalidate_table(&cache_table);
+            }
+        }
+    }
+
+    let total = results.len();
+    let request_id = match extensions.get::<crate::middleware::RequestId>() {
+        Some(id) => id.0.clone(),
+        None => String::new(),
+    };
+
+    Ok(Json(BatchResponse {
+        results,
+        total,
+        success: success_count,
+        metadata: Some(crate::handler::ResponseMetadata {
+            request_id,
+            duration_ms: None, // Complex to calculate per-batch accurately here
+            next_page_offset: None,
+        }),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{batch_should_invalidate_after_close, record_write_cache_invalidations};
+
+    #[test]
+    fn batch_cache_invalidates_only_for_committed_writes() {
+        assert!(batch_should_invalidate_after_close(true, false, false));
+        assert!(batch_should_invalidate_after_close(true, false, true));
+        assert!(batch_should_invalidate_after_close(true, true, false));
+        assert!(!batch_should_invalidate_after_close(true, true, true));
+        assert!(!batch_should_invalidate_after_close(false, false, false));
+    }
+
+    #[test]
+    fn batch_cache_invalidations_are_deferred_and_deduped() {
+        let mut pending = std::collections::BTreeSet::new();
+        let cmd = qail_core::ast::Qail::add("orders");
+
+        record_write_cache_invalidations(&cmd, &mut pending);
+        record_write_cache_invalidations(&cmd, &mut pending);
+
+        assert_eq!(pending.len(), 1);
+        assert!(pending.contains("orders"));
+    }
+}

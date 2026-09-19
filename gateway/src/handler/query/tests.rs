@@ -722,3 +722,124 @@ fn read_only_gates_reject_row_locks_in_every_position() {
                     Err(err) => assert!(
                         err.message.contains(surface),
                         "{surface} / {lock} / {position}: {}",
+                        err.message
+                    ),
+                }
+            }
+            cases += 1;
+            if qail_command_is_read_only(&cmd) {
+                accepted.push(format!("qail_command_is_read_only / {lock} / {position}"));
+            }
+        }
+    }
+    println!(
+        "row-lock cases checked: {cases}, accepted: {}",
+        accepted.len()
+    );
+    assert!(
+        accepted.is_empty(),
+        "read-only gates accepted {} of {cases} row-lock cases:\n{}",
+        accepted.len(),
+        accepted.join("\n")
+    );
+}
+
+#[test]
+fn read_only_gates_accept_plain_reads_in_every_position() {
+    let plain = qail_core::ast::Qail::get("orders").eq("status", "held");
+    for (position, cmd) in row_lock_positions(&plain) {
+        let is_insert = matches!(cmd.action, qail_core::ast::Action::Add);
+        for surface in READ_ONLY_SURFACES {
+            assert_eq!(
+                reject_non_read_action(&cmd, surface).is_ok(),
+                !is_insert,
+                "{surface} / {position}"
+            );
+        }
+        assert_eq!(qail_command_is_read_only(&cmd), !is_insert, "{position}");
+    }
+}
+
+#[test]
+fn public_query_gate_still_accepts_row_locks() {
+    // /qail and /txn/query run reject_dangerous_action; FOR UPDATE stays legal there.
+    for (lock, locked) in row_lock_variants() {
+        for (position, cmd) in row_lock_positions(&locked) {
+            reject_dangerous_action(&cmd)
+                .unwrap_or_else(|err| panic!("{lock} / {position}: {}", err.message));
+        }
+    }
+}
+
+#[tokio::test]
+async fn export_handler_rejects_empty_query() {
+    let _serial = crate::metrics::txn_test_serial_guard().await;
+    let config = GatewayConfig {
+        production_strict: false,
+        require_auth: false,
+        ..GatewayConfig::default()
+    };
+
+    let state = build_test_state(config, QueryAllowList::new()).await;
+    let app = Router::new()
+        .route("/qail/export", post(execute_query_export))
+        .with_state(Arc::clone(&state));
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/qail/export")
+                .header("content-type", "text/plain")
+                .body(Body::from("   "))
+                .expect("request should build"),
+        )
+        .await
+        .expect("request should execute");
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body should read");
+    assert_eq!(parse_error_code(&body), "EMPTY_QUERY");
+}
+
+#[tokio::test]
+async fn export_handler_rejects_non_export_query() {
+    let _serial = crate::metrics::txn_test_serial_guard().await;
+    let config = GatewayConfig {
+        production_strict: false,
+        require_auth: false,
+        ..GatewayConfig::default()
+    };
+
+    let state = build_test_state(config, QueryAllowList::new()).await;
+    let app = Router::new()
+        .route("/qail/export", post(execute_query_export))
+        .with_state(Arc::clone(&state));
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/qail/export")
+                .header("content-type", "text/plain")
+                .body(Body::from("get users"))
+                .expect("request should build"),
+        )
+        .await
+        .expect("request should execute");
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body should read");
+    assert_eq!(parse_error_code(&body), "EXPORT_ONLY");
+}
+
+#[tokio::test]
+async fn export_handler_enforces_allow_list_before_db_acquire() {
+    let _serial = crate::metrics::txn_test_serial_guard().await;
+    let config = GatewayConfig {
+        production_strict: false,
+        require_auth: false,
