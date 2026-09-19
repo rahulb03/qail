@@ -686,3 +686,118 @@ impl AccessPolicy {
         }
         for cte in &cmd.ctes {
             self.check_outer_command_column_refs(table, rule, target_refs, &cte.base_query)?;
+            if let Some(recursive_query) = &cte.recursive_query {
+                self.check_outer_command_column_refs(table, rule, target_refs, recursive_query)?;
+            }
+        }
+        for (_, set_query) in &cmd.set_ops {
+            self.check_outer_command_column_refs(table, rule, target_refs, set_query)?;
+        }
+        if let Some(source_query) = &cmd.source_query {
+            self.check_outer_command_column_refs(table, rule, target_refs, source_query)?;
+        }
+        Ok(())
+    }
+
+    fn check_outer_condition_column_refs(
+        &self,
+        table: &str,
+        rule: &ColumnRule,
+        target_refs: &BTreeSet<String>,
+        condition: &Condition,
+    ) -> Result<(), AccessError> {
+        self.check_outer_expr_column_refs(table, rule, target_refs, &condition.left)?;
+        self.check_outer_value_column_refs(table, rule, target_refs, &condition.value)
+    }
+
+    fn check_outer_expr_column_refs(
+        &self,
+        table: &str,
+        rule: &ColumnRule,
+        target_refs: &BTreeSet<String>,
+        expr: &Expr,
+    ) -> Result<(), AccessError> {
+        match expr {
+            Expr::Named(name)
+            | Expr::Aliased { name, .. }
+            | Expr::JsonAccess { column: name, .. } => {
+                check_qualified_read_column(table, rule, target_refs, name)
+            }
+            Expr::Aggregate {
+                col,
+                filter,
+                args,
+                order_by,
+                within_group,
+                ..
+            } => {
+                // `col` is empty when the arguments live in `args`.
+                if col != "*" && !col.is_empty() {
+                    check_qualified_read_column(table, rule, target_refs, col)?;
+                }
+                for arg in args {
+                    self.check_outer_expr_column_refs(table, rule, target_refs, arg)?;
+                }
+                if let Some(conditions) = filter {
+                    for condition in conditions {
+                        self.check_outer_condition_column_refs(
+                            table,
+                            rule,
+                            target_refs,
+                            condition,
+                        )?;
+                    }
+                }
+                for cage in order_by.iter().chain(within_group) {
+                    for condition in &cage.conditions {
+                        self.check_outer_condition_column_refs(
+                            table,
+                            rule,
+                            target_refs,
+                            condition,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Cast { expr, .. }
+            | Expr::Mod { col: expr, .. }
+            | Expr::FieldAccess { expr, .. }
+            | Expr::Collate { expr, .. }
+            | Expr::FunctionArg { value: expr, .. } => {
+                self.check_outer_expr_column_refs(table, rule, target_refs, expr)
+            }
+            Expr::Subscript { expr, index, .. } => {
+                self.check_outer_expr_column_refs(table, rule, target_refs, expr)?;
+                self.check_outer_expr_column_refs(table, rule, target_refs, index)
+            }
+            Expr::ArraySlice {
+                expr, lower, upper, ..
+            } => {
+                self.check_outer_expr_column_refs(table, rule, target_refs, expr)?;
+                for bound in [lower, upper].into_iter().flatten() {
+                    self.check_outer_expr_column_refs(table, rule, target_refs, bound)?;
+                }
+                Ok(())
+            }
+            Expr::FunctionCall { args, .. } => {
+                for arg in args {
+                    self.check_outer_expr_column_refs(table, rule, target_refs, arg)?;
+                }
+                Ok(())
+            }
+            Expr::SpecialFunction { args, .. } => {
+                for (_, arg) in args {
+                    self.check_outer_expr_column_refs(table, rule, target_refs, arg)?;
+                }
+                Ok(())
+            }
+            Expr::Binary { left, right, .. } => {
+                self.check_outer_expr_column_refs(table, rule, target_refs, left)?;
+                self.check_outer_expr_column_refs(table, rule, target_refs, right)
+            }
+            Expr::Literal(value) => {
+                self.check_outer_value_column_refs(table, rule, target_refs, value)
+            }
+            Expr::ArrayConstructor { elements, .. } | Expr::RowConstructor { elements, .. } => {
+                for element in elements {

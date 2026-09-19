@@ -244,3 +244,126 @@ mod offline {
             stmt_cache: StatementCache::new(NonZeroUsize::new(16).expect("non-zero")),
             column_info_cache: HashMap::new(),
             process_id: 0,
+            cancel_key_bytes: Vec::new(),
+            requested_protocol_minor: PgConnection::default_protocol_minor(),
+            negotiated_protocol_minor: PgConnection::default_protocol_minor(),
+            notifications: VecDeque::new(),
+            replication_stream_active: false,
+            replication_mode_enabled: false,
+            last_replication_wal_end: None,
+            io_desynced: false,
+            pending_statement_closes: Vec::new(),
+            draining_statement_closes: false,
+        };
+        (PgDriver::new(conn), peer)
+    }
+
+    fn push(driver: &mut PgDriver, msg_type: u8, payload: &[u8]) {
+        let buf = &mut driver.connection.buffer;
+        buf.extend_from_slice(&[msg_type]);
+        buf.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+        buf.extend_from_slice(payload);
+    }
+
+    /// Backend replies to Parse + Describe(S) + Bind + Execute + Sync.
+    fn push_miss_reply(driver: &mut PgDriver) {
+        push(driver, b'1', &[]);
+        let mut params = Vec::new();
+        params.extend_from_slice(&1i16.to_be_bytes());
+        params.extend_from_slice(&23u32.to_be_bytes());
+        push(driver, b't', &params);
+        push_hit_reply_with_description(driver);
+    }
+
+    fn push_hit_reply_with_description(driver: &mut PgDriver) {
+        let mut desc = Vec::new();
+        desc.extend_from_slice(&1i16.to_be_bytes());
+        desc.extend_from_slice(b"label\0");
+        desc.extend_from_slice(&0u32.to_be_bytes());
+        desc.extend_from_slice(&0i16.to_be_bytes());
+        desc.extend_from_slice(&crate::protocol::types::oid::TEXT.to_be_bytes());
+        desc.extend_from_slice(&(-1i16).to_be_bytes());
+        desc.extend_from_slice(&(-1i32).to_be_bytes());
+        desc.extend_from_slice(&0i16.to_be_bytes());
+        push(driver, b'T', &desc);
+        push_hit_reply(driver);
+    }
+
+    /// Backend replies to Bind + Execute + Sync.
+    fn push_hit_reply(driver: &mut PgDriver) {
+        push(driver, b'2', &[]);
+        let mut row = Vec::new();
+        row.extend_from_slice(&1i16.to_be_bytes());
+        row.extend_from_slice(&6i32.to_be_bytes());
+        row.extend_from_slice(b"second");
+        push(driver, b'D', &row);
+        push(driver, b'C', b"SELECT 1\0");
+        push(driver, b'Z', b"I");
+    }
+
+    /// Frontend frames the driver wrote: (type, first C-string of payload).
+    fn written_frames(peer: &UnixStream) -> Vec<(u8, Vec<u8>)> {
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match (&mut &*peer).read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("peer read: {e}"),
+            }
+        }
+        let mut frames = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            let msg_type = bytes[at];
+            let len = u32::from_be_bytes(bytes[at + 1..at + 5].try_into().unwrap()) as usize;
+            frames.push((msg_type, bytes[at + 5..at + 1 + len].to_vec()));
+            at += 1 + len;
+        }
+        frames
+    }
+
+    fn cstr_at(payload: &[u8], index: usize) -> String {
+        let s = payload.split(|b| *b == 0).nth(index).unwrap_or_default();
+        String::from_utf8(s.to_vec()).expect("utf-8")
+    }
+
+    /// Statement name a Parse ('P') or Bind ('B') frame refers to.
+    fn frame_stmt_name(frame: &(u8, Vec<u8>)) -> String {
+        match frame.0 {
+            b'P' => cstr_at(&frame.1, 0),
+            b'B' => cstr_at(&frame.1, 1),
+            other => panic!("frame {} has no statement name", other as char),
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_handle_identity_rejects_mismatches_before_writing() {
+        let mut accepted = Vec::new();
+        for record in [None, Some("SELECT 2")] {
+            for path in HANDLE_PATHS {
+                let (mut driver, peer) = peer_driver();
+                let stmt = PreparedStatement::from_sql("SELECT 1");
+                if let Some(record) = record {
+                    driver
+                        .connection
+                        .prepared_statements
+                        .insert(stmt.name.clone(), record.into());
+                }
+                push(&mut driver, b'2', &[]);
+                push(&mut driver, b'C', b"SELECT 0\0");
+                push(&mut driver, b'Z', b"I");
+                let buffered = driver.connection.buffer.clone();
+                driver.connection.write_buf.extend_from_slice(b"pending");
+                let pending = driver.connection.write_buf.clone();
+                let mut callbacks = 0;
+                let result =
+                    execute_handle_path(&mut driver.connection, &stmt, &[], path, &mut callbacks)
+                        .await;
+                let frames = written_frames(&peer);
+                if result.is_ok() {
+                    accepted.push(format!("{path:?}, record={record:?}, frames={frames:?}"));
+                    continue;
+                }
+                assert!(

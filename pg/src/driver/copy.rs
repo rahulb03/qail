@@ -688,3 +688,118 @@ impl PgConnection {
     }
 
     /// Export data using COPY TO STDOUT (AST-native).
+    /// Takes a `Qail::Export` and returns rows as `Vec<Vec<String>>`.
+    ///
+    /// A single text row is capped at [`MAX_COPY_TEXT_ROW_BYTES`]; exports
+    /// with wider rows (e.g. large `bytea` columns) should stream raw bytes
+    /// via [`Self::copy_export_stream_raw`] instead. The returned `Vec`
+    /// buffers the whole result — use the `_stream` variants for large
+    /// exports.
+    /// # Example
+    /// ```ignore
+    /// let cmd = Qail::export("users")
+    ///     .columns(["id", "name"]);
+    /// let rows = conn.copy_export(&cmd).await?;
+    /// ```
+    pub async fn copy_export(&mut self, cmd: &Qail) -> PgResult<Vec<Vec<String>>> {
+        let mut rows = Vec::new();
+        self.copy_export_stream_rows(cmd, |row| {
+            rows.push(row);
+            Ok(())
+        })
+        .await?;
+        Ok(rows)
+    }
+
+    /// Stream COPY TO STDOUT chunks using an AST-native `Qail::Export` command.
+    ///
+    /// Chunks are forwarded as they arrive from PostgreSQL, so memory usage
+    /// stays bounded by network frame size and callback processing.
+    pub async fn copy_export_stream_raw<F, Fut>(&mut self, cmd: &Qail, on_chunk: F) -> PgResult<()>
+    where
+        F: FnMut(Vec<u8>) -> Fut,
+        Fut: Future<Output = PgResult<()>>,
+    {
+        let sql = encode_copy_export_sql(cmd)?;
+
+        self.copy_out_raw_stream(&sql, on_chunk).await
+    }
+
+    /// Stream COPY TO STDOUT rows using an AST-native `Qail::Export` command.
+    ///
+    /// Parses PostgreSQL COPY text lines into `Vec<String>` rows and invokes
+    /// `on_row` for each row without buffering the full result.
+    pub async fn copy_export_stream_rows<F>(&mut self, cmd: &Qail, mut on_row: F) -> PgResult<()>
+    where
+        F: FnMut(Vec<String>) -> PgResult<()>,
+    {
+        let mut pending = Vec::new();
+        self.copy_export_stream_raw(cmd, |chunk| {
+            let res = drain_copy_text_rows(&mut pending, &chunk, &mut on_row);
+            std::future::ready(res)
+        })
+        .await?;
+        flush_pending_copy_text_row(&pending)
+    }
+
+    /// Export data using raw COPY TO STDOUT, returning raw bytes.
+    /// Format: tab-separated values, newline-terminated rows.
+    /// Suitable for direct re-import via copy_in_raw.
+    ///
+    /// # Safety
+    /// `pub(crate)` — not exposed externally because callers pass raw SQL.
+    /// External code should use `copy_export()` with the AST encoder instead.
+    pub(crate) async fn copy_out_raw(&mut self, sql: &str) -> PgResult<Vec<u8>> {
+        let mut data = Vec::new();
+        self.copy_out_raw_stream(sql, |chunk| {
+            data.extend_from_slice(&chunk);
+            std::future::ready(Ok(()))
+        })
+        .await?;
+        Ok(data)
+    }
+
+    /// Stream raw COPY TO STDOUT bytes with bounded memory usage.
+    ///
+    /// # Safety
+    /// `pub(crate)` — callers pass raw SQL.
+    pub(crate) async fn copy_out_raw_stream<F, Fut>(
+        &mut self,
+        sql: &str,
+        on_chunk: F,
+    ) -> PgResult<()>
+    where
+        F: FnMut(Vec<u8>) -> Fut,
+        Fut: Future<Output = PgResult<()>>,
+    {
+        self.start_copy_out(sql, "copy-out raw startup").await?;
+        self.stream_copy_out_chunks("copy-out raw stream", on_chunk)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        drain_copy_text_rows, encode_copy_export_sql, flush_pending_copy_text_row,
+        parse_copy_text_row, quote_copy_column_ident, quote_copy_table_ref, return_with_desync,
+    };
+    use crate::driver::{PgConnection, PgError, PgResult};
+    use qail_core::ast::{Operator, Qail};
+
+    #[cfg(unix)]
+    fn test_conn() -> PgConnection {
+        use crate::driver::connection::StatementCache;
+        use crate::driver::stream::PgStream;
+        use bytes::BytesMut;
+        use std::collections::{HashMap, VecDeque};
+        use std::num::NonZeroUsize;
+        use tokio::net::UnixStream;
+
+        let (unix_stream, _peer) = UnixStream::pair().expect("unix stream pair");
+        PgConnection {
+            stream: PgStream::Unix(unix_stream),
+            buffer: BytesMut::with_capacity(1024),
+            write_buf: BytesMut::with_capacity(1024),
+            sql_buf: BytesMut::with_capacity(256),
+            params_buf: Vec::new(),

@@ -423,3 +423,110 @@ pub enum MergeAction {
         #[serde(default)]
         default_values: bool,
     },
+    /// `DELETE`.
+    Delete,
+    /// `DO NOTHING`.
+    DoNothing,
+}
+
+impl Default for OnConflict {
+    fn default() -> Self {
+        Self {
+            columns: vec![],
+            constraint: None,
+            action: ConflictAction::DoNothing,
+            where_conditions: Vec::new(),
+        }
+    }
+}
+
+impl ConflictAction {
+    pub(crate) fn update_assignments(&self) -> Option<&[(String, Expr)]> {
+        match self {
+            Self::DoNothing => None,
+            Self::DoUpdate { assignments } => Some(assignments),
+        }
+    }
+}
+
+impl Default for Qail {
+    fn default() -> Self {
+        Self {
+            action: Action::Get,
+            table: String::new(),
+            from_source: None,
+            columns: vec![],
+            joins: vec![],
+            cages: vec![],
+            distinct: false,
+            index_def: None,
+            table_constraints: vec![],
+            set_ops: vec![],
+            having: vec![],
+            group_by_mode: GroupByMode::Simple,
+            ctes: vec![],
+            distinct_on: vec![],
+            returning: None,
+            returning_aliases: None,
+            on_conflict: None,
+            conflict_update_scope: Vec::new(),
+            merge: None,
+            source_query: None,
+            channel: None,
+            payload: None,
+            savepoint_name: None,
+            from_tables: vec![],
+            using_tables: vec![],
+            lock_mode: None,
+            skip_locked: false,
+            lock_nowait: false,
+            lock_of: vec![],
+            fetch: None,
+            default_values: false,
+            overriding: None,
+            sample: None,
+            only_table: false,
+            // Vector database fields
+            vector: None,
+            score_threshold: None,
+            vector_name: None,
+            with_vector: false,
+            vector_size: None,
+            distance: None,
+            on_disk: None,
+            // Procedural objects
+            function_def: None,
+            trigger_def: None,
+            policy_def: None,
+            view_security_invoker: false,
+            view_security_barrier: false,
+            view_check_option: None,
+        }
+    }
+}
+
+// Submodules with builder methods
+mod advanced;
+mod constructors;
+mod cte;
+mod grouping;
+mod merge;
+mod output;
+mod query;
+
+pub use grouping::GroupByClause;
+pub use output::OutputIndexError;
+mod rls;
+mod serialization;
+mod vector;
+
+impl std::fmt::Display for Qail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Use the Formatter from the fmt module for canonical output
+        use crate::fmt::Formatter;
+        match Formatter::new().format(self) {
+            Ok(s) => write!(f, "{}", s),
+            Err(_) => write!(f, "{:?}", self), // Fallback to Debug
+        }
+    }
+}

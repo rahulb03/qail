@@ -819,3 +819,121 @@ fn render_expr_for_orderby(
                 Ok(args) => format!("{function}({args})"),
                 Err(error) => error,
             }
+        }
+        Expr::FunctionArg { .. } => crate::transpiler::MISPLACED_FUNCTION_ARG_SQL.to_string(),
+        Expr::SpecialFunction { name, args, .. } => {
+            let Some(function) = render_function_name(name) else {
+                return "/* ERROR: Invalid function name */".to_string();
+            };
+            let mut parts = Vec::new();
+            for (keyword, expr) in args {
+                let expr = render_expr_for_orderby(expr, generator, cmd);
+                if let Some(keyword) = keyword {
+                    let Some(keyword) = render_sql_keyword(keyword) else {
+                        return "/* ERROR: Invalid function keyword */".to_string();
+                    };
+                    parts.push(format!("{keyword} {expr}"));
+                } else {
+                    parts.push(expr);
+                }
+            }
+            format!("{function}({})", parts.join(" "))
+        }
+        Expr::JsonAccess {
+            column,
+            path_segments,
+            ..
+        } => render_json_access(column, path_segments, generator),
+        Expr::Cast {
+            expr, target_type, ..
+        } => {
+            let Some(target_type) = checked_sql_type_fragment(target_type) else {
+                return "/* ERROR: Invalid cast target type */".to_string();
+            };
+            format!(
+                "{}::{}",
+                render_expr_for_orderby(expr, generator, cmd),
+                target_type
+            )
+        }
+        Expr::Collate {
+            expr, collation, ..
+        } => format!(
+            "{} COLLATE {}",
+            render_expr_for_orderby(expr, generator, cmd),
+            render_qualified_identifier(collation, generator)
+        ),
+        Expr::FieldAccess { expr, field, .. } => format!(
+            "({}).{}",
+            render_expr_for_orderby(expr, generator, cmd),
+            render_qualified_identifier(field, generator)
+        ),
+        Expr::ArrayConstructor { elements, .. } => {
+            let elements = elements
+                .iter()
+                .map(|element| render_expr_for_orderby(element, generator, cmd))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("ARRAY[{elements}]")
+        }
+        Expr::RowConstructor { elements, .. } => {
+            let elements = elements
+                .iter()
+                .map(|element| render_expr_for_orderby(element, generator, cmd))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("ROW({elements})")
+        }
+        Expr::Subscript { expr, index, .. } => subscript_sql(
+            expr,
+            render_expr_for_orderby(expr, generator, cmd),
+            &render_expr_for_orderby(index, generator, cmd),
+        ),
+        Expr::ArraySlice {
+            expr, lower, upper, ..
+        } => subscript_sql(
+            expr,
+            render_expr_for_orderby(expr, generator, cmd),
+            &slice_bounds_sql(lower, upper, |bound| {
+                render_expr_for_orderby(bound, generator, cmd)
+            }),
+        ),
+        Expr::Subquery { query, .. } => format!("({})", read_only_subquery_sql(query)),
+        Expr::Exists { query, negated, .. } => {
+            if *negated {
+                format!("NOT EXISTS ({})", read_only_subquery_sql(query))
+            } else {
+                format!("EXISTS ({})", read_only_subquery_sql(query))
+            }
+        }
+        Expr::Def { .. } | Expr::Mod { .. } | Expr::Window { .. } | Expr::Default => {
+            "/* ERROR: Invalid select expression */".to_string()
+        }
+    }
+}
+
+fn append_alias(
+    expr_sql: String,
+    alias: &Option<String>,
+    generator: &dyn crate::transpiler::SqlGenerator,
+) -> String {
+    if let Some(alias) = alias {
+        format!("{} AS {}", expr_sql, generator.quote_identifier(alias))
+    } else {
+        expr_sql
+    }
+}
+
+fn render_named_expression(
+    name: &str,
+    generator: &dyn crate::transpiler::SqlGenerator,
+    cmd: &Qail,
+) -> String {
+    if name.starts_with('\'')
+        || name.starts_with('"')
+        || name.starts_with(':')
+        || name.starts_with('$')
+        || name.parse::<f64>().is_ok()
+        || name.eq_ignore_ascii_case("NULL")
+        || name.eq_ignore_ascii_case("TRUE")
+        || name.eq_ignore_ascii_case("FALSE")
