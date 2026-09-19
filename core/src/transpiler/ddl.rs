@@ -1205,3 +1205,154 @@ pub fn build_alter_add_column(cmd: &Qail, dialect: Dialect) -> String {
             if let Constraint::References(target) = constraint {
                 col_def.push_str(" REFERENCES ");
                 col_def.push_str(&references_target_to_sql(target, generator.as_ref()));
+            }
+            if let Constraint::Check(vals) = constraint
+                && let Err(err) =
+                    append_column_check_sql(&mut col_def, name, vals, generator.as_ref())
+            {
+                return err;
+            }
+        }
+
+        parts.push(format!("ALTER TABLE {} ADD COLUMN {}", table, col_def));
+    }
+    for constraint in &cmd.table_constraints {
+        let constraint_sql = match table_constraint_to_sql(constraint, generator.as_ref(), true) {
+            Ok(sql) => sql,
+            Err(err) => return err,
+        };
+        parts.push(format!("ALTER TABLE {} ADD {}", table, constraint_sql));
+    }
+
+    if parts.is_empty() {
+        "/* ERROR: ALTER ADD requires a column or table constraint */".to_string()
+    } else {
+        parts.join(";\n")
+    }
+}
+
+/// Generate ALTER TABLE ADD CHECK CONSTRAINT SQL.
+pub fn build_alter_add_check_constraint(cmd: &Qail, dialect: Dialect) -> String {
+    let generator = dialect.generator();
+    let table = generator.quote_identifier(&cmd.table);
+    let Some(name) = cmd
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return "/* ERROR: ALTER ADD CONSTRAINT requires a constraint name */".to_string();
+    };
+    let Some(expr) = cmd.payload.as_deref() else {
+        return "/* ERROR: ALTER ADD CONSTRAINT requires a check expression */".to_string();
+    };
+    let expr = match checked_sql_expr_fragment(expr, "check constraint expression") {
+        Ok(expr) => expr,
+        Err(err) => return err,
+    };
+
+    format!(
+        "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({})",
+        table,
+        generator.quote_identifier(name),
+        expr
+    )
+}
+
+/// Generate ALTER TABLE DROP CONSTRAINT SQL.
+pub fn build_alter_drop_constraint(cmd: &Qail, dialect: Dialect) -> String {
+    let generator = dialect.generator();
+    let table = generator.quote_identifier(&cmd.table);
+    let Some(name) = cmd
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return "/* ERROR: ALTER DROP CONSTRAINT requires a constraint name */".to_string();
+    };
+
+    format!(
+        "ALTER TABLE {} DROP CONSTRAINT {}",
+        table,
+        generator.quote_identifier(name)
+    )
+}
+
+/// Generate ALTER TABLE DROP COLUMN SQL (for migrations).
+pub fn build_alter_drop_column(cmd: &Qail, dialect: Dialect) -> String {
+    let generator = dialect.generator();
+    let table = generator.quote_identifier(&cmd.table);
+
+    let mut parts = Vec::new();
+
+    for col in &cmd.columns {
+        let col_name = match col {
+            Expr::Named(n) => n.clone(),
+            Expr::Def { name, .. } => name.clone(),
+            _ => return "/* ERROR: Invalid ALTER DROP column */".to_string(),
+        };
+
+        let quoted_col = generator.quote_identifier(&col_name);
+        parts.push(format!("ALTER TABLE {} DROP COLUMN {}", table, quoted_col));
+    }
+
+    if parts.is_empty() {
+        "/* ERROR: ALTER DROP requires at least one column */".to_string()
+    } else {
+        parts.join(";\n")
+    }
+}
+
+/// Generate ALTER TABLE ALTER COLUMN TYPE SQL (for migrations).
+pub fn build_alter_column_type(cmd: &Qail, dialect: Dialect) -> String {
+    let generator = dialect.generator();
+    let table = generator.quote_identifier(&cmd.table);
+
+    let mut parts = Vec::new();
+
+    for col in &cmd.columns {
+        let (col_name, new_type) = match col {
+            Expr::Def {
+                name, data_type, ..
+            } => (name.clone(), data_type.clone()),
+            _ => return "/* ERROR: Invalid ALTER TYPE column */".to_string(),
+        };
+
+        let quoted_col = generator.quote_identifier(&col_name);
+        parts.push(format!(
+            "ALTER TABLE {} ALTER COLUMN {} TYPE {}",
+            table,
+            quoted_col,
+            data_type_to_sql(&new_type)
+        ));
+    }
+
+    if parts.is_empty() {
+        "/* ERROR: ALTER TYPE requires at least one column definition */".to_string()
+    } else {
+        parts.join(";\n")
+    }
+}
+
+// ============================================================================
+// Phase 7: Extensions, Comments, Sequences
+// ============================================================================
+
+/// Generate CREATE EXTENSION IF NOT EXISTS SQL.
+pub fn build_create_extension(cmd: &Qail, dialect: Dialect) -> String {
+    let generator = dialect.generator();
+
+    // table field holds extension name, columns[0] may hold schema, columns[1] may hold version
+    let mut sql = format!(
+        "CREATE EXTENSION IF NOT EXISTS {}",
+        quote_double_string(&cmd.table)
+    );
+
+    for col in &cmd.columns {
+        match col {
+            Expr::Named(val) => {
+                let Some(option) = extension_option_to_sql(val, generator.as_ref()) else {
+                    return "/* ERROR: Invalid extension option */".to_string();
+                };
+                sql.push(' ');

@@ -120,3 +120,125 @@ fn collect_related_table_references(
             None,
             format!("join {} ...", join.table),
             refs,
+        );
+    }
+    for table in &cmd.from_tables {
+        if is_cte_alias(table, cte_aliases) {
+            continue;
+        }
+        push_scoped_reference(
+            path,
+            line,
+            cmd,
+            table,
+            None,
+            format!("from {} ...", table),
+            refs,
+        );
+    }
+    for table in &cmd.using_tables {
+        if is_cte_alias(table, cte_aliases) {
+            continue;
+        }
+        push_scoped_reference(
+            path,
+            line,
+            cmd,
+            table,
+            None,
+            format!("using {} ...", table),
+            refs,
+        );
+    }
+    if let Some(merge) = &cmd.merge
+        && let crate::ast::MergeSource::Table { name, alias, .. } = &merge.source
+        && !is_cte_alias(name, cte_aliases)
+    {
+        push_scoped_reference(
+            path,
+            line,
+            cmd,
+            name,
+            alias.as_deref(),
+            format!("merge source {} ...", name),
+            refs,
+        );
+    }
+}
+
+fn push_scoped_reference(
+    path: &Path,
+    line: usize,
+    cmd: &crate::Qail,
+    table: &str,
+    alias: Option<&str>,
+    snippet: String,
+    refs: &mut Vec<CodeReference>,
+) {
+    if table.trim().is_empty() {
+        return;
+    }
+
+    let (table_name, parsed_alias) = split_table_reference(table);
+    let alias = alias.or(parsed_alias);
+    let scope = ColumnScope::related(table_name, alias);
+    refs.push(CodeReference {
+        file: path.to_path_buf(),
+        line,
+        table: table_name.to_string(),
+        columns: collect_reference_columns_for_scope(cmd, scope),
+        query_type: QueryType::Qail,
+        snippet,
+    });
+}
+
+fn collect_subquery_references(
+    path: &Path,
+    line: usize,
+    cmd: &crate::Qail,
+    cte_aliases: &[String],
+    refs: &mut Vec<CodeReference>,
+) {
+    for expr in &cmd.columns {
+        collect_expr_subquery_references(path, line, expr, cte_aliases, refs);
+    }
+    for cage in &cmd.cages {
+        collect_cage_subquery_references(path, line, cage, cte_aliases, refs);
+    }
+    for join in &cmd.joins {
+        if let Some(conditions) = &join.on {
+            collect_conditions_subquery_references(path, line, conditions, cte_aliases, refs);
+        }
+    }
+    collect_conditions_subquery_references(path, line, &cmd.having, cte_aliases, refs);
+    for expr in &cmd.distinct_on {
+        collect_expr_subquery_references(path, line, expr, cte_aliases, refs);
+    }
+    if let Some(returning) = &cmd.returning {
+        for expr in returning {
+            collect_expr_subquery_references(path, line, expr, cte_aliases, refs);
+        }
+    }
+    if let Some(on_conflict) = &cmd.on_conflict
+        && let ConflictAction::DoUpdate { assignments } = &on_conflict.action
+    {
+        for (_, expr) in assignments {
+            collect_expr_subquery_references(path, line, expr, cte_aliases, refs);
+        }
+    }
+    if let Some(merge) = &cmd.merge {
+        match &merge.source {
+            crate::ast::MergeSource::Query { query, .. } => {
+                refs.extend(command_to_references_with_cte_aliases(
+                    path,
+                    line,
+                    query,
+                    cte_aliases,
+                ));
+            }
+            crate::ast::MergeSource::Table { .. } => {}
+        }
+        collect_conditions_subquery_references(path, line, &merge.on, cte_aliases, refs);
+        for clause in &merge.clauses {
+            collect_conditions_subquery_references(
+                path,

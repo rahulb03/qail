@@ -2333,3 +2333,216 @@ impl PolicyEngine {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
     }
+
+    fn apply_column_whitelist_to_projection(
+        columns: &mut Vec<Expr>,
+        allowed: &[String],
+        context: &'static str,
+    ) -> Result<(), GatewayError> {
+        if Self::is_star_projection(columns) {
+            *columns = allowed.iter().map(|c| Expr::Named(c.clone())).collect();
+            return Ok(());
+        }
+
+        let allowed: std::collections::HashSet<String> = allowed
+            .iter()
+            .map(|column| Self::normalized_policy_column(column))
+            .collect();
+        let mut filtered = Vec::with_capacity(columns.len());
+        for expr in columns.iter() {
+            let name = Self::projection_column_name(expr).ok_or_else(|| {
+                GatewayError::AccessDenied(format!(
+                    "Policy column whitelist cannot be enforced on {} expression projections",
+                    context
+                ))
+            })?;
+            if !Self::is_safe_policy_column_name(name) {
+                return Err(GatewayError::AccessDenied(format!(
+                    "Policy column whitelist rejected unsupported {} projection '{}'",
+                    context, name
+                )));
+            }
+            let normalized_name = Self::normalized_policy_column(name);
+            if allowed.contains(&normalized_name) {
+                filtered.push(expr.clone());
+            }
+        }
+
+        if filtered.is_empty() {
+            return Err(GatewayError::AccessDenied(format!(
+                "No {} columns are allowed by policy",
+                context
+            )));
+        }
+
+        *columns = filtered;
+        Ok(())
+    }
+
+    fn apply_column_blacklist_to_projection(
+        columns: &mut Vec<Expr>,
+        denied: &[String],
+        context: &'static str,
+    ) -> Result<(), GatewayError> {
+        if Self::is_star_projection(columns) {
+            return Err(GatewayError::AccessDenied(format!(
+                "Policy denied_columns cannot be enforced on wildcard projection in {} columns; select explicit columns",
+                context
+            )));
+        }
+
+        let denied: std::collections::HashSet<String> = denied
+            .iter()
+            .map(|column| Self::normalized_policy_column(column))
+            .collect();
+        let mut filtered = Vec::with_capacity(columns.len());
+        for expr in columns.iter() {
+            let name = Self::projection_column_name(expr).ok_or_else(|| {
+                GatewayError::AccessDenied(format!(
+                    "Policy denied_columns cannot be enforced on {} expression projections",
+                    context
+                ))
+            })?;
+            if !Self::is_safe_policy_column_name(name) {
+                return Err(GatewayError::AccessDenied(format!(
+                    "Policy denied_columns rejected unsupported {} projection '{}'",
+                    context, name
+                )));
+            }
+            let normalized_name = Self::normalized_policy_column(name);
+            if !denied.contains(&normalized_name) {
+                filtered.push(expr.clone());
+            }
+        }
+
+        if filtered.is_empty() {
+            return Err(GatewayError::AccessDenied(format!(
+                "All {} columns are denied by policy",
+                context
+            )));
+        }
+
+        *columns = filtered;
+        Ok(())
+    }
+
+    fn enforce_returning_column_policies(
+        cmd: &mut Qail,
+        policies: &[&PolicyDef],
+    ) -> Result<(), GatewayError> {
+        let Some(returning) = &mut cmd.returning else {
+            return Ok(());
+        };
+
+        for policy in policies {
+            if !Self::policy_restricts_columns(policy) {
+                continue;
+            }
+            if !policy.allowed_columns.is_empty() {
+                Self::apply_column_whitelist_to_projection(
+                    returning,
+                    &policy.allowed_columns,
+                    "returning",
+                )?;
+            }
+            if !policy.denied_columns.is_empty() {
+                Self::apply_column_blacklist_to_projection(
+                    returning,
+                    &policy.denied_columns,
+                    "returning",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply column whitelist: replace SELECT columns with only the allowed set.
+    /// Fails closed when projection expressions prevent deterministic enforcement.
+    fn apply_column_whitelist(
+        &self,
+        cmd: &mut Qail,
+        allowed: &[String],
+    ) -> Result<(), GatewayError> {
+        Self::apply_column_whitelist_to_projection(&mut cmd.columns, allowed, "selected")
+    }
+
+    /// Apply column blacklist: remove denied columns from SELECT.
+    /// Fails closed for wildcard/expression projections.
+    fn apply_column_blacklist(
+        &self,
+        cmd: &mut Qail,
+        denied: &[String],
+    ) -> Result<(), GatewayError> {
+        Self::apply_column_blacklist_to_projection(&mut cmd.columns, denied, "selected")
+    }
+
+    /// Check if any policy denies access (before filter injection).
+    ///
+    /// # Arguments
+    ///
+    /// * `auth` — Authenticated user context.
+    /// * `table` — Target table name.
+    /// * `action` — The CRUD action being performed.
+    pub fn check_access(
+        &self,
+        auth: &AuthContext,
+        table: &str,
+        action: Action,
+    ) -> Result<(), GatewayError> {
+        if self.policies.is_empty() {
+            return Ok(());
+        }
+        let required_ops = OperationType::required_for_action(action).ok_or_else(|| {
+            GatewayError::AccessDenied(format!(
+                "Action {:?} is not permitted by policy engine",
+                action
+            ))
+        })?;
+
+        for op in required_ops {
+            self.applicable_policies(auth, table, *op)?;
+        }
+
+        Ok(())
+    }
+}
+
+fn command_reads_cte_alias(cmd: &Qail) -> bool {
+    // A typed FROM source's alias is a derived relation; its inner query
+    // already went through apply_policies_inner.
+    matches!(
+        cmd.action,
+        Action::Get | Action::Cnt | Action::Export | Action::With
+    ) && (cmd.ctes.iter().any(|cte| cte.name == cmd.table) || cmd.from_source.is_some())
+}
+
+/// One piece of an expanded channel pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ChannelSegment {
+    /// Must match exactly — includes every substituted claim value.
+    Literal(String),
+    /// Operator-authored `*`: any (possibly empty) run of characters.
+    Star,
+}
+
+/// Match `fragment` against expanded segments. Literals are compared byte-for-
+/// byte, so a `*` that arrived through a claim value is just a character.
+pub(super) fn channel_segments_match(segments: &[ChannelSegment], fragment: &str) -> bool {
+    match segments.split_first() {
+        None => fragment.is_empty(),
+        Some((ChannelSegment::Literal(lit), rest)) => fragment
+            .strip_prefix(lit.as_str())
+            .is_some_and(|tail| channel_segments_match(rest, tail)),
+        Some((ChannelSegment::Star, rest)) => {
+            if rest.is_empty() {
+                return true;
+            }
+            // Try every split point; patterns are short and operator-authored.
+            fragment
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(fragment.len()))
+                .any(|i| channel_segments_match(rest, &fragment[i..]))
+        }
+    }
+}

@@ -414,3 +414,107 @@ fn insert_select_scope_checks_registry_dimensions_and_nested_commands() {
     incomplete.source_query.as_mut().unwrap().table = OWNER_SOURCE.into();
     assert!(incomplete.with_rls(&ctx).is_err());
     let mut different_column = insert(TARGET, &["id"], &["id"]);
+    different_column.source_query.as_mut().unwrap().table = "qail_scope_org_source".into();
+    let cmd = different_column.with_rls(&ctx).unwrap();
+    assert!(
+        cmd.to_sql()
+            .contains("qail_scope_org_source.org_id = 'tenant-a'")
+    );
+    assert!(AstEncoder::encode_cmd_sql(&cmd).is_ok());
+
+    let mut early = Qail::add(TARGET)
+        .with_rls(&ctx)
+        .unwrap()
+        .columns(["id", "tenant_id"]);
+    early.source_query = Some(Box::new(Qail::get(SOURCE).columns(["id", "tenant_id"])));
+    assert!(AstEncoder::encode_cmd_sql(&early).is_err());
+    assert_eq!(early.to_sql(), "INVALID APPLIED INSERT SCOPE");
+
+    let owned = insert(OWNED, &["id"], &["id"])
+        .with_rls(&RlsContext::global().with_user("user-a"))
+        .unwrap();
+    assert!(AstEncoder::encode_cmd_sql(&owned).is_ok());
+    assert_eq!(
+        owned.source_query.as_ref().unwrap().columns[1],
+        Expr::Literal(Value::Null)
+    );
+    let forbidden = owned.on_conflict_update(
+        &["id"],
+        &[("owner_id", Expr::Literal(Value::String("user-b".into())))],
+    );
+    assert!(AstEncoder::encode_cmd_sql(&forbidden).is_err());
+    assert_eq!(forbidden.to_sql(), "INVALID APPLIED INSERT SCOPE");
+
+    let invalid = mutated_inserts().remove(0).1;
+    let wrapped = Qail::get("scoped_cte").with("scoped_cte", invalid.clone());
+    assert!(AstEncoder::encode_cmd_sql(&wrapped).is_err());
+    assert!(wrapped.to_sql().contains("INVALID APPLIED INSERT SCOPE"));
+    let mut set = Qail::get(SOURCE).columns(["id", "tenant_id"]);
+    set.set_ops
+        .push((qail_core::ast::SetOp::Union, Box::new(invalid.clone())));
+    assert!(AstEncoder::encode_cmd_sql(&set).is_err());
+    assert!(set.to_sql().contains("INVALID APPLIED INSERT SCOPE"));
+    for cmd in [invalid, wrapped, set] {
+        let decoded =
+            qail_core::wire::decode_cmd_binary(&qail_core::wire::encode_cmd_binary(&cmd).unwrap())
+                .unwrap();
+        assert!(AstEncoder::encode_cmd_sql(&decoded).is_err());
+        assert!(decoded.to_sql().contains("INVALID APPLIED INSERT SCOPE"));
+    }
+    // Harmless edits and explicit rescoping remain usable.
+    let cmd = insert(TARGET, &["id"], &["id"])
+        .with_rls(&ctx)
+        .unwrap()
+        .returning(["id"]);
+    assert!(AstEncoder::encode_cmd_sql(&cmd).is_ok());
+    assert!(!cmd.to_sql().contains("INVALID"));
+    let corrected = mutated_inserts().remove(0).1.with_rls(&ctx).unwrap();
+    assert!(AstEncoder::encode_cmd_sql(&corrected).is_ok());
+}
+
+#[tokio::test]
+#[ignore = "Requires QAIL_TEST_DB_URL; synthetic TEMP tables only"]
+async fn insert_select_scope_live_rejects_mutation_without_writes() -> PgResult<()> {
+    setup();
+    let url = std::env::var("QAIL_TEST_DB_URL").expect("explicit scratch database required");
+    let mut driver = PgDriver::connect_url(&url).await?;
+    driver.execute_simple(&format!(
+        "CREATE TEMP TABLE {SOURCE} (id text, tenant_id text, enabled boolean);
+         CREATE TEMP TABLE {TARGET} (id text PRIMARY KEY DEFAULT 'default', tenant_id text DEFAULT 'tenant-b');
+         INSERT INTO {SOURCE} VALUES ('1', 'tenant-a', true), ('2', 'tenant-b', true)"
+    )).await?;
+    let mut accepted = Vec::new();
+    for native in [false, true] {
+        for (name, cmd) in mutated_inserts() {
+            driver.execute_simple(&format!("TRUNCATE {TARGET}")).await?;
+            if name == "late tenant conflict assignment" {
+                driver
+                    .execute_simple(&format!("INSERT INTO {TARGET} VALUES ('1', 'tenant-a')"))
+                    .await?;
+            }
+            let before = driver
+                .simple_query(&format!("SELECT id, tenant_id FROM {TARGET} ORDER BY id"))
+                .await?;
+            let before: Vec<_> = before.iter().map(|r| (r.text(0), r.text(1))).collect();
+            let result = if native {
+                driver.fetch_all_uncached(&cmd).await
+            } else {
+                driver.simple_query(&cmd.to_sql()).await
+            };
+            let after = driver
+                .simple_query(&format!("SELECT id, tenant_id FROM {TARGET} ORDER BY id"))
+                .await?;
+            let after: Vec<_> = after.iter().map(|r| (r.text(0), r.text(1))).collect();
+            println!(
+                "native={native} mutation={name}: rejected={} before={before:?} after={after:?}",
+                result.is_err()
+            );
+            if result.is_ok() || before != after {
+                accepted.push(format!("native={native}: {name}"));
+            }
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "scope mutations executed: {accepted:?}"
+    );

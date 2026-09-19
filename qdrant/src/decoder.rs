@@ -818,3 +818,168 @@ fn decode_list_values_with_depth(data: &[u8], depth: usize) -> QdrantResult<Vec<
 
 /// Decode VectorsOutput message → Vec<f32>.
 ///
+/// ```text
+/// message VectorsOutput {
+///   oneof vectors_options {
+///     VectorOutput vector = 1;
+///     NamedVectorsOutput vectors = 2;
+///   }
+/// }
+/// message VectorOutput {
+///   repeated float data = 1 [deprecated = true];
+///   DenseVector dense = 101;
+/// }
+/// ```
+fn decode_vectors(data: &[u8]) -> QdrantResult<Option<Vec<f32>>> {
+    let mut vector = None;
+    let mut buf = data;
+
+    while !buf.is_empty() {
+        let (field_number, wire_type) = decode_tag(&mut buf)?;
+        match field_number {
+            VECTORS_OUTPUT_VECTOR => {
+                if wire_type != WIRE_LEN {
+                    skip_field(&mut buf, wire_type)?;
+                    continue;
+                }
+                let vec_data = read_submessage(&mut buf)?;
+                if let Some(next) = decode_vector_output(vec_data)? {
+                    set_decoded_vector(&mut vector, next)?;
+                }
+            }
+            VECTORS_OUTPUT_NAMED => {
+                if wire_type != WIRE_LEN {
+                    skip_field(&mut buf, wire_type)?;
+                    continue;
+                }
+                let vectors_data = read_submessage(&mut buf)?;
+                if let Some(next) = decode_named_vectors_output(vectors_data)? {
+                    set_decoded_vector(&mut vector, next)?;
+                }
+            }
+            _ => {
+                skip_field(&mut buf, wire_type)?;
+            }
+        }
+    }
+
+    Ok(vector)
+}
+
+fn set_decoded_vector(slot: &mut Option<Vec<f32>>, next: Vec<f32>) -> QdrantResult<()> {
+    if let Some(existing) = slot
+        && existing != &next
+    {
+        return Err(QdrantError::Decode(
+            "Conflicting vector outputs in Qdrant response".to_string(),
+        ));
+    }
+    *slot = Some(next);
+    Ok(())
+}
+
+fn append_decoded_vector(slot: &mut Option<Vec<f32>>, mut next: Vec<f32>) {
+    slot.get_or_insert_with(Vec::new).append(&mut next);
+}
+
+fn append_decoded_vector_value(slot: &mut Option<Vec<f32>>, next: f32) {
+    slot.get_or_insert_with(Vec::new).push(next);
+}
+
+/// Decode VectorOutput.
+fn decode_vector_output(data: &[u8]) -> QdrantResult<Option<Vec<f32>>> {
+    let mut deprecated_vector = None;
+    let mut dense_vector = None;
+    let mut buf = data;
+
+    while !buf.is_empty() {
+        let (field_number, wire_type) = decode_tag(&mut buf)?;
+        match field_number {
+            VECTOR_OUTPUT_DEPRECATED_DATA => match wire_type {
+                WIRE_LEN => {
+                    let float_data = read_submessage(&mut buf)?;
+                    append_decoded_vector(
+                        &mut deprecated_vector,
+                        decode_packed_f32_vector(float_data)?,
+                    );
+                }
+                WIRE_FIXED32 => {
+                    let value = read_fixed32_f32(&mut buf, "vector value")?;
+                    append_decoded_vector_value(&mut deprecated_vector, value);
+                }
+                _ => {
+                    skip_field(&mut buf, wire_type)?;
+                }
+            },
+            VECTOR_OUTPUT_DENSE => {
+                if wire_type != WIRE_LEN {
+                    skip_field(&mut buf, wire_type)?;
+                    continue;
+                }
+                let dense_data = read_submessage(&mut buf)?;
+                if let Some(next) = decode_dense_vector(dense_data)? {
+                    set_decoded_vector(&mut dense_vector, next)?;
+                }
+            }
+            _ => {
+                skip_field(&mut buf, wire_type)?;
+            }
+        }
+    }
+
+    let mut vector = None;
+    if let Some(next) = deprecated_vector {
+        set_decoded_vector(&mut vector, next)?;
+    }
+    if let Some(next) = dense_vector {
+        set_decoded_vector(&mut vector, next)?;
+    }
+    Ok(vector)
+}
+
+/// Decode DenseVector.data (packed repeated float).
+fn decode_dense_vector(data: &[u8]) -> QdrantResult<Option<Vec<f32>>> {
+    let mut vector = None;
+    let mut buf = data;
+
+    while !buf.is_empty() {
+        let (field_number, wire_type) = decode_tag(&mut buf)?;
+        match field_number {
+            DENSE_VECTOR_DATA => match wire_type {
+                WIRE_LEN => {
+                    let float_data = read_submessage(&mut buf)?;
+                    append_decoded_vector(&mut vector, decode_packed_f32_vector(float_data)?);
+                }
+                WIRE_FIXED32 => {
+                    let value = read_fixed32_f32(&mut buf, "vector value")?;
+                    append_decoded_vector_value(&mut vector, value);
+                }
+                _ => {
+                    skip_field(&mut buf, wire_type)?;
+                }
+            },
+            _ => {
+                skip_field(&mut buf, wire_type)?;
+            }
+        }
+    }
+
+    Ok(vector)
+}
+
+fn decode_named_vectors_output(data: &[u8]) -> QdrantResult<Option<Vec<f32>>> {
+    let mut vector = None;
+    let mut buf = data;
+
+    while !buf.is_empty() {
+        let (field_number, wire_type) = decode_tag(&mut buf)?;
+        match field_number {
+            NAMED_VECTORS_OUTPUT_ENTRY => {
+                if wire_type != WIRE_LEN {
+                    skip_field(&mut buf, wire_type)?;
+                    continue;
+                }
+                let entry_data = read_submessage(&mut buf)?;
+                if let Some(next) = decode_named_vector_output_entry(entry_data)? {
+                    if vector.is_some() {
+                        return Err(QdrantError::Decode(
