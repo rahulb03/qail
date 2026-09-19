@@ -1852,3 +1852,235 @@ pub fn encode_grant(cmd: &Qail, buf: &mut BytesMut) -> Result<(), super::super::
     buf.extend_from_slice(privs.as_bytes());
     buf.extend_from_slice(b" ON ");
     push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" TO ");
+    push_identifier(buf, role);
+    Ok(())
+}
+
+/// Encode REVOKE privileges ON object FROM role.
+pub fn encode_revoke(cmd: &Qail, buf: &mut BytesMut) -> Result<(), super::super::EncodeError> {
+    let Some(role) = cmd.payload.as_deref() else {
+        return Err(super::super::EncodeError::UnsupportedAction(Action::Revoke));
+    };
+
+    let privs = privileges_to_sql(&cmd.columns)?;
+    if cmd.table.trim().is_empty() || role.trim().is_empty() {
+        return Err(super::super::EncodeError::UnsupportedAction(Action::Revoke));
+    }
+
+    buf.extend_from_slice(b"REVOKE ");
+    buf.extend_from_slice(privs.as_bytes());
+    buf.extend_from_slice(b" ON ");
+    push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" FROM ");
+    push_identifier(buf, role);
+    Ok(())
+}
+
+fn privilege_to_sql(privilege: &str) -> Option<&'static str> {
+    match privilege.trim().to_ascii_uppercase().as_str() {
+        "SELECT" => Some("SELECT"),
+        "INSERT" => Some("INSERT"),
+        "UPDATE" => Some("UPDATE"),
+        "DELETE" => Some("DELETE"),
+        "TRUNCATE" => Some("TRUNCATE"),
+        "REFERENCES" => Some("REFERENCES"),
+        "TRIGGER" => Some("TRIGGER"),
+        "USAGE" => Some("USAGE"),
+        "CREATE" => Some("CREATE"),
+        "CONNECT" => Some("CONNECT"),
+        "TEMP" | "TEMPORARY" => Some("TEMPORARY"),
+        "EXECUTE" => Some("EXECUTE"),
+        "ALL" | "ALL PRIVILEGES" => Some("ALL PRIVILEGES"),
+        _ => None,
+    }
+}
+
+fn privileges_to_sql(columns: &[Expr]) -> Result<String, crate::protocol::EncodeError> {
+    if columns.is_empty() {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "privilege list cannot be empty".to_string(),
+        ));
+    }
+
+    let mut privileges = Vec::with_capacity(columns.len());
+    for column in columns {
+        match column {
+            Expr::Named(privilege) => {
+                let Some(sql) = privilege_to_sql(privilege) else {
+                    return Err(crate::protocol::EncodeError::InvalidAst(format!(
+                        "invalid privilege: {privilege:?}"
+                    )));
+                };
+                privileges.push(sql);
+            }
+            _ => {
+                return Err(crate::protocol::EncodeError::InvalidAst(
+                    "privileges must be named expressions".to_string(),
+                ));
+            }
+        }
+    }
+
+    Ok(privileges.join(", "))
+}
+
+/// Encode CREATE POLICY statement.
+pub fn encode_create_policy(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), super::super::EncodeError> {
+    let Some(policy) = &cmd.policy_def else {
+        return Err(super::super::EncodeError::UnsupportedAction(
+            Action::CreatePolicy,
+        ));
+    };
+
+    buf.extend_from_slice(b"CREATE POLICY ");
+    push_identifier(buf, &policy.name);
+    buf.extend_from_slice(b" ON ");
+    push_identifier(buf, &policy.table);
+
+    if policy.permissiveness == PolicyPermissiveness::Restrictive {
+        buf.extend_from_slice(b" AS RESTRICTIVE");
+    }
+
+    let target = match policy.target {
+        PolicyTarget::All => "ALL",
+        PolicyTarget::Select => "SELECT",
+        PolicyTarget::Insert => "INSERT",
+        PolicyTarget::Update => "UPDATE",
+        PolicyTarget::Delete => "DELETE",
+    };
+    buf.extend_from_slice(b" FOR ");
+    buf.extend_from_slice(target.as_bytes());
+
+    policy
+        .validate_roles()
+        .map_err(crate::protocol::EncodeError::InvalidAst)?;
+    if let Some(role) = &policy.role {
+        buf.extend_from_slice(b" TO ");
+        push_identifier(buf, role);
+        for role in &policy.additional_roles {
+            buf.extend_from_slice(b", ");
+            push_identifier(buf, role);
+        }
+    }
+
+    if let Some(expr) = &policy.using {
+        let expr = checked_sql_expr_fragment(&expr.to_string(), "policy expression")?;
+        buf.extend_from_slice(b" USING (");
+        buf.extend_from_slice(expr.as_bytes());
+        buf.extend_from_slice(b")");
+    }
+    if let Some(expr) = &policy.with_check {
+        let expr = checked_sql_expr_fragment(&expr.to_string(), "policy expression")?;
+        buf.extend_from_slice(b" WITH CHECK (");
+        buf.extend_from_slice(expr.as_bytes());
+        buf.extend_from_slice(b")");
+    }
+
+    Ok(())
+}
+
+/// Encode DROP POLICY statement.
+///
+/// Expects table in `cmd.table` and policy name in `cmd.payload` (or `cmd.policy_def`).
+pub fn encode_drop_policy(cmd: &Qail, buf: &mut BytesMut) -> Result<(), super::super::EncodeError> {
+    let (policy_name, table_name) = if let Some(policy) = &cmd.policy_def {
+        (policy.name.as_str(), policy.table.as_str())
+    } else if let Some(name) = cmd.payload.as_deref() {
+        (name, cmd.table.as_str())
+    } else {
+        return Err(super::super::EncodeError::UnsupportedAction(
+            Action::DropPolicy,
+        ));
+    };
+
+    if policy_name.trim().is_empty() || table_name.trim().is_empty() {
+        return Err(super::super::EncodeError::UnsupportedAction(
+            Action::DropPolicy,
+        ));
+    }
+
+    buf.extend_from_slice(b"DROP POLICY IF EXISTS ");
+    push_identifier(buf, policy_name);
+    buf.extend_from_slice(b" ON ");
+    push_identifier(buf, table_name);
+    Ok(())
+}
+
+/// Encode CREATE FUNCTION statement.
+pub fn encode_create_function(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), super::super::EncodeError> {
+    let Some(func) = &cmd.function_def else {
+        return Err(super::super::EncodeError::UnsupportedAction(
+            Action::CreateFunction,
+        ));
+    };
+
+    let lang = func.language.as_deref().unwrap_or("plpgsql");
+    let args = function_args_to_sql(&func.args)?;
+    if !is_safe_sql_type_fragment(&func.returns) {
+        return Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "invalid function return type: {:?}",
+            func.returns
+        )));
+    }
+    buf.extend_from_slice(b"CREATE OR REPLACE FUNCTION ");
+    push_identifier(buf, &func.name);
+    buf.extend_from_slice(b"(");
+    buf.extend_from_slice(args.as_bytes());
+    buf.extend_from_slice(b") RETURNS ");
+    buf.extend_from_slice(func.returns.trim().as_bytes());
+    buf.extend_from_slice(b" LANGUAGE ");
+    buf.extend_from_slice(escape_identifier(lang).as_bytes());
+    if let Some(volatility) = &func.volatility
+        && !volatility.trim().is_empty()
+    {
+        let Some(volatility) = volatility_to_sql(volatility) else {
+            return Err(crate::protocol::EncodeError::InvalidAst(format!(
+                "invalid function volatility: {volatility:?}"
+            )));
+        };
+        buf.extend_from_slice(b" ");
+        buf.extend_from_slice(volatility.as_bytes());
+    }
+    let options = qail_core::transpiler::ddl::function_options_sql(&func.options)
+        .map_err(crate::protocol::EncodeError::InvalidAst)?;
+    buf.extend_from_slice(options.as_bytes());
+    buf.extend_from_slice(b" AS ");
+    buf.extend_from_slice(dollar_quote_block(&func.body).as_bytes());
+    Ok(())
+}
+
+/// Encode DROP FUNCTION statement.
+pub fn encode_drop_function(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"DROP FUNCTION IF EXISTS ");
+    if let Some(signature) = &cmd.payload {
+        buf.extend_from_slice(function_signature_to_sql(signature).as_bytes());
+    } else {
+        push_identifier(buf, &cmd.table);
+        buf.extend_from_slice(b"()");
+    }
+}
+
+/// Encode CREATE TRIGGER statement.
+pub fn encode_create_trigger(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), super::super::EncodeError> {
+    let Some(trig) = &cmd.trigger_def else {
+        return Err(super::super::EncodeError::UnsupportedAction(
+            Action::CreateTrigger,
+        ));
+    };
+
+    let timing = match trig.timing {
+        TriggerTiming::Before => "BEFORE",
+        TriggerTiming::After => "AFTER",
+        TriggerTiming::InsteadOf => "INSTEAD OF",
+    };
+

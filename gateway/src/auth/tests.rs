@@ -716,3 +716,123 @@ fn detect_jwt_algorithm_malformed() {
 
 #[test]
 fn detect_jwt_algorithm_rejects_oversized_header_segment() {
+    let token = format!(
+        "{}.payload.sig",
+        "a".repeat(jwt::MAX_JWT_HEADER_B64_BYTES + 1)
+    );
+    assert_eq!(detect_jwt_algorithm(&token), None);
+}
+
+#[test]
+fn lowercase_bearer_enters_jwt_path() {
+    // "bearer" (lowercase) must NOT silently fall through to anonymous
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "bearer some.jwt.token".parse().unwrap());
+
+    let auth = extract_auth_from_headers_with_jwks(&headers, None, &[]);
+    assert!(
+        auth.is_denied(),
+        "lowercase 'bearer' must enter JWT path and deny (no config), got: {:?}",
+        auth
+    );
+}
+
+#[test]
+fn uppercase_bearer_enters_jwt_path() {
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "BEARER some.jwt.token".parse().unwrap());
+
+    let auth = extract_auth_from_headers_with_jwks(&headers, None, &[]);
+    assert!(
+        auth.is_denied(),
+        "uppercase 'BEARER' must enter JWT path and deny (no config), got: {:?}",
+        auth
+    );
+}
+
+#[test]
+fn parse_allowed_algorithms_case_insensitive_dedup() {
+    let parsed = parse_allowed_algorithms(&[
+        " rs256 ".to_string(),
+        "HS256".to_string(),
+        "Rs256".to_string(),
+    ])
+    .unwrap();
+    assert_eq!(parsed, vec![Algorithm::RS256, Algorithm::HS256]);
+}
+
+#[test]
+fn parse_allowed_algorithms_rejects_unknown() {
+    let err = parse_allowed_algorithms(&["FOO256".to_string()]).unwrap_err();
+    assert!(err.to_string().contains("Unsupported JWT algorithm"));
+}
+
+// ══════════════════════════════════════════════════════════════════
+// Tenant impersonation tests
+// ══════════════════════════════════════════════════════════════════
+
+#[test]
+fn impersonation_downgrades_administrator_role() {
+    // Simulate what extract_auth_for_state does for impersonation
+    let mut auth = AuthContext {
+        user_id: "master-user".to_string(),
+        role: "administrator".to_string(),
+        tenant_id: None,
+        claims: platform_admin_claims(),
+    };
+
+    // Apply impersonation logic (same as in extract_auth_for_state)
+    let target_tenant = "tenant-abc-123";
+    assert!(auth.is_platform_admin());
+    auth.tenant_id = Some(target_tenant.to_string());
+    auth.role = "operator".to_string();
+
+    // After impersonation: tenant_id is set, role is downgraded
+    assert_eq!(auth.tenant_id, Some("tenant-abc-123".to_string()));
+    assert_eq!(auth.role, "operator");
+
+    // RLS must NOT bypass
+    let rls = auth.to_rls_context();
+    assert!(
+        !rls.bypasses_rls(),
+        "Impersonated admin must NOT bypass RLS"
+    );
+    assert_eq!(rls.tenant_id, "tenant-abc-123");
+}
+
+#[test]
+fn impersonation_ignored_for_non_administrator() {
+    // Non-administrator roles must not be able to impersonate
+    let auth = AuthContext {
+        user_id: "tenant-user".to_string(),
+        role: "super_admin".to_string(),
+        tenant_id: Some("original-tenant".to_string()),
+        claims: HashMap::new(),
+    };
+
+    // Apply same check — should NOT match
+    assert!(
+        !auth.is_platform_admin(),
+        "super_admin is NOT platform admin"
+    );
+
+    // tenant_id should remain unchanged
+    assert_eq!(auth.tenant_id, Some("original-tenant".to_string()));
+    assert_eq!(auth.role, "super_admin");
+}
+
+#[test]
+fn impersonation_ignored_for_tenant_scoped_administrator() {
+    // Tenant-scoped "administrator" is not platform admin and must not impersonate.
+    let auth = AuthContext {
+        user_id: "tenant-admin".to_string(),
+        role: "administrator".to_string(),
+        tenant_id: Some("tenant-origin".to_string()),
+        claims: HashMap::new(),
+    };
+
+    assert!(
+        !auth.is_platform_admin(),
+        "tenant-scoped administrator must not impersonate"
+    );
+}
