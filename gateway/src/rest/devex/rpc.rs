@@ -370,3 +370,96 @@ mod tests {
 
     #[test]
     fn normalize_contract_arg_types_rejects_malformed_or_mismatched_metadata() {
+        let err = normalize_contract_arg_types("not-json", 1).unwrap_err();
+        assert_internal_error(err);
+
+        let err = normalize_contract_arg_types(r#"["text"]"#, 2).unwrap_err();
+        assert_internal_error(err);
+    }
+
+    #[test]
+    fn rpc_contract_from_row_accepts_complete_metadata() {
+        let contract = rpc_contract_from_row(&valid_rpc_contract_row(), &rpc_allow_list())
+            .unwrap()
+            .unwrap();
+        assert_eq!(contract["name"], "api.search_orders");
+        assert_eq!(contract["total_args"], 2);
+        assert_eq!(contract["required_args"], 1);
+        assert_eq!(contract["args"][0]["type"], "text");
+        assert_eq!(contract["args"][1]["type"], "integer");
+    }
+
+    #[test]
+    fn rpc_contract_from_row_rejects_bad_required_metadata() {
+        let mut row = valid_rpc_contract_row();
+        row.columns[2] = Some(b"nope".to_vec());
+        let err = rpc_contract_from_row(&row, &rpc_allow_list()).unwrap_err();
+        assert_internal_error(err);
+
+        let mut row = valid_rpc_contract_row();
+        row.columns[3] = Some(b"3".to_vec());
+        let err = rpc_contract_from_row(&row, &rpc_allow_list()).unwrap_err();
+        assert_internal_error(err);
+    }
+
+    #[test]
+    fn rpc_contract_from_row_rejects_arg_metadata_drift() {
+        let mut row = valid_rpc_contract_row();
+        row.columns[5] = Some(b"not-json".to_vec());
+        let err = rpc_contract_from_row(&row, &rpc_allow_list()).unwrap_err();
+        assert_eq!(err.code, "INTERNAL_ERROR");
+
+        let mut row = valid_rpc_contract_row();
+        row.columns[7] = Some(br#"["text"]"#.to_vec());
+        let err = rpc_contract_from_row(&row, &rpc_allow_list()).unwrap_err();
+        assert_internal_error(err);
+    }
+
+    #[test]
+    fn rpc_contract_allow_list_names_filters_and_normalizes_config_values() {
+        let allow_list = HashSet::from([
+            "API.Search_Orders".to_string(),
+            "bad-name.fn".to_string(),
+            "api.search_orders".to_string(),
+        ]);
+
+        assert_eq!(
+            rpc_contract_allow_list_names(&allow_list),
+            vec!["api.search_orders".to_string()]
+        );
+    }
+
+    #[test]
+    fn rpc_contract_catalog_limit_scales_with_allow_list_size() {
+        assert_eq!(rpc_contract_catalog_row_limit(1), 5_000);
+        assert_eq!(rpc_contract_catalog_row_limit(400), 6_400);
+        assert_eq!(rpc_contract_catalog_row_limit(10_000), 50_000);
+    }
+
+    #[test]
+    fn rpc_contract_catalog_query_filters_to_allow_list_before_row_cap() {
+        let query = rpc_contract_catalog_query(&[
+            "api.search_orders".to_string(),
+            "public.reprice".to_string(),
+        ]);
+
+        assert_eq!(
+            query.params[0].as_deref(),
+            Some(br#"{"api.search_orders","public.reprice"}"#.as_slice())
+        );
+        assert_eq!(query.params[1].as_deref(), Some(b"5000".as_slice()));
+        assert!(
+            query
+                .sql
+                .contains("LOWER(n.nspname::text || '.' || p.proname::text) = ANY($1::text[])")
+        );
+        assert!(query.sql.contains("LIMIT $2::int8"));
+    }
+
+    #[test]
+    fn minimum_required_rpc_args_treats_variadic_tail_as_optional() {
+        assert_eq!(minimum_required_rpc_args(1, 0, true), 0);
+        assert_eq!(minimum_required_rpc_args(2, 0, true), 1);
+        assert_eq!(minimum_required_rpc_args(2, 1, true), 1);
+    }
+}
