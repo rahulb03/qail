@@ -598,3 +598,123 @@ fn build_filter(cmd: &Qail) -> Result<String, String> {
                             json_string(col_str),
                             json_string(value)
                         )
+                    }
+                    Operator::NotLike => {
+                        let Value::String(value) = &cond.value else {
+                            return Err("Qdrant text filters require a string value".to_string());
+                        };
+                        if value.trim().is_empty() {
+                            return Err("Qdrant text filter value cannot be empty".to_string());
+                        }
+                        negated_qdrant_clause(format!(
+                            "{{ \"key\": {}, \"match\": {{ \"text\": {} }} }}",
+                            json_string(col_str),
+                            json_string(value)
+                        ))
+                    }
+                    _ => return Err(format!("unsupported Qdrant filter operator {:?}", cond.op)),
+                };
+                cage_clauses.push(clause);
+            }
+
+            if cage_clauses.is_empty() {
+                continue;
+            }
+
+            match cage.logical_op {
+                LogicalOp::And => musts.extend(cage_clauses),
+                LogicalOp::Or => should_groups.push(cage_clauses),
+            }
+        }
+    }
+
+    for mut group in should_groups {
+        if group.len() == 1 {
+            musts.push(group.remove(0));
+        } else {
+            musts.push(format!("{{ \"should\": [{}] }}", group.join(", ")));
+        }
+    }
+
+    if musts.is_empty() {
+        return Ok(String::new());
+    }
+
+    let mut parts = Vec::new();
+    if !musts.is_empty() {
+        parts.push(format!("\"must\": [{}]", musts.join(", ")));
+    }
+    Ok(format!("{{ {} }}", parts.join(", ")))
+}
+
+fn negated_qdrant_clause(clause: String) -> String {
+    format!("{{ \"must_not\": [{clause}] }}")
+}
+
+fn filter_match_value_to_json(v: &Value) -> Result<String, String> {
+    match v {
+        Value::String(s) => Ok(json_string(s)),
+        Value::Uuid(u) => Ok(json_string(&u.to_string())),
+        Value::Int(n) => Ok(n.to_string()),
+        Value::Bool(b) => Ok(b.to_string()),
+        Value::Null | Value::NullUuid => {
+            Err("Qdrant equality filters cannot match null; use IS NULL".to_string())
+        }
+        other => Err(format!(
+            "Qdrant equality filters support only string, UUID, integer, or bool values, got {other}"
+        )),
+    }
+}
+
+fn filter_array_values_to_json(v: &Value) -> Result<String, String> {
+    let Value::Array(values) = v else {
+        return Err("Qdrant IN filters require an array value".to_string());
+    };
+    if values.is_empty() {
+        return Err("Qdrant IN filters require at least one value".to_string());
+    }
+    if values
+        .iter()
+        .all(|value| matches!(value, Value::String(_) | Value::Uuid(_)))
+    {
+        let values = values
+            .iter()
+            .map(|value| match value {
+                Value::String(value) => Ok(json_string(value)),
+                Value::Uuid(value) => Ok(json_string(&value.to_string())),
+                _ => unreachable!("checked by all()"),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        return Ok(values.join(", "));
+    }
+    if values.iter().all(|value| matches!(value, Value::Int(_))) {
+        let values = values
+            .iter()
+            .map(|value| match value {
+                Value::Int(value) => Ok(value.to_string()),
+                _ => unreachable!("checked by all()"),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        return Ok(values.join(", "));
+    }
+    Err(
+        "Qdrant IN filters support only a non-empty homogeneous string/UUID or integer array"
+            .to_string(),
+    )
+}
+
+fn value_to_json(v: &Value) -> Result<String, String> {
+    match v {
+        Value::Null | Value::NullUuid => Ok("null".to_string()),
+        Value::String(s) => Ok(json_string(s)),
+        Value::Int(n) => Ok(n.to_string()),
+        Value::Float(n) if n.is_finite() => Ok(n.to_string()),
+        Value::Float(_) => Err("non-finite floats cannot be encoded as Qdrant JSON".to_string()),
+        Value::Bool(b) => Ok(b.to_string()),
+        Value::Uuid(u) => Ok(json_string(&u.to_string())),
+        Value::Timestamp(ts) => Ok(json_string(ts)),
+        Value::Array(arr) => {
+            let elems: Result<Vec<String>, String> = arr.iter().map(value_to_json).collect();
+            Ok(format!("[{}]", elems?.join(", ")))
+        }
+        Value::Vector(values) => {

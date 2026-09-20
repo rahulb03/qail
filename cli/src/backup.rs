@@ -333,3 +333,115 @@ pub fn display_impact(impacts: &[MigrationImpact]) {
                 op_colored,
                 impact.table.cyan(),
                 impact.rows_affected.to_string().red().bold()
+            );
+        }
+
+        total_rows += impact.rows_affected;
+    }
+
+    println!("{}", "━".repeat(40).dimmed());
+    println!(
+        "  Total: {} records at risk",
+        total_rows.to_string().red().bold()
+    );
+    println!();
+}
+
+fn extract_named_columns(columns: &[Expr]) -> Vec<String> {
+    columns
+        .iter()
+        .filter_map(|expr| match expr {
+            Expr::Named(name) => Some(name.trim().to_string()),
+            Expr::Def { name, .. } => Some(name.trim().to_string()),
+            _ => None,
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn columns_requiring_snapshot(impact: &MigrationImpact) -> &[String] {
+    if !impact.dropped_columns.is_empty() {
+        &impact.dropped_columns
+    } else {
+        &impact.affected_columns
+    }
+}
+
+fn snapshot_label(impact: &MigrationImpact, columns: &[String]) -> String {
+    if columns.is_empty() {
+        impact.table.clone()
+    } else {
+        format!("{}.{}", impact.table, columns.join(","))
+    }
+}
+
+/// User choice for migration
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MigrationChoice {
+    Proceed,
+    BackupToFile,
+    BackupToDatabase,
+    Cancel,
+}
+
+/// Prompt user for migration choice
+pub fn prompt_migration_choice() -> MigrationChoice {
+    println!("Choose an option:");
+    println!("  {} Proceed (I have my own backup)", "[1]".cyan());
+    println!("  {} Backup to files (_qail_snapshots/)", "[2]".green());
+    println!(
+        "  {} Backup to database (with rollback support)",
+        "[3]".green().bold()
+    );
+    println!("  {} Cancel migration", "[4]".red());
+    print!("> ");
+
+    // Flush stdout
+    use std::io::Write;
+    std::io::stdout().flush().ok();
+
+    let mut input = String::new();
+    if std::io::stdin().read_line(&mut input).is_ok() {
+        match input.trim() {
+            "1" => return MigrationChoice::Proceed,
+            "2" => return MigrationChoice::BackupToFile,
+            "3" => return MigrationChoice::BackupToDatabase,
+            "4" | "" => return MigrationChoice::Cancel,
+            _ => {}
+        }
+    }
+
+    MigrationChoice::Cancel
+}
+
+/// Create snapshot directory
+fn ensure_snapshot_dir() -> Result<PathBuf> {
+    let dir = PathBuf::from("_qail_snapshots");
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir)?;
+    }
+    Ok(dir)
+}
+
+/// Backup a table to CSV file using COPY protocol (AST-native)
+pub async fn backup_table(driver: &mut PgDriver, table: &str) -> Result<PathBuf> {
+    let snapshot_dir = ensure_snapshot_dir()?;
+    let timestamp = crate::time::timestamp_filename();
+    let table_name = snapshot_filename_component(table);
+    let filename = format!("{}_{}.csv", timestamp, table_name);
+    let path = snapshot_dir.join(&filename);
+
+    // Use fetch_all for backup
+    let cmd = Qail::get(table);
+
+    let rows = driver
+        .fetch_all(&cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to export table {}: {}", table, e))?;
+
+    // Write to file as TSV
+    let mut content = String::new();
+    for row in rows {
+        if !row.columns.is_empty() {
+            content.push_str(&backup_row_tsv(&row, row.columns.len()));
+            content.push('\n');

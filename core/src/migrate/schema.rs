@@ -2354,3 +2354,396 @@ fn check_expr_str(expr: &CheckExpr) -> String {
         CheckExpr::Between { column, low, high } => format!("{} between {} {}", column, low, high),
         CheckExpr::In { column, values } => format!(
             "{} in [{}]",
+            column,
+            values
+                .iter()
+                .map(|value| format_check_in_value(value))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        CheckExpr::InIntegers { column, values } => format!(
+            "{} = ANY (ARRAY[{}])",
+            column,
+            values
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        CheckExpr::CompareColumns {
+            left_column,
+            op,
+            right_column,
+        } => format!("{} {} {}", left_column, op.as_sql_str(), right_column),
+        CheckExpr::TextCompare { column, op, value } => {
+            format!(
+                "{} {} {}",
+                column,
+                op.as_sql_str(),
+                format_sql_text_literal(value)
+            )
+        }
+        CheckExpr::CompareColumnToCoalesce {
+            left_column,
+            op,
+            coalesce_column,
+            fallback,
+            fallback_cast,
+        } => format!(
+            "{} {} COALESCE({}, {})",
+            left_column,
+            op.as_sql_str(),
+            coalesce_column,
+            format_sql_text_literal_with_cast(fallback, fallback_cast)
+        ),
+        CheckExpr::LowerTrimEquals { column } => format!("{column} = lower(btrim({column}))"),
+        CheckExpr::Regex { column, pattern } => {
+            format!("{} ~ {}", column, format_sql_text_literal(pattern))
+        }
+        CheckExpr::MaxLength { column, max } => format!("length({}) <= {}", column, max),
+        CheckExpr::MinLength { column, min } => format!("length({}) >= {}", column, min),
+        CheckExpr::NotNull { column } => format!("{} not_null", column),
+        CheckExpr::And(l, r) => format!(
+            "{} and {}",
+            check_operand_str(l, Some(BoolOp::And)),
+            check_operand_str(r, Some(BoolOp::And))
+        ),
+        CheckExpr::Or(l, r) => format!(
+            "{} or {}",
+            check_operand_str(l, Some(BoolOp::Or)),
+            check_operand_str(r, Some(BoolOp::Or))
+        ),
+        CheckExpr::Not(e) => format!("not {}", check_operand_str(e, None)),
+        CheckExpr::Sql(sql) => sql.clone(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoolOp {
+    And,
+    Or,
+}
+
+/// One operand of `and` / `or` (`parent`) or of `not` (`None`), grouped unless
+/// it is a leaf or the same operator. Mixed operators are always grouped:
+/// SQL binds `and` tighter than `or`, and qail 3.0.2 and earlier split on
+/// `and` first, so ungrouped text meant different things to the two readers.
+fn check_operand_str(expr: &CheckExpr, parent: Option<BoolOp>) -> String {
+    let grouped = match expr {
+        CheckExpr::And(..) => parent != Some(BoolOp::And),
+        CheckExpr::Or(..) => parent != Some(BoolOp::Or),
+        CheckExpr::Sql(sql) => crate::migrate::parser::has_top_level_bool_operator(sql),
+        _ => false,
+    };
+    let text = check_expr_str(expr);
+    if grouped { format!("({text})") } else { text }
+}
+
+fn format_enum_value(value: &str) -> String {
+    format_qail_value_token(value, &['{', '}'])
+}
+
+fn dollar_quote_qail_body(body: &str) -> String {
+    let delimiter = if !body.contains("$$") {
+        "$$".to_string()
+    } else {
+        let mut idx = 0usize;
+        loop {
+            let candidate = if idx == 0 {
+                "$qail$".to_string()
+            } else {
+                format!("$qail{idx}$")
+            };
+            if !body.contains(&candidate) {
+                break candidate;
+            }
+            idx = idx.saturating_add(1);
+        }
+    };
+
+    format!("{delimiter}\n{body}\n{delimiter}")
+}
+
+/// Policy role token: bare when it is a plain lowercase identifier, otherwise
+/// double-quoted so a name containing `,` or spaces stays one role.
+fn format_policy_role(role: &str) -> String {
+    let plain = role
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && role
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if plain {
+        role.to_string()
+    } else {
+        quote_qail_string(role)
+    }
+}
+
+/// Serialize a `Schema` back to a QAIL-format string.
+pub fn to_qail_string(schema: &Schema) -> String {
+    let mut output = String::new();
+    output.push_str("# QAIL Schema\n\n");
+
+    // Objects the pull saw but cannot model. Kept first so a reader sees them;
+    // strict apply and checked diff refuse the schema while any remain.
+    for item in &schema.unsupported {
+        output.push_str(&format!("unsupported {}\n", quote_qail_string(item)));
+    }
+    if !schema.unsupported.is_empty() {
+        output.push('\n');
+    }
+
+    // Extensions first (must be created before any DDL)
+    for ext in &schema.extensions {
+        let mut line = format!("extension {}", quote_qail_string(&ext.name));
+        if let Some(ref s) = ext.schema {
+            line.push_str(&format!(" schema {}", quote_qail_string(s)));
+        }
+        if let Some(ref v) = ext.version {
+            line.push_str(&format!(" version {}", quote_qail_string(v)));
+        }
+        output.push_str(&line);
+        output.push('\n');
+    }
+    if !schema.extensions.is_empty() {
+        output.push('\n');
+    }
+
+    // Enums (CREATE TYPE ... AS ENUM, must precede tables)
+    for enum_type in &schema.enums {
+        let values = enum_type
+            .values
+            .iter()
+            .map(|v| format_enum_value(v))
+            .collect::<Vec<_>>()
+            .join(", ");
+        output.push_str(&format!("enum {} {{ {} }}\n", enum_type.name, values));
+    }
+    if !schema.enums.is_empty() {
+        output.push('\n');
+    }
+
+    // Sequences (before tables, since columns may reference them)
+    for seq in &schema.sequences {
+        if seq.data_type.is_some()
+            || seq.start.is_some()
+            || seq.increment.is_some()
+            || seq.min_value.is_some()
+            || seq.max_value.is_some()
+            || seq.cache.is_some()
+            || seq.cycle
+            || seq.owned_by.is_some()
+        {
+            let mut opts = Vec::new();
+            if let Some(data_type) = &seq.data_type {
+                opts.push(format!("as {}", data_type));
+            }
+            if let Some(v) = seq.start {
+                opts.push(format!("start {}", v));
+            }
+            if let Some(v) = seq.increment {
+                opts.push(format!("increment {}", v));
+            }
+            if let Some(v) = seq.min_value {
+                opts.push(format!("minvalue {}", v));
+            }
+            if let Some(v) = seq.max_value {
+                opts.push(format!("maxvalue {}", v));
+            }
+            if let Some(v) = seq.cache {
+                opts.push(format!("cache {}", v));
+            }
+            if seq.cycle {
+                opts.push("cycle".to_string());
+            }
+            if let Some(ref o) = seq.owned_by {
+                opts.push(format!("owned_by {}", o));
+            }
+            output.push_str(&format!("sequence {} {{ {} }}\n", seq.name, opts.join(" ")));
+        } else {
+            output.push_str(&format!("sequence {}\n", seq.name));
+        }
+    }
+    if !schema.sequences.is_empty() {
+        output.push('\n');
+    }
+
+    let mut table_names: Vec<&String> = schema.tables.keys().collect();
+    table_names.sort();
+    for table_name in table_names {
+        let table = &schema.tables[table_name];
+        output.push_str(&format!("table {} {{\n", table.name));
+        for col in &table.columns {
+            let mut constraints: Vec<String> = Vec::new();
+            if let Some(collation) = &col.collation {
+                constraints.push(format!("collate {}", quote_qail_string(collation)));
+            }
+            if col.primary_key {
+                constraints.push("primary_key".to_string());
+            }
+            if !col.nullable && !col.primary_key {
+                constraints.push("not_null".to_string());
+            }
+            if col.unique {
+                constraints.push("unique".to_string());
+            }
+            if let Some(def) = &col.default {
+                constraints.push(format!("default {}", def));
+            }
+            if let Some(generated) = &col.generated {
+                let identity_opts = identity_options_qail(&col.identity_options);
+                match generated {
+                    Generated::AlwaysStored(expr) => {
+                        constraints.push(format!("generated_stored({})", expr));
+                    }
+                    Generated::AlwaysVirtual(expr) => {
+                        constraints.push(format!("generated_virtual({})", expr));
+                    }
+                    Generated::AlwaysIdentity => {
+                        constraints.push(format!("generated_identity{identity_opts}"));
+                    }
+                    Generated::ByDefaultIdentity => {
+                        constraints.push(format!("generated_by_default_identity{identity_opts}"));
+                    }
+                }
+            }
+            if let Some(ref fk) = col.foreign_key {
+                let mut fk_str = format!("references {}({})", fk.table, fk.column);
+                if fk.options.match_full {
+                    fk_str.push_str(" match_full");
+                }
+                if fk.on_delete != FkAction::NoAction {
+                    fk_str.push_str(&format!(
+                        " on_delete {}",
+                        fk_on_delete_qail(&fk.on_delete, &fk.options)
+                    ));
+                }
+                if fk.on_update != FkAction::NoAction {
+                    fk_str.push_str(&format!(" on_update {}", fk_action_str(&fk.on_update)));
+                }
+                match &fk.deferrable {
+                    Deferrable::Deferrable => fk_str.push_str(" deferrable"),
+                    Deferrable::InitiallyDeferred => fk_str.push_str(" initially_deferred"),
+                    Deferrable::InitiallyImmediate => fk_str.push_str(" initially_immediate"),
+                    Deferrable::NotDeferrable => {} // default, omit
+                }
+                fk_str.push_str(&constraint_state_qail(
+                    fk.options.not_valid,
+                    fk.options.not_enforced,
+                ));
+                constraints.push(fk_str);
+            }
+            for check in col.checks() {
+                constraints.push(format!("check({})", check_expr_str(&check.expr)));
+                if let Some(name) = &check.name {
+                    constraints.push(format!("check_name {}", name));
+                }
+                let state = constraint_state_qail(check.not_valid, check.not_enforced);
+                if !state.is_empty() {
+                    constraints.push(state.trim_start().to_string());
+                }
+            }
+
+            let constraint_str = if constraints.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", constraints.join(" "))
+            };
+
+            output.push_str(&format!(
+                "  {} {}{}\n",
+                col.name,
+                col.data_type.to_pg_type(),
+                constraint_str
+            ));
+        }
+        // PostgreSQL 18 temporal keys
+        for key in &table.temporal_keys {
+            let mut key_line = format!(
+                "  {} ({}{} without_overlaps)",
+                if key.primary { "primary_key" } else { "unique" },
+                key.columns
+                    .iter()
+                    .map(|column| format!("{column}, "))
+                    .collect::<String>(),
+                key.period
+            );
+            if let Some(name) = &key.name {
+                key_line.push_str(&format!(" constraint {}", name));
+            }
+            key_line.push('\n');
+            output.push_str(&key_line);
+        }
+        // Multi-column foreign keys
+        for fk in &table.multi_column_fks {
+            let mut fk_line = format!(
+                "  foreign_key ({}) references {}({})\n",
+                fk_columns_qail(&fk.columns, fk.period),
+                fk.ref_table,
+                fk_columns_qail(&fk.ref_columns, fk.period)
+            );
+            if fk.name.is_some()
+                || fk.on_delete != FkAction::NoAction
+                || fk.on_update != FkAction::NoAction
+                || fk.deferrable != Deferrable::NotDeferrable
+                || !fk.options.is_default()
+            {
+                fk_line.pop();
+                if let Some(name) = &fk.name {
+                    fk_line.push_str(&format!(" constraint {}", name));
+                }
+                if fk.options.match_full {
+                    fk_line.push_str(" match_full");
+                }
+                if fk.on_delete != FkAction::NoAction {
+                    fk_line.push_str(&format!(
+                        " on_delete {}",
+                        fk_on_delete_qail(&fk.on_delete, &fk.options)
+                    ));
+                }
+                if fk.on_update != FkAction::NoAction {
+                    fk_line.push_str(&format!(" on_update {}", fk_action_str(&fk.on_update)));
+                }
+                match &fk.deferrable {
+                    Deferrable::Deferrable => fk_line.push_str(" deferrable"),
+                    Deferrable::InitiallyDeferred => fk_line.push_str(" initially_deferred"),
+                    Deferrable::InitiallyImmediate => fk_line.push_str(" initially_immediate"),
+                    Deferrable::NotDeferrable => {}
+                }
+                fk_line.push_str(&constraint_state_qail(
+                    fk.options.not_valid,
+                    fk.options.not_enforced,
+                ));
+                fk_line.push('\n');
+            }
+            output.push_str(&fk_line);
+        }
+        for exclusion in &table.exclusions {
+            output.push_str(&format!(
+                "  exclusion {} {}\n",
+                exclusion.name, exclusion.definition
+            ));
+        }
+        // RLS directives
+        if table.enable_rls {
+            output.push_str("  enable_rls\n");
+        }
+        if table.force_rls {
+            output.push_str("  force_rls\n");
+        }
+        if let Some(owner) = &table.owner_column {
+            output.push_str(&format!("  owner {}\n", owner));
+        }
+        output.push_str("}\n\n");
+    }
+
+    for idx in &schema.indexes {
+        let unique = if idx.unique { "unique " } else { "" };
+        let concurrently = if idx.concurrently {
+            "concurrently "
+        } else {
+            ""
+        };
+        let cols = if !idx.expressions.is_empty() {
