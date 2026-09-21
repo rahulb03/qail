@@ -467,3 +467,120 @@ async fn test_merge_cte_query_source_and_returning_against_postgres() -> PgResul
                     .as_deref()
                     .expect("id")
                     .parse::<i32>()
+                    .expect("int id"),
+            )
+        })
+        .collect::<Vec<_>>();
+    returned.sort_by_key(|(_, id)| *id);
+
+    assert_eq!(
+        returned,
+        vec![("UPDATE".to_string(), 1), ("INSERT".to_string(), 2)]
+    );
+    assert_eq!(
+        rows_for(&mut driver, &target).await?,
+        vec![
+            (
+                1,
+                "new-a".to_string(),
+                "active".to_string(),
+                TENANT_A.to_string()
+            ),
+            (
+                2,
+                "insert-a".to_string(),
+                "active".to_string(),
+                TENANT_A.to_string()
+            ),
+        ]
+    );
+
+    drop_merge_tables(&mut driver, &target, &source).await
+}
+
+#[tokio::test]
+#[ignore = "Requires PostgreSQL 17+; run explicitly with QAIL_MERGE_DATABASE_URL"]
+async fn test_merge_complex_expressions_against_postgres() -> PgResult<()> {
+    let mut driver = connect().await?;
+    let target = test_table("qail_merge_expr_target");
+    let source = test_table("qail_merge_expr_source");
+    create_expression_merge_tables(&mut driver, &target, &source).await?;
+
+    driver
+        .execute_simple(&format!(
+            "INSERT INTO {target} (id, name, score, tier, status, profile, tenant_id) VALUES
+                (1, 'old-a', 10, 'silver', 'old', '{{\"external_id\":\"1\",\"tier\":\"silver\"}}', '{TENANT_A}')"
+        ))
+        .await?;
+    driver
+        .execute_simple(&format!(
+            "INSERT INTO {source} (external_id, name, score, profile, deleted_at, tenant_id) VALUES
+                ('1', 'new-a', 20, '{{\"tier\":\"gold\",\"active\":\"1\"}}', NULL, '{TENANT_A}'),
+                ('2', NULL, 5, '{{\"tier\":\"bronze\",\"active\":\"1\"}}', NULL, '{TENANT_A}'),
+                ('-1', 'ignored-a', 99, '{{\"tier\":\"gold\",\"active\":\"1\"}}', NULL, '{TENANT_A}')"
+        ))
+        .await?;
+
+    let cmd = Qail::merge_into(&target)
+        .target_alias("t")
+        .using_table_as(&source, "s")
+        .merge_on_condition(qail_core::ast::Condition {
+            left: Expr::Cast {
+                expr: Box::new(Expr::JsonAccess {
+                    column: "t.profile".to_string(),
+                    path_segments: vec![("external_id".into(), true)],
+                    alias: None,
+                }),
+                target_type: "integer".to_string(),
+                alias: None,
+            },
+            op: Operator::Eq,
+            value: qail_core::ast::Value::Expr(Box::new(Expr::Cast {
+                expr: Box::new(Expr::Named("s.external_id".to_string())),
+                target_type: "integer".to_string(),
+                alias: None,
+            })),
+            is_array_unnest: false,
+        })
+        .when_matched_update_if(
+            vec![
+                qail_core::ast::Condition {
+                    left: Expr::JsonAccess {
+                        column: "s.profile".to_string(),
+                        path_segments: vec![("tier".into(), true)],
+                        alias: None,
+                    },
+                    op: Operator::Eq,
+                    value: qail_core::ast::Value::String("gold".to_string()),
+                    is_array_unnest: false,
+                },
+                qail_core::ast::Condition {
+                    left: Expr::Named("s.score".to_string()),
+                    op: Operator::Gt,
+                    value: qail_core::ast::Value::Expr(Box::new(Expr::Binary {
+                        left: Box::new(Expr::Named("t.score".to_string())),
+                        op: qail_core::ast::BinaryOp::Add,
+                        right: Box::new(Expr::Literal(qail_core::ast::Value::Int(5))),
+                        alias: None,
+                    })),
+                    is_array_unnest: false,
+                },
+            ],
+            &[
+                (
+                    "name",
+                    Expr::FunctionCall {
+                        name: "coalesce".to_string(),
+                        args: vec![
+                            Expr::Named("s.name".to_string()),
+                            Expr::Named("t.name".to_string()),
+                        ],
+                        alias: None,
+                    },
+                ),
+                (
+                    "score",
+                    Expr::Binary {
+                        left: Box::new(Expr::Named("s.score".to_string())),
+                        op: qail_core::ast::BinaryOp::Add,
+                        right: Box::new(Expr::Literal(qail_core::ast::Value::Int(1))),

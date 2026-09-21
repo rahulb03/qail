@@ -637,3 +637,110 @@ foo."#;
         assert!(!rust_builder_context(
             src,
             Position {
+                line: 1,
+                character: 4,
+            }
+        ));
+    }
+
+    #[test]
+    fn rust_builder_context_ignores_qail_marker_inside_comment_only_context() {
+        let (src, position) = position_at_marker(
+            r#"// Qail::get("users")
+foo./*cursor*/"#,
+        );
+
+        assert!(!rust_builder_context(&src, position));
+    }
+
+    #[test]
+    fn rust_builder_context_ignores_qail_marker_inside_string_only_context() {
+        let (src, position) = position_at_marker(
+            r#"let _msg = "Qail::get(\"users\")"
+    ./*cursor*/"#,
+        );
+
+        assert!(!rust_builder_context(&src, position));
+    }
+
+    #[test]
+    fn rust_builder_context_ignores_boundaries_inside_string_literals() {
+        let (src, position) = position_at_marker(
+            r#"let _q = Qail::get("users")
+    .filter_cond("email = 'foo;bar' AND meta ? '{tier}'")
+    ./*cursor*/"#,
+        );
+
+        assert!(rust_builder_context(&src, position));
+    }
+
+    #[test]
+    fn rust_builder_context_ignores_boundaries_inside_comments() {
+        let (src, position) = position_at_marker(
+            r#"let _q = Qail::get("users") // comment with ; { }
+    /* block comment with ; { } */
+    ./*cursor*/"#,
+        );
+
+        assert!(rust_builder_context(&src, position));
+    }
+
+    #[test]
+    fn rust_builder_context_ignores_boundaries_inside_raw_strings() {
+        let (src, position) = position_at_marker(
+            r##"let _q = Qail::get("users")
+    .filter_cond(r#"payload @> '{"roles":["admin;root"]}'"#)
+    ./*cursor*/"##,
+        );
+
+        assert!(rust_builder_context(&src, position));
+    }
+
+    #[test]
+    fn rust_builder_context_ignores_boundaries_inside_character_literals() {
+        let (src, position) = position_at_marker(
+            r#"let _q = Qail::get("users")
+    .filter_cond(&format!("marker = {}", ';'))
+    ./*cursor*/"#,
+        );
+
+        assert!(rust_builder_context(&src, position));
+    }
+
+    #[test]
+    fn builder_completions_include_current_028_methods() {
+        let mut items = Vec::new();
+        push_builder_method_items(&mut items);
+        let labels = items
+            .into_iter()
+            .map(|item| item.label)
+            .collect::<HashSet<_>>();
+
+        for label in [
+            "Qail::search",
+            "Qail::explain_analyze",
+            "Qail::session_set",
+            ".join_on",
+            ".for_update_skip_locked",
+            ".on_conflict_update",
+            ".tablesample_bernoulli",
+            ".with_rls",
+        ] {
+            assert!(labels.contains(label), "missing completion: {label}");
+        }
+    }
+
+    #[test]
+    fn qail_text_completions_include_current_actions() {
+        let mut items = Vec::new();
+        push_qail_keyword_items(&mut items);
+        let labels = items
+            .into_iter()
+            .map(|item| item.label)
+            .collect::<HashSet<_>>();
+
+        for label in ["insert", "call", "session set", "begin"] {
+            assert!(labels.contains(label), "missing keyword: {label}");
+        }
+    }
+}

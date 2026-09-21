@@ -954,3 +954,123 @@ mod tests {
         assert_eq!(calls[0].binds.len(), 2);
     }
 
+    #[test]
+    fn ignores_bind_tokens_inside_comments_and_literals() {
+        let code = r#"
+            async fn test() {
+                let rows = query("SELECT * FROM users WHERE id = $1")
+                    // .bind(comment_id)
+                    .bind(user_id)
+                    .bind_note(".bind(fake_id)")
+                    .fetch_all(&pool)
+                    .await;
+            }
+        "#;
+
+        let calls = detect_query_calls(code);
+
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].binds, vec!["user_id"]);
+    }
+
+    #[test]
+    fn test_detect_execute_update_chain() {
+        let code = r#"
+            async fn test() {
+                let _ = query("UPDATE users SET active = true WHERE id = $1")
+                    .bind(user_id)
+                    .execute(&pool)
+                    .await;
+            }
+        "#;
+
+        let calls = detect_query_calls(code);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].sql_type, SqlType::Update);
+        assert_eq!(calls[0].fetch_method, FetchMethod::Execute);
+    }
+
+    #[test]
+    fn detects_fetch_method_with_turbofish() {
+        let code = r#"
+            async fn test() {
+                let rows = query_as::<_, User>("SELECT * FROM users")
+                    .fetch_all::<User>(&pool)
+                    .await;
+            }
+        "#;
+
+        let calls = detect_query_calls(code);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].fetch_method, FetchMethod::FetchAll);
+    }
+
+    #[test]
+    fn ignores_fetch_method_tokens_inside_bind_string() {
+        let code = r#"
+            async fn test() {
+                let rows = query("SELECT * FROM users")
+                    .bind(".fetch_one(")
+                    .fetch_all(&pool)
+                    .await;
+            }
+        "#;
+
+        let calls = detect_query_calls(code);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].fetch_method, FetchMethod::FetchAll);
+    }
+
+    #[test]
+    fn ignores_fetch_method_tokens_inside_comments() {
+        let code = r#"
+            async fn test() {
+                let rows = query("SELECT * FROM users")
+                    // .fetch_one(&pool)
+                    .fetch_all(&pool)
+                    .await;
+            }
+        "#;
+
+        let calls = detect_query_calls(code);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].fetch_method, FetchMethod::FetchAll);
+    }
+
+    #[test]
+    fn ignores_query_calls_inside_comments_and_literals() {
+        let code = r##"
+            async fn test() {
+                // query("SELECT * FROM comment_users").fetch_all(&pool).await;
+                /*
+                query("SELECT * FROM block_users")
+                    .fetch_all(&pool)
+                    .await;
+                */
+                let doc = "query(\"SELECT * FROM string_users\").fetch_all(&pool).await";
+                let raw = r#"query("SELECT * FROM raw_string_users").fetch_all(&pool).await"#;
+                let rows = query("SELECT * FROM users")
+                    .fetch_all(&pool)
+                    .await;
+            }
+        "##;
+
+        let calls = detect_query_calls(code);
+
+        assert_eq!(calls.len(), 1, "calls: {calls:?}");
+        assert_eq!(calls[0].sql, "SELECT * FROM users");
+    }
+
+    #[test]
+    fn ignores_non_awaited_query_chains() {
+        let code = r#"
+            async fn test() {
+                let q = query("SELECT 1").bind(id);
+                let _ = q;
+            }
+        "#;
+
+        let calls = detect_query_calls(code);
+        assert!(calls.is_empty(), "calls: {calls:?}");
+    }
+}

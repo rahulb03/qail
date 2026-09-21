@@ -1241,3 +1241,180 @@ fn parse_policy_func_or_ident(input: &str) -> IResult<&str, Expr> {
             },
         )
     } else {
+        (input, Expr::Named(name.to_string()))
+    };
+
+    // Check for ::cast
+    if let Ok((rest, _)) = tag::<_, _, nom::error::Error<&str>>("::").parse(expr.0) {
+        let (rest, cast_type) = identifier(rest)?;
+        expr = (
+            rest,
+            Expr::Cast {
+                expr: Box::new(expr.1),
+                target_type: cast_type.to_string(),
+                alias: None,
+            },
+        );
+    }
+
+    Ok(expr)
+}
+
+/// Parse a single schema item: table, policy, or index
+fn parse_schema_item(input: &str) -> IResult<&str, SchemaItem> {
+    let (input, _) = ws_and_comments(input)?;
+
+    // Try policy first (since "policy" is a distinct keyword)
+    if let Ok((rest, policy)) = parse_policy(input) {
+        return Ok((rest, SchemaItem::Policy(Box::new(policy))));
+    }
+
+    // Try index
+    if let Ok((rest, idx)) = parse_index(input) {
+        return Ok((rest, SchemaItem::Index(idx)));
+    }
+
+    // Otherwise parse table
+    let (rest, table) = parse_table(input)?;
+    Ok((rest, SchemaItem::Table(table)))
+}
+
+/// Parse an index line: `index <name> on <table> (<col1>, <col2>) [unique]`
+fn parse_index(input: &str) -> IResult<&str, IndexDef> {
+    let (input, _) = tag_no_case("index")(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, name) = identifier(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, _) = tag_no_case("on")(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, table) = identifier(input)?;
+    let (input, _) = nom_ws0(input)?;
+    let (input, _) = char('(')(input)?;
+    let (input, cols_str) = parenthesized_content(input)?;
+    let (input, _) = nom_ws0(input)?;
+    let (input, unique_tag) = opt(tag_no_case("unique")).parse(input)?;
+
+    let columns = split_top_level_csv(cols_str).map_err(|_| {
+        nom::Err::Error(nom::error::Error::new(
+            cols_str,
+            nom::error::ErrorKind::SeparatedList,
+        ))
+    })?;
+    if columns.is_empty() {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            cols_str,
+            nom::error::ErrorKind::SeparatedList,
+        )));
+    }
+
+    let is_unique = unique_tag.is_some();
+
+    Ok((
+        input,
+        IndexDef {
+            name: name.to_string(),
+            table: table.to_string(),
+            columns,
+            unique: is_unique,
+        },
+    ))
+}
+
+/// Parse complete schema file
+fn parse_schema(input: &str) -> IResult<&str, Schema> {
+    // Extract version directive before parsing
+    let version = extract_version_directive(input);
+
+    let (input, items) = many0(parse_schema_item).parse(input)?;
+    let (input, _) = ws_and_comments(input)?;
+
+    let mut tables = Vec::new();
+    let mut policies = Vec::new();
+    let mut indexes = Vec::new();
+    for item in items {
+        match item {
+            SchemaItem::Table(t) => tables.push(t),
+            SchemaItem::Policy(p) => policies.push(*p),
+            SchemaItem::Index(i) => indexes.push(i),
+        }
+    }
+    if !schema_names_are_unique(&tables, &policies, &indexes) {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Verify,
+        )));
+    }
+
+    Ok((
+        input,
+        Schema {
+            version,
+            tables,
+            policies,
+            indexes,
+        },
+    ))
+}
+
+fn schema_names_are_unique(
+    tables: &[TableDef],
+    policies: &[RlsPolicy],
+    indexes: &[IndexDef],
+) -> bool {
+    let mut table_names = HashSet::new();
+    if tables
+        .iter()
+        .any(|table| !table_names.insert(table.name.to_ascii_lowercase()))
+    {
+        return false;
+    }
+
+    let mut index_names = HashSet::new();
+    if indexes
+        .iter()
+        .any(|index| !index_names.insert(index.name.to_ascii_lowercase()))
+    {
+        return false;
+    }
+
+    let mut policy_names = HashSet::new();
+    !policies.iter().any(|policy| {
+        !policy_names.insert((
+            policy.table.to_ascii_lowercase(),
+            policy.name.to_ascii_lowercase(),
+        ))
+    })
+}
+
+/// Extract version from `-- qail: version=N` directive
+fn extract_version_directive(input: &str) -> Option<u32> {
+    for line in input.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("-- qail:") {
+            let rest = rest.trim();
+            if let Some(version_str) = rest.strip_prefix("version=") {
+                return version_str.trim().parse().ok();
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_simple_table() {
+        let input = r#"
+            table users (
+                id uuid primary_key,
+                email text not null,
+                name text
+            )
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        assert_eq!(schema.tables.len(), 1);
+
+        let users = &schema.tables[0];
