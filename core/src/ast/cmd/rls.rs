@@ -1935,3 +1935,325 @@ mod tests {
             .to_sql();
         assert!(sql.contains("seller_id = 'u-1'"), "{sql}");
     }
+
+    #[test]
+    fn tenant_table_inside_cte_fails_closed_under_user_only_context() {
+        seal_tenant_table("_rls_cte_inner_orders", "tenant_id");
+        let inner = Qail::get("_rls_cte_inner_orders");
+        let err = Qail::get("mine")
+            .with("mine", inner)
+            .with_rls(&RlsContext::user("u-1"))
+            .expect_err("inner tenant table must not run unscoped");
+        assert!(matches!(
+            err,
+            QailBuildError::RlsScopeMissing {
+                scope: "tenant",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn joined_owner_relation_gets_on_predicate() {
+        seal_owner_table("_rls_join_threads", "owner_id");
+        let ctx = RlsContext::user("u-7");
+        let sql = Qail::get("_rls_join_msgs")
+            .join(
+                JoinKind::Inner,
+                "_rls_join_threads t",
+                "_rls_join_msgs.thread_id",
+                "t.id",
+            )
+            .with_rls(&ctx)
+            .expect("join scoped")
+            .to_sql();
+        assert!(sql.contains("t.owner_id = 'u-7'"), "{sql}");
+    }
+
+    #[test]
+    fn joined_tenant_relation_under_global_ctx_gets_is_null() {
+        seal_tenant_table("_rls_join_refs", "tenant_id");
+        let sql = Qail::get("_rls_join_main")
+            .join(
+                JoinKind::Left,
+                "_rls_join_refs",
+                "_rls_join_main.ref_id",
+                "_rls_join_refs.id",
+            )
+            .with_rls(&RlsContext::global())
+            .expect("join scoped")
+            .to_sql();
+        assert!(sql.contains("_rls_join_refs.tenant_id IS NULL"), "{sql}");
+    }
+
+    #[test]
+    fn joined_registered_relation_via_full_join_is_refused() {
+        seal_tenant_table("_rls_join_full", "tenant_id");
+        let err = Qail::get("_rls_join_main2")
+            .join(
+                JoinKind::Full,
+                "_rls_join_full",
+                "a.id",
+                "_rls_join_full.id",
+            )
+            .with_rls(&RlsContext::tenant("t-1"))
+            .expect_err("FULL join cannot isolate");
+        assert!(matches!(err, QailBuildError::RlsJoinKindUnsupported { .. }));
+    }
+
+    #[test]
+    fn joined_registered_relation_fails_closed_without_scope() {
+        seal_owner_table("_rls_join_owned", "owner_id");
+        let err = Qail::get("_rls_join_main3")
+            .join(
+                JoinKind::Inner,
+                "_rls_join_owned",
+                "a.id",
+                "_rls_join_owned.id",
+            )
+            .with_rls(&RlsContext::tenant("t-1"))
+            .expect_err("joined owner table needs a user");
+        assert!(matches!(
+            err,
+            QailBuildError::RlsScopeMissing { scope: "user", .. }
+        ));
+    }
+
+    #[test]
+    fn multiple_cross_joined_registered_relations_keep_every_predicate() {
+        seal_tenant_table("_rls_cross_a", "tenant_id");
+        seal_tenant_table("_rls_cross_b", "tenant_id");
+        seal_tenant_table("_rls_cross_main", "tenant_id");
+        let ctx = RlsContext::tenant("t1");
+        let mut q = Qail::get("_rls_cross_main");
+        for t in ["_rls_cross_a a", "_rls_cross_b b"] {
+            q.joins.push(crate::ast::Join {
+                table: t.to_string(),
+                kind: JoinKind::Cross,
+                on: None,
+                on_true: true,
+            });
+        }
+        let sql = q.with_rls(&ctx).expect("scoped").to_sql();
+        assert!(sql.contains("a.tenant_id = 't1'"), "{sql}");
+        assert!(sql.contains("b.tenant_id = 't1'"), "{sql}");
+        assert!(sql.contains("tenant_id = 't1'"), "{sql}");
+        assert_eq!(sql.matches("tenant_id = 't1'").count(), 3, "{sql}");
+    }
+
+    #[test]
+    fn multiple_cross_joined_registered_relations_keep_every_predicate_under_global() {
+        seal_tenant_table("_rls_gcross_a", "tenant_id");
+        seal_tenant_table("_rls_gcross_b", "tenant_id");
+        seal_tenant_table("_rls_gcross_main", "tenant_id");
+        let mut q = Qail::get("_rls_gcross_main");
+        for t in ["_rls_gcross_a a", "_rls_gcross_b b"] {
+            q.joins.push(crate::ast::Join {
+                table: t.to_string(),
+                kind: JoinKind::Cross,
+                on: None,
+                on_true: true,
+            });
+        }
+        let sql = q.with_rls(&RlsContext::global()).expect("scoped").to_sql();
+        assert!(sql.contains("a.tenant_id IS NULL"), "{sql}");
+        assert!(sql.contains("b.tenant_id IS NULL"), "{sql}");
+        assert_eq!(sql.matches("tenant_id IS NULL").count(), 3, "{sql}");
+    }
+
+    #[test]
+    fn user_supplied_unqualified_scope_filter_is_replaced_not_duplicated() {
+        seal_tenant_table("_rls_dedup_orders", "tenant_id");
+        let sql = Qail::get("_rls_dedup_orders")
+            .eq("tenant_id", "spoofed")
+            .with_rls(&RlsContext::tenant("t1"))
+            .expect("scoped")
+            .to_sql();
+        assert!(!sql.contains("spoofed"), "{sql}");
+        assert_eq!(sql.matches("tenant_id = 't1'").count(), 1, "{sql}");
+    }
+
+    #[test]
+    fn on_conflict_where_subquery_on_registered_table_is_scoped() {
+        seal_tenant_table("_rls_ocw_target", "tenant_id");
+        seal_tenant_table("_rls_ocw_inner", "tenant_id");
+        let ctx = RlsContext::tenant("t1");
+        let mut q = Qail::add("_rls_ocw_target")
+            .columns(["id"])
+            .values(vec![Value::String("x".into())])
+            .on_conflict_update(
+                &["id"],
+                &[("touched", Expr::Named("EXCLUDED.touched".into()))],
+            );
+        q.on_conflict
+            .as_mut()
+            .unwrap()
+            .where_conditions
+            .push(Condition {
+                left: Expr::Named("id".into()),
+                op: Operator::In,
+                value: Value::Subquery(Box::new(Qail::get("_rls_ocw_inner").columns(["id"]))),
+                is_array_unnest: false,
+            });
+        let sql = q.with_rls(&ctx).expect("scoped").to_sql();
+        assert!(
+            sql.contains("WHERE _rls_ocw_inner.tenant_id = 't1'"),
+            "nested relation inside ON CONFLICT WHERE must be scoped: {sql}"
+        );
+    }
+
+    #[test]
+    fn on_conflict_do_update_is_gated_by_owner_scope() {
+        seal_owner_table("_rls_upsert_devices", "user_id");
+        let ctx = RlsContext::user("u-3");
+        let sql = Qail::add("_rls_upsert_devices")
+            .columns(["token", "platform"])
+            .values(vec![
+                Value::String("tok".into()),
+                Value::String("ios".into()),
+            ])
+            .on_conflict_update(
+                &["token"],
+                &[("platform", Expr::Named("EXCLUDED.platform".into()))],
+            )
+            .with_rls(&ctx)
+            .expect("upsert scoped")
+            .to_sql();
+        assert!(sql.contains("DO UPDATE SET"), "{sql}");
+        assert!(
+            sql.contains("WHERE _rls_upsert_devices.user_id = 'u-3'"),
+            "{sql}"
+        );
+        assert!(sql.contains("'u-3'"), "{sql}");
+    }
+
+    #[test]
+    fn on_conflict_do_update_cannot_reassign_scope_column() {
+        seal_tenant_table("_rls_upsert_tenanted", "tenant_id");
+        let ctx = RlsContext::tenant("t-1");
+        let err = Qail::add("_rls_upsert_tenanted")
+            .columns(["id"])
+            .values(vec![Value::String("x".into())])
+            .on_conflict_update(
+                &["id"],
+                &[("tenant_id", Expr::Named("EXCLUDED.tenant_id".into()))],
+            )
+            .with_rls(&ctx)
+            .expect_err("conflict update must not move the row to another tenant");
+        assert!(matches!(
+            err,
+            QailBuildError::RlsTenantColumnMutationDenied { .. }
+        ));
+    }
+
+    #[test]
+    fn on_conflict_do_nothing_is_untouched() {
+        seal_tenant_table("_rls_upsert_nothing", "tenant_id");
+        let sql = Qail::add("_rls_upsert_nothing")
+            .columns(["id"])
+            .values(vec![Value::String("x".into())])
+            .on_conflict_nothing(&["id"])
+            .with_rls(&RlsContext::tenant("t-1"))
+            .expect("ok")
+            .to_sql();
+        assert!(sql.contains("DO NOTHING"), "{sql}");
+        assert!(!sql.contains("DO NOTHING WHERE"), "{sql}");
+    }
+
+    #[test]
+    fn on_conflict_scope_is_independent_of_builder_order() {
+        let table = "_rls_conflict_order";
+        seal_tenant_table(table, "tenant_id");
+        let base = Qail::add(table)
+            .set_value("id", 1)
+            .set_value("status", "ready");
+        let updates = [("status", Expr::Named("EXCLUDED.status".into()))];
+        let ctx = RlsContext::tenant("t-1");
+        let scoped_insert = base.clone().with_rls(&ctx).unwrap();
+        assert!(scoped_insert.on_conflict.is_none());
+        assert!(!scoped_insert.to_sql().contains("ON CONFLICT"));
+        let before = scoped_insert.on_conflict_update(&["id"], &updates);
+        let after = base
+            .on_conflict_update(&["id"], &updates)
+            .with_rls(&ctx)
+            .unwrap();
+        assert_eq!(before, after);
+        assert!(
+            before
+                .to_sql()
+                .contains("WHERE _rls_conflict_order.tenant_id = 't-1'")
+        );
+    }
+
+    #[test]
+    fn on_conflict_reconfiguration_retains_predicates_and_both_scopes() {
+        let table = "_rls_conflict_reconfigure";
+        seal_tenant_table(table, "tenant_id");
+        seal_owner_table(table, "owner_id");
+        let ctx = RlsContext::tenant("t-1").with_user("u-1");
+        let updates = [("status", Expr::Named("EXCLUDED.status".into()))];
+        let mut query = Qail::add(table)
+            .set_value("id", 1)
+            .with_rls(&ctx)
+            .unwrap()
+            .on_conflict_update(&["id"], &updates);
+        query
+            .on_conflict
+            .as_mut()
+            .unwrap()
+            .where_conditions
+            .push(make_named_condition(
+                "status",
+                Value::String("ready".into()),
+            ));
+        let query = query
+            .on_conflict_nothing(&["id"])
+            .on_conflict_update(&["other_key"], &updates)
+            .on_conflict_update(&["id"], &updates);
+        let guards = &query.on_conflict.as_ref().unwrap().where_conditions;
+        assert_eq!(guards.len(), 3);
+        assert_eq!(query.conflict_update_scope.len(), 2);
+        let sql = query.to_sql();
+        for predicate in [
+            "status = 'ready'",
+            "_rls_conflict_reconfigure.tenant_id = 't-1'",
+            "_rls_conflict_reconfigure.owner_id = 'u-1'",
+        ] {
+            assert_eq!(sql.matches(predicate).count(), 1, "{sql}");
+        }
+        let forbidden = query.on_conflict_update(
+            &["id"],
+            &[("owner_id", Expr::Named("EXCLUDED.owner_id".into()))],
+        );
+        assert!(matches!(
+            forbidden.validate_conflict_update_scope(),
+            Err(QailBuildError::RlsTenantColumnMutationDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn on_conflict_scope_roundtrip_and_global_rescope() {
+        let table = "_rls_conflict_roundtrip";
+        seal_tenant_table(table, "tenant_id");
+        let scoped = Qail::add(table)
+            .set_value("id", 1)
+            .with_rls(&RlsContext::tenant("t-1"))
+            .unwrap();
+        let encoded = crate::wire::encode_cmd_binary(&scoped).unwrap();
+        let decoded = crate::wire::decode_cmd_binary(&encoded).unwrap();
+        assert_eq!(decoded, scoped);
+        let query = decoded
+            .with_rls(&RlsContext::global())
+            .unwrap()
+            .on_conflict_update(
+                &["id"],
+                &[("status", Expr::Named("EXCLUDED.status".into()))],
+            );
+        let guards = &query.on_conflict.as_ref().unwrap().where_conditions;
+        assert_eq!(guards.len(), 1);
+        assert_eq!(guards[0].op, Operator::IsNull);
+        assert_eq!(query.conflict_update_scope, *guards);
+        assert!(!query.to_sql().contains("t-1"));
+    }
+
+    #[test]

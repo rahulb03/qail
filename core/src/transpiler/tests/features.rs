@@ -1659,3 +1659,279 @@ fn test_merge_postgres_inline_source_alias_json_refs_prefer_alias() {
     );
 }
 
+#[test]
+fn test_merge_postgres_sanitizes_raw_expression_fragments() {
+    let cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update(&[(
+            "name",
+            Expr::Named("lower(s.name); DROP TABLE users; --".to_string()),
+        )]);
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+
+    assert_eq!(
+        sql,
+        "MERGE INTO users USING staging_users AS s ON users.id = s.id \
+         WHEN MATCHED THEN UPDATE SET name = \"lower(s\".\"name); DROP TABLE users; --\""
+    );
+}
+
+#[test]
+fn test_merge_postgres_rejects_invalid_cast_target_type() {
+    let cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update(&[(
+            "name",
+            Expr::Cast {
+                expr: Box::new(Expr::Named("s.name".to_string())),
+                target_type: "text; DROP TABLE users; --".to_string(),
+                alias: None,
+            },
+        )]);
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+
+    assert_eq!(
+        sql,
+        "MERGE INTO users USING staging_users AS s ON users.id = s.id \
+         WHEN MATCHED THEN UPDATE SET name = /* ERROR: Invalid cast target type */"
+    );
+}
+
+#[test]
+fn test_merge_postgres_rejects_invalid_function_name() {
+    let cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update(&[(
+            "name",
+            Expr::FunctionCall {
+                name: "coalesce); DROP TABLE users; --".to_string(),
+                args: vec![
+                    Expr::Named("s.name".to_string()),
+                    Expr::Named("users.name".to_string()),
+                ],
+                alias: None,
+            },
+        )]);
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+
+    assert_eq!(
+        sql,
+        "MERGE INTO users USING staging_users AS s ON users.id = s.id \
+         WHEN MATCHED THEN UPDATE SET name = /* ERROR: Invalid function name */"
+    );
+}
+
+#[test]
+fn test_merge_postgres_rejects_raw_function_condition_value() {
+    let cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update_if(
+            vec![Condition {
+                left: Expr::Named("users.updated_at".to_string()),
+                op: Operator::Lt,
+                value: Value::Function("NOW(); DROP TABLE users; --".to_string()),
+                is_array_unnest: false,
+            }],
+            &[("name", Expr::Named("s.name".to_string()))],
+        );
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+
+    assert!(
+        sql.contains("users.updated_at < /* ERROR: Invalid function expression */"),
+        "unsafe raw function value should fail closed: {sql}"
+    );
+    assert!(
+        !sql.contains("DROP TABLE"),
+        "unsafe raw function value leaked into MERGE SQL: {sql}"
+    );
+}
+
+#[test]
+fn test_merge_postgres_rejects_mutating_action_subquery() {
+    let cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update(&[(
+            "name",
+            Expr::Subquery {
+                query: Box::new(Qail::del("audit_log")),
+                alias: None,
+            },
+        )]);
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+
+    assert!(
+        sql.contains("name = (/* ERROR: subquery must be read-only SELECT, got DEL */)"),
+        "mutating MERGE action subquery must fail closed: {sql}"
+    );
+    assert!(
+        !sql.contains("DELETE FROM"),
+        "mutating MERGE action subquery leaked: {sql}"
+    );
+}
+
+#[test]
+fn test_merge_postgres_rejects_mutating_condition_subquery() {
+    let cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update_if(
+            vec![Condition {
+                left: Expr::Named("users.id".to_string()),
+                op: Operator::In,
+                value: Value::Subquery(Box::new(
+                    Qail::set("audit_log").set_value("seen", Value::Bool(true)),
+                )),
+                is_array_unnest: false,
+            }],
+            &[("name", Expr::Named("s.name".to_string()))],
+        );
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+
+    assert!(
+        sql.contains("users.id IN (/* ERROR: subquery must be read-only SELECT, got SET */)"),
+        "mutating MERGE condition subquery must fail closed: {sql}"
+    );
+    assert!(
+        !sql.contains("UPDATE audit_log"),
+        "mutating MERGE condition subquery leaked: {sql}"
+    );
+}
+
+#[test]
+fn test_merge_postgres_preserves_special_condition_operators() {
+    let cmd = Qail::merge_into("users")
+        .target_alias("u")
+        .using_table_as("staging_users", "s")
+        .merge_on_condition(Condition {
+            left: Expr::Named("u.id".to_string()),
+            op: Operator::Eq,
+            value: Value::Column("s.id".to_string()),
+            is_array_unnest: false,
+        })
+        .when_matched_update_if(
+            vec![
+                Condition {
+                    left: Expr::Named("u.name".to_string()),
+                    op: Operator::Fuzzy,
+                    value: Value::String("ana".to_string()),
+                    is_array_unnest: false,
+                },
+                Condition {
+                    left: Expr::Named("u.profile".to_string()),
+                    op: Operator::JsonExists,
+                    value: Value::String("$.active".to_string()),
+                    is_array_unnest: false,
+                },
+            ],
+            &[("name", Expr::Named("s.name".to_string()))],
+        );
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert_eq!(
+        sql,
+        "MERGE INTO users AS u USING staging_users AS s ON u.id = s.id \
+         WHEN MATCHED AND u.name ILIKE '%ana%' AND JSON_EXISTS(u.profile, '$.active') \
+         THEN UPDATE SET name = s.name"
+    );
+}
+
+#[test]
+fn test_merge_postgres_fuzzy_fallback_escapes_rendered_value() {
+    let cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update_if(
+            vec![Condition {
+                left: Expr::Named("users.name".to_string()),
+                op: Operator::Fuzzy,
+                value: Value::Function("x'; DROP TABLE users; --".to_string()),
+                is_array_unnest: false,
+            }],
+            &[("name", Expr::Named("s.name".to_string()))],
+        );
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert_eq!(
+        sql,
+        "MERGE INTO users USING staging_users AS s ON users.id = s.id \
+         WHEN MATCHED AND users.name ILIKE '%x''; DROP TABLE users; --%' \
+         THEN UPDATE SET name = s.name"
+    );
+}
+
+#[test]
+fn test_merge_postgres_rejects_non_subquery_exists_condition() {
+    let cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update_if(
+            vec![Condition {
+                left: Expr::Named("ignored".to_string()),
+                op: Operator::Exists,
+                value: Value::Function("SELECT 1); DROP TABLE users; --".to_string()),
+                is_array_unnest: false,
+            }],
+            &[("name", Expr::Named("s.name".to_string()))],
+        );
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+
+    assert!(
+        sql.contains(
+            "WHEN MATCHED AND FALSE /* ERROR: EXISTS condition requires subquery value */"
+        ),
+        "invalid MERGE EXISTS must fail closed: {sql}"
+    );
+    assert!(
+        !sql.contains("DROP TABLE"),
+        "invalid MERGE EXISTS value leaked into SQL: {sql}"
+    );
+}
+
+#[test]
+fn test_merge_postgres_rejects_between_wrong_arity() {
+    let cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update_if(
+            vec![Condition {
+                left: Expr::Named("users.score".to_string()),
+                op: Operator::Between,
+                value: Value::Array(vec![Value::Int(10)]),
+                is_array_unnest: false,
+            }],
+            &[("name", Expr::Named("s.name".to_string()))],
+        );
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+
+    assert!(
+        sql.contains(
+            "WHEN MATCHED AND FALSE /* ERROR: BETWEEN condition requires exactly two array values */"
+        ),
+        "invalid MERGE BETWEEN must fail closed: {sql}"
+    );
+}
+
+#[test]
+fn test_merge_postgres_rejects_scalar_in_condition() {
+    let cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update_if(
+            vec![Condition {
+                left: Expr::Named("users.role".to_string()),
+                op: Operator::In,
+                value: Value::String("admin".to_string()),
+                is_array_unnest: false,
