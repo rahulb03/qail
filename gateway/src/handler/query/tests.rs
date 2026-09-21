@@ -843,3 +843,124 @@ async fn export_handler_enforces_allow_list_before_db_acquire() {
     let config = GatewayConfig {
         production_strict: false,
         require_auth: false,
+        ..GatewayConfig::default()
+    };
+    let mut allow_list = QueryAllowList::new();
+    allow_list.enable();
+
+    let state = build_test_state(config, allow_list).await;
+    let app = Router::new()
+        .route("/qail/export", post(execute_query_export))
+        .with_state(Arc::clone(&state));
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/qail/export")
+                .header("content-type", "text/plain")
+                .body(Body::from("export users fields id"))
+                .expect("request should build"),
+        )
+        .await
+        .expect("request should execute");
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body should read");
+    assert_eq!(parse_error_code(&body), "QUERY_NOT_ALLOWED");
+}
+
+#[tokio::test]
+async fn binary_handler_accepts_qwb2_and_qwb3_then_enforces_binary_allow_list_gate() {
+    let _serial = crate::metrics::txn_test_serial_guard().await;
+    let config = GatewayConfig {
+        production_strict: false,
+        require_auth: false,
+        ..GatewayConfig::default()
+    };
+
+    let state = build_test_state(config, QueryAllowList::new()).await;
+    let app = Router::new()
+        .route("/qail/binary", post(execute_query_binary))
+        .with_state(Arc::clone(&state));
+
+    let mut scoped = qail_core::Qail::add("users").set_value("id", 1);
+    scoped
+        .conflict_update_scope
+        .push(qail_core::ast::builders::eq("users.tenant_id", "a"));
+    for cmd in [qail_core::Qail::get("users").limit(1), scoped] {
+        let payload = qail_core::wire::encode_cmd_binary(&cmd).expect("binary encode");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/qail/binary")
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from(payload))
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should execute");
+
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body should read");
+        assert_eq!(parse_error_code(&body), "BINARY_REQUIRES_ALLOW_LIST");
+    }
+}
+
+#[tokio::test]
+async fn binary_handler_rejects_invalid_binary_payload() {
+    let _serial = crate::metrics::txn_test_serial_guard().await;
+    let config = GatewayConfig {
+        production_strict: false,
+        require_auth: false,
+        ..GatewayConfig::default()
+    };
+
+    let state = build_test_state(config, QueryAllowList::new()).await;
+    let app = Router::new()
+        .route("/qail/binary", post(execute_query_binary))
+        .with_state(Arc::clone(&state));
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/qail/binary")
+                .header("content-type", "application/octet-stream")
+                .body(Body::from(vec![0x01, 0x02, 0x03]))
+                .expect("request should build"),
+        )
+        .await
+        .expect("request should execute");
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body should read");
+    assert_eq!(parse_error_code(&body), "DECODE_ERROR");
+}
+
+#[tokio::test]
+async fn binary_handler_rejects_raw_text_payload_without_qwb2_header() {
+    let _serial = crate::metrics::txn_test_serial_guard().await;
+    let config = GatewayConfig {
+        production_strict: false,
+        require_auth: false,
+        ..GatewayConfig::default()
+    };
+
+    let state = build_test_state(config, QueryAllowList::new()).await;
+    let app = Router::new()
+        .route("/qail/binary", post(execute_query_binary))
+        .with_state(Arc::clone(&state));
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/qail/binary")

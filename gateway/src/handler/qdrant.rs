@@ -1957,3 +1957,329 @@ mod tests {
             .expect("projection should parse")
             .expect("projection should be explicit");
 
+        assert!(!qdrant_should_request_vectors(&cmd, Some(&projection)));
+
+        let json = scored_point_to_json_projected(&point, Some(&projection));
+
+        assert_eq!(json.get("id"), Some(&serde_json::json!(7)));
+        assert!(json.get("vector").is_none());
+        let payload = json
+            .get("payload")
+            .and_then(serde_json::Value::as_object)
+            .expect("projected payload");
+        assert_eq!(payload.get("title"), Some(&serde_json::json!("Visible")));
+        assert!(!payload.contains_key("secret"));
+    }
+
+    #[test]
+    fn scored_point_projection_allows_requested_vector() {
+        let point = qail_qdrant::ScoredPoint {
+            id: qail_qdrant::PointId::Num(7),
+            score: 0.95,
+            payload: qail_qdrant::Payload::new(),
+            vector: Some(vec![0.1, 0.2, 0.3]),
+        };
+        let cmd = Qail::search("embeddings")
+            .vector(vec![0.3, 0.2, 0.1])
+            .with_vectors()
+            .columns(["id", "vector"]);
+        let projection = qdrant_response_projection_from_cmd(&cmd)
+            .expect("projection should parse")
+            .expect("projection should be explicit");
+
+        assert!(qdrant_should_request_vectors(&cmd, Some(&projection)));
+
+        let json = scored_point_to_json_projected(&point, Some(&projection));
+        assert!(json.get("vector").is_some());
+    }
+
+    #[test]
+    fn scored_point_projection_requests_vector_without_with_vectors_flag() {
+        let cmd = Qail::search("embeddings")
+            .vector(vec![0.3, 0.2, 0.1])
+            .columns(["id", "vector"]);
+        let projection = qdrant_response_projection_from_cmd(&cmd)
+            .expect("projection should parse")
+            .expect("projection should be explicit");
+
+        assert!(qdrant_should_request_vectors(&cmd, Some(&projection)));
+    }
+
+    #[test]
+    fn scored_point_projection_preserves_quoted_payload_case() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "Secret".to_string(),
+            qail_qdrant::PayloadValue::String("exact".to_string()),
+        );
+        payload.insert(
+            "secret".to_string(),
+            qail_qdrant::PayloadValue::String("folded".to_string()),
+        );
+        let point = qail_qdrant::ScoredPoint {
+            id: qail_qdrant::PointId::Num(7),
+            score: 0.95,
+            payload,
+            vector: None,
+        };
+        let mut cmd = Qail::search("embeddings").vector(vec![0.3, 0.2, 0.1]);
+        cmd.columns = vec![Expr::Named("\"Secret\"".to_string())];
+        let projection = qdrant_response_projection_from_cmd(&cmd)
+            .expect("quoted projection should parse")
+            .expect("projection should be explicit");
+
+        let json = scored_point_to_json_projected(&point, Some(&projection));
+
+        let payload = json
+            .get("payload")
+            .and_then(serde_json::Value::as_object)
+            .expect("projected payload");
+        assert_eq!(payload.get("Secret"), Some(&serde_json::json!("exact")));
+        assert!(!payload.contains_key("secret"));
+    }
+
+    #[test]
+    fn scored_point_projection_preserves_quoted_dotted_payload_name() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "metadata.source".to_string(),
+            qail_qdrant::PayloadValue::String("literal".to_string()),
+        );
+        payload.insert(
+            "source".to_string(),
+            qail_qdrant::PayloadValue::String("wrong".to_string()),
+        );
+        let point = qail_qdrant::ScoredPoint {
+            id: qail_qdrant::PointId::Num(7),
+            score: 0.95,
+            payload,
+            vector: None,
+        };
+        let mut cmd = Qail::search("embeddings").vector(vec![0.3, 0.2, 0.1]);
+        cmd.columns = vec![Expr::Named("\"metadata.source\"".to_string())];
+        let projection = qdrant_response_projection_from_cmd(&cmd)
+            .expect("quoted dotted projection should parse")
+            .expect("projection should be explicit");
+
+        let json = scored_point_to_json_projected(&point, Some(&projection));
+
+        let payload = json
+            .get("payload")
+            .and_then(serde_json::Value::as_object)
+            .expect("projected payload");
+        assert_eq!(
+            payload.get("metadata.source"),
+            Some(&serde_json::json!("literal"))
+        );
+        assert!(!payload.contains_key("source"));
+    }
+
+    #[test]
+    fn scored_point_projection_does_not_match_dotted_payload_by_last_segment() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "metadata.source".to_string(),
+            qail_qdrant::PayloadValue::String("hidden".to_string()),
+        );
+        payload.insert(
+            "source".to_string(),
+            qail_qdrant::PayloadValue::String("visible".to_string()),
+        );
+        let point = qail_qdrant::ScoredPoint {
+            id: qail_qdrant::PointId::Num(7),
+            score: 0.95,
+            payload,
+            vector: None,
+        };
+        let cmd = Qail::search("embeddings")
+            .vector(vec![0.3, 0.2, 0.1])
+            .columns(["source"]);
+        let projection = qdrant_response_projection_from_cmd(&cmd)
+            .expect("projection should parse")
+            .expect("projection should be explicit");
+
+        let json = scored_point_to_json_projected(&point, Some(&projection));
+
+        let payload = json
+            .get("payload")
+            .and_then(serde_json::Value::as_object)
+            .expect("projected payload");
+        assert_eq!(payload.get("source"), Some(&serde_json::json!("visible")));
+        assert!(!payload.contains_key("metadata.source"));
+    }
+
+    #[test]
+    fn scored_point_projection_preserves_unqualified_dotted_payload_name() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "metadata.source".to_string(),
+            qail_qdrant::PayloadValue::String("literal".to_string()),
+        );
+        payload.insert(
+            "source".to_string(),
+            qail_qdrant::PayloadValue::String("wrong".to_string()),
+        );
+        let point = qail_qdrant::ScoredPoint {
+            id: qail_qdrant::PointId::Num(7),
+            score: 0.95,
+            payload,
+            vector: None,
+        };
+        let cmd = Qail::search("embeddings")
+            .vector(vec![0.3, 0.2, 0.1])
+            .columns(["metadata.source"]);
+        let projection = qdrant_response_projection_from_cmd(&cmd)
+            .expect("dotted projection should parse")
+            .expect("projection should be explicit");
+
+        let json = scored_point_to_json_projected(&point, Some(&projection));
+
+        let payload = json
+            .get("payload")
+            .and_then(serde_json::Value::as_object)
+            .expect("projected payload");
+        assert_eq!(
+            payload.get("metadata.source"),
+            Some(&serde_json::json!("literal"))
+        );
+        assert!(!payload.contains_key("source"));
+    }
+
+    #[test]
+    fn scored_point_projection_accepts_table_qualified_payload_name() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "title".to_string(),
+            qail_qdrant::PayloadValue::String("Visible".to_string()),
+        );
+        payload.insert(
+            "secret".to_string(),
+            qail_qdrant::PayloadValue::String("hidden".to_string()),
+        );
+        let point = qail_qdrant::ScoredPoint {
+            id: qail_qdrant::PointId::Num(7),
+            score: 0.95,
+            payload,
+            vector: None,
+        };
+        let cmd = Qail::search("embeddings")
+            .vector(vec![0.3, 0.2, 0.1])
+            .columns(["embeddings.title"]);
+        let projection = qdrant_response_projection_from_cmd(&cmd)
+            .expect("table-qualified projection should parse")
+            .expect("projection should be explicit");
+
+        let json = scored_point_to_json_projected(&point, Some(&projection));
+
+        let payload = json
+            .get("payload")
+            .and_then(serde_json::Value::as_object)
+            .expect("projected payload");
+        assert_eq!(payload.get("title"), Some(&serde_json::json!("Visible")));
+        assert!(!payload.contains_key("secret"));
+    }
+
+    #[test]
+    fn scored_point_projection_does_not_treat_quoted_star_name_as_wildcard() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "metadata.*".to_string(),
+            qail_qdrant::PayloadValue::String("literal".to_string()),
+        );
+        payload.insert(
+            "secret".to_string(),
+            qail_qdrant::PayloadValue::String("hidden".to_string()),
+        );
+        let point = qail_qdrant::ScoredPoint {
+            id: qail_qdrant::PointId::Num(7),
+            score: 0.95,
+            payload,
+            vector: None,
+        };
+        let mut cmd = Qail::search("embeddings").vector(vec![0.3, 0.2, 0.1]);
+        cmd.columns = vec![Expr::Named("\"metadata.*\"".to_string())];
+        let projection = qdrant_response_projection_from_cmd(&cmd)
+            .expect("quoted star projection should parse")
+            .expect("projection should be explicit");
+
+        let json = scored_point_to_json_projected(&point, Some(&projection));
+
+        let payload = json
+            .get("payload")
+            .and_then(serde_json::Value::as_object)
+            .expect("projected payload");
+        assert_eq!(
+            payload.get("metadata.*"),
+            Some(&serde_json::json!("literal"))
+        );
+        assert!(!payload.contains_key("secret"));
+    }
+
+    #[test]
+    fn scored_point_projection_does_not_treat_payload_star_suffix_as_wildcard() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "metadata.*".to_string(),
+            qail_qdrant::PayloadValue::String("literal".to_string()),
+        );
+        payload.insert(
+            "secret".to_string(),
+            qail_qdrant::PayloadValue::String("hidden".to_string()),
+        );
+        let point = qail_qdrant::ScoredPoint {
+            id: qail_qdrant::PointId::Num(7),
+            score: 0.95,
+            payload,
+            vector: Some(vec![0.1, 0.2, 0.3]),
+        };
+        let cmd = Qail::search("embeddings")
+            .vector(vec![0.3, 0.2, 0.1])
+            .columns(["metadata.*"]);
+        let projection = qdrant_response_projection_from_cmd(&cmd)
+            .expect("literal star projection should parse")
+            .expect("projection should be explicit");
+
+        let json = scored_point_to_json_projected(&point, Some(&projection));
+
+        let payload = json
+            .get("payload")
+            .and_then(serde_json::Value::as_object)
+            .expect("projected payload");
+        assert_eq!(
+            payload.get("metadata.*"),
+            Some(&serde_json::json!("literal"))
+        );
+        assert!(!payload.contains_key("secret"));
+        assert!(json.get("vector").is_none());
+    }
+
+    #[test]
+    fn scored_point_projection_accepts_table_qualified_wildcard_only() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "title".to_string(),
+            qail_qdrant::PayloadValue::String("visible".to_string()),
+        );
+        let point = qail_qdrant::ScoredPoint {
+            id: qail_qdrant::PointId::Num(7),
+            score: 0.95,
+            payload,
+            vector: Some(vec![0.1, 0.2, 0.3]),
+        };
+        let cmd = Qail::search("embeddings")
+            .vector(vec![0.3, 0.2, 0.1])
+            .with_vectors()
+            .columns(["embeddings.*"]);
+
+        assert!(
+            qdrant_response_projection_from_cmd(&cmd)
+                .expect("table wildcard should parse")
+                .is_none()
+        );
+
+        let json = scored_point_to_json_projected(&point, None);
+        assert!(json.get("payload").is_some());
+        assert!(json.get("vector").is_some());
+    }
+
+    #[test]
