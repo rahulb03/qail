@@ -1192,3 +1192,152 @@ export const KNOWLEDGE_TOOLS: unknown[] = [
         name: "qail_map",
         title: "QAIL Repository Map",
         description:
+            "Repository orientation: what each crate does, where each subsystem lives, which documentation areas are indexed, and which tool answers which question shape. " +
+            "Call this first when you do not know where to look.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                area: { type: "string", description: "Drill into one area and list its documents instead of the whole map." },
+            },
+            additionalProperties: false,
+        },
+        annotations: READ_ONLY,
+    },
+];
+
+const TOOL_NAMES = new Set(KNOWLEDGE_TOOLS.map((t) => (t as { name: string }).name));
+
+/* -------------------------------------------------------------------------- */
+/* Resources                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * These three are in-bundle strings rather than corpus lookups on purpose:
+ * they are the first thing a client loads and they must never depend on
+ * retrieval quality.
+ *
+ * Every QAIL line below is either copied verbatim from
+ * docs/generated/verified-examples.json / examples/schema/single/schema.qail, or
+ * was independently executed against the real parser and transpiler. Nothing in
+ * this file is covered by the knowledge_export lint, which walks only ```qail
+ * fences under docs/ — so any edit here MUST be re-checked by hand, through
+ * qail_parse_query or a scratch example against qail-core.
+ *
+ * No backticks or code fences below: the whole file is TypeScript, and prose
+ * that cannot accidentally terminate a template literal is prose that cannot
+ * silently corrupt the bundle.
+ */
+
+const ORIENTATION = [
+    "# QAIL orientation",
+    "",
+    "QAIL is a typed query AST with its own surface syntax, implemented in Rust in the qail.rs",
+    "workspace. You write a QAIL query; the parser produces a typed AST; the transpiler emits SQL.",
+    "This server never touches a database - every tool is a read over source-derived data.",
+    "",
+    "## The five actions",
+    "",
+    "  get    -> SELECT",
+    "  add    -> INSERT",
+    "  set    -> UPDATE",
+    "  del    -> DELETE",
+    "  merge  -> MERGE",
+    "",
+    "Plus: with (CTE, optionally recursive), export (a SELECT intended for extraction),",
+    "and begin / commit / rollback for transactions.",
+    "",
+    "## Crate topology",
+    "",
+    "  core               AST kernel: parser, transpiler, formatter, optimizer, RLS, policy, migrate, build",
+    "  pg                 PostgreSQL driver executing the typed AST over the wire protocol",
+    "  gateway            AutoREST, WebSocket, OpenAPI, RLS and policy enforcement",
+    "  qdrant             Qdrant vector driver with AST-compatible filters",
+    "  workflow           Declarative state-machine workflows; workflow-postgres is its ledger",
+    "  encoder            Protocol and query encoding for non-Rust transports",
+    "  cli                Schema pull, drift diff, phased migrations, lint",
+    "  lsp                Language server",
+    "  mcp / wasm         This server, and its WebAssembly build",
+    "  sdk/               dart, typescript, swift, kotlin clients",
+    "",
+    "## Which tool answers which question",
+    "",
+    "  \"how do I ...\", any prose question      -> qail_search, then qail_doc for the full section",
+    "  \"what is the syntax for X\"              -> qail_syntax { construct: \"X\" }",
+    "  \"show me a working query\"               -> qail_examples",
+    "  \"what breaks / what is invalid\"         -> qail_examples { polarity: \"invalid\" }",
+    "  \"where does X live in the repo\"         -> qail_map",
+    "  \"is THIS snippet valid\"                 -> qail_parse_query or qail_transpile_query",
+    "  \"format THIS snippet\"                   -> qail_format_query",
+    "",
+    "Never assert that a snippet is valid from documentation alone. qail_parse_query runs the real",
+    "parser; documentation describes intent, the parser is the authority.",
+    "",
+    "## The schema-dialect warning (read before writing any schema)",
+    "",
+    "Three schema parsers exist in this repo and they do NOT accept the same input.",
+    "",
+    "  1. core/src/parser/schema.rs   PAREN dialect:  table users ( id uuid primary_key, ... )",
+    "                                 LEGACY. Used only by the CLI's migration and backup paths.",
+    "                                 Never write new schemas in it. This server excludes it from",
+    "                                 all search results.",
+    "  2. core/src/migrate/parser.rs  BRACE dialect. Drives MIGRATIONS.",
+    "  3. core/src/build/schema.rs    BRACE dialect. Drives TYPED CODEGEN. Accepts two extras that",
+    "                                 the migrate parser rejects: ref:table.column and protected.",
+    "",
+    "So a schema block can be valid for one brace parser and rejected by the other. Read",
+    "qail://core/schema-reference before writing one.",
+    "",
+    "## Limits",
+    "",
+    "  Parser input cap: 65536 bytes (MAX_INPUT_LENGTH).",
+    "  Comments are stripped before parsing, including inside otherwise-quoted-looking text.",
+].join("\n");
+
+const CHEATSHEET = [
+    "# QAIL cheatsheet",
+    "",
+    "Every query below was executed through the real parser and transpiler; the SQL shown is what",
+    "the transpiler actually emitted. Source: docs/generated/verified-examples.json.",
+    "",
+    "## Actions",
+    "",
+    "  get = SELECT    add = INSERT    set = UPDATE    del = DELETE    merge = MERGE",
+    "  with = CTE      export = extraction SELECT      begin / commit / rollback = transaction",
+    "",
+    "## Clause order",
+    "",
+    "  get <table> [join ...] [fields ...] [where ...] [having ...]",
+    "             [order by ...] [limit N] [offset N]",
+    "",
+    "QAIL has NO group by clause. There is no group-by production in the grammar, and any",
+    "trailing 'group by ...' is a parse error. When fields mix plain columns and aggregates, the",
+    "transpiler groups by the plain columns; explicit keys, ROLLUP, CUBE and GROUPING SETS are",
+    "reachable only through the builder API's group_by_mode.",
+    "",
+    "having takes aggregate conditions. Put the aggregate in fields as well, so the query is",
+    "grouped:",
+    "",
+    "  get orders fields status, count(*) having count(*) > 1",
+    "    -> SELECT status, COUNT(*) FROM orders GROUP BY status HAVING COUNT(*) > 1",
+    "",
+    "Without an aggregate in fields there is no GROUP BY, and PostgreSQL rejects a plain selected",
+    "column next to an aggregate having.",
+    "",
+    "fields may appear after a join, as in the join examples below. Strings use double quotes;",
+    "single quotes also parse, and doubling a quote escapes it.",
+    "",
+    "## Canonical forms",
+    "",
+    "  get users",
+    "    -> SELECT * FROM users",
+    "",
+    "  get users fields id, email",
+    "    -> SELECT id, email FROM users",
+    "",
+    "  get users fields * where active = true",
+    "    -> SELECT * FROM users WHERE active = true",
+    "",
+    "  get users fields * where active = true and role = \"admin\"",
+    "    -> SELECT * FROM users WHERE active = true AND role = 'admin'",
+    "",
+    "  get users fields * where active = true or role = \"admin\"",

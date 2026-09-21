@@ -714,3 +714,122 @@ Detailed changelog: [QAIL.rs v1.3.0: Native Vertical Policy and the Audit Pass B
 - **Receipt verification:** enforce migration receipt signature verification on apply/rollback paths.
 
 ## [0.25.0] - 2026-03-12
+
+### Breaking Changes ⚠️
+
+- **Raw SQL string APIs removed from runtime path (AST-only by default):**
+  - `qail-core`: removed `Qail::raw_sql(...)`, `Qail::is_raw_sql()`, `Qail::raw_where(...)`, and raw helper `Qail::nextval(...)`.
+  - `qail-pg`: removed `PgDriver::execute_raw(...)` and `PgDriver::fetch_raw(...)`.
+  - `qail-pg` AST encoder no longer supports raw SQL pass-through via `Qail::is_raw_sql()`.
+- **Migration guidance:**
+  - Use AST-native builders (`Qail::get/add/set/del`, typed expressions, joins, filters) instead of string SQL.
+  - Use session AST commands (`Qail::session_set`, `Qail::session_reset`, etc.) for connection/session settings.
+  - Archived examples that still relied on removed raw APIs were removed from the active package surface.
+
+### Added
+
+- **Regression guards:** added repository tests to prevent reintroducing removed raw SQL APIs:
+  - `core/tests/no_raw_apis.rs`
+  - `pg/tests/raw_usage_guard.rs`
+  - `cli/tests/raw_usage_allowlist.rs`
+
+### Changed
+
+- **Versioning:** bumped Rust crates to `0.25.0` (`qail-core`, `qail-pg`, `qail-gateway`, `qail`, `qail-qdrant`, `qail-workflow`, `qail-encoder`, `qail-lsp`).
+- **README snippets:** updated installation examples and version badges to `0.25.0` across workspace READMEs.
+
+## [0.24.6] - 2026-03-11
+
+### Added
+
+- **PG wire/auth:** Added PostgreSQL auth code `6` (`AuthenticationSCMCredential`) decode support and explicit startup error guidance when SCM credential auth is requested.
+- **PG URL compatibility:** Added libpq-style GSS URL aliases in pool config parsing:
+  - `krbsrvname` (alias of `gss_service`)
+  - `gsshostname` (alias of `gss_target`)
+  - `gsslib` (`gssapi` / `sspi` validation)
+- **Tests:** Added regression coverage for SCM auth decode and new GSS URL alias parsing.
+
+### Changed
+
+- **Versioning:** Bumped Rust crates to `0.24.6` (`qail-core`, `qail-pg`, `qail-gateway`, `qail`, `qail-qdrant`, `qail-workflow`, `qail-encoder`, `qail-lsp`).
+- **README snippets:** Updated installation version examples and root version badge to `0.24.6`.
+- **Roadmap:** Added explicit deferred enterprise parity phases (SCM credential auth, native SSPI provider, RFC-accurate `tls-server-end-point` hash selection).
+
+## [0.24.5] - 2026-03-09
+
+### Changed
+
+- **Versioning:** Bumped Rust crates to `0.24.5` (`qail-core`, `qail-pg`, `qail-gateway`, `qail`, `qail-qdrant`, `qail-workflow`, `qail-encoder`, `qail-lsp`).
+- **Docs domain:** Updated crate and CLI doc links from `qail.rs`/`qail.io` to `dev.qail.io` for developer-facing docs.
+- **README snippets:** Updated installation version examples to `0.24.5` across workspace READMEs.
+
+## [0.24.4] - 2026-03-09
+
+### Changed
+
+- **Versioning:** Bumped Rust crates to `0.24.4` (`qail-core`, `qail-pg`, `qail-gateway`, `qail`, `qail-qdrant`, `qail-workflow`, `qail-encoder`, `qail-lsp`).
+- **Docs:** Standardized "SQL string vs SQL bytes" wording across workspace READMEs and docs to clarify:
+  - "No SQL strings" means no app-side SQL interpolation on the AST path.
+  - PostgreSQL still performs normal server-side parse/plan/execute.
+- **Web docs:** Updated qail-web copy to use simpler language for AST-path safety and protocol semantics.
+
+## [0.24.2] - 2026-03-07
+
+### Added
+
+- **Core (AST):** `skip_locked` flag on `Qail` — `FOR UPDATE SKIP LOCKED` clause in SELECT transpiler for safe concurrent claim patterns.
+- **Core (RLS):** `RlsContext::user(user_id)` constructor — user-scoped context that sets `app.current_user_id` for row-level isolation by authenticated end-user.
+- **Core (RLS):** `has_user()` and `user_id()` query methods on `RlsContext`.
+- **Core (tests):** 3 new tests — user context creation, display semantics, and no-user-in-other-constructors invariant.
+- **PG (RLS):** `context_to_sql` and `context_to_sql_with_timeouts` now emit `set_config('app.current_user_id', ...)` for user-scoped DB policies.
+- **PG (tests):** 3 new tests — user context SQL emission, empty user_id handling, and SQL injection sanitization for user_id.
+
+### Changed
+
+- **Core (RLS):** All existing `RlsContext` constructors (`tenant`, `operator`, `agent`, `super_admin`, `global`, `empty`, `operator_and_agent`) now initialize `user_id` to empty string for backwards compatibility.
+
+## [0.24.1] - 2026-03-06
+
+### Added
+
+- **Core (build validation):** function-scoped SuperAdmin audit in semantic scanner with one-shot `// qail:allow(super_admin)` suppression bound to the next Qail call.
+- **Core (tests):** expanded semantic-scanner and RLS audit regression coverage for drift gate, allow-comment semantics, and explicit tenant-scope checks.
+- **CI:** new dependency review workflow for pull requests.
+
+### Changed
+
+- **Core (RLS audit):** explicit tenant scope matcher tightened to `tenant_id` only for super-admin safety diagnostics.
+- **Core (diagnostics):** duplicate schema/RLS build diagnostics are now deduplicated before emission.
+- **Docs:** refreshed README and auth/RLS documentation to align with current architecture and hardening behavior.
+- **Gateway/PG:** hardening and configuration refinements across cache defaults, connection/session lifecycle, and RLS plumbing.
+
+### Removed
+
+- **CI:** removed deferred `publish-wasm` workflow while wasm publishing remains out of scope.
+
+## [0.21.0] - 2026-01-24
+
+### Breaking Changes ⚠️
+
+- **Core:** Removed `SuperAdminToken::issue()` — all call sites must migrate to named constructors:
+  - `SuperAdminToken::for_system_process(reason)` — cron jobs, startup, reference-data endpoints
+  - `SuperAdminToken::for_webhook(source)` — inbound callbacks (WhatsApp, Xendit, Midtrans)
+  - `SuperAdminToken::for_auth(operation)` — login, register, token refresh
+  - **Compile-time enforcement:** any remaining `issue()` call is now a hard compiler error (`E0599`)
+
+### Added
+
+- **Core:** `Qail::is_raw_sql()` — detects raw SQL commands for gateway pass-through
+- **Core:** Named `SuperAdminToken` constructors with mandatory reason/source parameters for audit trails
+- **PG:** Raw SQL pass-through in AST encoder — `Qail::raw_sql()` queries bypass AST-to-SQL translation and execute verbatim while preserving RLS context
+- **PG:** `PgPool::acquire_for_tenant(tenant_id)` — convenience method for tenant-scoped connections
+- **PG:** 5 new tests for raw SQL encoding (simple SELECT, WITH/CTE, multi-line, mixed case, whitespace)
+- **PG:** DDL session action encoders — `CALL`, `DO`, `SET`, `SHOW`, `RESET` (`pg/src/protocol/ast_encoder/ddl.rs`)
+
+### Fixed
+
+- **PG:** Raw SQL queries routed through gateway no longer produce `syntax error at or near "SELECT"` — encoder now writes raw SQL verbatim instead of attempting AST re-encoding
+- **Core:** `rls_proof_demo` and `spark_safety_demo` examples updated to use named constructors
+- **Core:** All RLS integration tests updated to use named constructors
+
+## [0.20.6] - 2026-01-05

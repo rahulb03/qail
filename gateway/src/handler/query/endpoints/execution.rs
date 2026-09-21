@@ -192,3 +192,100 @@ pub(super) async fn execute_qail_cmd(
             });
             return Ok(Json(response));
         }
+    }
+
+    let mut conn = state
+        .acquire_raw_with_auth_guarded(auth, Some(&cmd.table))
+        .await?;
+
+    let rls_sql = qail_pg::rls_sql_with_timeouts(
+        &auth.to_rls_context(),
+        state.config.statement_timeout_ms,
+        state.config.lock_timeout_ms,
+    );
+
+    let timer = crate::metrics::QueryTimer::new(&cmd.table, &cmd.action.to_string());
+    let rows = conn
+        .fetch_all_with_rls(&cmd, &rls_sql)
+        .await
+        .map_err(|e| ApiError::from_pg_driver_error(&e, Some(&cmd.table)));
+    let duration_ms = timer.elapsed_ms();
+    timer.finish(rows.is_ok());
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(err) => {
+            conn.release().await;
+            return Err(err);
+        }
+    };
+
+    let mut json_rows: Vec<serde_json::Value> = rows.iter().map(row_to_json).collect();
+
+    let _proof = if let (Some(tenant_id), Some(plan)) =
+        (auth.tenant_id.as_deref(), tenant_guard_plan)
+        && plan.verify_rows
+    {
+        match crate::tenant_guard::verify_tenant_boundary(
+            &json_rows,
+            tenant_id,
+            &plan.column,
+            &table,
+            "qail_cmd",
+        ) {
+            Ok(proof) => proof,
+            Err(v) => {
+                tracing::error!("{}", v);
+                if is_read_only {
+                    conn.release().await;
+                } else {
+                    let _ = conn.rollback_and_release().await;
+                }
+                return Err(ApiError::with_code(
+                    "TENANT_BOUNDARY_VIOLATION",
+                    "Data integrity error",
+                ));
+            }
+        }
+    } else {
+        crate::tenant_guard::TenantVerified::unscoped()
+    };
+
+    if let Some(plan) = tenant_guard_plan
+        && plan.strip_output_column
+    {
+        crate::tenant_guard::strip_tenant_column_from_json_rows(&mut json_rows, &plan.column);
+    }
+
+    let count = json_rows.len();
+    let request_id = match extensions.get::<crate::middleware::RequestId>() {
+        Some(id) => id.0.clone(),
+        None => String::new(),
+    };
+
+    let response = QueryResponse {
+        rows: json_rows,
+        count,
+        metadata: Some(crate::handler::ResponseMetadata {
+            request_id,
+            duration_ms: Some(duration_ms),
+            next_page_offset: None,
+        }),
+    };
+
+    if is_read_only {
+        conn.release().await;
+    } else {
+        conn.release_checked()
+            .await
+            .map_err(|e| ApiError::from_pg_driver_error(&e, Some(&cmd.table)))?;
+    }
+
+    if should_cache_query {
+        if let Ok(json) = serde_json::to_string(&response) {
+            let cache_tables = cache_tables_for_qail(&cmd);
+            let cache_table_refs: Vec<&str> = cache_tables.iter().map(String::as_str).collect();
+            state
+                .cache
+                .set_for_tables(&cache_key, &cache_table_refs, json);
+            tracing::debug!("Cache STORE for table '{}' ({} rows)", table, count);
+        }

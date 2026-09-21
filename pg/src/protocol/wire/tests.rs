@@ -562,3 +562,116 @@ fn decode_backend_key_secret_key_too_small_or_too_large() {
 
 // ========== NegotiateProtocolVersion tests ==========
 
+#[test]
+fn decode_negotiate_protocol_version() {
+    let mut payload = 2i32.to_be_bytes().to_vec(); // newest_minor_supported
+    payload.extend_from_slice(&2i32.to_be_bytes()); // 2 option strings
+    payload.extend_from_slice(b"foo\0bar\0");
+    let (msg, _) = BackendMessage::decode(&wire_msg(b'v', &payload)).unwrap();
+    match msg {
+        BackendMessage::NegotiateProtocolVersion {
+            newest_minor_supported,
+            unrecognized_protocol_options,
+        } => {
+            assert_eq!(newest_minor_supported, 2);
+            assert_eq!(
+                unrecognized_protocol_options,
+                vec!["foo".to_string(), "bar".to_string()]
+            );
+        }
+        _ => panic!("Expected NegotiateProtocolVersion"),
+    }
+}
+
+#[test]
+fn decode_negotiate_protocol_version_rejects_malformed_payloads() {
+    let err_short = BackendMessage::decode(&wire_msg(b'v', &[0, 0, 0, 2])).unwrap_err();
+    assert!(err_short.contains("too short"));
+
+    let mut negative_count = 2i32.to_be_bytes().to_vec();
+    negative_count.extend_from_slice(&(-1i32).to_be_bytes());
+    let err_neg = BackendMessage::decode(&wire_msg(b'v', &negative_count)).unwrap_err();
+    assert!(err_neg.contains("negative"));
+
+    let mut missing_terminator = 2i32.to_be_bytes().to_vec();
+    missing_terminator.extend_from_slice(&1i32.to_be_bytes());
+    missing_terminator.extend_from_slice(b"unterminated");
+    let err_term = BackendMessage::decode(&wire_msg(b'v', &missing_terminator)).unwrap_err();
+    assert!(err_term.contains("terminator"));
+}
+
+#[test]
+fn decode_negotiate_protocol_version_rejects_count_exceeding_payload_capacity() {
+    let mut payload = 2i32.to_be_bytes().to_vec();
+    payload.extend_from_slice(&1024i32.to_be_bytes());
+    let err = BackendMessage::decode(&wire_msg(b'v', &payload)).unwrap_err();
+    assert!(err.contains("exceeds payload capacity"));
+}
+
+// ========== ErrorResponse tests ==========
+
+#[test]
+fn decode_error_response_with_fields() {
+    let mut payload = Vec::new();
+    payload.push(b'S');
+    payload.extend_from_slice(b"ERROR\0");
+    payload.push(b'C');
+    payload.extend_from_slice(b"42P01\0");
+    payload.push(b'M');
+    payload.extend_from_slice(b"relation does not exist\0");
+    payload.push(0); // terminator
+    let buf = wire_msg(b'E', &payload);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    match msg {
+        BackendMessage::ErrorResponse(fields) => {
+            assert_eq!(fields.severity, "ERROR");
+            assert_eq!(fields.code, "42P01");
+            assert_eq!(fields.message, "relation does not exist");
+        }
+        _ => panic!("Expected ErrorResponse"),
+    }
+}
+
+#[test]
+fn decode_error_response_empty() {
+    let buf = wire_msg(b'E', &[0]); // just terminator
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    match msg {
+        BackendMessage::ErrorResponse(fields) => {
+            assert!(fields.message.is_empty());
+        }
+        _ => panic!("Expected ErrorResponse"),
+    }
+}
+
+#[test]
+fn decode_error_response_missing_final_terminator_returns_error() {
+    let payload = vec![b'S', b'E', b'R', b'R', b'O', b'R'];
+    let buf = wire_msg(b'E', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("missing final terminator")
+    );
+}
+
+// ========== CommandComplete tests ==========
+
+#[test]
+fn decode_command_complete() {
+    let buf = wire_msg(b'C', b"INSERT 0 1\0");
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    match msg {
+        BackendMessage::CommandComplete(tag) => assert_eq!(tag, "INSERT 0 1"),
+        _ => panic!("Expected CommandComplete"),
+    }
+}
+
+#[test]
+fn decode_command_complete_missing_null_returns_error() {
+    let buf = wire_msg(b'C', b"INSERT 0 1");
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("missing null")
+    );
