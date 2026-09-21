@@ -797,3 +797,136 @@ impl std::fmt::Display for Expr {
                     write!(f, " AS {}", a)?;
                 }
                 Ok(())
+            }
+            Expr::Subscript { expr, index, alias } => {
+                if expr.needs_parens_for_subscript() {
+                    write!(f, "({})[{}]", expr, index)?;
+                } else {
+                    write!(f, "{}[{}]", expr, index)?;
+                }
+                if let Some(a) = alias {
+                    write!(f, " AS {}", a)?;
+                }
+                Ok(())
+            }
+            Expr::ArraySlice {
+                expr,
+                lower,
+                upper,
+                alias,
+            } => {
+                if expr.needs_parens_for_subscript() {
+                    write!(f, "({})[", expr)?;
+                } else {
+                    write!(f, "{}[", expr)?;
+                }
+                if let Some(lower) = lower {
+                    write!(f, "{}", lower)?;
+                }
+                write!(f, ":")?;
+                if let Some(upper) = upper {
+                    write!(f, "{}", upper)?;
+                }
+                write!(f, "]")?;
+                if let Some(a) = alias {
+                    write!(f, " AS {}", a)?;
+                }
+                Ok(())
+            }
+            Expr::Collate {
+                expr,
+                collation,
+                alias,
+            } => {
+                write!(f, "{} COLLATE \"{}\"", expr, collation)?;
+                if let Some(a) = alias {
+                    write!(f, " AS {}", a)?;
+                }
+                Ok(())
+            }
+            Expr::FieldAccess { expr, field, alias } => {
+                write!(f, "({}).{}", expr, field)?;
+                if let Some(a) = alias {
+                    write!(f, " AS {}", a)?;
+                }
+                Ok(())
+            }
+            Expr::Subquery { query, alias } => {
+                write!(f, "({})", query)?;
+                if let Some(a) = alias {
+                    write!(f, " AS {}", a)?;
+                }
+                Ok(())
+            }
+            Expr::Exists {
+                query,
+                negated,
+                alias,
+            } => {
+                if *negated {
+                    write!(f, "NOT ")?;
+                }
+                write!(f, "EXISTS ({})", query)?;
+                if let Some(a) = alias {
+                    write!(f, " AS {}", a)?;
+                }
+                Ok(())
+            }
+            Expr::Default => write!(f, "DEFAULT"),
+            Expr::FunctionArg {
+                name,
+                variadic,
+                value,
+            } => {
+                if *variadic {
+                    write!(f, "VARIADIC ")?;
+                }
+                if let Some(name) = name {
+                    write!(f, "{} => ", name)?;
+                }
+                write!(f, "{}", value)
+            }
+        }
+    }
+}
+
+impl Expr {
+    /// The output alias already attached to this expression, if any
+    /// (`Window` reports its output name).
+    pub fn alias_name(&self) -> Option<&str> {
+        match self {
+            Expr::Aliased { alias, .. } => Some(alias),
+            Expr::Window { name, .. } => Some(name),
+            Expr::Aggregate { alias, .. }
+            | Expr::Cast { alias, .. }
+            | Expr::Case { alias, .. }
+            | Expr::JsonAccess { alias, .. }
+            | Expr::FunctionCall { alias, .. }
+            | Expr::SpecialFunction { alias, .. }
+            | Expr::Binary { alias, .. }
+            | Expr::ArrayConstructor { alias, .. }
+            | Expr::RowConstructor { alias, .. }
+            | Expr::Subscript { alias, .. }
+            | Expr::ArraySlice { alias, .. }
+            | Expr::Collate { alias, .. }
+            | Expr::FieldAccess { alias, .. }
+            | Expr::Subquery { alias, .. }
+            | Expr::Exists { alias, .. } => alias.as_deref(),
+            Expr::Star
+            | Expr::Named(_)
+            | Expr::Def { .. }
+            | Expr::Mod { .. }
+            | Expr::Literal(_)
+            | Expr::Default
+            | Expr::FunctionArg { .. } => None,
+        }
+    }
+
+    /// Attach `alias` to any expression that can carry one; a `Named`
+    /// column becomes `Aliased`, and a `Window` takes it as its output name.
+    ///
+    /// Returns `false` and leaves the expression unchanged when it has no
+    /// alias slot (`Star`, `Literal`, an already `Aliased` name, DDL nodes),
+    /// so callers can refuse instead of silently dropping the column name.
+    pub fn set_alias(&mut self, alias: impl Into<String>) -> bool {
+        let alias = alias.into();

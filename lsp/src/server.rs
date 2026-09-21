@@ -816,3 +816,120 @@ fn is_explicit_tenant_scope_condition(cond: &Condition) -> bool {
     let Expr::Named(raw_left) = &cond.left else {
         return false;
     };
+    if !is_tenant_identifier(raw_left) {
+        return false;
+    }
+    matches!(
+        cond.op,
+        qail_core::ast::Operator::Eq | qail_core::ast::Operator::IsNull
+    )
+}
+
+fn is_tenant_identifier(raw_ident: &str) -> bool {
+    let without_cast = raw_ident.split("::").next().unwrap_or(raw_ident).trim();
+    let last_segment = without_cast.rsplit('.').next().unwrap_or(without_cast);
+    let normalized = last_segment
+        .trim_matches('"')
+        .trim_matches('`')
+        .to_ascii_lowercase();
+    normalized == "tenant_id"
+}
+
+fn rust_query_chain_has_rls(text: &str, query: &QueryCall) -> bool {
+    let start = query.start_line.saturating_sub(1);
+    let end = query.end_line.saturating_sub(1);
+    let snippet = text
+        .lines()
+        .enumerate()
+        .filter_map(|(idx, line)| ((start..=end).contains(&idx)).then_some(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    rust_snippet_has_method_call(&snippet, ".with_rls")
+        || rust_snippet_has_method_call(&snippet, ".rls")
+}
+
+fn rust_query_chain_delegates_rls_policy(text: &str, query: &QueryCall) -> bool {
+    let start = query.start_line.saturating_sub(1);
+    let end = query.end_line.saturating_sub(1);
+    let snippet = text
+        .lines()
+        .enumerate()
+        .filter_map(|(idx, line)| ((start..=end).contains(&idx)).then_some(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    rust_snippet_has_method_call(&snippet, ".with_rls_policy")
+}
+
+fn rust_snippet_has_method_call(snippet: &str, method: &str) -> bool {
+    let bytes = snippet.as_bytes();
+    let needle = method.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if starts_with_bytes(bytes, i, b"//") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if starts_with_bytes(bytes, i, b"/*") {
+            i = consume_block_comment(bytes, i);
+            continue;
+        }
+
+        if let Some(next) = consume_rust_literal(bytes, i) {
+            i = next;
+            continue;
+        }
+
+        if starts_with_bytes(bytes, i, needle)
+            && !bytes
+                .get(i + needle.len())
+                .copied()
+                .is_some_and(is_ident_byte)
+        {
+            let open_idx = skip_ws(bytes, i + needle.len());
+            if bytes.get(open_idx).copied() == Some(b'(') {
+                return true;
+            }
+            i += needle.len();
+            continue;
+        }
+
+        i += 1;
+    }
+
+    false
+}
+
+fn skip_ws(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn starts_with_bytes(haystack: &[u8], idx: usize, needle: &[u8]) -> bool {
+    haystack
+        .get(idx..idx.saturating_add(needle.len()))
+        .is_some_and(|s| s == needle)
+}
+
+fn consume_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    let mut depth = 1usize;
+
+    while i < bytes.len() && depth > 0 {
+        if starts_with_bytes(bytes, i, b"/*") {
+            depth += 1;
+            i += 2;
+        } else if starts_with_bytes(bytes, i, b"*/") {
+            depth = depth.saturating_sub(1);
+            i += 2;

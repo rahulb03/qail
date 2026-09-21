@@ -863,3 +863,126 @@ async fn run_single_iteration(
     for params in params_batch {
         match result_mode {
             ResultMode::ScalarInt => {
+                conn.query_prepared_single_reuse_visit_first_column_bytes_with_result_format(
+                    stmt,
+                    params,
+                    0,
+                    |value| {
+                        consume_scalar_value(value, &mut stats);
+                        Ok(())
+                    },
+                )
+                .await?;
+            }
+            ResultMode::AggregateScalars => {
+                conn.query_prepared_single_reuse_visit_first_four_columns_bytes_with_result_format(
+                    stmt,
+                    params,
+                    0,
+                    |columns| {
+                        consume_aggregate_columns(columns, &mut stats);
+                        Ok(())
+                    },
+                )
+                .await?;
+            }
+            _ => {
+                conn.query_prepared_single_reuse_visit_bytes_rows_with_result_format(
+                    stmt,
+                    params,
+                    0,
+                    |row| {
+                        consume_bytes_row(row, result_mode, &mut stats);
+                        Ok(())
+                    },
+                )
+                .await?;
+            }
+        }
+        stats.completed += 1;
+    }
+    Ok(stats)
+}
+
+async fn run_single_iteration_encoded(
+    conn: &mut PgConnection,
+    wire_batch: &PreparedSinglesWireBatch,
+    result_mode: ResultMode,
+    mut profile: Option<&mut SingleProfile>,
+) -> Result<BatchStats, Box<dyn std::error::Error>> {
+    let mut stats = BatchStats::default();
+    for wire in &wire_batch.wires {
+        match result_mode {
+            ResultMode::ScalarInt => {
+                if let Some(single_profile) = profile.as_deref_mut() {
+                    let (_, send, consume) = conn
+                        .query_prepared_single_encoded_visit_first_column_bytes_profiled(
+                            wire.as_ref(),
+                            |value| {
+                                consume_scalar_value(value, &mut stats);
+                                Ok(())
+                            },
+                        )
+                        .await?;
+                    single_profile.record(send, consume);
+                } else {
+                    conn.query_prepared_single_encoded_visit_first_column_bytes(
+                        wire.as_ref(),
+                        |value| {
+                            consume_scalar_value(value, &mut stats);
+                            Ok(())
+                        },
+                    )
+                    .await?;
+                }
+            }
+            ResultMode::AggregateScalars => {
+                if let Some(single_profile) = profile.as_deref_mut() {
+                    let (_, send, consume) = conn
+                        .query_prepared_single_encoded_visit_first_four_columns_bytes_profiled(
+                            wire.as_ref(),
+                            |columns| {
+                                consume_aggregate_columns(columns, &mut stats);
+                                Ok(())
+                            },
+                        )
+                        .await?;
+                    single_profile.record(send, consume);
+                } else {
+                    conn.query_prepared_single_encoded_visit_first_four_columns_bytes(
+                        wire.as_ref(),
+                        |columns| {
+                            consume_aggregate_columns(columns, &mut stats);
+                            Ok(())
+                        },
+                    )
+                    .await?;
+                }
+            }
+            _ => {
+                if let Some(single_profile) = profile.as_deref_mut() {
+                    let (_, send, consume) = conn
+                        .query_prepared_single_encoded_visit_bytes_rows_profiled(
+                            wire.as_ref(),
+                            |row| {
+                                consume_bytes_row(row, result_mode, &mut stats);
+                                Ok(())
+                            },
+                        )
+                        .await?;
+                    single_profile.record(send, consume);
+                } else {
+                    conn.query_prepared_single_encoded_visit_bytes_rows(wire.as_ref(), |row| {
+                        consume_bytes_row(row, result_mode, &mut stats);
+                        Ok(())
+                    })
+                    .await?;
+                }
+            }
+        }
+        stats.completed += 1;
+    }
+    Ok(stats)
+}
+
+async fn run_pipeline_iteration(

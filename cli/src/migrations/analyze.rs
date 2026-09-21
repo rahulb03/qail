@@ -452,3 +452,116 @@ fn print_ci_breaking_changes(
                 for r in references {
                     let file_path = r.file.strip_prefix(&repo_root).unwrap_or(&r.file);
                     println!(
+                        "::warning file={},line={},title=Column Renamed::Column '{}.{}' renamed to '{}', update reference",
+                        file_path.display(),
+                        r.line,
+                        table,
+                        old_name,
+                        new_name
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    println!("::group::Migration Impact Summary");
+    println!(
+        "{} breaking changes found in {} files",
+        impact.breaking_changes.len(),
+        impact.affected_files
+    );
+    println!("::endgroup::");
+}
+
+fn print_ci_warnings(impact: &qail_core::analyzer::MigrationImpact, code_path: &std::path::Path) {
+    if impact.warnings.is_empty() {
+        return;
+    }
+
+    let repo_root = {
+        let mut current = code_path.to_path_buf();
+        loop {
+            if current.join(".git").exists() || current.join("Cargo.toml").exists() {
+                break current;
+            }
+            if !current.pop() {
+                break code_path.to_path_buf();
+            }
+        }
+    };
+
+    for warning in &impact.warnings {
+        match warning {
+            qail_core::analyzer::Warning::OrphanedReference { table, references } => {
+                for r in references {
+                    let file_path = r.file.strip_prefix(&repo_root).unwrap_or(&r.file);
+                    println!(
+                        "::warning file={},line={},title=Orphaned Qail Reference::Reference to table '{}' no longer exists in schema",
+                        file_path.display(),
+                        r.line,
+                        table
+                    );
+                }
+            }
+            qail_core::analyzer::Warning::RawSqlUnverified { references } => {
+                for r in references {
+                    let file_path = r.file.strip_prefix(&repo_root).unwrap_or(&r.file);
+                    println!(
+                        "::warning file={},line={},title=Raw SQL Manual Review::Qail cannot prove migration safety for raw SQL; convert to native Qail AST for verified checks",
+                        file_path.display(),
+                        r.line
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn print_human_warnings(impact: &qail_core::analyzer::MigrationImpact) {
+    if impact.warnings.is_empty() {
+        return;
+    }
+
+    println!("{}", "⚠️  WARNINGS".yellow().bold());
+    println!();
+
+    for warning in &impact.warnings {
+        match warning {
+            qail_core::analyzer::Warning::OrphanedReference { table, references } => {
+                println!(
+                    "┌─ {} {} ({} references) ─────────────────────┐",
+                    "ORPHANED REFERENCE".yellow(),
+                    table.yellow(),
+                    references.len()
+                );
+                for r in references.iter().take(5) {
+                    println!(
+                        "│ {} {}:{} → {}",
+                        "⚠️ ".yellow(),
+                        r.file.display(),
+                        r.line,
+                        r.snippet.cyan()
+                    );
+                }
+                if references.len() > 5 {
+                    println!("│ ... and {} more", references.len() - 5);
+                }
+                println!("└──────────────────────────────────────────────────────┘");
+                println!();
+            }
+            qail_core::analyzer::Warning::RawSqlUnverified { references } => {
+                println!(
+                    "┌─ {} ({} references) ─────────────────────────┐",
+                    "RAW SQL MANUAL REVIEW".yellow(),
+                    references.len()
+                );
+                println!("│ Qail cannot prove migration safety for raw SQL; review manually");
+                println!("│ or convert it to native Qail AST for verified checks.");
+                for r in references.iter().take(5) {
+                    println!(
+                        "│ {} {}:{} → {}",
+                        "⚠️ ".yellow(),
+                        r.file.display(),
+                        r.line,
+                        r.snippet.cyan()
+                    );
