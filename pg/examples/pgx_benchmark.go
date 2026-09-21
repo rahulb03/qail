@@ -571,3 +571,118 @@ func consumeValues(mode resultMode, values [][]byte, stats *batchStats) {
 				if err == nil {
 					rowHash += uint64(parsed * 1000.0)
 				}
+			default:
+				rowHash = mixHash(rowHash, value)
+			}
+		}
+		stats.rows++
+		stats.checksum += rowHash
+	case resultModeAggregateScalars:
+		stats.rows++
+		rowHash := fnvOffset
+		for _, value := range values {
+			if value == nil {
+				continue
+			}
+
+			stats.bytes += len(value)
+			parsed, err := strconv.ParseInt(string(value), 10, 64)
+			if err != nil {
+				parsed = int64(len(value))
+			}
+			rowHash += uint64(parsed)
+		}
+		stats.checksum += rowHash
+	}
+}
+
+func consumeResultReader(rr *pgconn.ResultReader, mode resultMode) (batchStats, error) {
+	stats := batchStats{}
+
+	for rr.NextRow() {
+		consumeValues(mode, rr.Values(), &stats)
+	}
+
+	_, err := rr.Close()
+	if err != nil {
+		return batchStats{}, err
+	}
+	stats.completed = 1
+	return stats, nil
+}
+
+func runPipelineOnce(p *pgconn.Pipeline, calls []preparedCall, mode resultMode) (batchStats, error) {
+	for _, call := range calls {
+		p.SendQueryPrepared(call.stmt, call.params, nil, nil)
+	}
+	if err := p.Sync(); err != nil {
+		return batchStats{}, err
+	}
+
+	expected := len(calls)
+	stats := batchStats{}
+
+	for {
+		results, err := p.GetResults()
+		if err != nil {
+			return batchStats{}, err
+		}
+
+		switch r := results.(type) {
+		case *pgconn.ResultReader:
+			readerStats, err := consumeResultReader(r, mode)
+			if err != nil {
+				return batchStats{}, err
+			}
+			stats.add(readerStats)
+		case *pgconn.PipelineSync:
+			if stats.completed != expected {
+				return batchStats{}, fmt.Errorf("completed mismatch: got %d want %d", stats.completed, expected)
+			}
+			return stats, nil
+		case nil:
+			continue
+		default:
+			return batchStats{}, fmt.Errorf("unexpected result type %T", r)
+		}
+	}
+}
+
+func runPipelineOnceUnprepared(p *pgconn.Pipeline, sql string, params [][][]byte, mode resultMode) (batchStats, error) {
+	for _, paramSet := range params {
+		p.SendQueryParams(sql, paramSet, nil, nil, nil)
+	}
+	if err := p.Sync(); err != nil {
+		return batchStats{}, err
+	}
+
+	expected := len(params)
+	stats := batchStats{}
+
+	for {
+		results, err := p.GetResults()
+		if err != nil {
+			return batchStats{}, err
+		}
+
+		switch r := results.(type) {
+		case *pgconn.ResultReader:
+			readerStats, err := consumeResultReader(r, mode)
+			if err != nil {
+				return batchStats{}, err
+			}
+			stats.add(readerStats)
+		case *pgconn.PipelineSync:
+			if stats.completed != expected {
+				return batchStats{}, fmt.Errorf("completed mismatch: got %d want %d", stats.completed, expected)
+			}
+			return stats, nil
+		case nil:
+			continue
+		default:
+			return batchStats{}, fmt.Errorf("unexpected result type %T", r)
+		}
+	}
+}
+
+func makeBenchmarkResult(stats batchStats, elapsed time.Duration) benchmarkResult {
