@@ -588,3 +588,121 @@ impl PgEncoder {
         if Self::has_nul(name) {
             return Err(EncodeError::NullByte);
         }
+
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(b"C");
+        let content_len = 1 + name.len() + 1; // type + name + null
+        let len = Self::content_len_to_wire_len(content_len)?;
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(&[if is_portal { b'P' } else { b'S' }]);
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(&[0]);
+        Ok(buf)
+    }
+}
+
+// ==================== ULTRA-OPTIMIZED Hot Path Encoders ====================
+//
+// These encoders are designed to beat C:
+// - Direct integer writes (no temp arrays, no bounds checks)
+// - Borrowed slice params (zero-copy)
+// - Single store instructions via BufMut
+//
+
+use bytes::BufMut;
+
+/// Zero-copy parameter for ultra-fast encoding.
+/// Uses borrowed slices to avoid any allocation or copy.
+pub enum Param<'a> {
+    /// SQL NULL value.
+    Null,
+    /// Non-null parameter as a borrowed byte slice.
+    Bytes(&'a [u8]),
+}
+
+impl PgEncoder {
+    /// Direct i32 write - no temp array, no bounds check.
+    /// LLVM emits a single store instruction.
+    #[inline(always)]
+    fn put_i32_be(buf: &mut BytesMut, v: i32) {
+        buf.put_i32(v);
+    }
+
+    #[inline(always)]
+    fn put_i16_be(buf: &mut BytesMut, v: i16) {
+        buf.put_i16(v);
+    }
+
+    /// Encode Bind message - ULTRA OPTIMIZED.
+    /// - Direct integer writes (no temp arrays)
+    /// - Borrowed params (zero-copy)
+    /// - Single allocation check
+    #[inline]
+    pub fn encode_bind_ultra<'a>(
+        buf: &mut BytesMut,
+        statement: &str,
+        params: &[Param<'a>],
+    ) -> Result<(), EncodeError> {
+        Self::encode_bind_ultra_with_result_format(buf, statement, params, Self::FORMAT_TEXT)
+    }
+
+    /// Encode Bind message with explicit result-column format.
+    #[inline]
+    pub fn encode_bind_ultra_with_result_format<'a>(
+        buf: &mut BytesMut,
+        statement: &str,
+        params: &[Param<'a>],
+        result_format: i16,
+    ) -> Result<(), EncodeError> {
+        Self::encode_bind_ultra_with_formats(
+            buf,
+            statement,
+            params,
+            Self::FORMAT_TEXT,
+            result_format,
+        )
+    }
+
+    /// Encode Bind message with explicit parameter and result format codes.
+    #[inline]
+    pub fn encode_bind_ultra_with_formats<'a>(
+        buf: &mut BytesMut,
+        statement: &str,
+        params: &[Param<'a>],
+        param_format: i16,
+        result_format: i16,
+    ) -> Result<(), EncodeError> {
+        Self::validate_format_codes(param_format, result_format)?;
+        if Self::has_nul(statement) {
+            return Err(EncodeError::NullByte);
+        }
+        if params.len() > i16::MAX as usize {
+            return Err(EncodeError::TooManyParameters(params.len()));
+        }
+
+        // Calculate content length upfront
+        let params_size = params.iter().try_fold(0usize, |acc, p| {
+            let field_size = match p {
+                Param::Null => 4usize,
+                Param::Bytes(b) => 4usize
+                    .checked_add(b.len())
+                    .ok_or(EncodeError::MessageTooLarge(usize::MAX))?,
+            };
+            acc.checked_add(field_size)
+                .ok_or(EncodeError::MessageTooLarge(usize::MAX))
+        })?;
+        let param_formats_size = Self::param_format_wire_len(param_format);
+        let result_formats_size = Self::result_format_wire_len(result_format);
+        let content_len = 1usize
+            .checked_add(statement.len())
+            .and_then(|v| v.checked_add(1))
+            .and_then(|v| v.checked_add(2))
+            .and_then(|v| v.checked_add(param_formats_size))
+            .and_then(|v| v.checked_add(params_size))
+            .and_then(|v| v.checked_add(result_formats_size))
+            .ok_or(EncodeError::MessageTooLarge(usize::MAX))?;
+        let wire_len = Self::content_len_to_wire_len(content_len)?;
+
+        // Single reserve - no more allocations
+        buf.reserve(1 + 4 + content_len);
+

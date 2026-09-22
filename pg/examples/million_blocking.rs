@@ -97,3 +97,103 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     read_buf[i + 3],
                     read_buf[i + 4],
                 ]) as usize;
+
+                if i + 1 + msg_len > offset {
+                    break; // Incomplete message
+                }
+
+                if msg_type == b'C' || msg_type == b'n' {
+                    queries_completed += 1;
+                }
+
+                i += 1 + msg_len;
+            }
+
+            // Shift remaining data
+            if i > 0 && i < offset {
+                read_buf.copy_within(i..offset, 0);
+                offset -= i;
+            } else if i == offset {
+                offset = 0;
+            }
+        }
+
+        successful_queries += queries_completed;
+    }
+
+    let elapsed = start.elapsed();
+    let qps = TOTAL_QUERIES as f64 / elapsed.as_secs_f64();
+    let per_query_ns = elapsed.as_nanos() / TOTAL_QUERIES as u128;
+
+    println!("\n📈 Results:");
+    println!("┌──────────────────────────────────────────┐");
+    println!("│ BLOCKING I/O - ONE MILLION QUERIES       │");
+    println!("├──────────────────────────────────────────┤");
+    println!("│ Total Time:     {:>23.2}s │", elapsed.as_secs_f64());
+    println!("│ Queries/Second: {:>23} │", format_number(qps as usize));
+    println!(
+        "│ Per Query:      {:>20}ns │",
+        format_number(per_query_ns as usize)
+    );
+    println!(
+        "│ Successful:     {:>23} │",
+        format_number(successful_queries)
+    );
+    println!("└──────────────────────────────────────────┘");
+
+    println!("\n📊 vs tokio async (77,843 q/s):");
+    let async_speedup = qps / 77843.0;
+    if async_speedup > 1.0 {
+        println!("   Blocking is {:.2}x FASTER than async!", async_speedup);
+    } else {
+        println!(
+            "   Async is {:.2}x faster than blocking",
+            1.0 / async_speedup
+        );
+    }
+
+    println!("\n📊 vs Go pgx (321,787 q/s):");
+    if qps > 321787.0 {
+        println!("   QAIL blocking is {:.2}x FASTER than Go!", qps / 321787.0);
+    } else {
+        println!("   Go is {:.2}x faster", 321787.0 / qps);
+    }
+
+    Ok(())
+}
+
+fn build_startup_message(user: &str, database: &str) -> Vec<u8> {
+    let mut buf = Vec::new();
+
+    // Protocol version 3.0
+    buf.extend_from_slice(&[0, 0, 0, 0]); // Length placeholder
+    buf.extend_from_slice(&196608_i32.to_be_bytes()); // Version 3.0
+
+    buf.extend_from_slice(b"user\0");
+    buf.extend_from_slice(user.as_bytes());
+    buf.push(0);
+
+    buf.extend_from_slice(b"database\0");
+    buf.extend_from_slice(database.as_bytes());
+    buf.push(0);
+
+    buf.push(0); // End of parameters
+
+    // Fix length
+    let len = buf.len() as i32;
+    buf[0..4].copy_from_slice(&len.to_be_bytes());
+
+    buf
+}
+
+fn format_number(n: usize) -> String {
+    let s = n.to_string();
+    let mut result = String::new();
+    for (i, c) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            result.insert(0, ',');
+        }
+        result.insert(0, c);
+    }
+    result
+}
