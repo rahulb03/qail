@@ -1935,3 +1935,280 @@ fn test_merge_postgres_rejects_scalar_in_condition() {
                 op: Operator::In,
                 value: Value::String("admin".to_string()),
                 is_array_unnest: false,
+            }],
+            &[("name", Expr::Named("s.name".to_string()))],
+        );
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+
+    assert!(
+        sql.contains(
+            "WHEN MATCHED AND FALSE /* ERROR: IN condition requires a non-empty array, subquery, or array parameter */"
+        ),
+        "invalid MERGE IN must fail closed: {sql}"
+    );
+}
+
+#[test]
+fn test_merge_postgres_collate_escapes_identifier_fragment() {
+    let cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update(&[(
+            "name",
+            Expr::Collate {
+                expr: Box::new(Expr::Named("s.name".to_string())),
+                collation: "C\"; DROP TABLE users; --".to_string(),
+                alias: None,
+            },
+        )]);
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+
+    assert!(
+        sql.contains("COLLATE \"C\"\"; DROP TABLE users; --\""),
+        "MERGE collation identifier was not escaped: {sql}"
+    );
+    assert!(
+        !sql.contains("COLLATE \"C\"; DROP"),
+        "MERGE collation escaped identifier broke out of quotes: {sql}"
+    );
+}
+
+#[test]
+fn test_merge_postgres_parameterized_fuzzy_binds_named_param() {
+    use crate::transpiler::ToSqlParameterized;
+
+    let cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update_if(
+            vec![Condition {
+                left: Expr::Named("users.name".to_string()),
+                op: Operator::Fuzzy,
+                value: Value::NamedParam("term".to_string()),
+                is_array_unnest: false,
+            }],
+            &[("name", Expr::Named("s.name".to_string()))],
+        );
+
+    let result = cmd.to_sql_parameterized();
+    assert!(
+        result.sql.contains("users.name ILIKE '%' || $1 || '%'"),
+        "sql={}",
+        result.sql
+    );
+    assert_eq!(result.named_params, vec!["term"]);
+}
+
+#[test]
+fn test_merge_postgres_rejects_unsafe_named_param_fuzzy_condition() {
+    let cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update_if(
+            vec![Condition {
+                left: Expr::Named("users.name".to_string()),
+                op: Operator::Fuzzy,
+                value: Value::NamedParam("term); DROP TABLE users; --".to_string()),
+                is_array_unnest: false,
+            }],
+            &[("name", Expr::Named("s.name".to_string()))],
+        );
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+
+    assert!(
+        sql.contains("/* ERROR: Invalid parameter name */"),
+        "unsafe MERGE fuzzy named param should fail closed: {sql}"
+    );
+    assert!(
+        !sql.contains("DROP TABLE"),
+        "unsafe MERGE fuzzy named param leaked into SQL: {sql}"
+    );
+}
+
+#[test]
+fn test_merge_postgres_json_path_escapes_literal() {
+    let cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update_if(
+            vec![Condition {
+                left: Expr::Named("users.profile".to_string()),
+                op: Operator::JsonExists,
+                value: Value::String("$.flag' OR true --".to_string()),
+                is_array_unnest: false,
+            }],
+            &[("profile", Expr::Named("s.profile".to_string()))],
+        );
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert_eq!(
+        sql,
+        "MERGE INTO users USING staging_users AS s ON users.id = s.id \
+         WHEN MATCHED AND JSON_EXISTS(users.profile, '$.flag'' OR true --') \
+         THEN UPDATE SET profile = s.profile"
+    );
+}
+
+#[test]
+fn test_merge_postgres_rejects_unsafe_named_param_json_path() {
+    let cmd = Qail::merge_into("users")
+        .using_table_as("staging_users", "s")
+        .merge_on_column("users.id", Operator::Eq, "s.id")
+        .when_matched_update_if(
+            vec![Condition {
+                left: Expr::Named("users.profile".to_string()),
+                op: Operator::JsonValue,
+                value: Value::NamedParam("json_path); DROP TABLE users; --".to_string()),
+                is_array_unnest: false,
+            }],
+            &[("profile", Expr::Named("s.profile".to_string()))],
+        );
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+
+    assert!(
+        sql.contains(
+            "JSON_VALUE(users.profile, '/* ERROR: Invalid parameter name */') IS NOT NULL"
+        ),
+        "unsafe MERGE JSON path named param should fail closed: {sql}"
+    );
+    assert!(
+        !sql.contains("DROP TABLE"),
+        "unsafe MERGE JSON path named param leaked into SQL: {sql}"
+    );
+}
+
+// ============= JSON Tests =============
+
+#[test]
+fn test_json_access() {
+    // Manual construction for JSON field access
+    let mut cmd = Qail::get("users");
+    cmd.cages.push(Cage {
+        kind: CageKind::Filter,
+        conditions: vec![Condition {
+            left: Expr::Named("meta.theme".to_string()),
+            op: Operator::Eq,
+            value: Value::String("dark".to_string()),
+            is_array_unnest: false,
+        }],
+        logical_op: LogicalOp::And,
+    });
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert!(sql.contains(r#"meta->>'theme' = 'dark'"#));
+}
+
+#[test]
+fn test_json_access_escapes_path_segments_in_select_renderers() {
+    let hostile_path = "x') IS NOT NULL OR TRUE --".to_string();
+    let json_expr = Expr::JsonAccess {
+        column: "payload".to_string(),
+        path_segments: vec![(hostile_path.clone().into(), true)],
+        alias: Some("payload_value".to_string()),
+    };
+
+    let mut cmd = Qail::get("events").order_by_expr(
+        Expr::JsonAccess {
+            column: "payload".to_string(),
+            path_segments: vec![(hostile_path.into(), true)],
+            alias: None,
+        },
+        SortOrder::Asc,
+    );
+    cmd.columns.push(json_expr);
+    cmd.columns.push(Expr::Aggregate {
+        col: "*".to_string(),
+        func: AggregateFunc::Count,
+        distinct: false,
+        filter: None,
+        alias: Some("total".to_string()),
+        args: vec![],
+        order_by: vec![],
+        within_group: vec![],
+    });
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+
+    assert!(
+        sql.contains("payload->>'x'') IS NOT NULL OR TRUE --' AS payload_value"),
+        "{sql}"
+    );
+    assert!(
+        sql.contains("GROUP BY payload->>'x'') IS NOT NULL OR TRUE --'"),
+        "{sql}"
+    );
+    assert!(
+        sql.contains("ORDER BY payload->>'x'') IS NOT NULL OR TRUE --' ASC"),
+        "{sql}"
+    );
+    assert!(
+        !sql.contains("payload->>'x') IS NOT NULL OR TRUE --'"),
+        "{sql}"
+    );
+}
+
+#[test]
+fn test_json_contains() {
+    let mut cmd = Qail::get("users");
+    cmd.cages.push(Cage {
+        kind: CageKind::Filter,
+        conditions: vec![Condition {
+            left: Expr::Named("metadata".to_string()),
+            op: Operator::Contains,
+            value: Value::String(r#"{"theme": "dark"}"#.to_string()),
+            is_array_unnest: false,
+        }],
+        logical_op: LogicalOp::And,
+    });
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert!(sql.contains(r#"@> '{"theme": "dark"}'"#));
+}
+
+#[test]
+fn test_json_key_exists() {
+    let mut cmd = Qail::get("users");
+    cmd.cages.push(Cage {
+        kind: CageKind::Filter,
+        conditions: vec![Condition {
+            left: Expr::Named("metadata".to_string()),
+            op: Operator::KeyExists,
+            value: Value::String("theme".to_string()),
+            is_array_unnest: false,
+        }],
+        logical_op: LogicalOp::And,
+    });
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert!(sql.contains("metadata ? 'theme'"));
+}
+
+// ============= Advanced Features =============
+
+#[test]
+fn test_json_table() {
+    let mut cmd = Qail::get("orders.items");
+    cmd.action = Action::JsonTable;
+    cmd.columns = vec![
+        Expr::Named("name=$.product".to_string()),
+        Expr::Named("qty=$.quantity".to_string()),
+    ];
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert!(sql.contains("JSON_TABLE("));
+    assert!(sql.contains("COLUMNS"));
+}
+
+#[test]
+fn test_json_table_postgres_standalone_has_no_dual_table() {
+    let mut cmd = Qail::get("items");
+    cmd.action = Action::JsonTable;
+    cmd.columns = vec![
+        Expr::Named("name=$.product".to_string()),
+        Expr::Named("qty=$.quantity".to_string()),
+    ];
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    assert_eq!(
+        sql,

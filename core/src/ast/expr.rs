@@ -930,3 +930,137 @@ impl Expr {
     /// so callers can refuse instead of silently dropping the column name.
     pub fn set_alias(&mut self, alias: impl Into<String>) -> bool {
         let alias = alias.into();
+        let slot = match self {
+            Expr::Named(name) => {
+                let name = std::mem::take(name);
+                *self = Expr::Aliased { name, alias };
+                return true;
+            }
+            Expr::Window { name, .. } => {
+                *name = alias;
+                return true;
+            }
+            Expr::Aggregate { alias, .. }
+            | Expr::Cast { alias, .. }
+            | Expr::Case { alias, .. }
+            | Expr::JsonAccess { alias, .. }
+            | Expr::FunctionCall { alias, .. }
+            | Expr::SpecialFunction { alias, .. }
+            | Expr::Binary { alias, .. }
+            | Expr::ArrayConstructor { alias, .. }
+            | Expr::RowConstructor { alias, .. }
+            | Expr::Subscript { alias, .. }
+            | Expr::ArraySlice { alias, .. }
+            | Expr::Collate { alias, .. }
+            | Expr::FieldAccess { alias, .. }
+            | Expr::Subquery { alias, .. }
+            | Expr::Exists { alias, .. } => alias,
+            Expr::Star
+            | Expr::Aliased { .. }
+            | Expr::Def { .. }
+            | Expr::Mod { .. }
+            | Expr::Literal(_)
+            | Expr::Default
+            | Expr::FunctionArg { .. } => return false,
+        };
+        *slot = Some(alias);
+        true
+    }
+
+    /// Whether this expression must be wrapped in parentheses before `[...]`.
+    ///
+    /// PostgreSQL subscripts only a column reference, a positional parameter,
+    /// or a parenthesized expression: `array_append(a, 2)[1]` is a syntax
+    /// error and must be written `(array_append(a, 2))[1]`. Chained
+    /// subscripts (`m[1][2]`) are already in subscriptable form.
+    pub fn needs_parens_for_subscript(&self) -> bool {
+        match self {
+            Expr::Named(name) => !is_subscriptable_name(name),
+            Expr::Subscript { .. } | Expr::ArraySlice { .. } => false,
+            _ => true,
+        }
+    }
+}
+
+fn is_subscriptable_name(name: &str) -> bool {
+    if let Some(digits) = name.strip_prefix('$') {
+        return !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    !name.is_empty()
+        && name.split('.').all(|part| {
+            let mut chars = part.chars();
+            matches!(chars.next(), Some(ch) if ch.is_alphabetic() || ch == '_' || ch == '"')
+                && chars.all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '"')
+        })
+}
+
+/// Column constraint.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Constraint {
+    /// PRIMARY KEY.
+    PrimaryKey,
+    /// UNIQUE.
+    Unique,
+    /// NULL / nullable.
+    Nullable,
+    /// DEFAULT value.
+    Default(String),
+    /// CHECK constraint.
+    Check(Vec<String>),
+    /// COMMENT ON COLUMN.
+    Comment(String),
+    /// REFERENCES foreign key.
+    References(String),
+    /// GENERATED column.
+    Generated(ColumnGeneration),
+    /// Column-definition `COLLATE` (collation name, unquoted).
+    Collate(String),
+}
+
+/// Generated column type (STORED, VIRTUAL, or IDENTITY with sequence options)
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ColumnGeneration {
+    /// GENERATED ALWAYS AS (expr) STORED - computed and stored
+    Stored(String),
+    /// GENERATED ALWAYS AS (expr) - computed at query time (default in Postgres 18+)
+    Virtual(String),
+    /// GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY ( sequence options ).
+    ///
+    /// Plain identity without options is still written as
+    /// `Stored("identity")` / `Stored("identity_by_default")`.
+    Identity {
+        /// BY DEFAULT instead of ALWAYS.
+        by_default: bool,
+        /// Identity sequence options.
+        options: IdentityOptions,
+    },
+}
+
+/// Sequence options of an identity column (unset fields use PostgreSQL defaults).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IdentityOptions {
+    /// START WITH.
+    #[serde(default)]
+    pub start: Option<i64>,
+    /// INCREMENT BY.
+    #[serde(default)]
+    pub increment: Option<i64>,
+    /// MINVALUE.
+    #[serde(default)]
+    pub min_value: Option<i64>,
+    /// MAXVALUE.
+    #[serde(default)]
+    pub max_value: Option<i64>,
+    /// CACHE.
+    #[serde(default)]
+    pub cache: Option<i64>,
+    /// CYCLE.
+    #[serde(default)]
+    pub cycle: bool,
+}
+
+impl IdentityOptions {
+    /// True when no option is set.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }

@@ -2059,3 +2059,346 @@ fn deferrable_matches(
     match normalized.as_str() {
         "NOT DEFERRABLE" => !live_is_deferrable && !live_initially_deferred,
         "DEFERRABLE" | "DEFERRABLE INITIALLY IMMEDIATE" => {
+            live_is_deferrable && !live_initially_deferred
+        }
+        "DEFERRABLE INITIALLY DEFERRED" => live_is_deferrable && live_initially_deferred,
+        _ => false,
+    }
+}
+
+async fn index_exists(pg: &mut qail_pg::PgDriver, index_name: &str) -> Result<bool> {
+    let (schema, name) = split_schema_ident(index_name);
+    let cmd = Qail::get("pg_class c")
+        .column_expr(crate::util::qail_exists_projection())
+        .join(JoinKind::Inner, "pg_namespace n", "n.oid", "c.relnamespace")
+        .where_eq("n.nspname", schema)
+        .where_eq("c.relname", name)
+        .limit(1);
+    let rows = pg
+        .fetch_all(&cmd)
+        .await
+        .with_context(|| format!("Failed index existence check for '{}'", index_name))?;
+    Ok(!rows.is_empty())
+}
+
+async fn policy_exists(pg: &mut qail_pg::PgDriver, table: &str, policy_name: &str) -> Result<bool> {
+    let (schema, table_name) = split_schema_ident(table);
+    let cmd = Qail::get("pg_policies")
+        .column_expr(crate::util::qail_exists_projection())
+        .where_eq("schemaname", schema)
+        .where_eq("tablename", table_name)
+        .where_eq("policyname", policy_name)
+        .limit(1);
+    let rows = pg.fetch_all(&cmd).await.with_context(|| {
+        format!(
+            "Failed policy existence check for '{}.{}'",
+            table_name, policy_name
+        )
+    })?;
+    Ok(!rows.is_empty())
+}
+
+async fn table_rls_flags(pg: &mut qail_pg::PgDriver, table: &str) -> Result<Option<(bool, bool)>> {
+    let (schema, table_name) = split_schema_ident(table);
+    let cmd = Qail::get("pg_class c")
+        .columns(["c.relrowsecurity", "c.relforcerowsecurity"])
+        .join(JoinKind::Inner, "pg_namespace n", "n.oid", "c.relnamespace")
+        .where_eq("n.nspname", schema)
+        .where_eq("c.relname", table_name)
+        .limit(1);
+    let rows = pg
+        .fetch_all(&cmd)
+        .await
+        .with_context(|| format!("Failed RLS flag check for '{}'", table))?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    Ok(Some((
+        row.get_bool(0).unwrap_or(false),
+        row.get_bool(1).unwrap_or(false),
+    )))
+}
+
+struct ApplyReceiptContext<'a> {
+    migration_name: &'a str,
+    started_ms: i64,
+    executed_sql_for_receipt: String,
+    checksum: String,
+    risk_summary: String,
+    affected_rows_est: Option<i64>,
+    failpoint_override: Option<&'a str>,
+}
+
+async fn apply_commands_and_record_receipt_atomic(
+    pg: &mut qail_pg::PgDriver,
+    cmds: &[Qail],
+    adopt_existing: bool,
+    context: ApplyReceiptContext<'_>,
+) -> Result<()> {
+    let ApplyReceiptContext {
+        migration_name,
+        started_ms,
+        executed_sql_for_receipt,
+        checksum,
+        risk_summary,
+        affected_rows_est,
+        failpoint_override,
+    } = context;
+
+    pg.begin()
+        .await
+        .map_err(|e| anyhow!("Failed to begin migration transaction: {}", e))?;
+
+    if let Err(err) = execute_migration_commands(pg, cmds, migration_name, adopt_existing).await {
+        let _ = pg.rollback().await;
+        return Err(err);
+    }
+
+    if let Err(err) = verify_applied_commands_effects(pg, migration_name, cmds).await {
+        let _ = pg.rollback().await;
+        return Err(err);
+    }
+
+    let finished_ms = now_epoch_ms();
+    let receipt = MigrationReceipt {
+        version: migration_name.to_string(),
+        name: migration_name.to_string(),
+        checksum,
+        sql_up: executed_sql_for_receipt,
+        git_sha: runtime_git_sha(),
+        qail_version: env!("CARGO_PKG_VERSION").to_string(),
+        actor: runtime_actor(),
+        started_at_ms: Some(started_ms),
+        finished_at_ms: Some(finished_ms),
+        duration_ms: Some(finished_ms.saturating_sub(started_ms)),
+        affected_rows_est,
+        risk_summary: Some(risk_summary),
+        shadow_checksum: None,
+    };
+
+    if let Err(err) = maybe_failpoint_override("apply.before_receipt", failpoint_override) {
+        let _ = pg.rollback().await;
+        return Err(err);
+    }
+
+    if let Err(err) = write_migration_receipt(pg, &receipt).await {
+        let _ = pg.rollback().await;
+        return Err(anyhow!(
+            "Failed to record migration '{}': {}",
+            migration_name,
+            err
+        ));
+    }
+
+    if let Err(err) = maybe_failpoint_override("apply.before_commit", failpoint_override) {
+        let _ = pg.rollback().await;
+        return Err(err);
+    }
+
+    pg.commit()
+        .await
+        .map_err(|e| anyhow!("Failed to commit migration transaction: {}", e))?;
+
+    Ok(())
+}
+
+struct ApplyDownContext<'a> {
+    migration_name: &'a str,
+    started_ms: i64,
+    executed_sql_for_receipt: String,
+    checksum: String,
+    risk_summary: String,
+    versions_to_delete: &'a [String],
+    failpoint_override: Option<&'a str>,
+}
+
+async fn apply_down_commands_and_reconcile_history_atomic(
+    pg: &mut qail_pg::PgDriver,
+    cmds: &[Qail],
+    context: ApplyDownContext<'_>,
+) -> Result<()> {
+    let ApplyDownContext {
+        migration_name,
+        started_ms,
+        executed_sql_for_receipt,
+        checksum,
+        risk_summary,
+        versions_to_delete,
+        failpoint_override,
+    } = context;
+
+    pg.begin()
+        .await
+        .map_err(|e| anyhow!("Failed to begin migration transaction: {}", e))?;
+
+    if let Err(err) = execute_migration_commands(pg, cmds, migration_name, false).await {
+        let _ = pg.rollback().await;
+        return Err(err);
+    }
+
+    if let Err(err) = verify_applied_commands_effects(pg, migration_name, cmds).await {
+        let _ = pg.rollback().await;
+        return Err(err);
+    }
+
+    for version in versions_to_delete {
+        let delete_cmd = Qail::del("_qail_migrations").where_eq("version", version.as_str());
+        if let Err(err) = pg.execute(&delete_cmd).await {
+            let _ = pg.rollback().await;
+            return Err(anyhow!(
+                "Failed to reconcile migration history (delete '{}'): {}",
+                version,
+                err
+            ));
+        }
+    }
+
+    if let Err(err) = maybe_failpoint_override("apply.before_receipt", failpoint_override) {
+        let _ = pg.rollback().await;
+        return Err(err);
+    }
+
+    let finished_ms = now_epoch_ms();
+    let deleted = if versions_to_delete.is_empty() {
+        String::from("none")
+    } else {
+        versions_to_delete.join(",")
+    };
+    let receipt_tag: String = migration_name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let receipt = MigrationReceipt {
+        version: format!(
+            "apply_down_{}_{}",
+            receipt_tag,
+            crate::time::timestamp_version()
+        ),
+        name: format!("apply_down {}", migration_name),
+        checksum,
+        sql_up: executed_sql_for_receipt,
+        git_sha: runtime_git_sha(),
+        qail_version: env!("CARGO_PKG_VERSION").to_string(),
+        actor: runtime_actor(),
+        started_at_ms: Some(started_ms),
+        finished_at_ms: Some(finished_ms),
+        duration_ms: Some(finished_ms.saturating_sub(started_ms)),
+        affected_rows_est: Some(i64::try_from(versions_to_delete.len()).unwrap_or(i64::MAX)),
+        risk_summary: Some(format!("{risk_summary};rolled_back_versions={deleted}")),
+        shadow_checksum: None,
+    };
+
+    if let Err(err) = write_migration_receipt(pg, &receipt).await {
+        let _ = pg.rollback().await;
+        return Err(anyhow!(
+            "Failed to record down migration '{}': {}",
+            migration_name,
+            err
+        ));
+    }
+
+    if let Err(err) = maybe_failpoint_override("apply.before_commit", failpoint_override) {
+        let _ = pg.rollback().await;
+        return Err(err);
+    }
+
+    pg.commit()
+        .await
+        .map_err(|e| anyhow!("Failed to commit migration transaction: {}", e))?;
+
+    Ok(())
+}
+
+fn maybe_failpoint_override(name: &str, failpoint_override: Option<&str>) -> Result<()> {
+    let Some(spec) = failpoint_override else {
+        return maybe_failpoint(name);
+    };
+    if spec
+        .split(',')
+        .map(str::trim)
+        .any(|token| token == "*" || token.eq_ignore_ascii_case(name))
+    {
+        bail!("Injected failpoint triggered: {}", name);
+    }
+    Ok(())
+}
+
+/// How an applied migration's stored checksum matched the local file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReceiptMatch {
+    /// This release compiles the file to what was applied.
+    Current,
+    /// qail 3.0.2 or earlier applied the unchanged file; this release reads
+    /// one of its CHECKs differently (see `qail_302_migration_checksums`).
+    Qail302,
+}
+
+fn ensure_applied_checksum_matches(
+    version: &str,
+    stored_checksum: &str,
+    expected_checksum: &str,
+    legacy_expected_checksum: Option<&str>,
+    qail_302_checksums: impl FnOnce() -> Vec<String>,
+) -> Result<ReceiptMatch> {
+    if stored_checksum == expected_checksum || legacy_expected_checksum == Some(stored_checksum) {
+        return Ok(ReceiptMatch::Current);
+    }
+    if qail_302_checksums()
+        .iter()
+        .any(|sum| sum == stored_checksum)
+    {
+        return Ok(ReceiptMatch::Qail302);
+    }
+    bail!(
+        "Migration checksum drift detected for '{}': stored={}, current={}. \
+         Refusing to skip. Rename the migration or reconcile _qail_migrations before re-running.",
+        version,
+        stored_checksum,
+        expected_checksum
+    );
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ExpectedMigrationChecksums {
+    pub current: String,
+    pub legacy: Option<String>,
+}
+
+fn expected_checksums_for_commands(cmds: &[Qail], sql: &str) -> ExpectedMigrationChecksums {
+    let current = stable_cmds_checksum(cmds);
+    let legacy = crate::time::md5_hex(sql);
+    ExpectedMigrationChecksums {
+        current: current.clone(),
+        legacy: (legacy != current).then_some(legacy),
+    }
+}
+
+pub(crate) fn compute_expected_migration_checksums(
+    content: &str,
+    phase: MigrationPhase,
+    backfill_chunk_size: usize,
+) -> Result<ExpectedMigrationChecksums> {
+    if phase == MigrationPhase::Backfill
+        && parse_backfill_spec(content, backfill_chunk_size)?.is_some()
+    {
+        return Ok(ExpectedMigrationChecksums {
+            current: crate::time::md5_hex(content),
+            legacy: None,
+        });
+    }
+
+    let cmds = parse_qail_to_commands_strict(content)
+        .context("Failed to compile migration to AST commands for checksum")?;
+    let sql = commands_to_sql(&cmds);
+    Ok(expected_checksums_for_commands(&cmds, &sql))
+}
+
+/// The checksums qail 3.0.2 and earlier stored for this file, which read
+/// CHECK expressions their own way (`qail_core::migrate::with_qail_302_check_parse`).
+/// A receipt equal to one is this unchanged file, applied by those releases:

@@ -936,3 +936,159 @@ async fn test_release_rls_reports_a_commit_answered_rollback() {
         .semaphore
         .acquire()
         .await
+        .expect("semaphore permit");
+    let slot = PoolSlot::checkout(&pool.inner, permit, LevelClaim::new(&pool.inner));
+
+    let peer_task = tokio::spawn(async move {
+        let mut head = [0u8; 5];
+        peer.read_exact(&mut head).await.unwrap();
+        assert_eq!(head[0], b'Q');
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let mut payload = vec![0u8; len - 4];
+        peer.read_exact(&mut payload).await.unwrap();
+
+        // A failed transaction: the server ends it on COMMIT with the tag
+        // ROLLBACK and no ErrorResponse, then runs the scrub in a fresh one.
+        for tag in [
+            "ROLLBACK",
+            "CLOSE CURSOR ALL",
+            "SET",
+            "RESET",
+            "UNLISTEN",
+            "SELECT 1",
+            "DISCARD TEMP",
+            "DISCARD SEQUENCES",
+        ] {
+            peer.write_all(&command_complete(tag)).await.unwrap();
+        }
+        peer.write_all(&backend_frame(b'Z', b"I")).await.unwrap();
+        answer_reset_marker(&mut peer).await;
+        peer.flush().await.unwrap();
+    });
+
+    let pooled = PooledConnection {
+        conn: Some(conn),
+        slot: Some(slot),
+        pool: std::sync::Arc::clone(&pool.inner),
+        rls_dirty: true,
+        created_at: Instant::now(),
+    };
+    let err = pooled
+        .release_checked()
+        .await
+        .expect_err("a COMMIT answered ROLLBACK must not read as committed");
+    peer_task.await.unwrap();
+    assert!(err.to_string().contains("ROLLBACK"), "{err}");
+
+    // The reset ran whole: the connection is clean and back in the pool.
+    assert_eq!(pool.inner.active_count.load(Ordering::Relaxed), 0);
+    assert_eq!(pool.inner.semaphore.available_permits(), 1);
+    assert_eq!(pool.inner.connections.lock().await.len(), 1);
+}
+
+/// A `PgConnection` on one end of a socket pair; the test plays the server
+/// on the other end.
+#[cfg(unix)]
+pub(super) fn socket_pair_connection() -> (PgConnection, tokio::net::UnixStream) {
+    use crate::driver::connection::StatementCache;
+    use crate::driver::stream::PgStream;
+    use bytes::BytesMut;
+    use std::collections::{HashMap, VecDeque};
+    use std::num::NonZeroUsize;
+
+    let (unix_stream, peer) = tokio::net::UnixStream::pair().expect("unix stream pair");
+    let conn = PgConnection {
+        stream: PgStream::Unix(unix_stream),
+        buffer: BytesMut::with_capacity(1024),
+        write_buf: BytesMut::with_capacity(1024),
+        sql_buf: BytesMut::with_capacity(256),
+        params_buf: Vec::new(),
+        prepared_statements: HashMap::new(),
+        stmt_cache: StatementCache::new(NonZeroUsize::new(16).expect("non-zero")),
+        column_info_cache: HashMap::new(),
+        process_id: 0,
+        cancel_key_bytes: Vec::new(),
+        requested_protocol_minor: PgConnection::default_protocol_minor(),
+        negotiated_protocol_minor: PgConnection::default_protocol_minor(),
+        notifications: VecDeque::new(),
+        replication_stream_active: false,
+        replication_mode_enabled: false,
+        last_replication_wal_end: None,
+        io_desynced: false,
+        pending_statement_closes: Vec::new(),
+        draining_statement_closes: false,
+    };
+    (conn, peer)
+}
+
+/// `conn` checked out of a fresh one-slot pool the way `acquire_raw` does it.
+#[cfg(unix)]
+async fn one_slot_checkout(conn: PgConnection, rls_dirty: bool) -> (PgPool, PooledConnection) {
+    let pool = PgPool::connect(
+        PoolConfig::new_dev("localhost", 5432, "user", "db")
+            .min_connections(0)
+            .max_connections(1),
+    )
+    .await
+    .expect("pool init");
+    let permit = pool
+        .inner
+        .semaphore
+        .acquire()
+        .await
+        .expect("semaphore permit");
+    let slot = PoolSlot::checkout(&pool.inner, permit, LevelClaim::new(&pool.inner));
+    let pooled = PooledConnection {
+        conn: Some(conn),
+        slot: Some(slot),
+        pool: std::sync::Arc::clone(&pool.inner),
+        rls_dirty,
+        created_at: Instant::now(),
+    };
+    (pool, pooled)
+}
+
+#[cfg(unix)]
+async fn read_frontend_message(peer: &mut tokio::net::UnixStream) -> (u8, Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+
+    let mut head = [0u8; 5];
+    peer.read_exact(&mut head)
+        .await
+        .expect("frontend message head");
+    let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    let mut payload = vec![0u8; len - 4];
+    peer.read_exact(&mut payload)
+        .await
+        .expect("frontend message body");
+    (head[0], payload)
+}
+
+#[cfg(unix)]
+async fn answer_reset(peer: &mut tokio::net::UnixStream) {
+    use tokio::io::AsyncWriteExt;
+
+    let mut reply = vec![b'C'];
+    reply.extend_from_slice(&(4 + b"ROLLBACK\0".len() as u32).to_be_bytes());
+    reply.extend_from_slice(b"ROLLBACK\0");
+    reply.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+    peer.write_all(&reply).await.expect("reset reply");
+    // The reset is followed by its marker query (lifecycle::reset_with_timeout).
+    answer_reset_marker(peer).await;
+    peer.flush().await.expect("reset reply flush");
+}
+
+#[cfg(unix)]
+async fn assert_slot_back_and_connection_destroyed(pool: &PgPool) {
+    assert_eq!(
+        pool.inner.active_count.load(Ordering::Relaxed),
+        0,
+        "the checkout ended"
+    );
+    assert_eq!(
+        pool.inner.semaphore.available_permits(),
+        1,
+        "the slot came back"
+    );
+    assert_eq!(
+        pool.inner.connections.lock().await.len(),
