@@ -706,3 +706,180 @@ fn compile_views_strict(views: &[ViewDef]) -> Result<Vec<Qail>> {
 fn compile_functions_strict(functions: &[SchemaFunctionDef]) -> Result<Vec<Qail>> {
     let mut cmds = Vec::with_capacity(functions.len());
     for func in functions {
+        if !is_valid_ident_path(&func.name) {
+            bail!(
+                "Strict AST migration compiler rejects invalid function name '{}'",
+                func.name
+            );
+        }
+        if func.name.trim().is_empty() || func.returns.trim().is_empty() {
+            bail!(
+                "Strict AST migration compiler rejects invalid function definition '{}'",
+                func.name
+            );
+        }
+        if func
+            .args
+            .iter()
+            .any(|arg| arg.contains(';') || arg.contains('\n'))
+        {
+            bail!(
+                "Strict AST migration compiler rejects unsafe function arguments in '{}'",
+                func.name
+            );
+        }
+
+        cmds.push(Qail {
+            action: Action::CreateFunction,
+            function_def: Some(Box::new(FunctionDef {
+                name: func.name.clone(),
+                args: func.args.clone(),
+                returns: func.returns.clone(),
+                body: func.body.clone(),
+                language: Some(func.language.clone()),
+                volatility: func.volatility.clone(),
+                options: func.options.clone(),
+            })),
+            ..Default::default()
+        });
+    }
+    Ok(cmds)
+}
+
+fn compile_triggers_strict(triggers: &[SchemaTriggerDef]) -> Result<Vec<Qail>> {
+    let mut cmds = Vec::with_capacity(triggers.len());
+    for trigger in triggers {
+        if !is_valid_ident(&trigger.name) {
+            bail!(
+                "Strict AST migration compiler rejects invalid trigger name '{}'",
+                trigger.name
+            );
+        }
+        if !is_valid_ident_path(&trigger.table) {
+            bail!(
+                "Strict AST migration compiler rejects invalid trigger table '{}'",
+                trigger.table
+            );
+        }
+        if !is_valid_ident_path(&trigger.execute_function) {
+            bail!(
+                "Strict AST migration compiler rejects invalid trigger execute function '{}'",
+                trigger.execute_function
+            );
+        }
+        for (label, table) in [("OLD", &trigger.old_table), ("NEW", &trigger.new_table)] {
+            if let Some(table) = table
+                && !is_valid_ident(table)
+            {
+                bail!(
+                    "Strict AST migration compiler rejects invalid trigger {} TABLE name '{}' on '{}'",
+                    label,
+                    table,
+                    trigger.name
+                );
+            }
+        }
+        // The AST TriggerDef has no argument list; compiling would drop them.
+        if !trigger.execute_args.is_empty() {
+            bail!(
+                "Strict AST migration compiler does not support trigger function arguments yet (trigger '{}')",
+                trigger.name
+            );
+        }
+
+        let timing = parse_trigger_timing(&trigger.timing, &trigger.name)?;
+        let events = parse_trigger_events(&trigger.events, &trigger.name)?;
+        let mut update_columns = Vec::new();
+        for col in &trigger.update_columns {
+            if !is_valid_ident(col) {
+                bail!(
+                    "Strict AST migration compiler rejects invalid trigger UPDATE OF column '{}' on '{}'",
+                    col,
+                    trigger.name
+                );
+            }
+            update_columns.push(col.clone());
+        }
+
+        cmds.push(Qail {
+            action: Action::CreateTrigger,
+            trigger_def: Some(Box::new(TriggerDef {
+                name: trigger.name.clone(),
+                table: trigger.table.clone(),
+                timing,
+                events,
+                update_columns,
+                for_each_row: trigger.for_each_row,
+                execute_function: trigger.execute_function.clone(),
+                condition: trigger.condition.clone(),
+                old_table: trigger.old_table.clone(),
+                new_table: trigger.new_table.clone(),
+            })),
+            ..Default::default()
+        });
+    }
+    Ok(cmds)
+}
+
+fn parse_trigger_timing(timing: &str, trigger_name: &str) -> Result<TriggerTiming> {
+    match timing.trim().to_ascii_uppercase().as_str() {
+        "BEFORE" => Ok(TriggerTiming::Before),
+        "AFTER" => Ok(TriggerTiming::After),
+        "INSTEAD" | "INSTEAD OF" => Ok(TriggerTiming::InsteadOf),
+        other => bail!(
+            "Strict AST migration compiler rejects unsupported trigger timing '{}' on '{}'",
+            other,
+            trigger_name
+        ),
+    }
+}
+
+fn parse_trigger_events(events: &[String], trigger_name: &str) -> Result<Vec<TriggerEvent>> {
+    let mut out = Vec::new();
+    for event in events {
+        match event.trim().to_ascii_uppercase().as_str() {
+            "INSERT" => out.push(TriggerEvent::Insert),
+            "UPDATE" => out.push(TriggerEvent::Update),
+            "DELETE" => out.push(TriggerEvent::Delete),
+            "TRUNCATE" => out.push(TriggerEvent::Truncate),
+            other => bail!(
+                "Strict AST migration compiler rejects unsupported trigger event '{}' on '{}'",
+                other,
+                trigger_name
+            ),
+        }
+    }
+    if out.is_empty() {
+        bail!(
+            "Strict AST migration compiler rejects trigger '{}' with no events",
+            trigger_name
+        );
+    }
+    Ok(out)
+}
+
+fn escape_sql_literal(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+fn compile_rename_hint_strict(from: &str, to: &str) -> Result<Qail> {
+    let Some((from_table, from_col)) = split_table_column_target(from) else {
+        bail!(
+            "Strict AST migration compiler expected rename source in '<table>.<column>' form, got '{}'",
+            from
+        );
+    };
+    let Some((to_table, to_col)) = split_table_column_target(to) else {
+        bail!(
+            "Strict AST migration compiler expected rename target in '<table>.<column>' form, got '{}'",
+            to
+        );
+    };
+
+    if from_table != to_table {
+        bail!(
+            "Strict AST migration compiler only supports same-table column rename hints (got '{} -> {}')",
+            from,
+            to
+        );
+    }

@@ -675,3 +675,116 @@ async fn identify_system_requires_replication_mode() {
 }
 
 #[tokio::test]
+async fn create_slot_requires_replication_mode() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn = connect_plain(port).await;
+    let err = conn
+        .create_logical_replication_slot("slot_a", "pgoutput", true, false)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("replication=database"),
+        "unexpected error: {}",
+        err
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn drop_slot_requires_replication_mode() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn = connect_plain(port).await;
+    let err = conn
+        .drop_replication_slot("slot_a", false)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("replication=database"),
+        "unexpected error: {}",
+        err
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn identify_system_rejected_while_stream_active_without_sending_query() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, _payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+        sock.write_all(&copy_both_response_text_zero_cols())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        assert_no_frontend_frame(&mut sock).await;
+    });
+
+    let mut conn = connect_replication_mode(port).await;
+    conn.start_logical_replication("slot_a", "0/16B6C50", &[])
+        .await
+        .unwrap();
+
+    let err = conn.identify_system().await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot run while replication stream is active"),
+        "unexpected error: {}",
+        err
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn create_slot_rejected_while_stream_active_without_sending_query() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, _payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+        sock.write_all(&copy_both_response_text_zero_cols())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        assert_no_frontend_frame(&mut sock).await;
+    });
+
+    let mut conn = connect_replication_mode(port).await;
+    conn.start_logical_replication("slot_a", "0/16B6C50", &[])
+        .await
+        .unwrap();

@@ -1215,3 +1215,177 @@ impl PgConnection {
                             parse_data_row_payload_owned(payload)
                         };
 
+                        let _ = self.buffer.split_to(msg_len + 1);
+                        match parse_result {
+                            Ok(columns) => return Ok((msg_type, Some(columns))),
+                            Err(err) => return self.protocol_desync_error(err),
+                        }
+                    }
+
+                    let msg_bytes = self.buffer.split_to(msg_len + 1);
+                    if let Some(msg_type) = self.decode_fast_message_type(msg_bytes)? {
+                        return Ok((msg_type, None));
+                    }
+                    continue;
+                }
+            }
+
+            let n = self.read_with_timeout().await?;
+            if n == 0 {
+                return self.connection_desync("Connection closed".to_string());
+            }
+        }
+    }
+
+    /// FAST receive for result consumption into a reusable row buffer.
+    ///
+    /// This preserves owned row semantics while reusing allocations across
+    /// `DataRow` messages.
+    #[inline]
+    pub(crate) async fn recv_fill_data_row_fast(
+        &mut self,
+        row_buf: &mut Vec<Option<Vec<u8>>>,
+    ) -> PgResult<u8> {
+        loop {
+            if self.buffer.len() >= 5 {
+                let msg_len = u32::from_be_bytes([
+                    self.buffer[1],
+                    self.buffer[2],
+                    self.buffer[3],
+                    self.buffer[4],
+                ]) as usize;
+
+                if msg_len < 4 {
+                    return self.protocol_desync(format!(
+                        "Invalid message length: {} (minimum 4)",
+                        msg_len
+                    ));
+                }
+
+                if msg_len > MAX_MESSAGE_SIZE {
+                    return self.protocol_desync(format!(
+                        "Message too large: {} bytes (max {})",
+                        msg_len, MAX_MESSAGE_SIZE
+                    ));
+                }
+
+                if self.buffer.len() > msg_len {
+                    let msg_type = self.buffer[0];
+
+                    if msg_type == b'D' {
+                        let parse_result = {
+                            let payload = &self.buffer[5..msg_len + 1];
+                            parse_data_row_payload_reuse(payload, row_buf)
+                        };
+
+                        let _ = self.buffer.split_to(msg_len + 1);
+                        if let Err(err) = parse_result {
+                            return self.protocol_desync_error(err);
+                        }
+                        return Ok(msg_type);
+                    }
+
+                    let msg_bytes = self.buffer.split_to(msg_len + 1);
+                    if let Some(msg_type) = self.decode_fast_message_type(msg_bytes)? {
+                        return Ok(msg_type);
+                    }
+                    continue;
+                }
+            }
+
+            let n = self.read_with_timeout().await?;
+            if n == 0 {
+                return self.connection_desync("Connection closed".to_string());
+            }
+        }
+    }
+
+    /// FAST receive for result consumption into a reusable zero-copy row.
+    #[inline]
+    pub(crate) async fn recv_fill_zerocopy_row_fast(
+        &mut self,
+        row: &mut PgBytesRow,
+    ) -> PgResult<u8> {
+        loop {
+            if self.buffer.len() >= 5 {
+                let msg_len = u32::from_be_bytes([
+                    self.buffer[1],
+                    self.buffer[2],
+                    self.buffer[3],
+                    self.buffer[4],
+                ]) as usize;
+
+                if msg_len < 4 {
+                    return self.protocol_desync(format!(
+                        "Invalid message length: {} (minimum 4)",
+                        msg_len
+                    ));
+                }
+
+                if msg_len > MAX_MESSAGE_SIZE {
+                    return self.protocol_desync(format!(
+                        "Message too large: {} bytes (max {})",
+                        msg_len, MAX_MESSAGE_SIZE
+                    ));
+                }
+
+                if self.buffer.len() > msg_len {
+                    let msg_type = self.buffer[0];
+
+                    if msg_type == b'D' {
+                        let msg_bytes = self.buffer.split_to(msg_len + 1).freeze();
+                        let payload = msg_bytes.slice(5..);
+                        if let Err(err) = parse_data_row_payload_zerocopy(payload, row) {
+                            return self.protocol_desync_error(err);
+                        }
+                        return Ok(msg_type);
+                    }
+
+                    let msg_bytes = self.buffer.split_to(msg_len + 1);
+                    if let Some(msg_type) = self.decode_fast_message_type(msg_bytes)? {
+                        return Ok(msg_type);
+                    }
+                    continue;
+                }
+            }
+
+            let n = self.read_with_timeout().await?;
+            if n == 0 {
+                return self.connection_desync("Connection closed".to_string());
+            }
+        }
+    }
+
+    /// FAST receive for scalar result consumption into a reusable first-column buffer.
+    #[inline]
+    pub(crate) async fn recv_fill_first_column_zerocopy_fast(
+        &mut self,
+        first_column: &mut Option<Bytes>,
+    ) -> PgResult<u8> {
+        loop {
+            if self.buffer.len() >= 5 {
+                let msg_len = u32::from_be_bytes([
+                    self.buffer[1],
+                    self.buffer[2],
+                    self.buffer[3],
+                    self.buffer[4],
+                ]) as usize;
+
+                if msg_len < 4 {
+                    return self.protocol_desync(format!(
+                        "Invalid message length: {} (minimum 4)",
+                        msg_len
+                    ));
+                }
+
+                if msg_len > MAX_MESSAGE_SIZE {
+                    return self.protocol_desync(format!(
+                        "Message too large: {} bytes (max {})",
+                        msg_len, MAX_MESSAGE_SIZE
+                    ));
+                }
+
+                if self.buffer.len() > msg_len {
+                    let msg_type = self.buffer[0];
+
+                    if msg_type == b'D' {

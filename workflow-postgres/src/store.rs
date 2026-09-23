@@ -802,3 +802,118 @@ impl PgWorkflowStore {
     }
 
     async fn refresh_workflow_side_effect_started_tx<C>(
+        &self,
+        conn: &mut C,
+        operation: &WorkflowSideEffect,
+        expected_status: &str,
+    ) -> Result<(), WorkflowError>
+    where
+        C: PgWorkflowConnection,
+    {
+        let cmd = Qail::set(&self.tables.side_effects)
+            .set_value("status", STATUS_STARTED)
+            .set_value("result", QailValue::Null)
+            .set_value("error", QailValue::Null)
+            .set_value("updated_at", timestamp(Utc::now()))
+            .eq("operation_id", operation.operation_id.as_str())
+            .eq("workflow_id", operation.workflow_id.as_str())
+            .eq("state", operation.state.as_str())
+            .eq("step_path", operation.step_path.as_str())
+            .eq("kind", operation.kind.as_str())
+            .eq("status", expected_status);
+        let affected = conn.execute_ast(&cmd).await.map_err(pg_error)?;
+        if affected == 0 {
+            return Err(WorkflowError::Other(format!(
+                "Workflow side effect '{}' was not found in {expected_status} state",
+                operation.operation_id,
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn complete_workflow_side_effect(
+        &self,
+        operation: &WorkflowSideEffect,
+        result: Option<&serde_json::Value>,
+    ) -> Result<(), WorkflowError> {
+        let result = match result {
+            Some(value) => QailValue::Json(serde_json::to_string(value).map_err(json_error)?),
+            None => QailValue::Null,
+        };
+        let cmd = Qail::set(&self.tables.side_effects)
+            .set_value("status", STATUS_COMPLETED)
+            .set_value("result", result)
+            .set_value("error", QailValue::Null)
+            .set_value("updated_at", timestamp(Utc::now()))
+            .eq("operation_id", operation.operation_id.as_str())
+            .eq("workflow_id", operation.workflow_id.as_str())
+            .eq("state", operation.state.as_str())
+            .eq("step_path", operation.step_path.as_str())
+            .eq("kind", operation.kind.as_str())
+            .eq("status", STATUS_STARTED);
+        let affected = self.execute_command(&cmd).await?;
+        if affected == 0 {
+            return Err(missing_started_row(
+                "side effect",
+                operation.operation_id.as_str(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn fail_workflow_side_effect(
+        &self,
+        operation: &WorkflowSideEffect,
+        error: &str,
+    ) -> Result<(), WorkflowError> {
+        let cmd = Qail::set(&self.tables.side_effects)
+            .set_value("status", STATUS_FAILED)
+            .set_value("error", error)
+            .set_value("updated_at", timestamp(Utc::now()))
+            .eq("operation_id", operation.operation_id.as_str())
+            .eq("workflow_id", operation.workflow_id.as_str())
+            .eq("state", operation.state.as_str())
+            .eq("step_path", operation.step_path.as_str())
+            .eq("kind", operation.kind.as_str())
+            .eq("status", STATUS_STARTED);
+        let affected = self.execute_command(&cmd).await?;
+        if affected == 0 {
+            return Err(missing_started_row(
+                "side effect",
+                operation.operation_id.as_str(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn timeout_due_query(
+    tables: &PgWorkflowTables,
+    workflow_name: &str,
+    now: &str,
+    limit: i64,
+) -> Qail {
+    Qail::get(&tables.states)
+        .columns(["workflow_id"])
+        .eq("definition_name", workflow_name)
+        .lte("wait_deadline_at", now)
+        .is_not_null("wait_deadline_at")
+        .or_filter("timeout_claimed_until", Operator::IsNull, QailValue::Null)
+        .or_filter("timeout_claimed_until", Operator::Lt, now)
+        .for_update_skip_locked()
+        .limit(limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn due_timeout_query_uses_row_locking() {
+        let tables = PgWorkflowTables::default();
+        let cmd = timeout_due_query(&tables, "booking", "2026-01-01T00:00:00.000000Z", 10);
+
+        assert!(cmd.lock_mode.is_some());
+        assert!(cmd.skip_locked);
+    }
+}

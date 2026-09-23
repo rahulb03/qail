@@ -2574,3 +2574,325 @@ mod tests {
 
         let mut new = old.clone();
         new.tables
+            .get_mut("users")
+            .expect("users table should exist")
+            .columns
+            .push(
+                Column::new("email", ColumnType::Text)
+                    .check(CheckExpr::Sql("email IS NOT NULL".to_string())),
+            );
+
+        let err =
+            diff_schemas_checked(&old, &new).expect_err("raw SQL CHECK may validate existing rows");
+        assert!(err.contains("CHECK constraints"));
+        assert!(err.contains("users.email"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_new_column_with_check_and_default() {
+        let mut old = Schema::default();
+        old.add_table(Table::new("inventory").column(Column::new("id", ColumnType::Int)));
+
+        let mut new = old.clone();
+        new.tables
+            .get_mut("inventory")
+            .expect("inventory table should exist")
+            .columns
+            .push(
+                Column::new("quantity", ColumnType::Int)
+                    .default("-1")
+                    .check(CheckExpr::GreaterOrEqual {
+                        column: "quantity".to_string(),
+                        value: 0,
+                    }),
+            );
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("CHECK column with default can validate existing rows");
+        assert!(err.contains("CHECK constraints"));
+        assert!(err.contains("inventory.quantity"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_new_serial_pseudo_type_column_on_existing_table() {
+        let mut old = Schema::default();
+        old.add_table(Table::new("events").column(Column::new("name", ColumnType::Text)));
+
+        let mut new = old.clone();
+        new.tables
+            .get_mut("events")
+            .expect("events table should exist")
+            .columns
+            .push(Column::new("id", ColumnType::Serial));
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("SERIAL add-column cannot be represented by ALTER ADD COLUMN INTEGER");
+        assert!(err.contains("SERIAL/BIGSERIAL"));
+        assert!(err.contains("events.id"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_unsafe_existing_column_type_change() {
+        let mut old = Schema::default();
+        old.add_table(Table::new("events").column(Column::new("external_id", ColumnType::Text)));
+
+        let mut new = Schema::default();
+        new.add_table(Table::new("events").column(Column::new("external_id", ColumnType::Uuid)));
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("TEXT -> UUID should require an explicit cast plan");
+        assert!(err.contains("existing column types"));
+        assert!(err.contains("events.external_id"));
+        assert!(err.contains("TEXT -> UUID"));
+    }
+
+    #[test]
+    fn state_diff_checked_does_not_treat_array_default_as_type_suffix() {
+        let old = super::super::parser::parse_qail(
+            r#"
+table agents {
+  id uuid primary_key
+  verticals TEXT[]
+}
+"#,
+        )
+        .expect("old schema should parse");
+        let new = super::super::parser::parse_qail(
+            r#"
+table agents {
+  id uuid primary_key
+  verticals TEXT[] not_null default '{}'::text[]
+}
+"#,
+        )
+        .expect("new schema should parse");
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("setting NOT NULL on an existing array column needs explicit migration");
+        assert!(err.contains("set NOT NULL"));
+        assert!(err.contains("agents.verticals"));
+        assert!(!err.contains("existing column types"));
+        assert!(!err.contains("TEXT[] NOT_NULL DEFAULT"));
+    }
+
+    #[test]
+    fn state_diff_checked_ignores_unquoted_enum_identifier_case_drift() {
+        let mut old = Schema::default();
+        old.add_table(Table::new("articles").column(Column::new(
+            "status",
+            ColumnType::Range("ARTICLE_STATUS".to_string()),
+        )));
+
+        let mut new = Schema::default();
+        new.add_table(Table::new("articles").column(Column::new(
+            "status",
+            ColumnType::Enum {
+                name: "article_status".to_string(),
+                values: vec![
+                    "draft".to_string(),
+                    "published".to_string(),
+                    "archived".to_string(),
+                ],
+            },
+        )));
+
+        let cmds = diff_schemas_checked(&old, &new)
+            .expect("case-only enum placeholder drift should be treated as same type");
+        assert!(
+            cmds.iter()
+                .all(|cmd| cmd.action != Action::AlterType || cmd.table != "articles"),
+            "case-only enum type drift must not emit ALTER TYPE: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn state_diff_checked_ignores_array_enum_identifier_case_drift() {
+        let mut old = Schema::default();
+        old.add_table(Table::new("operators").column(Column::new(
+            "roles",
+            ColumnType::Array(Box::new(ColumnType::Range("USER_ROLE".to_string()))),
+        )));
+
+        let mut new = Schema::default();
+        new.add_table(Table::new("operators").column(Column::new(
+            "roles",
+            ColumnType::Array(Box::new(ColumnType::Enum {
+                name: "user_role".to_string(),
+                values: vec!["admin".to_string(), "operator".to_string()],
+            })),
+        )));
+
+        let cmds = diff_schemas_checked(&old, &new)
+            .expect("case-only array enum placeholder drift should be treated as same type");
+        assert!(
+            cmds.iter()
+                .all(|cmd| cmd.action != Action::AlterType || cmd.table != "operators"),
+            "case-only array enum type drift must not emit ALTER TYPE: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_distinct_custom_type_names() {
+        let mut old = Schema::default();
+        old.add_table(Table::new("articles").column(Column::new(
+            "status",
+            ColumnType::Range("article_status".to_string()),
+        )));
+
+        let mut new = Schema::default();
+        new.add_table(Table::new("articles").column(Column::new(
+            "status",
+            ColumnType::Enum {
+                name: "user_role".to_string(),
+                values: vec!["admin".to_string(), "operator".to_string()],
+            },
+        )));
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("distinct custom type names should require explicit migration");
+        assert!(err.contains("existing column types"));
+        assert!(err.contains("articles.status"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_existing_column_serial_pseudo_type_change() {
+        let mut old = Schema::default();
+        old.add_table(Table::new("events").column(Column::new("id", ColumnType::Int)));
+
+        let mut new = Schema::default();
+        new.add_table(Table::new("events").column(Column::new("id", ColumnType::Serial)));
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("INT -> SERIAL cannot be represented by ALTER COLUMN TYPE");
+        assert!(err.contains("existing column types"));
+        assert!(err.contains("events.id"));
+        assert!(err.contains("INT -> SERIAL"));
+    }
+
+    #[test]
+    fn state_diff_checked_allows_safe_existing_column_type_widening() {
+        use crate::transpiler::ToSql;
+
+        let mut old = Schema::default();
+        old.add_table(Table::new("events").column(Column::new("counter", ColumnType::Int)));
+
+        let mut new = Schema::default();
+        new.add_table(Table::new("events").column(Column::new("counter", ColumnType::BigInt)));
+
+        let cmds = diff_schemas_checked(&old, &new).expect("INT -> BIGINT should be auto-planned");
+        let type_cmd = cmds
+            .iter()
+            .find(|cmd| cmd.action == Action::AlterType && cmd.table == "events")
+            .expect("ALTER TYPE command should be present");
+
+        assert_eq!(
+            type_cmd.to_sql(),
+            "ALTER TABLE events ALTER COLUMN counter TYPE BIGINT"
+        );
+    }
+
+    #[test]
+    fn state_diff_checked_allows_safe_decimal_typmod_widening() {
+        use crate::transpiler::ToSql;
+
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("prices").column(Column::new("amount", ColumnType::Decimal(Some((12, 6))))),
+        );
+
+        let mut new = Schema::default();
+        new.add_table(
+            Table::new("prices").column(Column::new("amount", ColumnType::Decimal(None))),
+        );
+
+        let cmds =
+            diff_schemas_checked(&old, &new).expect("DECIMAL(p,s) -> DECIMAL should be safe");
+        let type_cmd = cmds
+            .iter()
+            .find(|cmd| cmd.action == Action::AlterType && cmd.table == "prices")
+            .expect("ALTER TYPE command should be present");
+
+        assert_eq!(
+            type_cmd.to_sql(),
+            "ALTER TABLE prices ALTER COLUMN amount TYPE DECIMAL"
+        );
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_decimal_typmod_narrowing() {
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("prices").column(Column::new("amount", ColumnType::Decimal(None))),
+        );
+
+        let mut new = Schema::default();
+        new.add_table(
+            Table::new("prices").column(Column::new("amount", ColumnType::Decimal(Some((12, 6))))),
+        );
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("DECIMAL -> DECIMAL(p,s) needs explicit validation");
+        assert!(err.contains("existing column types"));
+        assert!(err.contains("prices.amount"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_varchar_length_narrowing() {
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("users").column(Column::new("display_name", ColumnType::Varchar(Some(255)))),
+        );
+
+        let mut new = Schema::default();
+        new.add_table(
+            Table::new("users").column(Column::new("display_name", ColumnType::Varchar(Some(64)))),
+        );
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("VARCHAR length shrink should require explicit validation");
+        assert!(err.contains("existing column types"));
+        assert!(err.contains("users.display_name"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_existing_column_foreign_key_addition() {
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("tenants").column(Column::new("id", ColumnType::Int).primary_key()),
+        );
+        old.add_table(Table::new("orders").column(Column::new("tenant_id", ColumnType::Int)));
+
+        let mut new = Schema::default();
+        new.add_table(
+            Table::new("tenants").column(Column::new("id", ColumnType::Int).primary_key()),
+        );
+        new.add_table(
+            Table::new("orders")
+                .column(Column::new("tenant_id", ColumnType::Int).references("tenants", "id")),
+        );
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("existing-column single-column FK change should fail closed");
+        assert!(err.contains("single-column foreign keys"));
+        assert!(err.contains("orders.tenant_id"));
+    }
+
+    #[test]
+    fn diff_new_column_preserves_foreign_key_reference() {
+        use super::super::types::ColumnType;
+        use crate::transpiler::ToSql;
+
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("tenants").column(Column::new("id", ColumnType::Int).primary_key()),
+        );
+        old.add_table(Table::new("orders").column(Column::new("id", ColumnType::Int)));
+
+        let mut new = old.clone();
+        new.tables
+            .get_mut("orders")
+            .expect("orders table should exist")
+            .columns
+            .push(
+                Column::new("tenant_id", ColumnType::Int)
+                    .references("tenants", "id")
