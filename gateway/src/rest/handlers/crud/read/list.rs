@@ -639,3 +639,217 @@ pub(crate) async fn list_handler(
                 distinct_columns: &branch_distinct_columns,
                 pk_column: pk_col,
                 table_name: &table_name,
+                has_joins,
+            },
+        )?;
+    }
+
+    state.optimize_qail_for_execution(&mut cmd);
+    crate::access::check_access_policy(state.as_ref(), &auth, &cmd)?;
+
+    // Build cache key from full URI + user identity
+    let is_streaming = params.stream.unwrap_or(false);
+    let has_nested = params
+        .expand
+        .as_deref()
+        .is_some_and(|e| e.contains("nested:"));
+    let can_cache = !is_streaming && !has_branch && !has_nested;
+    // SECURITY (E1): Include tenant_id to prevent cross-tenant cache poisoning.
+    let tenant = auth.tenant_id.as_deref().unwrap_or("_anon");
+    let cache_key = rest_list_cache_key(tenant, &table_name, &auth, request.uri(), &cmd);
+    let debug = is_debug_request(&headers);
+
+    // Check cache for simple read queries
+    if can_cache && let Some(cached) = state.cache.get(&cache_key) {
+        let mut response = Response::new(Body::from(cached));
+        *response.status_mut() = StatusCode::OK;
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        response
+            .headers_mut()
+            .insert("x-cache", HeaderValue::from_static("HIT"));
+        attach_rest_list_debug_headers(&mut response, debug, &table_name, &cmd);
+        return Ok(response);
+    }
+
+    // ── Per-tenant concurrency guard ────────────────────────────────────
+    let tenant_id = auth
+        .tenant_id
+        .clone()
+        .unwrap_or_else(|| "_anon".to_string());
+    let _concurrency_permit = state
+        .tenant_semaphore
+        .try_acquire(&tenant_id)
+        .await
+        .ok_or_else(|| {
+            tracing::warn!(
+                tenant = %tenant_id,
+                table = %table_name,
+                "Tenant concurrency limit reached"
+            );
+            ApiError::rate_limited()
+        })?;
+
+    // Execute
+    let mut conn = state
+        .acquire_with_auth_rls_guarded(&auth, Some(&table_name))
+        .await?;
+
+    // ── EXPLAIN Pre-check ──────────────────────────────────────────────
+    // Run EXPLAIN (FORMAT JSON) for queries with expand depth ≥ threshold
+    // to reject outrageously expensive queries before they consume resources.
+    {
+        use qail_pg::explain::{ExplainMode, check_estimate};
+
+        let expand_depth = params
+            .expand
+            .as_deref()
+            .map(|e| e.split(',').filter(|s| !s.trim().is_empty()).count())
+            .unwrap_or(0);
+
+        let should_explain = match state.explain_config.mode {
+            ExplainMode::Off => false,
+            ExplainMode::Enforce => true,
+            ExplainMode::Precheck => expand_depth >= state.explain_config.depth_threshold,
+        };
+
+        if should_explain {
+            // Hash the SQL shape for cache lookup
+            let sql_shape = cmd.to_sql();
+            let shape_hash = rest_explain_cache_shape_hash(&cmd, &auth);
+
+            let estimate = if let Some(cached) = state.explain_cache.get(shape_hash, None) {
+                cached
+            } else {
+                // Run EXPLAIN on the live connection
+                match conn.explain_estimate(&cmd).await {
+                    Ok(Some(est)) => {
+                        state.explain_cache.insert(shape_hash, est.clone());
+                        est
+                    }
+                    Ok(None) => {
+                        // SECURITY (E8): In Enforce mode, fail closed.
+                        if matches!(state.explain_config.mode, ExplainMode::Enforce) {
+                            tracing::warn!(
+                                table = %table_name,
+                                sql = %sql_shape,
+                                "EXPLAIN pre-check: parse failure in Enforce mode — rejecting query"
+                            );
+                            conn.release().await;
+                            return Err(ApiError::internal(
+                                "EXPLAIN pre-check failed (enforce mode)",
+                            ));
+                        }
+                        tracing::warn!(
+                            table = %table_name,
+                            sql = %sql_shape,
+                            "EXPLAIN pre-check: failed to parse EXPLAIN output, allowing query"
+                        );
+                        qail_pg::explain::ExplainEstimate {
+                            total_cost: 0.0,
+                            plan_rows: 0,
+                        }
+                    }
+                    Err(e) => {
+                        // SECURITY (E8): In Enforce mode, fail closed.
+                        if matches!(state.explain_config.mode, ExplainMode::Enforce) {
+                            tracing::warn!(
+                                table = %table_name,
+                                error = %e,
+                                "EXPLAIN pre-check: EXPLAIN failed in Enforce mode — rejecting query"
+                            );
+                            conn.release().await;
+                            return Err(ApiError::internal(
+                                "EXPLAIN pre-check failed (enforce mode)",
+                            ));
+                        }
+                        tracing::warn!(
+                            table = %table_name,
+                            error = %e,
+                            "EXPLAIN pre-check: EXPLAIN query failed, allowing query"
+                        );
+                        qail_pg::explain::ExplainEstimate {
+                            total_cost: 0.0,
+                            plan_rows: 0,
+                        }
+                    }
+                }
+            };
+            // P1-E: Log cost estimates for observability
+            tracing::info!(
+                table = %table_name,
+                explain_cost = estimate.total_cost,
+                explain_rows = estimate.plan_rows,
+                expand_depth,
+                "EXPLAIN estimate"
+            );
+
+            let decision = check_estimate(&estimate, &state.explain_config);
+            if decision.is_rejected() {
+                let msg = decision.rejection_message().unwrap_or_default();
+                let Some(detail) = decision.rejection_detail() else {
+                    tracing::error!(
+                        table = %table_name,
+                        "EXPLAIN pre-check rejected query without rejection detail"
+                    );
+                    conn.release().await;
+                    return Err(ApiError::internal("EXPLAIN pre-check rejected query"));
+                };
+                tracing::warn!(
+                    table = %table_name,
+                    cost = estimate.total_cost,
+                    rows = estimate.plan_rows,
+                    expand_depth,
+                    "EXPLAIN pre-check REJECTED query"
+                );
+                conn.release().await;
+                return Err(ApiError::too_expensive(msg, detail));
+            }
+        }
+    }
+
+    let timer = crate::metrics::QueryTimer::new(&table_name, "select");
+    let rows = match conn.fetch_all_uncached(&cmd).await {
+        Ok(rows) => {
+            timer.finish(true);
+            rows
+        }
+        Err(e) => {
+            timer.finish(false);
+            let api_err = ApiError::from_pg_driver_error(&e, Some(&table_name));
+            let _ = conn.rollback_and_release().await;
+            return Err(api_err);
+        }
+    };
+
+    // Release connection early — after this point only JSON processing remains.
+    // Branch overlay still needs conn, so we do it before release.
+    let mut data: Vec<Value> = rows.iter().map(row_to_json).collect();
+    let mut branch_base_has_more = false;
+    if has_branch {
+        let materialization_cap = state.config.max_result_rows.max(1);
+        if data.len() > materialization_cap {
+            branch_base_has_more = true;
+            data.truncate(materialization_cap);
+        }
+    }
+
+    // Branch overlay merge (CoW Read)
+    if let Some(branch_name) = branch_ctx.branch_name() {
+        let Some(filters) = branch_filters.as_deref() else {
+            conn.release().await;
+            return Err(ApiError::internal("Branch replay filters missing"));
+        };
+        let pk_col = table.primary_key.as_deref().unwrap_or("id");
+        if let Err(e) =
+            apply_branch_overlay(&mut conn, branch_name, &table_name, &mut data, pk_col).await
+        {
+            conn.release().await;
+            return Err(e);
+        }
+        if let Err(e) = apply_branch_read_constraints(
+            &mut data,
+            BranchReadConstraintInput {
+                filters,
+                policy_filter_cages: &branch_policy_filter_cages,

@@ -964,3 +964,124 @@ async fn binary_handler_rejects_raw_text_payload_without_qwb2_header() {
             Request::builder()
                 .method("POST")
                 .uri("/qail/binary")
+                .header("content-type", "application/octet-stream")
+                .body(Body::from("get users limit 1"))
+                .expect("request should build"),
+        )
+        .await
+        .expect("request should execute");
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body should read");
+    assert_eq!(parse_error_code(&body), "DECODE_ERROR");
+}
+
+#[tokio::test]
+async fn binary_handler_rejects_legacy_qwb1_text_payload() {
+    let _serial = crate::metrics::txn_test_serial_guard().await;
+    let config = GatewayConfig {
+        production_strict: false,
+        require_auth: false,
+        ..GatewayConfig::default()
+    };
+
+    let state = build_test_state(config, QueryAllowList::new()).await;
+    let app = Router::new()
+        .route("/qail/binary", post(execute_query_binary))
+        .with_state(Arc::clone(&state));
+
+    let legacy_text = b"get users limit 1";
+    let mut legacy_payload = Vec::new();
+    legacy_payload.extend_from_slice(b"QWB1");
+    legacy_payload.extend_from_slice(&(legacy_text.len() as u32).to_be_bytes());
+    legacy_payload.extend_from_slice(legacy_text);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/qail/binary")
+                .header("content-type", "application/octet-stream")
+                .body(Body::from(legacy_payload))
+                .expect("request should build"),
+        )
+        .await
+        .expect("request should execute");
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body should read");
+    assert_eq!(parse_error_code(&body), "DECODE_ERROR");
+    assert!(
+        parse_error_message(&body).contains("legacy QWB1"),
+        "error message should indicate legacy wire rejection"
+    );
+}
+
+#[tokio::test]
+async fn binary_handler_rejects_legacy_postcard_like_payload() {
+    let _serial = crate::metrics::txn_test_serial_guard().await;
+    let config = GatewayConfig {
+        production_strict: false,
+        require_auth: false,
+        ..GatewayConfig::default()
+    };
+
+    let state = build_test_state(config, QueryAllowList::new()).await;
+    let app = Router::new()
+        .route("/qail/binary", post(execute_query_binary))
+        .with_state(Arc::clone(&state));
+
+    // Legacy postcard-style payloads do not carry QWB2 framing and must be rejected.
+    let legacy_payload = vec![0x82, 0xA6, 0x61, 0x63, 0x74, 0x69, 0x6F, 0x6E];
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/qail/binary")
+                .header("content-type", "application/octet-stream")
+                .body(Body::from(legacy_payload))
+                .expect("request should build"),
+        )
+        .await
+        .expect("request should execute");
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body should read");
+    assert_eq!(parse_error_code(&body), "DECODE_ERROR");
+    assert!(
+        parse_error_message(&body).contains("Invalid binary format"),
+        "error message should indicate wire decode failure"
+    );
+}
+
+#[test]
+fn read_only_gate_walks_aggregate_arguments_and_sort_keys() {
+    use qail_core::ast::builders::{aggregate, col};
+    use qail_core::ast::{AggregateFunc, Expr, Qail, SortOrder};
+
+    let mutation = || Expr::Subquery {
+        query: Box::new(Qail::add("evil")),
+        alias: None,
+    };
+
+    let in_arg =
+        Qail::get("safe").column_expr(aggregate(AggregateFunc::Sum, [mutation()]).alias("total"));
+    assert!(!qail_command_is_read_only(&in_arg));
+
+    let in_order = Qail::get("safe").column_expr(
+        aggregate(AggregateFunc::ArrayAgg, [col("id")])
+            .order_by(mutation(), SortOrder::Asc)
+            .alias("ids"),
+    );
+    assert!(!qail_command_is_read_only(&in_order));
+
+    let plain = Qail::get("safe")
+        .column_expr(aggregate(AggregateFunc::Sum, [col("amount")]).alias("total"));
+    assert!(qail_command_is_read_only(&plain));
+}

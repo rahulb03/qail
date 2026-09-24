@@ -584,3 +584,121 @@ async fn test_merge_complex_expressions_against_postgres() -> PgResult<()> {
                         left: Box::new(Expr::Named("s.score".to_string())),
                         op: qail_core::ast::BinaryOp::Add,
                         right: Box::new(Expr::Literal(qail_core::ast::Value::Int(1))),
+                        alias: None,
+                    },
+                ),
+                (
+                    "tier",
+                    Expr::JsonAccess {
+                        column: "s.profile".to_string(),
+                        path_segments: vec![("tier".into(), true)],
+                        alias: None,
+                    },
+                ),
+                (
+                    "status",
+                    Expr::Case {
+                        when_clauses: vec![(
+                            qail_core::ast::Condition {
+                                left: Expr::Cast {
+                                    expr: Box::new(Expr::JsonAccess {
+                                        column: "s.profile".to_string(),
+                                        path_segments: vec![("active".into(), true)],
+                                        alias: None,
+                                    }),
+                                    target_type: "integer".to_string(),
+                                    alias: None,
+                                },
+                                op: Operator::Gt,
+                                value: qail_core::ast::Value::Int(0),
+                                is_array_unnest: false,
+                            },
+                            Box::new(Expr::Literal(qail_core::ast::Value::String(
+                                "active".to_string(),
+                            ))),
+                        )],
+                        else_value: Some(Box::new(Expr::Literal(qail_core::ast::Value::String(
+                            "archived".to_string(),
+                        )))),
+                        alias: None,
+                    },
+                ),
+            ],
+        )
+        .when_not_matched_insert_if(
+            vec![qail_core::ast::Condition {
+                left: Expr::Cast {
+                    expr: Box::new(Expr::Named("s.external_id".to_string())),
+                    target_type: "integer".to_string(),
+                    alias: None,
+                },
+                op: Operator::Gt,
+                value: qail_core::ast::Value::Int(0),
+                is_array_unnest: false,
+            }],
+            &[
+                "id",
+                "name",
+                "score",
+                "tier",
+                "status",
+                "profile",
+                "tenant_id",
+            ],
+            &[
+                Expr::Cast {
+                    expr: Box::new(Expr::Named("s.external_id".to_string())),
+                    target_type: "integer".to_string(),
+                    alias: None,
+                },
+                Expr::FunctionCall {
+                    name: "coalesce".to_string(),
+                    args: vec![
+                        Expr::Named("s.name".to_string()),
+                        Expr::Literal(qail_core::ast::Value::String("unknown".to_string())),
+                    ],
+                    alias: None,
+                },
+                Expr::Binary {
+                    left: Box::new(Expr::Named("s.score".to_string())),
+                    op: qail_core::ast::BinaryOp::Add,
+                    right: Box::new(Expr::Literal(qail_core::ast::Value::Int(1))),
+                    alias: None,
+                },
+                Expr::JsonAccess {
+                    column: "s.profile".to_string(),
+                    path_segments: vec![("tier".into(), true)],
+                    alias: None,
+                },
+                Expr::Literal(qail_core::ast::Value::String("new".to_string())),
+                Expr::Named("s.profile".to_string()),
+                Expr::Named("s.tenant_id".to_string()),
+            ],
+        );
+
+    let affected = driver.execute(&cmd).await?;
+    assert_eq!(affected, 2, "expected expression update + insert");
+    assert_eq!(
+        expression_rows_for(&mut driver, &target).await?,
+        vec![
+            (
+                1,
+                "new-a".to_string(),
+                21,
+                "gold".to_string(),
+                "active".to_string(),
+                TENANT_A.to_string()
+            ),
+            (
+                2,
+                "unknown".to_string(),
+                6,
+                "bronze".to_string(),
+                "new".to_string(),
+                TENANT_A.to_string()
+            ),
+        ]
+    );
+
+    drop_merge_tables(&mut driver, &target, &source).await
+}

@@ -1092,3 +1092,160 @@ async fn assert_slot_back_and_connection_destroyed(pool: &PgPool) {
     );
     assert_eq!(
         pool.inner.connections.lock().await.len(),
+        0,
+        "a connection whose reset was interrupted is never pooled"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_release_cancelled_mid_reset_returns_its_slot() {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    for (rls_dirty, rollback) in [(false, false), (true, false), (true, true)] {
+        let (conn, mut peer) = socket_pair_connection();
+        let (pool, pooled) = one_slot_checkout(conn, rls_dirty).await;
+
+        let mut release: Pin<Box<dyn Future<Output = crate::driver::PgResult<()>> + Send>> =
+            if rollback {
+                Box::pin(pooled.rollback_and_release())
+            } else {
+                Box::pin(pooled.release_checked())
+            };
+        // The server reads the reset and never answers it.
+        tokio::select! {
+            _ = &mut release => panic!("the reset has no answer, so the release can't finish"),
+            (msg_type, _) = read_frontend_message(&mut peer) => assert_eq!(msg_type, b'Q'),
+        }
+        // The caller goes away: a client disconnect, an outer timeout.
+        drop(release);
+
+        assert_slot_back_and_connection_destroyed(&pool).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_release_cancelled_at_the_idle_queue_lock_returns_its_slot() {
+    let (conn, mut peer) = socket_pair_connection();
+    let (pool, pooled) = one_slot_checkout(conn, false).await;
+
+    // Another task holds the idle queue, so the return parks on its lock.
+    let idle_queue = pool.inner.connections.lock().await;
+    let mut release = Box::pin(pooled.release_checked());
+    tokio::select! {
+        _ = &mut release => panic!("the reset has no answer yet, so the release can't finish"),
+        (msg_type, _) = read_frontend_message(&mut peer) => assert_eq!(msg_type, b'Q'),
+    }
+    answer_reset(&mut peer).await;
+    // The reset completes and the release parks on the locked idle queue.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut release)
+            .await
+            .is_err(),
+        "the idle queue is locked, so the release can't finish"
+    );
+    drop(release);
+    drop(idle_queue);
+
+    assert_slot_back_and_connection_destroyed(&pool).await;
+}
+
+#[cfg(unix)]
+#[test]
+fn test_leaked_cleanup_task_dropped_with_its_runtime_returns_its_slot() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (pool, peer) = runtime.block_on(async {
+        let (conn, peer) = socket_pair_connection();
+        let (pool, pooled) = one_slot_checkout(conn, false).await;
+        // Dropped without release(): Drop hands the connection to a cleanup
+        // task, which sends its ROLLBACK and waits for an answer that the
+        // peer never sends.
+        drop(pooled);
+        tokio::task::yield_now().await;
+        (pool, peer)
+    });
+    // Shutting the runtime down drops the parked cleanup task.
+    drop(peer);
+    drop(runtime);
+
+    assert_eq!(pool.inner.active_count.load(Ordering::Relaxed), 0);
+    assert_eq!(pool.inner.semaphore.available_permits(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_leaked_cleanup_pools_the_connection_and_returns_its_slot_once() {
+    let (conn, mut peer) = socket_pair_connection();
+    let (pool, pooled) = one_slot_checkout(conn, false).await;
+    // Dropped without release(): the cleanup task rolls back and returns it.
+    drop(pooled);
+
+    let (msg_type, _) = read_frontend_message(&mut peer).await;
+    assert_eq!(msg_type, b'Q');
+    answer_reset(&mut peer).await;
+    for _ in 0..200 {
+        if pool.inner.leaked_cleanup_inflight.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    assert_eq!(
+        pool.inner.leaked_cleanup_inflight.load(Ordering::Acquire),
+        0,
+        "the cleanup task finished"
+    );
+    assert_eq!(pool.inner.active_count.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        pool.inner.semaphore.available_permits(),
+        1,
+        "the slot came back exactly once"
+    );
+    assert_eq!(
+        pool.inner.connections.lock().await.len(),
+        1,
+        "the rolled-back connection is pooled"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_execute_simple_with_timeout_marks_connection_desynced() {
+    use crate::driver::connection::StatementCache;
+    use crate::driver::stream::PgStream;
+    use bytes::BytesMut;
+    use std::collections::{HashMap, VecDeque};
+    use std::num::NonZeroUsize;
+    use tokio::net::UnixStream;
+
+    let (unix_stream, _peer) = UnixStream::pair().expect("unix stream pair");
+    let mut conn = PgConnection {
+        stream: PgStream::Unix(unix_stream),
+        buffer: BytesMut::with_capacity(1024),
+        write_buf: BytesMut::with_capacity(1024),
+        sql_buf: BytesMut::with_capacity(256),
+        params_buf: Vec::new(),
+        prepared_statements: HashMap::new(),
+        stmt_cache: StatementCache::new(NonZeroUsize::new(16).expect("non-zero")),
+        column_info_cache: HashMap::new(),
+        process_id: 0,
+        cancel_key_bytes: Vec::new(),
+        requested_protocol_minor: PgConnection::default_protocol_minor(),
+        negotiated_protocol_minor: PgConnection::default_protocol_minor(),
+        notifications: VecDeque::new(),
+        replication_stream_active: false,
+        replication_mode_enabled: false,
+        last_replication_wal_end: None,
+        io_desynced: false,
+        pending_statement_closes: Vec::new(),
+        draining_statement_closes: false,
+    };
+
+    let err = execute_simple_with_timeout(
+        &mut conn,
+        "SELECT 1",
