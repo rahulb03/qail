@@ -3242,3 +3242,408 @@ fn is_internal_qail_relation(name: &str) -> bool {
     name.starts_with("_qail_")
 }
 
+fn normalize_comment_text(s: &str) -> String {
+    s.replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn is_trivial_not_null_check(check_clause: &str) -> bool {
+    let normalized = check_clause
+        .replace(['(', ')'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+
+    normalized.ends_with("IS NOT NULL")
+        && !normalized.contains(" AND ")
+        && !normalized.contains(" OR ")
+        && normalized.split_whitespace().count() <= 4
+}
+
+pub(crate) fn parse_pg_constraint_fk_action(code: &str) -> FkAction {
+    match code {
+        "c" => FkAction::Cascade,
+        "n" => FkAction::SetNull,
+        "d" => FkAction::SetDefault,
+        "r" => FkAction::Restrict,
+        _ => FkAction::NoAction,
+    }
+}
+
+pub(crate) fn sort_introspected_key_columns(
+    constraints: &mut std::collections::HashMap<String, Vec<IntrospectedKeyColumn>>,
+) {
+    for cols in constraints.values_mut() {
+        cols.sort_by_key(|col| col.ordinal_position);
+    }
+}
+
+pub(crate) fn sort_qualified_introspected_key_columns(
+    constraints: &mut std::collections::HashMap<
+        IntrospectedConstraintIdentity,
+        Vec<IntrospectedKeyColumn>,
+    >,
+) {
+    for cols in constraints.values_mut() {
+        cols.sort_by_key(|col| col.ordinal_position);
+    }
+}
+
+pub(crate) fn identity_generation_to_generated(
+    is_identity: bool,
+    identity_generation: Option<&str>,
+) -> Option<Generated> {
+    if !is_identity {
+        return None;
+    }
+
+    match identity_generation
+        .unwrap_or("ALWAYS")
+        .trim()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "BY DEFAULT" => Some(Generated::ByDefaultIdentity),
+        _ => Some(Generated::AlwaysIdentity),
+    }
+}
+
+/// `attgenerated` is `pg_attribute.attgenerated`: information_schema reports
+/// `is_generated = ALWAYS` for both stored (`s`) and virtual (`v`) columns.
+pub(crate) fn introspected_column_generation(
+    is_identity: bool,
+    identity_generation: Option<&str>,
+    is_generated: Option<&str>,
+    generation_expression: Option<&str>,
+    attgenerated: &str,
+) -> Result<Option<Generated>> {
+    if let Some(generated) = identity_generation_to_generated(is_identity, identity_generation) {
+        return Ok(Some(generated));
+    }
+
+    let is_generated = is_generated
+        .map(|value| value.trim().eq_ignore_ascii_case("ALWAYS"))
+        .unwrap_or(false);
+    if !is_generated {
+        return Ok(None);
+    }
+
+    let Some(expression) = generation_expression
+        .map(str::trim)
+        .filter(|expression| !expression.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    match attgenerated {
+        "s" => Ok(Some(Generated::AlwaysStored(expression.to_string()))),
+        "v" => Ok(Some(Generated::AlwaysVirtual(expression.to_string()))),
+        other => Err(anyhow!(
+            "Generated column has unknown pg_attribute.attgenerated {:?}",
+            other
+        )),
+    }
+}
+
+pub(crate) fn resolve_introspected_unique_constraint(
+    constraint_name: &str,
+    table_name: &str,
+    columns: &[IntrospectedKeyColumn],
+) -> Option<IntrospectedUniqueConstraint> {
+    if columns.is_empty() {
+        return None;
+    }
+
+    let key_table = same_key_column_table(columns)?;
+    if key_table != table_name {
+        return None;
+    }
+
+    if columns.len() == 1 {
+        return Some(IntrospectedUniqueConstraint::Single {
+            table: table_name.to_string(),
+            column: columns[0].column.clone(),
+        });
+    }
+
+    Some(IntrospectedUniqueConstraint::Multi(Box::new(
+        Index::new(
+            constraint_name,
+            table_name,
+            columns.iter().map(|col| col.column.clone()).collect(),
+        )
+        .unique(),
+    )))
+}
+
+/// PostgreSQL 18 temporal constraints (`pg_constraint.conperiod`) in `public`.
+#[derive(Debug, Default)]
+pub(crate) struct IntrospectedTemporalConstraints {
+    /// `WITHOUT OVERLAPS` keys by table, sorted by name.
+    pub keys: std::collections::HashMap<String, Vec<TemporalKey>>,
+    /// Their names; PK/UNIQUE names are index names, unique per schema.
+    pub key_names: std::collections::HashSet<String>,
+    /// `(table, constraint)` of `PERIOD` foreign keys.
+    pub foreign_keys: std::collections::BTreeSet<(String, String)>,
+}
+
+/// Read temporal keys and `PERIOD` foreign keys for `tables`. Shared by pull
+/// and shadow/drift introspection: information_schema reports both as plain
+/// PRIMARY KEY / UNIQUE / FOREIGN KEY, so read that way they compare as
+/// equality constraints.
+pub(crate) async fn introspect_temporal_constraints(
+    driver: &mut PgDriver,
+    public_namespace_oid: &str,
+    tables: &std::collections::HashSet<String>,
+    attnum_columns: &std::collections::HashMap<(String, i32), String>,
+) -> Result<IntrospectedTemporalConstraints> {
+    let mut temporal = IntrospectedTemporalConstraints::default();
+    let conperiod_cmd = Qail::get("information_schema.columns")
+        .columns(["column_name"])
+        .filter("table_schema", Operator::Eq, "pg_catalog")
+        .filter("table_name", Operator::Eq, "pg_constraint")
+        .filter("column_name", Operator::Eq, "conperiod");
+    let has_conperiod = !driver
+        .fetch_all(&conperiod_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to probe pg_constraint.conperiod: {}", e))?
+        .is_empty();
+    if !has_conperiod {
+        return Ok(temporal);
+    }
+
+    let temporal_cmd = Qail::get("pg_catalog.pg_constraint")
+        .table_alias("con")
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class src",
+            "src.oid",
+            "con.conrelid",
+        )
+        .columns(["con.conname", "src.relname", "con.contype", "con.conkey"])
+        .filter(
+            "con.connamespace",
+            Operator::Eq,
+            public_namespace_oid.to_string(),
+        )
+        .filter("con.conperiod", Operator::Eq, true);
+    let temporal_rows = driver
+        .fetch_all(&temporal_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query temporal constraints: {}", e))?;
+    for row in temporal_rows {
+        let constraint_name = row.text(0);
+        let table = row.text(1);
+        if !tables.contains(&table) {
+            continue;
+        }
+        match row.text(2).as_str() {
+            contype @ ("p" | "u") => {
+                let attnums = parse_pg_attnum_array(&row.text(3), "pg_constraint.conkey")?;
+                let mut columns = attnums
+                    .iter()
+                    .map(|attnum| {
+                        attnum_columns
+                            .get(&(table.clone(), *attnum))
+                            .cloned()
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "temporal key {} on {} names unknown column #{}",
+                                    constraint_name,
+                                    table,
+                                    attnum
+                                )
+                            })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let period = columns.pop().ok_or_else(|| {
+                    anyhow!(
+                        "temporal key {} on {} has no columns",
+                        constraint_name,
+                        table
+                    )
+                })?;
+                temporal.key_names.insert(constraint_name.clone());
+                temporal.keys.entry(table).or_default().push(TemporalKey {
+                    name: Some(constraint_name),
+                    primary: contype == "p",
+                    columns,
+                    period,
+                });
+            }
+            "f" => {
+                temporal.foreign_keys.insert((table, constraint_name));
+            }
+            other => {
+                return Err(anyhow!(
+                    "temporal constraint {} on {} has unexpected type {:?}",
+                    constraint_name,
+                    table,
+                    other
+                ));
+            }
+        }
+    }
+    for keys in temporal.keys.values_mut() {
+        keys.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    Ok(temporal)
+}
+
+/// Flag the resolved FK `constraint_name` on `table` as `PERIOD`. A PERIOD FK
+/// has at least one equality column plus the period, so it resolves as a
+/// named multi-column FK; anything else is unmodelled and an error.
+pub(crate) fn mark_period_foreign_key(
+    table_fks: Option<&mut [MultiColumnForeignKey]>,
+    table: &str,
+    constraint_name: &str,
+) -> Result<()> {
+    let fk = table_fks
+        .and_then(|fks| {
+            fks.iter_mut()
+                .find(|fk| fk.name.as_deref() == Some(constraint_name))
+        })
+        .ok_or_else(|| {
+            anyhow!(
+                "temporal foreign key {} on {} could not be represented",
+                constraint_name,
+                table
+            )
+        })?;
+    fk.period = true;
+    Ok(())
+}
+
+pub(crate) fn resolve_introspected_foreign_key(
+    constraint_name: &str,
+    fk_list: &[IntrospectedKeyColumn],
+    ref_list: &[IntrospectedKeyColumn],
+    on_delete: &FkAction,
+    on_update: &FkAction,
+    deferrable: Deferrable,
+) -> Option<IntrospectedForeignKey> {
+    if fk_list.is_empty() || fk_list.len() != ref_list.len() {
+        return None;
+    }
+
+    let fk_table = same_key_column_table(fk_list)?;
+    let ref_table = same_key_column_table(ref_list)?;
+
+    if fk_list.len() == 1 {
+        return Some(IntrospectedForeignKey::Single {
+            table: fk_table.to_string(),
+            column: fk_list[0].column.clone(),
+            foreign_key: ForeignKey {
+                table: ref_table.to_string(),
+                column: ref_list[0].column.clone(),
+                on_delete: on_delete.clone(),
+                on_update: on_update.clone(),
+                deferrable,
+                options: ForeignKeyOptions::default(),
+            },
+        });
+    }
+
+    Some(IntrospectedForeignKey::Multi {
+        table: fk_table.to_string(),
+        foreign_key: MultiColumnForeignKey {
+            columns: fk_list.iter().map(|col| col.column.clone()).collect(),
+            ref_table: ref_table.to_string(),
+            ref_columns: ref_list.iter().map(|col| col.column.clone()).collect(),
+            on_delete: on_delete.clone(),
+            on_update: on_update.clone(),
+            deferrable,
+            period: false,
+            name: if constraint_name.is_empty() {
+                None
+            } else {
+                Some(constraint_name.to_string())
+            },
+            options: ForeignKeyOptions::default(),
+        },
+    })
+}
+
+pub(crate) fn resolve_qualified_introspected_foreign_key(
+    reference: &IntrospectedForeignKeyReference,
+    constraint_columns: &std::collections::HashMap<
+        IntrospectedConstraintIdentity,
+        Vec<IntrospectedKeyColumn>,
+    >,
+) -> Option<IntrospectedForeignKey> {
+    let fk_list = constraint_columns.get(&reference.constraint)?;
+    let ref_list = constraint_columns.get(&reference.referenced_constraint)?;
+
+    resolve_introspected_foreign_key(
+        &reference.constraint.name,
+        fk_list,
+        ref_list,
+        &reference.on_delete,
+        &reference.on_update,
+        reference.deferrable.clone(),
+    )
+}
+
+fn same_key_column_table(cols: &[IntrospectedKeyColumn]) -> Option<&str> {
+    let table = cols.first()?.table.as_str();
+    cols.iter().all(|col| col.table == table).then_some(table)
+}
+
+/// Parse a PostgreSQL check constraint expression into a CheckExpr.
+/// Handles patterns like:
+///   ((age >= 0) AND (age <= 200))  → Between
+///   ((score >= 0))                 → GreaterOrEqual
+///   ((col > 0))                    → GreaterThan
+pub(crate) fn parse_check_expr(
+    clause: &str,
+    _col_name: &str,
+) -> Option<qail_core::migrate::schema::CheckExpr> {
+    use qail_core::migrate::schema::CheckExpr;
+
+    let s = strip_wrapping_parens(clause.trim()).trim().to_string();
+    if s.is_empty() {
+        return None;
+    }
+
+    // Try BETWEEN-style: "col >= low AND col <= high"
+    if let Some(and_pos) = s.find(" AND ") {
+        let left = strip_wrapping_parens(s[..and_pos].trim());
+        let right = strip_wrapping_parens(s[and_pos + 5..].trim());
+
+        if let (Some(l), Some(r)) = (parse_simple_cmp(left), parse_simple_cmp(right)) {
+            // col >= low AND col <= high → Between
+            if l.0 == r.0 && matches!(l.1, CmpOp::Gte) && matches!(r.1, CmpOp::Lte) {
+                return Some(CheckExpr::Between {
+                    column: l.0,
+                    low: l.2,
+                    high: r.2,
+                });
+            }
+            // col >= low AND col <= high but reversed
+            if l.0 == r.0 && matches!(l.1, CmpOp::Lte) && matches!(r.1, CmpOp::Gte) {
+                return Some(CheckExpr::Between {
+                    column: l.0,
+                    low: r.2,
+                    high: l.2,
+                });
+            }
+            // Two separate comparisons on same column → AND
+            if l.0 == r.0 {
+                let left_expr = cmp_to_check_expr(l);
+                let right_expr = cmp_to_check_expr(r);
+                if let (Some(le), Some(re)) = (left_expr, right_expr) {
+                    return Some(CheckExpr::And(Box::new(le), Box::new(re)));
+                }
+            }
+        }
+    }
+
+    // Single comparison: "col >= val", "col > val", "col <= val", "col < val"
+    if let Some(cmp) = parse_simple_cmp(&s) {
+        return cmp_to_check_expr(cmp);
+    }
+
+    if let Some(expr) = qail_core::migrate::parse_check_expr_fragment(&s)

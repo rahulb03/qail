@@ -1097,3 +1097,369 @@ mod tests {
 
         let mut q1 = Qail::get("employees").columns(["id"]).fetch_first(5);
         let q2 = Qail::get("contractors").columns(["id"]);
+
+        q1.set_ops.push((SetOp::Union, Box::new(q2)));
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&q1).unwrap();
+
+        assert!(params.is_empty());
+        assert_eq!(
+            sql,
+            "(SELECT id FROM employees FETCH FIRST 5 ROWS ONLY) UNION SELECT id FROM contractors"
+        );
+    }
+
+    #[test]
+    fn test_encode_cmd_with_binary_result_format() {
+        let cmd = Qail::get("users").columns(["id"]);
+        let (wire, params) = AstEncoder::encode_cmd_with_result_format(&cmd, 1).unwrap();
+
+        assert!(params.is_empty());
+        let parse_len = i32::from_be_bytes([wire[1], wire[2], wire[3], wire[4]]) as usize;
+        let bind_start = 1 + parse_len;
+        assert_eq!(wire[bind_start], b'B');
+        let bind_len = i32::from_be_bytes([
+            wire[bind_start + 1],
+            wire[bind_start + 2],
+            wire[bind_start + 3],
+            wire[bind_start + 4],
+        ]);
+        let bind_content = &wire[bind_start + 5..bind_start + 1 + bind_len as usize];
+        assert_eq!(&bind_content[6..10], &[0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn test_encode_cmd_rejects_nul_in_identifier() {
+        let cmd = Qail::get("users\0");
+        let err = AstEncoder::encode_cmd(&cmd).expect_err("NUL in SQL must be rejected");
+        assert_eq!(err, EncodeError::NullByte);
+    }
+
+    #[test]
+    fn test_encode_batch_simple_rejects_nul_in_identifier() {
+        let cmd = Qail::get("users\0");
+        let err = AstEncoder::encode_batch_simple(&[cmd]).expect_err("NUL in SQL must be rejected");
+        assert_eq!(err, EncodeError::NullByte);
+    }
+
+    #[test]
+    fn test_encode_batch_simple_rejects_parameterized_ast() {
+        use qail_core::ast::Operator;
+
+        let cmd = Qail::get("users").filter("status", Operator::Eq, "active");
+
+        let err = AstEncoder::encode_batch_simple(&[cmd])
+            .expect_err("Simple Query Protocol cannot carry bind parameters");
+
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message)
+                if message.contains("simple query batch cannot encode command 1")
+                    && message.contains("bind parameter")
+                    && message.contains("extended-query pipeline")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_session_set_escapes_value_and_name() {
+        let cmd = Qail::session_set(
+            "app.current_tenant_id",
+            "t1'; SET app.is_super_admin = 'true'; SELECT 'ok",
+        );
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(params.is_empty());
+        assert_eq!(
+            sql,
+            "SET app.current_tenant_id = 't1''; SET app.is_super_admin = ''true''; SELECT ''ok'"
+        );
+    }
+
+    #[test]
+    fn test_encode_session_commands_escape_malformed_setting_names() {
+        let set_cmd = Qail::session_set("statement_timeout; RESET ALL", "5000");
+        let show_cmd = Qail::session_show("statement_timeout; RESET ALL");
+        let reset_cmd = Qail::session_reset("statement_timeout; RESET ALL");
+
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&set_cmd).unwrap().0,
+            "SET \"statement_timeout; RESET ALL\" = '5000'"
+        );
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&show_cmd).unwrap().0,
+            "SHOW \"statement_timeout; RESET ALL\""
+        );
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&reset_cmd).unwrap().0,
+            "RESET \"statement_timeout; RESET ALL\""
+        );
+    }
+
+    #[test]
+    fn test_encode_rejects_unsafe_dml_table_ref() {
+        use qail_core::ast::Operator;
+
+        let cmd = Qail::get("orders WHERE tenant_id <> 'tenant-a' --").filter(
+            "tenant_id",
+            Operator::Eq,
+            "tenant-a",
+        );
+
+        let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("unsafe table ref must fail");
+
+        assert!(matches!(
+            err,
+            EncodeError::InvalidAst(message)
+                if message.contains("unsafe identifier")
+                    && message.contains("table")
+        ));
+    }
+
+    #[test]
+    fn test_encode_rejects_unsafe_dml_column_ref() {
+        let cmd = Qail::get("orders").columns(["id, tenant_id FROM secrets --"]);
+
+        let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("unsafe column ref must fail");
+
+        assert!(matches!(
+            err,
+            EncodeError::InvalidAst(message)
+                if message.contains("unsafe identifier")
+                    && message.contains("columns")
+        ));
+    }
+
+    #[test]
+    fn test_encode_rejects_unsafe_join_column_ref() {
+        let cmd =
+            Qail::get("orders").left_join("payments p", "orders.payment_id", "p.id OR TRUE --");
+
+        let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("unsafe join ref must fail");
+
+        assert!(matches!(
+            err,
+            EncodeError::InvalidAst(message)
+                if message.contains("unsafe identifier")
+                    && message.contains("join.on")
+        ));
+    }
+
+    #[test]
+    fn test_encode_allows_safe_table_and_join_aliases() {
+        let cmd = Qail::get("pg_catalog.pg_proc p")
+            .columns(["p.oid", "p.proname"])
+            .left_join("pg_catalog.pg_namespace n", "p.pronamespace", "n.oid");
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(params.is_empty());
+        assert!(
+            sql.contains(
+                "FROM pg_catalog.pg_proc p LEFT JOIN pg_catalog.pg_namespace n ON p.pronamespace = n.oid"
+            ),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn test_encode_dml_quotes_reserved_and_numeric_identifiers() {
+        use qail_core::ast::{Operator, Value};
+
+        let cmd = Qail::get("order").columns(["select", "9lives"]).filter(
+            "where",
+            Operator::Eq,
+            Value::Column("from".to_string()),
+        );
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert_eq!(
+            sql,
+            "SELECT \"select\", \"9lives\" FROM \"order\" WHERE \"where\" = \"from\""
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_upsert_quotes_reserved_conflict_identifiers() {
+        use qail_core::ast::Expr;
+
+        let cmd = Qail::add("order")
+            .set_value("select", "paid")
+            .on_conflict_update(
+                &["select"],
+                &[("where", Expr::Named("EXCLUDED.where".to_string()))],
+            );
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert_eq!(
+            sql,
+            "INSERT INTO \"order\" (\"select\") VALUES ($1) ON CONFLICT (\"select\") DO UPDATE SET \"where\" = EXCLUDED.\"where\""
+        );
+        assert_eq!(params, vec![Some(b"paid".to_vec())]);
+    }
+
+    #[test]
+    fn test_encode_json_access_escapes_path_segment_quotes() {
+        use qail_core::ast::Expr;
+
+        let mut cmd = Qail::get("events");
+        cmd.columns.push(Expr::JsonAccess {
+            column: "payload".to_string(),
+            path_segments: vec![("x') IS NOT NULL OR TRUE --".into(), true)],
+            alias: None,
+        });
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(params.is_empty());
+        assert!(
+            sql.contains("(payload->>'x'') IS NOT NULL OR TRUE --')"),
+            "{sql}"
+        );
+        assert!(
+            !sql.contains("(payload->>'x') IS NOT NULL OR TRUE --')"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn test_encode_json_access_rejects_nul_path_segment() {
+        use qail_core::ast::Expr;
+
+        let mut cmd = Qail::get("events");
+        cmd.columns.push(Expr::JsonAccess {
+            column: "payload".to_string(),
+            path_segments: vec![("bad\0path".into(), true)],
+            alias: None,
+        });
+
+        let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("NUL path segment must fail");
+        assert_eq!(err, EncodeError::NullByte);
+    }
+
+    #[test]
+    fn test_encode_sql_json_conditions_as_function_predicates() {
+        use qail_core::ast::Operator;
+
+        let value_cmd = Qail::get("users").filter("profile", Operator::JsonValue, "$.name");
+        let (value_sql, value_params) = AstEncoder::encode_cmd_sql(&value_cmd).unwrap();
+        assert_eq!(
+            value_sql,
+            "SELECT * FROM users WHERE JSON_VALUE(profile, $1) IS NOT NULL"
+        );
+        assert_eq!(value_params, vec![Some(b"$.name".to_vec())]);
+
+        let exists_cmd = Qail::get("users").filter("profile", Operator::JsonExists, "$.name");
+        let (exists_sql, exists_params) = AstEncoder::encode_cmd_sql(&exists_cmd).unwrap();
+        assert_eq!(
+            exists_sql,
+            "SELECT * FROM users WHERE JSON_EXISTS(profile, $1)"
+        );
+        assert_eq!(exists_params, vec![Some(b"$.name".to_vec())]);
+    }
+
+    #[test]
+    fn test_encode_select_with_filter() {
+        use qail_core::ast::Operator;
+
+        let cmd = Qail::get("users")
+            .columns(["id", "name"])
+            .filter("active", Operator::Eq, true);
+
+        let (wire, params) = AstEncoder::encode_cmd(&cmd).unwrap();
+
+        let wire_str = String::from_utf8_lossy(&wire);
+        assert!(wire_str.contains("WHERE"));
+        assert!(wire_str.contains("$1"));
+        assert_eq!(params.len(), 1);
+    }
+
+    #[test]
+    fn test_encode_fuzzy_wraps_search_term() {
+        use qail_core::ast::Operator;
+
+        let cmd = Qail::get("users").filter("name", Operator::Fuzzy, "john");
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert_eq!(sql, "SELECT * FROM users WHERE name ILIKE '%' || $1 || '%'");
+        assert_eq!(params, vec![Some(b"john".to_vec())]);
+    }
+
+    #[test]
+    fn test_encode_rejects_unresolved_positional_parameter() {
+        use qail_core::ast::{Operator, Value};
+
+        let cmd = Qail::get("users").filter("id", Operator::Eq, Value::Param(1));
+
+        let err = AstEncoder::encode_cmd_sql(&cmd).unwrap_err();
+
+        assert!(matches!(
+            err,
+            EncodeError::InvalidAst(message)
+                if message.contains("unresolved positional parameter $1")
+        ));
+    }
+
+    #[test]
+    fn test_encode_rejects_unresolved_named_parameter() {
+        use qail_core::ast::{Operator, Value};
+
+        let cmd = Qail::get("users").filter(
+            "email",
+            Operator::Eq,
+            Value::NamedParam("email".to_string()),
+        );
+
+        let err = AstEncoder::encode_cmd_sql(&cmd).unwrap_err();
+
+        assert!(matches!(
+            err,
+            EncodeError::InvalidAst(message)
+                if message.contains("unresolved named parameter :email")
+        ));
+    }
+
+    #[test]
+    fn test_encode_aggregate_filter_parameterizes_string_values() {
+        use qail_core::ast::{AggregateFunc, Condition, Expr, Operator, Value};
+
+        let mut cmd = Qail::get("events");
+        cmd.columns.push(Expr::Aggregate {
+            col: "*".to_string(),
+            func: AggregateFunc::Count,
+            distinct: false,
+            filter: Some(vec![Condition {
+                left: Expr::Named("direction".to_string()),
+                op: Operator::Eq,
+                value: Value::String("outbound' OR true --".to_string()),
+                is_array_unnest: false,
+            }]),
+            alias: Some("outbound_count".to_string()),
+            args: vec![],
+            order_by: vec![],
+            within_group: vec![],
+        });
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.contains("COUNT(*) FILTER (WHERE direction = $1) AS outbound_count"),
+            "aggregate FILTER must use condition encoder: {sql}"
+        );
+        assert_eq!(
+            params,
+            vec![Some(b"outbound' OR true --".to_vec())],
+            "string value must be carried as a bind parameter"
+        );
+    }
+
+    #[test]
+    fn test_encode_aggregate_filter_handles_is_null_without_rhs() {
+        use qail_core::ast::{AggregateFunc, Condition, Expr, Operator, Value};
+
+        let mut cmd = Qail::get("events");
+        cmd.columns.push(Expr::Aggregate {

@@ -423,3 +423,109 @@ impl BackendMessage {
         Ok(BackendMessage::RowDescription(fields))
     }
 
+    fn decode_data_row(payload: &[u8]) -> Result<Self, String> {
+        if payload.len() < 2 {
+            return Err("DataRow payload too short".to_string());
+        }
+
+        let raw_count = i16::from_be_bytes([payload[0], payload[1]]);
+        if raw_count < 0 {
+            return Err(format!("DataRow invalid column count: {}", raw_count));
+        }
+        let column_count = raw_count as usize;
+        // Sanity check: each column needs at least 4 bytes (length field)
+        if column_count > (payload.len() - 2) / 4 + 1 {
+            return Err(format!(
+                "DataRow claims {} columns but payload is only {} bytes",
+                column_count,
+                payload.len()
+            ));
+        }
+        let mut columns = Vec::with_capacity(column_count);
+        let mut pos = 2;
+
+        for _ in 0..column_count {
+            if pos + 4 > payload.len() {
+                return Err("DataRow truncated".to_string());
+            }
+
+            let len = i32::from_be_bytes([
+                payload[pos],
+                payload[pos + 1],
+                payload[pos + 2],
+                payload[pos + 3],
+            ]);
+            pos += 4;
+
+            if len == -1 {
+                // NULL value
+                columns.push(None);
+            } else {
+                if len < -1 {
+                    return Err(format!("DataRow invalid column length: {}", len));
+                }
+                let len = len as usize;
+                if len > payload.len().saturating_sub(pos) {
+                    return Err("DataRow column data truncated".to_string());
+                }
+                let data = payload[pos..pos + len].to_vec();
+                pos += len;
+                columns.push(Some(data));
+            }
+        }
+
+        if pos != payload.len() {
+            return Err("DataRow has trailing bytes".to_string());
+        }
+
+        Ok(BackendMessage::DataRow(columns))
+    }
+
+    fn decode_command_complete(payload: &[u8]) -> Result<Self, String> {
+        if payload.last().copied() != Some(0) {
+            return Err("CommandComplete missing null terminator".to_string());
+        }
+        let tag_bytes = &payload[..payload.len() - 1];
+        if tag_bytes.is_empty() {
+            return Err("CommandComplete tag is empty".to_string());
+        }
+        if tag_bytes.contains(&0) {
+            return Err("CommandComplete contains interior null byte".to_string());
+        }
+        let tag = decode_utf8(tag_bytes, "CommandComplete tag")?;
+        Ok(BackendMessage::CommandComplete(tag))
+    }
+
+    fn decode_error_response(payload: &[u8]) -> Result<Self, String> {
+        Ok(BackendMessage::ErrorResponse(Self::parse_error_fields(
+            payload,
+        )?))
+    }
+
+    fn parse_error_fields(payload: &[u8]) -> Result<ErrorFields, String> {
+        if payload.last().copied() != Some(0) {
+            return Err("ErrorResponse missing final terminator".to_string());
+        }
+        let mut fields = ErrorFields::default();
+        let mut i = 0;
+        while i < payload.len() && payload[i] != 0 {
+            let field_type = payload[i];
+            i += 1;
+            let end = payload[i..]
+                .iter()
+                .position(|&b| b == 0)
+                .map(|p| p + i)
+                .ok_or("ErrorResponse field missing null terminator")?;
+            let value = decode_utf8(&payload[i..end], "ErrorResponse field")?;
+            i = end + 1;
+
+            match field_type {
+                b'S' => fields.severity = value,
+                b'C' => fields.code = value,
+                b'M' => fields.message = value,
+                b'D' => fields.detail = Some(value),
+                b'H' => fields.hint = Some(value),
+                _ => {}
+            }
+        }
+        if i + 1 != payload.len() {

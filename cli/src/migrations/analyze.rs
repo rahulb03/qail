@@ -565,3 +565,117 @@ fn print_human_warnings(impact: &qail_core::analyzer::MigrationImpact) {
                         r.line,
                         r.snippet.cyan()
                     );
+                }
+                if references.len() > 5 {
+                    println!("│ ... and {} more", references.len() - 5);
+                }
+                println!("└──────────────────────────────────────────────────────┘");
+                println!();
+            }
+        }
+    }
+}
+
+fn print_human_breaking_changes(impact: &qail_core::analyzer::MigrationImpact) {
+    println!("{}", "⚠️  BREAKING CHANGES DETECTED".red().bold());
+    println!();
+    println!("Affected files: {}", impact.affected_files);
+    println!();
+
+    for change in &impact.breaking_changes {
+        match change {
+            qail_core::analyzer::BreakingChange::DroppedTable { table, references } => {
+                println!(
+                    "┌─ {} {} ({} references) ─────────────────────────┐",
+                    "DROP TABLE".red(),
+                    table.yellow(),
+                    references.len()
+                );
+                for r in references.iter().take(5) {
+                    println!(
+                        "│ {} {}:{} → {}",
+                        "❌".red(),
+                        r.file.display(),
+                        r.line,
+                        r.snippet.cyan()
+                    );
+                }
+                if references.len() > 5 {
+                    println!("│ ... and {} more", references.len() - 5);
+                }
+                println!("└──────────────────────────────────────────────────────┘");
+                println!();
+            }
+            qail_core::analyzer::BreakingChange::DroppedColumn {
+                table,
+                column,
+                references,
+            } => {
+                println!(
+                    "┌─ {} {}.{} ({} references) ─────────────────┐",
+                    "DROP COLUMN".red(),
+                    table.yellow(),
+                    column.yellow(),
+                    references.len()
+                );
+                for r in references.iter().take(5) {
+                    if matches!(r.query_type, qail_core::analyzer::QueryType::RawSql) {
+                        println!(
+                            "│ {} {}:{} → {} uses {}",
+                            "⚠️  RAW SQL".yellow(),
+                            r.file.display(),
+                            r.line,
+                            r.snippet.cyan(),
+                            column.red().bold()
+                        );
+                    } else {
+                        println!(
+                            "│ {} {}:{} → uses {} in {}",
+                            "❌".red(),
+                            r.file.display(),
+                            r.line,
+                            column.cyan().bold(),
+                            r.snippet.dimmed()
+                        );
+                    }
+                }
+                println!("└──────────────────────────────────────────────────────┘");
+                println!();
+            }
+            qail_core::analyzer::BreakingChange::RenamedColumn {
+                table, references, ..
+            } => {
+                println!(
+                    "┌─ {} on {} ({} references) ───────────────────┐",
+                    "RENAME".yellow(),
+                    table.yellow(),
+                    references.len()
+                );
+                for r in references.iter().take(5) {
+                    println!(
+                        "│ {} {}:{} → {}",
+                        "⚠️ ".yellow(),
+                        r.file.display(),
+                        r.line,
+                        r.snippet.cyan()
+                    );
+                }
+                println!("└──────────────────────────────────────────────────────┘");
+                println!();
+            }
+            _ => {}
+        }
+    }
+
+    println!("What would you like to do?");
+    println!(
+        "  1. {} (DANGEROUS - will cause {} runtime errors)",
+        "Run anyway".red(),
+        impact.breaking_changes.len()
+    );
+    println!(
+        "  2. {} (show SQL, don't execute)",
+        "Dry-run first".yellow()
+    );
+    println!("  3. {} (exit)", "Let me fix the code first".green());
+}

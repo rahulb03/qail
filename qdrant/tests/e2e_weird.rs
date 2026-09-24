@@ -322,3 +322,111 @@ async fn weird_concurrent_pool() {
         handles.push(tokio::spawn(async move {
             let mut conn = pool.get().await.expect("pool.get failed");
             let angle = (i as f32) * std::f32::consts::PI / 5.0;
+            let query = vec![angle.cos(), angle.sin(), 0.0];
+            let results = conn
+                .search("weird_concurrent", &query, 3, None)
+                .await
+                .expect("concurrent search failed");
+            assert!(!results.is_empty(), "Search {} returned empty", i);
+            (i, results.len())
+        }));
+    }
+
+    let mut total = 0;
+    for h in handles {
+        let (i, count) = h.await.unwrap();
+        println!("    Search {}: {} results", i, count);
+        total += count;
+    }
+    assert!(total >= 10, "Should have at least 10 total results");
+    println!(
+        "  ✓ 10 concurrent searches completed ({} total results)",
+        total
+    );
+
+    d.delete_collection("weird_concurrent").await.ok();
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 7. UUID point IDs — use string UUIDs instead of numeric
+// ═══════════════════════════════════════════════════════════════════
+#[tokio::test]
+#[ignore = "Requires live Qdrant server"]
+async fn weird_uuid_point_ids() {
+    println!("▸ UUID point IDs...");
+    let mut d = driver().await;
+    ensure_collection(&mut d, "weird_uuid", 2).await;
+
+    let uuid1 = "550e8400-e29b-41d4-a716-446655440000";
+    let uuid2 = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
+
+    let points = vec![
+        Point {
+            id: PointId::Uuid(uuid1.to_string()),
+            vector: vec![1.0, 0.0],
+            payload: HashMap::new(),
+        },
+        Point {
+            id: PointId::Uuid(uuid2.to_string()),
+            vector: vec![0.0, 1.0],
+            payload: HashMap::new(),
+        },
+    ];
+    d.upsert("weird_uuid", &points, false)
+        .await
+        .expect("UUID upsert should work");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let results = d.search("weird_uuid", &[1.0, 0.0], 2, None).await.unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].id, PointId::Uuid(uuid1.to_string()));
+    assert_eq!(results[1].id, PointId::Uuid(uuid2.to_string()));
+    println!("  ✓ UUID point IDs work correctly");
+
+    d.delete_collection("weird_uuid").await.ok();
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 8. Nested payload — objects and arrays in payload values
+// ═══════════════════════════════════════════════════════════════════
+#[tokio::test]
+#[ignore = "Requires live Qdrant server"]
+async fn weird_nested_payload() {
+    println!("▸ Nested payload (objects + arrays)...");
+    let mut d = driver().await;
+    ensure_collection(&mut d, "weird_nested", 2).await;
+
+    let mut nested_obj = HashMap::new();
+    nested_obj.insert(
+        "street".to_string(),
+        PayloadValue::String("Jl. Sudirman".to_string()),
+    );
+    nested_obj.insert(
+        "city".to_string(),
+        PayloadValue::String("Jakarta".to_string()),
+    );
+    nested_obj.insert("zip".to_string(), PayloadValue::Integer(12345));
+
+    let mut payload = HashMap::new();
+    payload.insert(
+        "name".to_string(),
+        PayloadValue::String("PT Qail".to_string()),
+    );
+    payload.insert("active".to_string(), PayloadValue::Bool(true));
+    payload.insert("rating".to_string(), PayloadValue::Float(4.85));
+    payload.insert(
+        "tags".to_string(),
+        PayloadValue::List(vec![
+            PayloadValue::String("maritime".to_string()),
+            PayloadValue::String("tech".to_string()),
+            PayloadValue::Integer(42),
+        ]),
+    );
+    payload.insert("address".to_string(), PayloadValue::Object(nested_obj));
+
+    let points = vec![Point {
+        id: PointId::Num(1),
+        vector: vec![1.0, 0.0],
+        payload,
+    }];
+
