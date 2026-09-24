@@ -3647,3 +3647,409 @@ pub(crate) fn parse_check_expr(
     }
 
     if let Some(expr) = qail_core::migrate::parse_check_expr_fragment(&s)
+        && !matches!(&expr, qail_core::migrate::schema::CheckExpr::Sql(_))
+    {
+        return Some(expr);
+    }
+
+    Some(CheckExpr::Sql(s))
+}
+
+fn push_column_check(column: &mut Column, check: CheckConstraint) {
+    if let Some(name) = check.name.as_deref()
+        && column_has_check_name(column, name)
+    {
+        return;
+    }
+
+    if column.check.is_none() {
+        column.check = Some(check);
+    } else {
+        column.extra_checks.push(check);
+    }
+}
+
+fn column_has_check_name(column: &Column, name: &str) -> bool {
+    column
+        .checks()
+        .any(|check| check.name.as_deref() == Some(name))
+}
+
+fn strip_wrapping_parens(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+            return trimmed;
+        }
+
+        let mut depth = 0_i32;
+        let mut wraps_all = true;
+        for (idx, ch) in trimmed.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 && idx != trimmed.len() - 1 {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            if depth < 0 {
+                wraps_all = false;
+                break;
+            }
+        }
+
+        if wraps_all && depth == 0 {
+            s = &trimmed[1..trimmed.len() - 1];
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+#[derive(Debug)]
+enum CmpOp {
+    Gte,
+    Gt,
+    Lte,
+    Lt,
+}
+
+fn parse_simple_cmp(s: &str) -> Option<(String, CmpOp, i64)> {
+    let s = strip_wrapping_parens(s.trim());
+    // Try >=, <=, >, < in order (longer first)
+    let ops: &[(&str, CmpOp)] = &[
+        (">=", CmpOp::Gte),
+        ("<=", CmpOp::Lte),
+        (">", CmpOp::Gt),
+        ("<", CmpOp::Lt),
+    ];
+
+    for (op_str, op) in ops {
+        if let Some(pos) = s.find(op_str) {
+            let Some(col) = normalize_simple_check_column_ref(&s[..pos]) else {
+                continue;
+            };
+            let val_str = strip_wrapping_parens(s[pos + op_str.len()..].trim());
+            // Strip type casts like ::numeric, ::integer
+            let val_clean = if let Some(cast_pos) = val_str.find("::") {
+                val_str[..cast_pos].trim()
+            } else {
+                val_str
+            };
+            if let Ok(val) = val_clean.parse::<i64>() {
+                return Some((
+                    col,
+                    match op {
+                        CmpOp::Gte => CmpOp::Gte,
+                        CmpOp::Gt => CmpOp::Gt,
+                        CmpOp::Lte => CmpOp::Lte,
+                        CmpOp::Lt => CmpOp::Lt,
+                    },
+                    val,
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn normalize_simple_check_column_ref(raw: &str) -> Option<String> {
+    let mut value = strip_wrapping_parens(raw.trim()).trim();
+    if let Some(cast_pos) = value.find("::") {
+        value = value[..cast_pos].trim();
+        value = strip_wrapping_parens(value).trim();
+    }
+    if value.is_empty() || value.contains('(') || value.contains(')') || value.contains(',') {
+        return None;
+    }
+    let unqualified = value.rsplit('.').next().unwrap_or(value);
+    let unquoted = unqualified
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(unqualified);
+    (!unquoted.is_empty()
+        && unquoted
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+    .then(|| unquoted.to_string())
+}
+
+fn cmp_to_check_expr(
+    (col, op, val): (String, CmpOp, i64),
+) -> Option<qail_core::migrate::schema::CheckExpr> {
+    use qail_core::migrate::schema::CheckExpr;
+    match op {
+        CmpOp::Gte => Some(CheckExpr::GreaterOrEqual {
+            column: col,
+            value: val,
+        }),
+        CmpOp::Gt => Some(CheckExpr::GreaterThan {
+            column: col,
+            value: val,
+        }),
+        CmpOp::Lte => Some(CheckExpr::LessOrEqual {
+            column: col,
+            value: val,
+        }),
+        CmpOp::Lt => Some(CheckExpr::LessThan {
+            column: col,
+            value: val,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(table: &str, column: &str, ordinal_position: i32) -> IntrospectedKeyColumn {
+        IntrospectedKeyColumn::new(table.to_string(), column.to_string(), ordinal_position)
+    }
+
+    #[test]
+    fn maps_identity_generation_to_generated_variants() {
+        assert!(matches!(
+            identity_generation_to_generated(true, Some("ALWAYS")),
+            Some(Generated::AlwaysIdentity)
+        ));
+        assert!(matches!(
+            identity_generation_to_generated(true, Some("BY DEFAULT")),
+            Some(Generated::ByDefaultIdentity)
+        ));
+    }
+
+    #[test]
+    fn ignores_identity_generation_when_column_is_not_identity() {
+        assert!(identity_generation_to_generated(false, Some("BY DEFAULT")).is_none());
+    }
+
+    #[test]
+    fn required_i32_metadata_parsing_fails_closed() {
+        assert_eq!(
+            parse_required_i32(Some("7".to_string()), "ordinal").unwrap(),
+            7
+        );
+        assert!(parse_required_i32(None, "ordinal").is_err());
+        assert!(parse_required_i32(Some("not-an-int".to_string()), "ordinal").is_err());
+    }
+
+    #[test]
+    fn check_introspection_uses_structured_postgres_expression_parser() {
+        use qail_core::migrate::schema::{CheckComparisonOp, CheckExpr};
+
+        let text_any = parse_check_expr(
+            "sender_type = ANY (ARRAY['user'::text, 'bot'::text])",
+            "sender_type",
+        )
+        .expect("text ANY should parse");
+        assert!(matches!(
+            text_any,
+            CheckExpr::In { column, values }
+                if column == "sender_type" && values == vec!["user".to_string(), "bot".to_string()]
+        ));
+
+        let int_any = parse_check_expr("duration_hours = ANY (ARRAY[8, 10, 12])", "duration_hours")
+            .expect("integer ANY should parse");
+        assert!(matches!(
+            int_any,
+            CheckExpr::InIntegers { column, values }
+                if column == "duration_hours" && values == vec![8, 10, 12]
+        ));
+
+        let regex = parse_check_expr(
+            "(order_prefix)::text ~ '^[A-Z][A-Z0-9]{1,11}$'::text",
+            "order_prefix",
+        )
+        .expect("regex should parse");
+        assert!(matches!(
+            regex,
+            CheckExpr::Regex { column, pattern }
+                if column == "order_prefix" && pattern == "^[A-Z][A-Z0-9]{1,11}$"
+        ));
+
+        let compare = parse_check_expr(
+            "origin_harbor_id <> destination_harbor_id",
+            "origin_harbor_id",
+        )
+        .expect("column comparison should parse");
+        assert!(matches!(
+            compare,
+            CheckExpr::CompareColumns { left_column, op, right_column }
+                if left_column == "origin_harbor_id"
+                    && op == CheckComparisonOp::NotEqual
+                    && right_column == "destination_harbor_id"
+        ));
+
+        let coalesce = parse_check_expr(
+            "start_date <= COALESCE(end_date, '2099-12-31'::date)",
+            "start_date",
+        )
+        .expect("coalesce comparison should parse");
+        assert!(matches!(
+            coalesce,
+            CheckExpr::CompareColumnToCoalesce {
+                left_column,
+                op,
+                coalesce_column,
+                fallback,
+                fallback_cast,
+            } if left_column == "start_date"
+                && op == CheckComparisonOp::LessOrEqual
+                && coalesce_column == "end_date"
+                && fallback == "2099-12-31"
+                && fallback_cast.as_deref() == Some("date")
+        ));
+
+        let text_compare = parse_check_expr("module <> 'charter'::text", "module")
+            .expect("text literal comparison should parse");
+        assert!(matches!(
+            text_compare,
+            CheckExpr::TextCompare { column, op, value }
+                if column == "module"
+                    && op == CheckComparisonOp::NotEqual
+                    && value == "charter"
+        ));
+
+        let normalized = parse_check_expr("(slug)::text = lower(btrim((slug)::text))", "slug")
+            .expect("lower trim equality should parse");
+        assert!(matches!(
+            normalized,
+            CheckExpr::LowerTrimEquals { column } if column == "slug"
+        ));
+
+        let casted_numeric = parse_check_expr("(pax_count)::integer > 0", "pax_count")
+            .expect("casted numeric comparison should parse");
+        assert!(matches!(
+            casted_numeric,
+            CheckExpr::GreaterThan { column, value } if column == "pax_count" && value == 0
+        ));
+
+        let function_length = parse_check_expr("char_length(btrim((name)::text)) > 0", "name")
+            .expect("function expression should remain raw SQL");
+        assert!(matches!(
+            function_length,
+            CheckExpr::Sql(sql) if sql == "char_length(btrim((name)::text)) > 0"
+        ));
+
+        let function_coalesce = parse_check_expr("COALESCE(count, 1) > 0", "count")
+            .expect("function expression should remain raw SQL");
+        assert!(matches!(
+            function_coalesce,
+            CheckExpr::Sql(sql) if sql == "COALESCE(count, 1) > 0"
+        ));
+    }
+
+    #[test]
+    fn pulled_check_keeps_its_grouping_in_schema_qail() {
+        use qail_core::migrate::{Column, ColumnType, Schema, Table, parse_qail, to_qail_string};
+
+        // information_schema.check_clauses as PostgreSQL 17 prints them (lab, 2026-11-18).
+        let cases = [
+            (
+                "((cardinality(languages) <= 8) AND ((cardinality(languages) = 0) OR ((array_ndims(languages) = 1) AND (array_to_string(languages, ','::text) ~ '^[a-z]{2}(,[a-z]{2})*$'::text) AND (char_length(array_to_string(languages, ','::text)) = ((3 * cardinality(languages)) - 1)))))",
+                "check(cardinality(languages) <= 8 and (cardinality(languages) = 0 or (array_ndims(languages) = 1 and array_to_string(languages, ','::text) ~ '^[a-z]{2}(,[a-z]{2})*$'::text and char_length(array_to_string(languages, ','::text)) = ((3 * cardinality(languages)) - 1))))",
+            ),
+            (
+                "(((a > 0) AND (b > 0)) OR (c > 0))",
+                "check((a > 0 and b > 0) or c > 0)",
+            ),
+            (
+                "((a > 0) AND ((b > 0) OR (c > 0)))",
+                "check(a > 0 and (b > 0 or c > 0))",
+            ),
+        ];
+        for (clause, expected) in cases {
+            let expr = parse_check_expr(clause, "c").expect("pulled CHECK parses");
+            let mut schema = Schema::new();
+            schema.add_table(
+                Table::new("t")
+                    .column(Column::new("c", ColumnType::Text).check_named("t_c_check", expr)),
+            );
+            let printed = to_qail_string(&schema);
+            assert!(printed.contains(expected), "{clause}\n{printed}");
+
+            // Printed → parsed → printed is a fixpoint.
+            let reparsed = parse_qail(&printed).expect("printed schema parses");
+            assert_eq!(to_qail_string(&reparsed), printed, "{clause}");
+        }
+    }
+
+    #[test]
+    fn live_type_mapping_preserves_oversized_typmods_as_raw_contracts() {
+        let enum_names = std::collections::HashMap::new();
+
+        assert_eq!(
+            map_pg_column_type(
+                "varchar",
+                "character varying",
+                Some("70000"),
+                None,
+                None,
+                false,
+                &enum_names,
+            ),
+            qail_core::migrate::ColumnType::Range("VARCHAR(70000)".to_string())
+        );
+        assert_eq!(
+            map_pg_column_type(
+                "numeric",
+                "numeric",
+                None,
+                Some("1000"),
+                Some("2"),
+                false,
+                &enum_names,
+            ),
+            qail_core::migrate::ColumnType::Range("DECIMAL(1000,2)".to_string())
+        );
+    }
+
+    #[test]
+    fn rls_status_query_is_scoped_to_public_namespace() {
+        let cmd = public_rls_status_cmd("2200".to_string());
+
+        assert!(cmd.cages.iter().any(|cage| {
+            cage.conditions.iter().any(|condition| {
+                matches!(&condition.left, qail_core::ast::Expr::Named(name) if name == "relnamespace")
+                    && condition.value == qail_core::ast::Value::String("2200".to_string())
+            })
+        }));
+    }
+
+    #[test]
+    fn rls_status_query_includes_partitioned_parents() {
+        let (sql, params) =
+            qail_pg::protocol::AstEncoder::encode_cmd_sql(&public_rls_status_cmd("2200".into()))
+                .expect("encode RLS status query");
+        assert!(sql.contains("relkind IN ($1, $2)"), "{sql}");
+        let params = params
+            .iter()
+            .map(|param| String::from_utf8(param.clone().unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(params[..2], ["r".to_string(), "p".to_string()], "{sql}");
+    }
+
+    #[test]
+    fn policy_roles_decode_postgres_name_arrays() {
+        assert_eq!(
+            policy_roles_from_pg("{app_user,audit_user}").unwrap(),
+            vec!["app_user", "audit_user"]
+        );
+        assert_eq!(
+            policy_roles_from_pg(r#"{"space role"}"#).unwrap(),
+            vec!["space role"]
+        );
+        assert_eq!(
+            policy_roles_from_pg(r#"{"a,b","q\"x",plain}"#).unwrap(),
+            vec!["a,b", "q\"x", "plain"]
+        );
+        assert!(policy_roles_from_pg("{public}").unwrap().is_empty());
+        assert!(policy_roles_from_pg("app_user").is_err());
+        assert!(policy_roles_from_pg(r#"{"unterminated}"#).is_err());
+    }
+
+    #[test]

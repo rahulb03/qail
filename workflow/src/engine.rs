@@ -6625,3 +6625,606 @@ mod tests {
         // Should pause at Wait step (awaiting_payment webhook)
         assert_eq!(result, "created");
 
+        // Verify charge was stored in context
+        let charge = ctx.get("charge").expect("charge should be in context");
+        assert_eq!(
+            charge.get("charge_id").and_then(|v| v.as_str()),
+            Some("mock-charge-booking-789")
+        );
+        assert_eq!(
+            charge.get("status").and_then(|v| v.as_str()),
+            Some("Pending")
+        );
+        assert!(charge.get("qr_code").is_some());
+        assert_eq!(
+            charge.get("payment_method").and_then(|v| v.as_str()),
+            Some("QRIS")
+        );
+        assert_eq!(
+            charge.get("order_origin").and_then(|v| v.as_str()),
+            Some("mcp")
+        );
+        assert!(
+            charge.get("raw").is_none(),
+            "stored charge context must be safe for chat display"
+        );
+
+        let charges = executor.charges.lock().unwrap();
+        assert_eq!(charges.len(), 1);
+        assert_eq!(charges[0].amount, 150000);
+        assert_eq!(charges[0].order_origin, Some(OrderOrigin::Mcp));
+        assert!(
+            charges[0]
+                .idempotency_key
+                .as_deref()
+                .is_some_and(|key| key.contains("qail-workflow-side-effect")),
+            "provider charge request must carry a stable workflow idempotency key"
+        );
+    }
+
+    #[tokio::test]
+    async fn charge_rejects_invalid_origin_before_provider_call() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("charge_invalid_origin")
+            .initial_state("created")
+            .transition(
+                "created",
+                "awaiting_payment",
+                vec![WorkflowStep::charge_with_origin(
+                    PaymentKind::Xendit,
+                    "order.total",
+                    "order.id",
+                    None,
+                    None,
+                    Some("order.origin"),
+                    Some("charge"),
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-charge-invalid-origin", "created");
+        ctx.set(
+            "order",
+            serde_json::json!({
+                "id": "booking-invalid-origin",
+                "total": 150000,
+                "origin": "telegram"
+            }),
+        );
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("invalid order origin must fail before provider call");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("Charge order_origin_key 'order.origin'"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected invalid order origin error, got {other:?}"),
+        }
+        assert!(executor.charges.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn charge_rejects_reserved_store_key_before_provider_call() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("charge_reserved_key")
+            .initial_state("created")
+            .transition(
+                "created",
+                "awaiting_payment",
+                vec![WorkflowStep::charge(
+                    PaymentKind::Xendit,
+                    "order.total",
+                    "order.id",
+                    Some("item"),
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-charge-reserved-key", "created");
+        ctx.set(
+            "order",
+            serde_json::json!({
+                "id": "booking-reserved",
+                "total": 150000
+            }),
+        );
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("reserved charge output key must fail before provider call");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("reserved context key 'item'"), "got: {msg}");
+            }
+            other => panic!("expected reserved context key error, got {other:?}"),
+        }
+        assert!(
+            executor.charges.lock().unwrap().is_empty(),
+            "charge provider must not be called after reserved key validation fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn charge_rejects_dotted_store_key_before_provider_call() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("charge_dotted_key")
+            .initial_state("created")
+            .transition(
+                "created",
+                "awaiting_payment",
+                vec![WorkflowStep::charge(
+                    PaymentKind::Xendit,
+                    "order.total",
+                    "order.id",
+                    Some("payment.charge"),
+                )],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-charge-dotted-key", "created");
+        ctx.set(
+            "order",
+            serde_json::json!({
+                "id": "booking-dotted",
+                "total": 150000
+            }),
+        );
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("dotted charge output key must fail before provider call");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("top-level context key"), "got: {msg}");
+            }
+            other => panic!("expected dotted context key error, got {other:?}"),
+        }
+        assert!(
+            executor.charges.lock().unwrap().is_empty(),
+            "charge provider must not be called after dotted key validation fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn charge_accepts_safe_integer_float_amount() {
+        let executor = MockExecutor::new();
+        let wf = charge_only_workflow("booking_payment_float");
+
+        let mut ctx = WorkflowContext::new("wf-payment-float", "created");
+        ctx.set(
+            "order",
+            serde_json::json!({
+                "id": "booking-float",
+                "total": 150000.0
+            }),
+        );
+
+        let result = run_workflow(&executor, &wf, &mut ctx).await.unwrap();
+
+        assert_eq!(result, "awaiting_payment");
+        let charges = executor.charges.lock().unwrap();
+        assert_eq!(charges.len(), 1);
+        assert_eq!(charges[0].amount, 150000);
+    }
+
+    #[tokio::test]
+    async fn charge_rejects_fractional_amount_before_provider_call() {
+        let executor = MockExecutor::new();
+        let wf = charge_only_workflow("booking_payment_fractional");
+
+        let mut ctx = WorkflowContext::new("wf-payment-fractional", "created");
+        ctx.set(
+            "order",
+            serde_json::json!({
+                "id": "booking-fractional",
+                "total": 150000.75
+            }),
+        );
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("fractional charge amount must fail before provider call");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("Invalid charge amount"));
+                assert!(msg.contains("smallest currency unit"));
+            }
+            other => panic!("expected invalid amount error, got {other:?}"),
+        }
+        assert!(executor.charges.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn charge_rejects_non_positive_amount_before_provider_call() {
+        let executor = MockExecutor::new();
+        let wf = charge_only_workflow("booking_payment_negative");
+
+        let mut ctx = WorkflowContext::new("wf-payment-negative", "created");
+        ctx.set(
+            "order",
+            serde_json::json!({
+                "id": "booking-negative",
+                "total": -1
+            }),
+        );
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("non-positive charge amount must fail before provider call");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("Invalid charge amount"));
+                assert!(msg.contains("greater than zero"));
+            }
+            other => panic!("expected invalid amount error, got {other:?}"),
+        }
+        assert!(executor.charges.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn charge_rejects_oversized_unsigned_amount_before_provider_call() {
+        let executor = MockExecutor::new();
+        let wf = charge_only_workflow("booking_payment_oversized");
+
+        let mut ctx = WorkflowContext::new("wf-payment-oversized", "created");
+        ctx.set(
+            "order",
+            serde_json::json!({
+                "id": "booking-oversized",
+                "total": u64::MAX
+            }),
+        );
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("oversized charge amount must fail before provider call");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("Invalid charge amount"));
+                assert!(msg.contains("signed 64-bit"));
+            }
+            other => panic!("expected invalid amount error, got {other:?}"),
+        }
+        assert!(executor.charges.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_query_step_rejects_legacy_non_wire_payload() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("legacy_query")
+            .initial_state("start")
+            .transition(
+                "start",
+                "done",
+                vec![
+                    WorkflowStep::Query {
+                        cmd_json: "get users limit 1".to_string(),
+                        store_as: Some("rows".to_string()),
+                    },
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-legacy-query-001", "start");
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("legacy non-wire query payload must fail");
+
+        match err {
+            WorkflowError::QueryFailed(msg) => {
+                assert!(
+                    msg.contains("QAIL-CMD/1"),
+                    "error should mention required wire magic"
+                );
+                assert!(
+                    msg.contains("purge/restart pending workflows"),
+                    "error should include cutover guidance"
+                );
+            }
+            other => panic!("expected QueryFailed, got: {other}"),
+        }
+
+        assert!(
+            executor.queries.lock().unwrap().is_empty(),
+            "legacy payload must fail before executor query is invoked"
+        );
+    }
+
+    #[tokio::test]
+    async fn future_legacy_query_payload_fails_before_current_side_effects() {
+        let executor = MockExecutor::new();
+
+        let wf = WorkflowDefinition::new("future_legacy_query")
+            .initial_state("active")
+            .transition(
+                "active",
+                "query_state",
+                vec![
+                    WorkflowStep::notify(ChannelKind::Email, "before_bad_query", "customer.email"),
+                    WorkflowStep::transition("query_state"),
+                ],
+            )
+            .transition(
+                "query_state",
+                "done",
+                vec![
+                    WorkflowStep::Query {
+                        cmd_json: "get users limit 1".to_string(),
+                        store_as: Some("rows".to_string()),
+                    },
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-future-legacy-query", "active");
+        ctx.set(
+            "customer",
+            serde_json::json!({"email": "guest@example.com"}),
+        );
+
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("future legacy query payload must fail before current side effects");
+
+        match err {
+            WorkflowError::QueryFailed(msg) => {
+                assert!(
+                    msg.contains("QAIL-CMD/1"),
+                    "error should mention required wire magic"
+                );
+            }
+            other => panic!("expected QueryFailed, got: {other}"),
+        }
+        assert_eq!(ctx.current_state, "active");
+        assert!(
+            executor.notifications.lock().unwrap().is_empty(),
+            "definition validation must run before the current-state notification"
+        );
+        assert!(
+            executor.queries.lock().unwrap().is_empty(),
+            "legacy payload must fail before executor query is invoked"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_query_step_accepts_wire_payload_and_executes() {
+        let executor = MockExecutor::new();
+        let cmd = qail_core::Qail::get("users").columns(["id"]).limit(1);
+        let wire = qail_core::wire::encode_cmd_text(&cmd);
+
+        let wf = WorkflowDefinition::new("wire_query")
+            .initial_state("start")
+            .transition(
+                "start",
+                "done",
+                vec![
+                    WorkflowStep::Query {
+                        cmd_json: wire.clone(),
+                        store_as: Some("rows".to_string()),
+                    },
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-wire-query-001", "start");
+        let result = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect("wire payload should execute");
+        assert_eq!(result, "done");
+
+        let queries = executor.queries.lock().unwrap();
+        assert_eq!(queries.len(), 1);
+        assert_eq!(
+            queries[0], wire,
+            "executor should receive canonical wire payload"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_step_executes_the_exact_command_it_persisted() {
+        let executor = MockExecutor::new();
+        // Canonical text of these is `add rows` / `get orders ...` without the
+        // values, DISTINCT or FOR UPDATE.
+        let insert = qail_core::Qail::add("rows")
+            .set_value("id", 1)
+            .set_value("status", "a");
+        let mut locked = qail_core::Qail::get("orders")
+            .columns(["id"])
+            .where_eq("id", 1)
+            .for_update();
+        locked.distinct = true;
+
+        let steps = vec![
+            WorkflowStep::query(&insert, None),
+            WorkflowStep::query(&locked, Some("rows")),
+            WorkflowStep::transition("done"),
+        ];
+        let persisted: Vec<WorkflowStep> =
+            serde_json::from_str(&serde_json::to_string(&steps).unwrap()).unwrap();
+        let wf = WorkflowDefinition::new("exact_query")
+            .initial_state("start")
+            .transition("start", "done", persisted);
+
+        let mut ctx = WorkflowContext::new("wf-exact-query-001", "start");
+        let result = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect("exact payloads should execute");
+        assert_eq!(result, "done");
+
+        let queries = executor.queries.lock().unwrap();
+        let decoded: Vec<_> = queries
+            .iter()
+            .map(|wire| qail_core::wire::decode_cmd_text(wire).unwrap())
+            .collect();
+        assert_eq!(decoded, vec![insert, locked]);
+    }
+
+    #[test]
+    fn query_scope_wire_normalization_retains_pending_scope() {
+        let mut cmd = qail_core::Qail::add("scope_transport").set_value("id", 1);
+        cmd.conflict_update_scope.push(qail_core::ast::builders::eq(
+            "scope_transport.tenant_id",
+            "a",
+        ));
+        let wire = qail_core::wire::encode_cmd_text(&cmd);
+        assert!(wire.starts_with("QAIL-CMD/2\n"));
+        assert!(is_current_workflow_query_wire(&wire));
+        let normalized = normalize_query_wire_for_execution(&wire).unwrap();
+        assert_eq!(qail_core::wire::decode_cmd_text(&normalized).unwrap(), cmd);
+        assert!(normalize_query_wire_for_execution("QAIL-CMD/2\n2\n{}").is_err());
+        assert!(normalize_query_wire_for_execution("QAIL-CMD/3\n0\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn query_rejects_reserved_store_key_before_execution() {
+        let executor = MockExecutor::new();
+        let cmd = qail_core::Qail::get("users").columns(["id"]).limit(1);
+        let wire = qail_core::wire::encode_cmd_text(&cmd);
+
+        let wf = WorkflowDefinition::new("query_reserved_key")
+            .initial_state("start")
+            .transition(
+                "start",
+                "done",
+                vec![
+                    WorkflowStep::Query {
+                        cmd_json: wire,
+                        store_as: Some("__qail_timeout_fallback".to_string()),
+                    },
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-query-reserved-key", "start");
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("reserved query output key must fail before query execution");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(
+                    msg.contains("reserved context key '__qail_timeout_fallback'"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected reserved context key error, got {other:?}"),
+        }
+        assert!(
+            executor.queries.lock().unwrap().is_empty(),
+            "query executor must not be called after reserved key validation fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_rejects_dotted_store_key_before_execution() {
+        let executor = MockExecutor::new();
+        let cmd = qail_core::Qail::get("users").columns(["id"]).limit(1);
+        let wire = qail_core::wire::encode_cmd_text(&cmd);
+
+        let wf = WorkflowDefinition::new("query_dotted_key")
+            .initial_state("start")
+            .transition(
+                "start",
+                "done",
+                vec![
+                    WorkflowStep::Query {
+                        cmd_json: wire,
+                        store_as: Some("query.rows".to_string()),
+                    },
+                    WorkflowStep::transition("done"),
+                ],
+            );
+
+        let mut ctx = WorkflowContext::new("wf-query-dotted-key", "start");
+        let err = run_workflow(&executor, &wf, &mut ctx)
+            .await
+            .expect_err("dotted query output key must fail before query execution");
+
+        match err {
+            WorkflowError::Other(msg) => {
+                assert!(msg.contains("top-level context key"), "got: {msg}");
+            }
+            other => panic!("expected dotted context key error, got {other:?}"),
+        }
+        assert!(
+            executor.queries.lock().unwrap().is_empty(),
+            "query executor must not be called after dotted key validation fails"
+        );
+    }
+
+    #[test]
+    fn test_collect_legacy_query_payload_issues_reports_nested_paths() {
+        let wire_cmd = qail_core::wire::encode_cmd_text(&qail_core::Qail::get("users").limit(1));
+        let wf = WorkflowDefinition::new("legacy_audit")
+            .initial_state("start")
+            .transition(
+                "start",
+                "done",
+                vec![
+                    WorkflowStep::Query {
+                        cmd_json: "get users limit 1".to_string(),
+                        store_as: Some("rows".to_string()),
+                    },
+                    WorkflowStep::Wait {
+                        event: "timeout".to_string(),
+                        timeout: std::time::Duration::from_secs(10),
+                        on_timeout: vec![WorkflowStep::Query {
+                            cmd_json: "{\"legacy\":true}".to_string(),
+                            store_as: None,
+                        }],
+                    },
+                    WorkflowStep::branch(
+                        "kind",
+                        vec![(
+                            "wire_ok",
+                            vec![WorkflowStep::Query {
+                                cmd_json: wire_cmd,
+                                store_as: None,
+                            }],
+                        )],
+                        vec![WorkflowStep::ForEach {
+                            list_key: "items".to_string(),
+                            steps: vec![WorkflowStep::Query {
+                                cmd_json: "select * from legacy".to_string(),
+                                store_as: None,
+                            }],
+                        }],
+                    ),
+                ],
+            );
+
+        let issues = collect_legacy_query_payload_issues(&wf);
+        assert_eq!(
+            issues.len(),
+            3,
+            "expected all legacy payloads to be detected"
+        );
+
+        let paths: Vec<String> = issues.iter().map(|i| i.step_path.clone()).collect();
+        assert!(
+            paths.iter().any(|p| p == "steps[0]"),
+            "top-level legacy query should be reported"
+        );
+        assert!(
+            paths.iter().any(|p| p == "steps[1].on_timeout.steps[0]"),
+            "nested wait/on_timeout legacy query should be reported"
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|p| p == "steps[2].default.steps[0].for_each.steps[0]"),
+            "nested branch/default/foreach legacy query should be reported"
+        );
+    }
+}
