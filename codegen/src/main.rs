@@ -731,3 +731,125 @@ fn find_matching_brace(source: &str, open_brace: usize) -> Option<usize> {
 
     let mut depth = 0i32;
     let mut in_string = false;
+    let mut in_line_comment = false;
+    let mut block_comment_depth = 0usize;
+    let mut i = open_brace;
+
+    while i < bytes.len() {
+        if in_line_comment {
+            if bytes[i] == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if block_comment_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_comment_depth = block_comment_depth.saturating_sub(1);
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_string {
+            if bytes[i] == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_comment_depth = 1;
+            i += 2;
+            continue;
+        }
+
+        if bytes[i] == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == b'{' {
+            depth += 1;
+        } else if bytes[i] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+
+        i += 1;
+    }
+    None
+}
+
+fn parse_ident_from(source: &str, cursor: &mut usize) -> Option<String> {
+    *cursor = skip_ascii_ws(source, *cursor);
+    let start = *cursor;
+    while *cursor < source.len()
+        && (source.as_bytes()[*cursor].is_ascii_alphanumeric()
+            || source.as_bytes()[*cursor] == b'_')
+    {
+        *cursor += 1;
+    }
+    if *cursor == start {
+        None
+    } else {
+        source.get(start..*cursor).map(ToOwned::to_owned)
+    }
+}
+
+fn skip_ascii_ws(source: &str, mut idx: usize) -> usize {
+    while idx < source.len() && source.as_bytes()[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+fn next_line_start(source: &str, line_end: usize) -> usize {
+    if line_end < source.len() {
+        line_end + 1
+    } else {
+        source.len()
+    }
+}
+
+fn join_doc_lines(lines: &[String]) -> String {
+    lines.join("\n")
+}
+
+fn strip_line_comment(line: &str) -> &str {
+    let mut in_string = false;
+    let mut prev = '\0';
+    for (idx, ch) in line.char_indices() {
+        if ch == '"' && prev != '\\' {
+            in_string = !in_string;
+        }
+        if !in_string && ch == '/' && prev == '/' {
+            return &line[..idx - 1];
+        }
+        prev = ch;
+    }
+    line
+}
+

@@ -334,3 +334,115 @@ fn users_with(col: Column) -> Schema {
 
 #[test]
 fn checked_diff_fails_closed_on_changed_pull_properties() {
+    // Virtual vs stored generation.
+    let stored = users_with(Column::new("v", ColumnType::Int).generated_stored("id * 2"));
+    let virt = users_with(Column::new("v", ColumnType::Int).generated_virtual("id * 2"));
+    let err = diff_schemas_checked(&stored, &virt).expect_err("kind change");
+    assert!(err.contains("GENERATED/IDENTITY"), "{err}");
+
+    // Identity options.
+    let plain = users_with(Column::new("n", ColumnType::Int).generated_identity());
+    let mut tuned_col = Column::new("n", ColumnType::Int).generated_identity();
+    tuned_col.identity_options.start = Some(100);
+    let tuned = users_with(tuned_col);
+    let err = diff_schemas_checked(&plain, &tuned).expect_err("identity option change");
+    assert!(err.contains("GENERATED/IDENTITY"), "{err}");
+
+    // Collation.
+    let c = users_with(Column::new("name", ColumnType::Text).collate("C"));
+    let posix = users_with(Column::new("name", ColumnType::Text).collate("POSIX"));
+    let err = diff_schemas_checked(&c, &posix).expect_err("collation change");
+    assert!(err.contains("collations"), "{err}");
+
+    // json -> jsonb is a type change, not equal.
+    let json = users_with(Column::new("doc", ColumnType::Range("JSON".into())));
+    let jsonb = users_with(Column::new("doc", ColumnType::Jsonb));
+    let err = diff_schemas_checked(&json, &jsonb).expect_err("json -> jsonb");
+    assert!(err.contains("JSON -> JSONB"), "{err}");
+
+    // Index storage parameters.
+    let mut a = users_with(Column::new("email", ColumnType::Text));
+    let mut b = a.clone();
+    let mut idx = Index::new("users_email_idx", "users", vec!["email".into()]);
+    idx.storage_params = vec!["fillfactor=70".into()];
+    a.add_index(idx.clone());
+    idx.storage_params = vec!["fillfactor=90".into()];
+    b.add_index(idx);
+    let err = diff_schemas_checked(&a, &b).expect_err("storage change");
+    assert!(err.contains("storage_params"), "{err}");
+
+    // Same key list classified as column vs expression is not a change.
+    let mut col_form = users_with(Column::new("email", ColumnType::Text));
+    let mut expr_form = col_form.clone();
+    col_form.add_index(Index::new(
+        "users_email_ops",
+        "users",
+        vec!["email text_pattern_ops".into()],
+    ));
+    expr_form.add_index(Index::expression(
+        "users_email_ops",
+        "users",
+        vec!["email text_pattern_ops".into()],
+    ));
+    assert!(
+        diff_schemas_checked(&col_form, &expr_form)
+            .expect("same DDL")
+            .is_empty()
+    );
+}
+
+#[test]
+fn new_columns_and_indexes_carry_properties_through_state_diff() {
+    let old = users_with(Column::new("name", ColumnType::Text));
+    let mut new = users_with(Column::new("name", ColumnType::Text));
+    let table = new.tables.get_mut("users").unwrap();
+    table
+        .columns
+        .push(Column::new("label", ColumnType::Text).collate("C"));
+    table
+        .columns
+        .push(Column::new("twice", ColumnType::Int).generated_virtual("id * 2"));
+    let mut idx = Index::new("users_name_idx", "users", vec!["name".into()]);
+    idx.storage_params = vec!["fillfactor=70".into()];
+    new.add_index(idx);
+
+    let sql = diff_schemas_checked(&old, &new)
+        .expect("additive diff")
+        .iter()
+        .map(|cmd| cmd.to_sql())
+        .collect::<Vec<_>>()
+        .join(";\n");
+    assert!(sql.contains("label TEXT COLLATE \"C\""), "{sql}");
+    assert!(sql.contains("GENERATED ALWAYS AS (id * 2)"), "{sql}");
+    assert!(
+        !sql.contains("GENERATED ALWAYS AS (id * 2) STORED"),
+        "{sql}"
+    );
+    assert!(sql.contains("WITH (fillfactor = '70')"), "{sql}");
+}
+
+#[test]
+fn sequence_type_is_serialized() {
+    let mut schema = Schema::new();
+    let mut seq = Sequence::new("s").start(1);
+    seq.data_type = Some("smallint".into());
+    schema.add_sequence(seq);
+    let text = to_qail_string(&schema);
+    assert!(
+        text.contains("sequence s { as smallint start 1 }"),
+        "{text}"
+    );
+    let reparsed = parse_qail(&text).expect("parses");
+    assert_eq!(reparsed.sequences[0].data_type.as_deref(), Some("smallint"));
+}
+
+#[test]
+fn schema_validation_rejects_identity_options_without_identity() {
+    let mut col = Column::new("n", ColumnType::Int);
+    col.identity_options.start = Some(5);
+    let errors = users_with(col).validate().expect_err("invalid");
+    assert!(
+        errors.iter().any(|e| e.contains("identity options")),
+        "{errors:?}"
+    );
+}

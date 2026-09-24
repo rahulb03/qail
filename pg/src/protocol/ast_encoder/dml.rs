@@ -1680,3 +1680,214 @@ fn encode_cte_prefix_scoped(
         return Ok(());
     }
 
+    buf.extend_from_slice(b"WITH ");
+
+    let has_recursive = cmd.ctes.iter().any(|c| c.recursive);
+    if has_recursive {
+        buf.extend_from_slice(b"RECURSIVE ");
+    }
+
+    for (i, cte) in cmd.ctes.iter().enumerate() {
+        if i > 0 {
+            buf.extend_from_slice(b", ");
+        }
+        encode_single_cte(cte, buf, params, with_scope)?;
+    }
+
+    buf.extend_from_slice(b" ");
+    Ok(())
+}
+
+/// Encode a single CTE definition.
+fn encode_single_cte(
+    cte: &CTEDef,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+    with_scope: WithScope,
+) -> Result<(), super::super::EncodeError> {
+    let data_modifying = matches!(
+        cte.base_query.action,
+        Action::Add | Action::Set | Action::Del
+    );
+    if data_modifying {
+        if with_scope == WithScope::Nested {
+            return Err(crate::protocol::EncodeError::InvalidAst(format!(
+                "data-modifying CTE `{}` requires the WITH of the top-level statement",
+                cte.name
+            )));
+        }
+        if cte.recursive_query.is_some() {
+            return Err(crate::protocol::EncodeError::InvalidAst(format!(
+                "data-modifying CTE `{}` cannot have a recursive arm",
+                cte.name
+            )));
+        }
+    }
+
+    push_identifier_ref(buf, &cte.name, false);
+
+    // Optional column list
+    if !cte.columns.is_empty() {
+        buf.extend_from_slice(b"(");
+        for (i, col) in cte.columns.iter().enumerate() {
+            if i > 0 {
+                buf.extend_from_slice(b", ");
+            }
+            push_identifier_ref(buf, col, false);
+        }
+        buf.extend_from_slice(b")");
+    }
+
+    buf.extend_from_slice(match cte.materialization {
+        None => b" AS (",
+        Some(CteMaterialization::Materialized) => b" AS MATERIALIZED (",
+        Some(CteMaterialization::NotMaterialized) => b" AS NOT MATERIALIZED (",
+    });
+
+    if data_modifying {
+        // The body's own WITH, source query, and subqueries are nested slots.
+        match cte.base_query.action {
+            Action::Add => encode_insert_scoped(&cte.base_query, buf, params, WithScope::Nested)?,
+            Action::Set => encode_update_scoped(&cte.base_query, buf, params, WithScope::Nested)?,
+            _ => encode_delete_scoped(&cte.base_query, buf, params, WithScope::Nested)?,
+        }
+        buf.extend_from_slice(b")");
+        return Ok(());
+    }
+
+    encode_recursive_cte_arm(&cte.base_query, buf, params)?;
+
+    // Recursive part (UNION ALL)
+    if cte.recursive
+        && let Some(ref recursive_query) = cte.recursive_query
+    {
+        buf.extend_from_slice(b" UNION ALL ");
+        encode_recursive_cte_arm(recursive_query, buf, params)?;
+    }
+
+    buf.extend_from_slice(b")");
+
+    // validate_dml_command checked recursion and names.
+    if let Some(search) = &cte.search {
+        buf.extend_from_slice(match search.order {
+            CteSearchOrder::DepthFirst => b" SEARCH DEPTH FIRST BY ",
+            CteSearchOrder::BreadthFirst => b" SEARCH BREADTH FIRST BY ",
+        });
+        push_ident_list(buf, &search.by);
+        buf.extend_from_slice(b" SET ");
+        push_identifier_ref(buf, &search.set_column, false);
+    }
+    if let Some(cycle) = &cte.cycle {
+        buf.extend_from_slice(b" CYCLE ");
+        push_ident_list(buf, &cycle.columns);
+        buf.extend_from_slice(b" SET ");
+        push_identifier_ref(buf, &cycle.set_column, false);
+        buf.extend_from_slice(b" USING ");
+        push_identifier_ref(buf, &cycle.using_column, false);
+    }
+    Ok(())
+}
+
+fn push_ident_list(buf: &mut BytesMut, names: &[String]) {
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 {
+            buf.extend_from_slice(b", ");
+        }
+        push_identifier_ref(buf, name, false);
+    }
+}
+
+fn validate_cte_search_cycle(cte: &CTEDef) -> Result<(), crate::protocol::EncodeError> {
+    if cte.search.is_none() && cte.cycle.is_none() {
+        return Ok(());
+    }
+    if !cte.recursive || cte.recursive_query.is_none() {
+        return Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "SEARCH/CYCLE requires a recursive CTE: {}",
+            cte.name
+        )));
+    }
+    let non_empty = |field: &str, names: &[String]| {
+        if names.is_empty() {
+            return Err(crate::protocol::EncodeError::InvalidAst(format!(
+                "{field} requires at least one column"
+            )));
+        }
+        names
+            .iter()
+            .try_for_each(|name| validate_ident_atom(field, name))
+    };
+    if let Some(search) = &cte.search {
+        non_empty("cte.search.by", &search.by)?;
+        validate_ident_atom("cte.search.set", &search.set_column)?;
+    }
+    if let Some(cycle) = &cte.cycle {
+        non_empty("cte.cycle.columns", &cycle.columns)?;
+        validate_ident_atom("cte.cycle.set", &cycle.set_column)?;
+        validate_ident_atom("cte.cycle.using", &cycle.using_column)?;
+    }
+    Ok(())
+}
+
+fn encode_recursive_cte_arm(
+    query: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), super::super::EncodeError> {
+    let wrap_set_ops = set_operand_needs_wrapper(query);
+    if wrap_set_ops {
+        buf.extend_from_slice(b"(");
+    }
+
+    encode_select(query, buf, params)?;
+
+    if wrap_set_ops {
+        buf.extend_from_slice(b")");
+    }
+
+    Ok(())
+}
+
+/// Encode an INSERT statement.
+///
+/// # Arguments
+///
+/// * `cmd` — Qail AST command with `Action::Add`.
+/// * `buf` — Output buffer to append the SQL bytes to.
+/// * `params` — Accumulator for parameterized bind values.
+pub fn encode_insert(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    encode_insert_scoped(cmd, buf, params, WithScope::TopLevel)
+}
+
+fn encode_insert_scoped(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+    with_scope: WithScope,
+) -> Result<(), crate::protocol::EncodeError> {
+    validate_dml_command(cmd, &cmd.columns)?;
+    validate_insert_shape(cmd)?;
+
+    // WITH binds first: its placeholders precede every later clause.
+    encode_cte_prefix_scoped(cmd, buf, params, with_scope)?;
+    buf.extend_from_slice(b"INSERT INTO ");
+    push_table_ref(buf, &cmd.table);
+
+    // Column list: explicit columns, else the names of a named payload. The
+    // transpiler reads the same list (qail_core::ast::write_payload).
+    let columns = insert_columns(cmd);
+    if !columns.is_empty() {
+        buf.extend_from_slice(b" (");
+        for (i, column) in columns.into_iter().enumerate() {
+            if i > 0 {
+                buf.extend_from_slice(b", ");
+            }
+            encode_expr(column, buf)?;
+        }
+        buf.extend_from_slice(b")");
+    }
+

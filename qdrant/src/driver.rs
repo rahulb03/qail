@@ -775,3 +775,114 @@ impl QdrantDriver {
         encoder::encode_set_payload_proto(&mut self.buffer, collection, point_ids, payload, wait)?;
         let request = self.buffer.split().freeze();
         self.client.update_payload(request).await?;
+        Ok(())
+    }
+
+    // ========================================================================
+    // Collection Operations
+    // ========================================================================
+
+    /// Create a collection with specific vector parameters.
+    pub async fn create_collection(
+        &mut self,
+        collection_name: &str,
+        vector_size: u64,
+        distance: crate::Distance,
+        on_disk: bool,
+    ) -> QdrantResult<()> {
+        validate_collection_name(collection_name)?;
+        validate_vector_size(vector_size)?;
+
+        self.buffer.clear();
+        encoder::encode_create_collection_proto(
+            &mut self.buffer,
+            collection_name,
+            vector_size,
+            distance,
+            on_disk,
+        )?;
+        let request = self.buffer.split().freeze();
+        self.client.create_collection(request).await?;
+        Ok(())
+    }
+
+    /// Delete a collection.
+    pub async fn delete_collection(&mut self, collection_name: &str) -> QdrantResult<()> {
+        validate_collection_name(collection_name)?;
+        self.buffer.clear();
+        encoder::encode_delete_collection_proto(&mut self.buffer, collection_name)?;
+        let request = self.buffer.split().freeze();
+        self.client.delete_collection(request).await?;
+        Ok(())
+    }
+
+    // ========================================================================
+    // Index Operations
+    // ========================================================================
+
+    /// Create a payload field index for faster filtering.
+    pub async fn create_field_index(
+        &mut self,
+        collection: &str,
+        field_name: &str,
+        field_type: encoder::FieldType,
+        wait: bool,
+    ) -> QdrantResult<()> {
+        validate_collection_name(collection)?;
+        validate_payload_field_name(field_name)?;
+        self.buffer.clear();
+        encoder::encode_create_field_index_proto(
+            &mut self.buffer,
+            collection,
+            field_name,
+            field_type,
+            wait,
+        )?;
+        let request = self.buffer.split().freeze();
+        self.client.create_field_index(request).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ast_limit_tests {
+    use qail_core::ast::Qail;
+
+    use super::{QdrantError, search_limit_from_ast};
+
+    #[test]
+    fn search_limit_defaults_without_ast_limit() {
+        let cmd = Qail::search("products").vector(vec![0.1]);
+
+        assert_eq!(search_limit_from_ast(&cmd).unwrap(), 10);
+    }
+
+    #[test]
+    fn search_limit_rejects_zero_from_ast() {
+        let cmd = Qail::search("products").vector(vec![0.1]).limit(0);
+
+        let err = search_limit_from_ast(&cmd).expect_err("zero limit should be rejected");
+        assert!(matches!(err, QdrantError::Encode(_)));
+        assert!(err.to_string().contains("must be positive"));
+    }
+
+    #[test]
+    fn search_limit_rejects_duplicate_ast_limits() {
+        let cmd = Qail::search("products")
+            .vector(vec![0.1])
+            .limit(10)
+            .limit(20);
+
+        let err = search_limit_from_ast(&cmd).expect_err("duplicate limits should be rejected");
+        assert!(matches!(err, QdrantError::Encode(_)));
+        assert!(err.to_string().contains("Duplicate"));
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use std::collections::HashMap;
+
+    use qail_core::ast::{Condition, Expr, Operator, Qail, Value};
+
+    use crate::point::{PayloadValue, Point};
