@@ -430,3 +430,111 @@ async fn weird_nested_payload() {
         payload,
     }];
 
+    d.upsert("weird_nested", &points, false)
+        .await
+        .expect("Nested payload upsert should work");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let scroll = d.scroll("weird_nested", 10, None, false).await.unwrap();
+    assert_eq!(scroll.points.len(), 1);
+    let pt = &scroll.points[0];
+
+    // Verify nested structure survived
+    match pt.payload.get("tags") {
+        Some(PayloadValue::List(tags)) => {
+            assert_eq!(tags.len(), 3);
+            println!("    tags = {:?}", tags);
+        }
+        other => panic!("Expected List for tags, got {:?}", other),
+    }
+    match pt.payload.get("address") {
+        Some(PayloadValue::Object(addr)) => {
+            assert!(addr.contains_key("street"));
+            assert!(addr.contains_key("city"));
+            println!("    address = {:?}", addr);
+        }
+        other => panic!("Expected Object for address, got {:?}", other),
+    }
+    match pt.payload.get("rating") {
+        Some(PayloadValue::Float(f)) => assert!((*f - 4.85).abs() < 0.001),
+        other => panic!("Expected Float for rating, got {:?}", other),
+    }
+    match pt.payload.get("active") {
+        Some(PayloadValue::Bool(b)) => assert!(*b),
+        other => panic!("Expected Bool for active, got {:?}", other),
+    }
+    println!("  ✓ Nested payload (object + array + float + bool) round-trips correctly");
+
+    d.delete_collection("weird_nested").await.ok();
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 9. Scroll with pagination — verify next_offset advances
+// ═══════════════════════════════════════════════════════════════════
+#[tokio::test]
+#[ignore = "Requires live Qdrant server"]
+async fn weird_scroll_pagination() {
+    println!("▸ Scroll pagination...");
+    let mut d = driver().await;
+    ensure_collection(&mut d, "weird_paginate", 2).await;
+
+    // Insert 15 points
+    let points: Vec<Point> = (1..=15)
+        .map(|i| {
+            Point::new(i as u64, vec![(i as f32).sin(), (i as f32).cos()])
+                .with_payload("idx", i as i64)
+        })
+        .collect();
+    d.upsert("weird_paginate", &points, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    // Page 1: first 5
+    let page1 = d.scroll("weird_paginate", 5, None, false).await.unwrap();
+    assert_eq!(page1.points.len(), 5, "Page 1 should have 5 points");
+    println!(
+        "    Page 1: {} points, next_offset={:?}",
+        page1.points.len(),
+        page1.next_offset
+    );
+
+    // Page 2: next 5 using offset
+    assert!(
+        page1.next_offset.is_some(),
+        "Should have next_offset for pagination"
+    );
+    let page2 = d
+        .scroll("weird_paginate", 5, page1.next_offset.as_ref(), false)
+        .await
+        .unwrap();
+    assert_eq!(page2.points.len(), 5, "Page 2 should have 5 points");
+    println!(
+        "    Page 2: {} points, next_offset={:?}",
+        page2.points.len(),
+        page2.next_offset
+    );
+
+    // Page 3: last 5
+    assert!(
+        page2.next_offset.is_some(),
+        "Should have next_offset for page 3"
+    );
+    let page3 = d
+        .scroll("weird_paginate", 5, page2.next_offset.as_ref(), false)
+        .await
+        .unwrap();
+    assert_eq!(page3.points.len(), 5, "Page 3 should have 5 points");
+    println!(
+        "    Page 3: {} points, next_offset={:?}",
+        page3.points.len(),
+        page3.next_offset
+    );
+
+    // Page 4: should be empty (no more points)
+    if let Some(ref offset) = page3.next_offset {
+        let page4 = d
+            .scroll("weird_paginate", 5, Some(offset), false)
+            .await
+            .unwrap();
+        assert_eq!(page4.points.len(), 0, "Page 4 should be empty");
+        println!("    Page 4: 0 points (end of data)");
+    }

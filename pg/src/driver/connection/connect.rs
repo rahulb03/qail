@@ -718,3 +718,123 @@ impl PgConnection {
         {
             let mut downgraded = params;
             downgraded.protocol_minor = (PROTOCOL_VERSION_3_0 & 0xFFFF) as u16;
+            return Self::connect_tls_with_auth_and_gss_once(downgraded, ca_cert_pem).await;
+        }
+        first
+    }
+
+    async fn connect_tls_with_auth_and_gss_once(
+        params: ConnectParams<'_>,
+        ca_cert_pem: Option<&[u8]>,
+    ) -> PgResult<Self> {
+        let connect_started = Instant::now();
+        record_connect_attempt(CONNECT_TRANSPORT_TLS, CONNECT_BACKEND_TOKIO);
+        let result = tokio::time::timeout(
+            DEFAULT_CONNECT_TIMEOUT,
+            Self::connect_tls_inner(params, ca_cert_pem),
+        )
+        .await
+        .map_err(|_| {
+            PgError::Connection(format!(
+                "TLS connection timeout after {:?}",
+                DEFAULT_CONNECT_TIMEOUT
+            ))
+        })?;
+        record_connect_result(
+            CONNECT_TRANSPORT_TLS,
+            CONNECT_BACKEND_TOKIO,
+            &result,
+            connect_started.elapsed(),
+        );
+        result
+    }
+
+    /// Inner TLS connection logic without timeout wrapper.
+    async fn connect_tls_inner(
+        params: ConnectParams<'_>,
+        ca_cert_pem: Option<&[u8]>,
+    ) -> PgResult<Self> {
+        let ConnectParams {
+            host,
+            port,
+            user,
+            database,
+            password,
+            auth_settings,
+            gss_token_provider,
+            io_uring: _,
+            protocol_minor,
+            startup_params,
+        } = params;
+        let replication_mode_enabled = has_logical_replication_startup_mode(&startup_params);
+        use tokio::io::AsyncReadExt;
+        use tokio_rustls::TlsConnector;
+        use tokio_rustls::rustls::ClientConfig;
+        use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+
+        let addr = socket_addr(host, port);
+        let mut tcp_stream = TcpStream::connect(&addr).await?;
+
+        // Send SSLRequest
+        tcp_stream.write_all(&SSL_REQUEST).await?;
+
+        // Read response
+        let mut response = [0u8; 1];
+        tcp_stream.read_exact(&mut response).await?;
+
+        if response[0] != b'S' {
+            return Err(PgError::tls_unsupported_by_server());
+        }
+
+        let mut root_cert_store = tokio_rustls::rustls::RootCertStore::empty();
+
+        if let Some(ca_pem) = ca_cert_pem {
+            let certs = CertificateDer::pem_slice_iter(ca_pem)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| PgError::Connection(format!("Invalid CA certificate PEM: {}", e)))?;
+            if certs.is_empty() {
+                return Err(PgError::Connection(
+                    "No CA certificates found in provided PEM".to_string(),
+                ));
+            }
+            for cert in certs {
+                let _ = root_cert_store.add(cert);
+            }
+        } else {
+            let certs = rustls_native_certs::load_native_certs();
+            for cert in certs.certs {
+                let _ = root_cert_store.add(cert);
+            }
+        }
+
+        ensure_crypto_provider();
+        let config = ClientConfig::builder()
+            .with_root_certificates(root_cert_store)
+            .with_no_client_auth();
+
+        let connector = TlsConnector::from(Arc::new(config));
+        let server_name = ServerName::try_from(host.to_string())
+            .map_err(|_| PgError::Connection("Invalid hostname for TLS".to_string()))?;
+
+        let tls_stream = connector
+            .connect(server_name, tcp_stream)
+            .await
+            .map_err(|e| PgError::Connection(format!("TLS handshake failed: {}", e)))?;
+
+        let mut conn = Self {
+            stream: PgStream::Tls(Box::new(tls_stream)),
+            buffer: BytesMut::with_capacity(BUFFER_CAPACITY),
+            write_buf: BytesMut::with_capacity(BUFFER_CAPACITY),
+            sql_buf: BytesMut::with_capacity(512),
+            params_buf: Vec::with_capacity(16),
+            prepared_statements: HashMap::new(),
+            stmt_cache: StatementCache::new(STMT_CACHE_CAPACITY),
+            column_info_cache: HashMap::new(),
+            process_id: 0,
+            cancel_key_bytes: Vec::new(),
+            requested_protocol_minor: protocol_minor,
+            negotiated_protocol_minor: protocol_minor,
+            notifications: VecDeque::new(),
+            replication_stream_active: false,
+            replication_mode_enabled,
+            last_replication_wal_end: None,

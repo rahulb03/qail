@@ -2283,3 +2283,330 @@ mod tests {
     }
 
     #[test]
+    fn qdrant_projection_rejects_expression_columns() {
+        let mut cmd = Qail::search("embeddings").vector(vec![0.1, 0.2]);
+        cmd.columns = vec![Expr::FunctionCall {
+            name: "lower".to_string(),
+            args: vec![Expr::Named("title".to_string())],
+            alias: Some("title".to_string()),
+        }];
+
+        let err = qdrant_response_projection_from_cmd(&cmd).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "INVALID_QDRANT_PROJECTION");
+    }
+
+    #[test]
+    fn tenant_scoped_qdrant_point_id_separates_tenants() {
+        let id = qail_qdrant::PointId::Num(7);
+
+        let tenant_a = tenant_scoped_qdrant_point_id(&id, "tenant-a");
+        let tenant_b = tenant_scoped_qdrant_point_id(&id, "tenant-b");
+        let tenant_a_again = tenant_scoped_qdrant_point_id(&id, "tenant-a");
+
+        assert_eq!(tenant_a, tenant_a_again);
+        assert_ne!(tenant_a, tenant_b);
+        assert!(matches!(tenant_a, qail_qdrant::PointId::Uuid(_)));
+    }
+
+    #[test]
+    fn tenant_scoped_qdrant_upsert_preserves_original_id_payload() {
+        let mut point = qail_qdrant::Point::new_num(7, vec![0.1, 0.2]);
+
+        prepare_tenant_scoped_qdrant_upsert_point(&mut point, "tenant-a", "tenant_id");
+
+        assert_ne!(point.id, qail_qdrant::PointId::Num(7));
+        assert_eq!(
+            point.payload.get(ORIGINAL_POINT_ID_PAYLOAD_KEY),
+            Some(&qail_qdrant::PayloadValue::Integer(7))
+        );
+        assert_eq!(
+            point.payload.get("tenant_id"),
+            Some(&qail_qdrant::PayloadValue::String("tenant-a".to_string()))
+        );
+    }
+
+    #[test]
+    fn tenant_scoped_qdrant_upsert_overwrites_client_original_id_payload() {
+        let mut point = qail_qdrant::Point::new_num(7, vec![0.1, 0.2]);
+        point.payload.insert(
+            ORIGINAL_POINT_ID_PAYLOAD_KEY.to_string(),
+            qail_qdrant::PayloadValue::String("victim-id".to_string()),
+        );
+
+        prepare_tenant_scoped_qdrant_upsert_point(&mut point, "tenant-a", "tenant_id");
+
+        assert_eq!(
+            point.payload.get(ORIGINAL_POINT_ID_PAYLOAD_KEY),
+            Some(&qail_qdrant::PayloadValue::Integer(7))
+        );
+    }
+
+    #[test]
+    fn tenant_scoped_qdrant_upsert_overwrites_client_tenant_payload() {
+        let mut point = qail_qdrant::Point::new_num(7, vec![0.1, 0.2]);
+        point.payload.insert(
+            "tenant_id".to_string(),
+            qail_qdrant::PayloadValue::String("tenant-b".to_string()),
+        );
+
+        prepare_tenant_scoped_qdrant_upsert_point(&mut point, "tenant-a", "tenant_id");
+
+        assert_eq!(
+            point.payload.get("tenant_id"),
+            Some(&qail_qdrant::PayloadValue::String("tenant-a".to_string()))
+        );
+    }
+
+    #[test]
+    fn tenant_scoped_qdrant_upsert_cannot_be_overridden_by_later_payload_cage() {
+        let mut cmd = Qail::upsert("embeddings")
+            .set_value("id", 7)
+            .set_value("vector", Value::Vector(vec![0.1, 0.2]));
+        cmd.cages.push(Cage {
+            kind: CageKind::Payload,
+            conditions: vec![cond("tenant_id", "tenant-b")],
+            logical_op: LogicalOp::And,
+        });
+
+        inject_qdrant_tenant_scope(&mut cmd, "tenant_id", "tenant-a");
+        let mut point = extract_upsert_point(&cmd).expect("point should extract");
+        prepare_tenant_scoped_qdrant_upsert_point(&mut point, "tenant-a", "tenant_id");
+
+        assert_eq!(
+            point.payload.get("tenant_id"),
+            Some(&qail_qdrant::PayloadValue::String("tenant-a".to_string()))
+        );
+    }
+
+    #[test]
+    fn tenant_scoped_qdrant_upsert_removes_quoted_and_aliased_tenant_payloads() {
+        let mut cmd = Qail {
+            action: Action::Upsert,
+            table: "embeddings".to_string(),
+            vector: Some(vec![0.1, 0.2]),
+            cages: vec![
+                Cage {
+                    kind: CageKind::Payload,
+                    conditions: vec![
+                        value_cond("id", Value::Int(7)),
+                        cond("\"Tenant_ID\"", "tenant-b"),
+                    ],
+                    logical_op: LogicalOp::And,
+                },
+                Cage {
+                    kind: CageKind::Payload,
+                    conditions: vec![Condition {
+                        left: Expr::Aliased {
+                            name: "Tenant_ID".to_string(),
+                            alias: "tenant_alias".to_string(),
+                        },
+                        op: Operator::Eq,
+                        value: Value::String("tenant-c".to_string()),
+                        is_array_unnest: false,
+                    }],
+                    logical_op: LogicalOp::And,
+                },
+            ],
+            ..Default::default()
+        };
+
+        inject_qdrant_tenant_scope(&mut cmd, "tenant_id", "tenant-a");
+        let point = extract_upsert_point(&cmd).expect("point should extract");
+
+        assert_eq!(
+            point.payload.get("tenant_id"),
+            Some(&qail_qdrant::PayloadValue::String("tenant-a".to_string()))
+        );
+        assert!(!point.payload.contains_key("\"tenant_id\""));
+        assert!(!point.payload.contains_key("Tenant_ID"));
+    }
+
+    #[test]
+    fn qdrant_limit_is_clamped_to_gateway_max_rows() {
+        let cmd = Qail::search("embeddings")
+            .vector(vec![0.1, 0.2])
+            .limit(50_000);
+
+        assert_eq!(qdrant_limit_from_cmd(&cmd, 1_000).unwrap(), 1_000);
+    }
+
+    #[test]
+    fn qdrant_limit_defaults_to_ten_within_gateway_max_rows() {
+        let cmd = Qail::scroll("embeddings");
+
+        assert_eq!(qdrant_limit_from_cmd(&cmd, 1_000).unwrap(), 10);
+    }
+
+    #[test]
+    fn qdrant_limit_rejects_non_positive_values() {
+        let cmd = Qail::scroll("embeddings").limit(-1);
+
+        let err = qdrant_limit_from_cmd(&cmd, 1_000).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn qdrant_limit_rejects_duplicate_limit_clauses() {
+        let cmd = Qail::scroll("embeddings").limit(10).limit(20);
+
+        let err = qdrant_limit_from_cmd(&cmd, 1_000).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            err.details
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Duplicate")
+        );
+    }
+
+    #[test]
+    fn qdrant_scroll_limit_caps_at_protocol_max_without_wrapping() {
+        let requested = i64::from(u32::MAX) + 100;
+        let max_rows = u32::MAX as usize + 100;
+        let cmd = Qail::scroll("embeddings").limit(requested);
+
+        assert_eq!(
+            qdrant_scroll_limit_from_cmd(&cmd, max_rows).unwrap(),
+            u32::MAX
+        );
+    }
+
+    #[test]
+    fn qdrant_scroll_offset_uses_numeric_point_offset() {
+        let cmd = Qail::scroll("embeddings").offset(42);
+
+        let offset = qdrant_scroll_offset_from_cmd(&cmd)
+            .expect("scroll offset should parse")
+            .expect("offset should be present");
+
+        assert_eq!(offset, qail_qdrant::PointId::Num(42));
+    }
+
+    #[test]
+    fn qdrant_scroll_offset_rejects_duplicate_offset_clauses() {
+        let cmd = Qail::scroll("embeddings").offset(42).offset(43);
+
+        let err = qdrant_scroll_offset_from_cmd(&cmd).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            err.details
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Duplicate")
+        );
+    }
+
+    #[test]
+    fn qdrant_scroll_metadata_includes_next_page_offset() {
+        let metadata = qdrant_scroll_metadata(Some(&qail_qdrant::PointId::Uuid(
+            "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa".to_string(),
+        )))
+        .expect("metadata should be present when Qdrant returns a next offset");
+
+        assert_eq!(
+            metadata.next_page_offset.as_ref(),
+            Some(&serde_json::json!("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"))
+        );
+    }
+
+    #[test]
+    fn qdrant_point_id_to_json_preserves_numeric_offsets() {
+        assert_eq!(
+            qdrant_point_id_to_json(&qail_qdrant::PointId::Num(7)),
+            serde_json::json!(7)
+        );
+    }
+
+    #[test]
+    fn qdrant_collection_management_requires_platform_admin() {
+        let tenant_admin = AuthContext {
+            user_id: "admin-tenant".to_string(),
+            role: "administrator".to_string(),
+            tenant_id: Some("tenant-a".to_string()),
+            claims: std::collections::HashMap::from([(
+                "platform_admin".to_string(),
+                serde_json::json!(true),
+            )]),
+        };
+
+        let err =
+            ensure_qdrant_collection_management_allowed(&tenant_admin, &Action::DeleteCollection)
+                .unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+
+        let platform_admin = AuthContext {
+            user_id: "admin-platform".to_string(),
+            role: "administrator".to_string(),
+            tenant_id: None,
+            claims: std::collections::HashMap::from([(
+                "platform_admin".to_string(),
+                serde_json::json!(true),
+            )]),
+        };
+        assert!(
+            ensure_qdrant_collection_management_allowed(&platform_admin, &Action::CreateCollection)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn scored_point_json_uses_original_id_payload_and_hides_internal_metadata() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            ORIGINAL_POINT_ID_PAYLOAD_KEY.to_string(),
+            qail_qdrant::PayloadValue::Integer(7),
+        );
+        payload.insert(
+            "tenant_id".to_string(),
+            qail_qdrant::PayloadValue::String("tenant-a".to_string()),
+        );
+        let point = qail_qdrant::ScoredPoint {
+            id: qail_qdrant::PointId::Uuid("aaaaaaaa-aaaa-5aaa-aaaa-aaaaaaaaaaaa".to_string()),
+            score: 0.95,
+            payload,
+            vector: None,
+        };
+
+        let json = scored_point_to_json(&point);
+
+        assert_eq!(json.get("id"), Some(&serde_json::json!(7)));
+        let payload = json
+            .get("payload")
+            .and_then(serde_json::Value::as_object)
+            .expect("payload object");
+        assert_eq!(
+            payload.get("tenant_id"),
+            Some(&serde_json::json!("tenant-a"))
+        );
+        assert!(!payload.contains_key(ORIGINAL_POINT_ID_PAYLOAD_KEY));
+    }
+
+    #[test]
+    fn extract_upsert_point_ignores_filter_conditions_as_payload() {
+        let cmd = Qail::upsert("embeddings")
+            .set_value("id", 7)
+            .set_value("vector", Value::Vector(vec![0.1, 0.2]))
+            .set_value("tenant_id", "tenant-a")
+            .filter("region", Operator::Eq, "west");
+
+        let point = extract_upsert_point(&cmd).unwrap();
+
+        assert!(point.payload.contains_key("tenant_id"));
+        assert!(!point.payload.contains_key("region"));
+    }
+
+    #[test]
+    fn extract_upsert_point_normalizes_quoted_special_payload_fields() {
+        let cmd = Qail {
+            action: Action::Upsert,
+            table: "embeddings".to_string(),
+            cages: vec![Cage {
+                kind: CageKind::Payload,
+                conditions: vec![
+                    Condition {
+                        left: Expr::Named("\"id\"".to_string()),
+                        op: Operator::Eq,

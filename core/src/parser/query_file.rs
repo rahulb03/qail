@@ -550,3 +550,114 @@ mod tests {
             "#,
             r#"
             query broken(id: Uuid) -> Option<>:
+              get users where id = :id
+            "#,
+            r#"
+            query broken(ids: Vec<,Uuid>) -> Vec<User>:
+              get users where id in :ids
+            "#,
+            r#"
+            query broken(ids: Vec<Uuid,>) -> Vec<User>:
+              get users where id in :ids
+            "#,
+        ] {
+            QueryFile::parse(input).expect_err("empty generic type arguments must fail");
+        }
+    }
+
+    #[test]
+    fn test_parse_rejects_malformed_type_paths() {
+        for input in [
+            r#"
+            query broken(id: .Uuid) -> User:
+              get users where id = :id
+            "#,
+            r#"
+            query broken(id: std::::Uuid) -> User:
+              get users where id = :id
+            "#,
+            r#"
+            query broken(id: Uuid) -> Vec<1User>:
+              get users where id = :id
+            "#,
+            r#"
+            query broken(id: Uuid) -> Option<User><Other>:
+              get users where id = :id
+            "#,
+        ] {
+            QueryFile::parse(input).expect_err("malformed Rust type path must fail");
+        }
+    }
+
+    #[test]
+    fn test_parse_rejects_duplicate_names_params_and_invalid_bodies() {
+        let duplicate_query = r#"
+            query find_user(id: Uuid) -> User:
+              get users where id = :id
+
+            query find_user(email: String) -> User:
+              get users where email = :email
+        "#;
+        QueryFile::parse(duplicate_query).expect_err("duplicate query names must fail");
+
+        let duplicate_param = r#"
+            query find_user(id: Uuid, id: String) -> User:
+              get users where id = :id
+        "#;
+        QueryFile::parse(duplicate_param).expect_err("duplicate params must fail");
+
+        let empty_body = r#"
+            query find_user(id: Uuid) -> User:
+
+        "#;
+        QueryFile::parse(empty_body).expect_err("empty body must fail");
+
+        let invalid_body = r#"
+            query find_user(id: Uuid) -> User:
+              SELECT * FROM users WHERE id = :id
+        "#;
+        QueryFile::parse(invalid_body).expect_err("raw SQL body must fail QAIL parsing");
+
+        let malformed_qail_body = r#"
+            query find_user(id: Uuid) -> User:
+              get .users where id = :id
+        "#;
+        QueryFile::parse(malformed_qail_body).expect_err("malformed QAIL body must fail");
+    }
+
+    #[test]
+    fn test_parse_execute() {
+        let input = r#"
+            execute create_user(email: String, name: String):
+              add users fields email, name values :email, :name
+        "#;
+
+        let qf = QueryFile::parse(input).expect("parse failed");
+        let q = &qf.queries[0];
+        assert!(q.is_execute);
+        assert!(q.return_type.is_none());
+        assert_eq!(q.params.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_multiple_queries() {
+        let input = r#"
+            -- User queries
+            query find_user(id: Uuid) -> User:
+              get users where id = :id
+            
+            query list_users() -> Vec<User>:
+              get users order by created_at desc
+            
+            execute delete_user(id: Uuid):
+              del users where id = :id
+        "#;
+
+        let qf = QueryFile::parse(input).expect("parse failed");
+        assert_eq!(qf.queries.len(), 3);
+
+        assert_eq!(qf.queries[0].name, "find_user");
+        assert_eq!(qf.queries[1].name, "list_users");
+        assert_eq!(qf.queries[2].name, "delete_user");
+    }
+}

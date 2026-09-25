@@ -481,3 +481,124 @@ fn consume_rust_literal(bytes: &[u8], start: usize) -> Option<usize> {
 
 fn raw_string_prefix(bytes: &[u8], idx: usize) -> Option<(usize, usize, usize)> {
     if bytes.get(idx).copied() == Some(b'r') {
+        let mut j = idx + 1;
+        while bytes.get(j).copied() == Some(b'#') {
+            j += 1;
+        }
+        if bytes.get(j).copied() == Some(b'"') {
+            let hashes = j - (idx + 1);
+            return Some((idx, j + 1, hashes));
+        }
+        return None;
+    }
+
+    if bytes.get(idx).copied() == Some(b'b') && bytes.get(idx + 1).copied() == Some(b'r') {
+        let mut j = idx + 2;
+        while bytes.get(j).copied() == Some(b'#') {
+            j += 1;
+        }
+        if bytes.get(j).copied() == Some(b'"') {
+            let hashes = j - (idx + 2);
+            return Some((idx, j + 1, hashes));
+        }
+    }
+
+    None
+}
+
+fn find_raw_string_end(bytes: &[u8], mut idx: usize, hashes: usize) -> Option<usize> {
+    while idx < bytes.len() {
+        if bytes[idx] == b'"' {
+            let mut ok = true;
+            for off in 0..hashes {
+                if bytes.get(idx + 1 + off).copied() != Some(b'#') {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Some(idx);
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn semantic_quickfix_actions(
+    uri: &Url,
+    content: &str,
+    diagnostics: &[Diagnostic],
+) -> Vec<CodeActionOrCommand> {
+    let mut actions = Vec::new();
+
+    for diagnostic in diagnostics {
+        match diagnostic_code(diagnostic) {
+            Some("QAIL-SCHEMA") => {
+                let Some((from, to)) = parse_did_you_mean_replacement(&diagnostic.message) else {
+                    continue;
+                };
+                let Some(edit) = replacement_edit_for_diagnostic(content, diagnostic, &from, &to)
+                else {
+                    continue;
+                };
+
+                let mut changes = HashMap::new();
+                changes.insert(uri.clone(), vec![edit]);
+
+                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                    title: format!("Replace '{}' with '{}'", from, to),
+                    kind: Some(CodeActionKind::QUICKFIX),
+                    diagnostics: Some(vec![diagnostic.clone()]),
+                    edit: Some(WorkspaceEdit {
+                        changes: Some(changes),
+                        ..Default::default()
+                    }),
+                    is_preferred: Some(true),
+                    ..Default::default()
+                }));
+            }
+            Some("QAIL-RLS") => {
+                if !diagnostic.message.contains("has no .with_rls()") {
+                    if diagnostic.message.contains("no explicit tenant scope") {
+                        if let Some(edit) = missing_tenant_scope_edit(
+                            content,
+                            diagnostic,
+                            ".eq(\"tenant_id\", tenant_id)",
+                        ) {
+                            let mut changes = HashMap::new();
+                            changes.insert(uri.clone(), vec![edit]);
+                            actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                                title: "Add tenant scope .eq(\"tenant_id\", tenant_id)".to_string(),
+                                kind: Some(CodeActionKind::QUICKFIX),
+                                diagnostics: Some(vec![diagnostic.clone()]),
+                                edit: Some(WorkspaceEdit {
+                                    changes: Some(changes),
+                                    ..Default::default()
+                                }),
+                                is_preferred: Some(true),
+                                ..Default::default()
+                            }));
+                        }
+
+                        if let Some(edit) = missing_tenant_scope_edit(
+                            content,
+                            diagnostic,
+                            ".is_null(\"tenant_id\")",
+                        ) {
+                            let mut changes = HashMap::new();
+                            changes.insert(uri.clone(), vec![edit]);
+                            actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                                title: "Add global scope .is_null(\"tenant_id\")".to_string(),
+                                kind: Some(CodeActionKind::QUICKFIX),
+                                diagnostics: Some(vec![diagnostic.clone()]),
+                                edit: Some(WorkspaceEdit {
+                                    changes: Some(changes),
+                                    ..Default::default()
+                                }),
+                                is_preferred: Some(false),
+                                ..Default::default()
+                            }));
+                        }
+                    }
+                    continue;
