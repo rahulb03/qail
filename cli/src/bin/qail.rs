@@ -374,3 +374,129 @@ EXAMPLES:
 VALUE TYPES:
     Strings      'hello', "world"
     Numbers      42, -3.14
+    Booleans     true, false
+    Null         null
+    Parameters   $1, $2 (positional) or :name, :user_id (named)
+    Intervals    24h, 7d, 30m, 1y, 6mo (auto-converts to INTERVAL)
+    JSON         ["a", "b"], {"key": "value"} (auto-converts to ::jsonb)
+    NOW          now (current timestamp)
+
+MULTI-LINE STRINGS:
+    Use triple quotes for HTML, markdown, or long text:
+    
+    add articles fields content values '''
+    <article>
+      <p>Multi-line content preserved.</p>
+    </article>
+    '''
+
+JSON VALUES:
+    Arrays and objects auto-convert to PostgreSQL jsonb:
+    
+    add users fields tags values ["admin", "vip"]
+    add config fields data values {"theme": "dark", "count": 42}
+
+FILE FORMAT (.qail):
+    One statement per line (unless in triple quotes).
+    Comments: # or -- at line start.
+    
+    # Insert user
+    add users fields email, name values 'a@b.com', 'Alice'
+    
+    # Update with named param
+    set users[id = :id] fields name = :name
+    
+    # Delete old records
+    del logs[created_at < 30d]
+
+SSH TUNNELING:
+    Access remote databases through SSH jump host:
+    
+    qail exec -f seed.qail --ssh myserver --url postgres://user:pass@localhost:5432/db
+    
+    This creates: local:random_port -> myserver:5432 tunnel automatically.
+
+TRANSACTIONS:
+    Wrap multiple statements in a single transaction (rollback on error):
+    
+    qail exec -f batch.qail --url postgres://... --tx
+
+DRY-RUN:
+    Preview generated SQL without executing:
+    
+    qail exec -f data.qail --dry-run
+
+EXAMPLES:
+    # Inline insert
+    qail exec "add users fields name, active values 'Alice', true" --url postgres://...
+    
+    # Query with table display
+    qail exec "get users'id'name'email[active = true]" --url postgres://...
+    
+    # JSON output for scripting (pipe to jq)
+    qail exec "get users" --url postgres://... --json
+    qail exec "get users" --url postgres://... --json | jq '.[].email'
+    
+    # From file with SSH tunnel
+    qail exec -f seed.qail --ssh myserver --url postgres://...
+    
+    # Transactional batch
+    qail exec -f migrations.qail --url postgres://... --tx
+    
+    # Preview SQL only
+    qail exec -f data.qail --dry-run"#)]
+    Exec {
+        /// QAIL query string (e.g., "add users fields name, email values 'test', 'a@b.com'")
+        query: Option<String>,
+        /// Path to .qail file (supports multi-line with triple quotes)
+        #[arg(short, long)]
+        file: Option<String>,
+        /// Database URL
+        #[arg(short, long)]
+        url: Option<String>,
+        /// SSH host for tunneling (e.g., "myserver" or "user@host")
+        #[arg(long)]
+        ssh: Option<String>,
+        /// Wrap all statements in a transaction
+        #[arg(long)]
+        tx: bool,
+        /// Dry-run: print generated SQL without executing
+        #[arg(long)]
+        dry_run: bool,
+        /// Output SELECT results as JSON array
+        #[arg(long)]
+        json: bool,
+    },
+    /// Seed a database with fixture data (alias for `exec -f seed.qail`)
+    #[command(after_help = r#"SEED DATA:
+    Run a .qail seed file against a database. This is a convenience
+    alias for `qail exec -f <file>` with a default of `seed.qail`.
+
+    SEED FILE FORMAT:
+    Same as exec — one QAIL statement per line, comments with # or --.
+
+    # seed.qail
+    add users fields name, email values 'Alice', 'alice@test.com'
+    add users fields name, email values 'Bob', 'bob@test.com'
+    add products fields name, price values 'Widget', 9.99
+
+EXAMPLES:
+    # Seed using default seed.qail in current directory
+    qail seed --url postgres://localhost/mydb
+
+    # Seed with custom file
+    qail seed -f fixtures/dev.qail --url postgres://localhost/mydb
+
+    # Seed with SSH tunnel
+    qail seed --ssh staging --url postgres://localhost/mydb
+
+    # Seed in a transaction (rollback on error)
+    qail seed --tx --url postgres://localhost/mydb
+
+    # Preview SQL without executing
+    qail seed --dry-run"#)]
+    Seed {
+        /// Path to seed file (default: seed.qail)
+        #[arg(short, long, default_value = "seed.qail")]
+        file: String,
+        /// Database URL

@@ -2896,3 +2896,325 @@ table agents {
             .push(
                 Column::new("tenant_id", ColumnType::Int)
                     .references("tenants", "id")
+                    .on_delete(FkAction::Cascade)
+                    .on_update(FkAction::Restrict)
+                    .initially_deferred(),
+            );
+
+        let cmds = diff_schemas_checked(&old, &new).expect("new referenced column should diff");
+        let add_col = cmds
+            .iter()
+            .find(|cmd| matches!(cmd.action, Action::Alter) && cmd.table == "orders")
+            .expect("add-column command should be present");
+
+        let Expr::Def { constraints, .. } = &add_col.columns[0] else {
+            panic!("expected added column def");
+        };
+        assert!(constraints.iter().any(|constraint| {
+            matches!(
+                constraint,
+                Constraint::References(target)
+                    if target == "tenants(id) ON DELETE CASCADE ON UPDATE RESTRICT DEFERRABLE INITIALLY DEFERRED"
+            )
+        }));
+
+        let sql = add_col.to_sql();
+        assert!(
+            sql.contains(
+                "REFERENCES tenants(id) ON DELETE CASCADE ON UPDATE RESTRICT DEFERRABLE INITIALLY DEFERRED"
+            ),
+            "add-column SQL should preserve FK reference, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn diff_new_column_preserves_check_constraint() {
+        use super::super::types::ColumnType;
+        use crate::transpiler::ToSql;
+
+        let mut old = Schema::default();
+        old.add_table(Table::new("players").column(Column::new("id", ColumnType::Int)));
+
+        let mut new = old.clone();
+        new.tables
+            .get_mut("players")
+            .expect("players table should exist")
+            .columns
+            .push(
+                Column::new("score", ColumnType::Int).check(CheckExpr::GreaterOrEqual {
+                    column: "score".to_string(),
+                    value: 0,
+                }),
+            );
+
+        let cmds = diff_schemas_checked(&old, &new).expect("new checked column should diff");
+        let add_col = cmds
+            .iter()
+            .find(|cmd| matches!(cmd.action, Action::Alter) && cmd.table == "players")
+            .expect("add-column command should be present");
+
+        let Expr::Def { constraints, .. } = &add_col.columns[0] else {
+            panic!("expected score column definition");
+        };
+        assert!(constraints.iter().any(|constraint| {
+            matches!(
+                constraint,
+                Constraint::Check(vals) if vals.len() == 1 && vals[0] == "score >= 0"
+            )
+        }));
+
+        let sql = add_col.to_sql();
+        assert!(
+            sql.contains("CHECK (score >= 0)"),
+            "add-column SQL should preserve CHECK constraint, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn diff_new_column_preserves_unique_constraint() {
+        use super::super::types::ColumnType;
+        use crate::transpiler::ToSql;
+
+        let mut old = Schema::default();
+        old.add_table(Table::new("users").column(Column::new("id", ColumnType::Int)));
+
+        let mut new = old.clone();
+        new.tables
+            .get_mut("users")
+            .expect("users table should exist")
+            .columns
+            .push(Column::new("email", ColumnType::Text).unique());
+
+        let cmds = diff_schemas_checked(&old, &new).expect("new unique column should diff");
+        let add_col = cmds
+            .iter()
+            .find(|cmd| matches!(cmd.action, Action::Alter) && cmd.table == "users")
+            .expect("add-column command should be present");
+
+        let Expr::Def { constraints, .. } = &add_col.columns[0] else {
+            panic!("expected email column definition");
+        };
+        assert!(constraints.contains(&Constraint::Unique));
+
+        let sql = add_col.to_sql();
+        assert!(
+            sql.contains("UNIQUE"),
+            "add-column SQL should preserve UNIQUE constraint, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn diff_new_column_preserves_generated_constraint() {
+        use super::super::types::ColumnType;
+        use crate::transpiler::ToSql;
+
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("people")
+                .column(Column::new("first_name", ColumnType::Text))
+                .column(Column::new("last_name", ColumnType::Text)),
+        );
+
+        let mut new = old.clone();
+        new.tables
+            .get_mut("people")
+            .expect("people table should exist")
+            .columns
+            .push(
+                Column::new("full_name", ColumnType::Text)
+                    .generated_stored("first_name || ' ' || last_name"),
+            );
+
+        let cmds = diff_schemas_checked(&old, &new).expect("new generated column should diff");
+        let add_col = cmds
+            .iter()
+            .find(|cmd| matches!(cmd.action, Action::Alter) && cmd.table == "people")
+            .expect("add-column command should be present");
+
+        let Expr::Def { constraints, .. } = &add_col.columns[0] else {
+            panic!("expected generated column definition");
+        };
+        assert!(constraints.iter().any(|constraint| {
+            matches!(
+                constraint,
+                Constraint::Generated(crate::ast::ColumnGeneration::Stored(expr))
+                    if expr == "first_name || ' ' || last_name"
+            )
+        }));
+
+        let sql = add_col.to_sql();
+        assert!(
+            sql.contains("GENERATED ALWAYS AS (first_name || ' ' || last_name) STORED"),
+            "add-column SQL should preserve GENERATED clause, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn diff_new_table_preserves_foreign_key_actions() {
+        use super::super::types::ColumnType;
+        use crate::transpiler::ToSql;
+
+        let old = Schema::default();
+        let mut new = Schema::default();
+        new.add_table(
+            Table::new("tenants").column(Column::new("id", ColumnType::Int).primary_key()),
+        );
+        new.add_table(
+            Table::new("orders").column(
+                Column::new("tenant_id", ColumnType::Int)
+                    .references("tenants", "id")
+                    .on_delete(FkAction::Cascade)
+                    .on_update(FkAction::Restrict),
+            ),
+        );
+
+        let cmds = diff_schemas_checked(&old, &new).expect("new table with FK should diff");
+        let make_cmd = cmds
+            .iter()
+            .find(|cmd| matches!(cmd.action, Action::Make) && cmd.table == "orders")
+            .expect("orders create-table command should be present");
+
+        let Expr::Def { constraints, .. } = &make_cmd.columns[0] else {
+            panic!("expected tenant_id column definition");
+        };
+        assert!(constraints.iter().any(|constraint| {
+            matches!(
+                constraint,
+                Constraint::References(target)
+                    if target == "tenants(id) ON DELETE CASCADE ON UPDATE RESTRICT"
+            )
+        }));
+
+        let sql = make_cmd.to_sql();
+        assert!(
+            sql.contains("REFERENCES tenants(id) ON DELETE CASCADE ON UPDATE RESTRICT"),
+            "create-table SQL should preserve FK action clauses, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn diff_new_table_preserves_generated_and_identity_columns() {
+        use super::super::types::ColumnType;
+        use crate::transpiler::ToSql;
+
+        let old = Schema::default();
+        let mut new = Schema::default();
+        new.add_table(
+            Table::new("people")
+                .column(Column::new("first_name", ColumnType::Text))
+                .column(Column::new("last_name", ColumnType::Text))
+                .column(
+                    Column::new("full_name", ColumnType::Text)
+                        .generated_stored("first_name || ' ' || last_name"),
+                )
+                .column(Column::new("row_seq", ColumnType::BigInt).generated_by_default()),
+        );
+
+        let cmds = diff_schemas_checked(&old, &new).expect("new table should diff");
+        let make_cmd = cmds
+            .iter()
+            .find(|cmd| matches!(cmd.action, Action::Make) && cmd.table == "people")
+            .expect("create-table command should be present");
+
+        let sql = make_cmd.to_sql();
+        assert!(
+            sql.contains("GENERATED ALWAYS AS (first_name || ' ' || last_name) STORED"),
+            "create-table SQL should preserve GENERATED clause, got: {sql}"
+        );
+        assert!(
+            sql.contains("GENERATED BY DEFAULT AS IDENTITY"),
+            "create-table SQL should preserve IDENTITY clause, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn state_diff_rejects_generated_changes_on_existing_columns() {
+        use super::super::types::ColumnType;
+
+        let mut old = Schema::default();
+        old.add_table(Table::new("people").column(Column::new("full_name", ColumnType::Text)));
+
+        let mut new = Schema::default();
+        new.add_table(
+            Table::new("people").column(
+                Column::new("full_name", ColumnType::Text)
+                    .generated_stored("first_name || ' ' || last_name"),
+            ),
+        );
+
+        let err = validate_state_diff_support(&old, &new)
+            .expect_err("generated changes on existing columns should fail closed");
+        assert!(err.contains("GENERATED/IDENTITY"), "{err}");
+        assert!(err.contains("people.full_name"), "{err}");
+    }
+
+    #[test]
+    fn diff_new_table_emits_rls_commands_after_create() {
+        use super::super::types::ColumnType;
+
+        let old = Schema::default();
+        let mut new = Schema::default();
+        let mut docs = Table::new("docs").column(Column::new("id", ColumnType::Int));
+        docs.enable_rls = true;
+        docs.force_rls = true;
+        new.add_table(docs);
+
+        let cmds = diff_schemas_checked(&old, &new).expect("new RLS table should diff");
+        let make_idx = cmds
+            .iter()
+            .position(|cmd| matches!(cmd.action, Action::Make) && cmd.table == "docs")
+            .expect("create-table command should be present");
+        let enable_idx = cmds
+            .iter()
+            .position(|cmd| matches!(cmd.action, Action::AlterEnableRls) && cmd.table == "docs")
+            .expect("enable RLS command should be present");
+        let force_idx = cmds
+            .iter()
+            .position(|cmd| matches!(cmd.action, Action::AlterForceRls) && cmd.table == "docs")
+            .expect("force RLS command should be present");
+
+        assert!(make_idx < enable_idx);
+        assert!(enable_idx < force_idx);
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_existing_table_rls_disable() {
+        let mut old = Schema::default();
+        let mut docs = Table::new("docs").column(Column::new("id", ColumnType::Int));
+        docs.enable_rls = true;
+        old.add_table(docs);
+
+        let mut new = Schema::default();
+        new.add_table(Table::new("docs").column(Column::new("id", ColumnType::Int)));
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("RLS disable should require an explicit migration");
+        assert!(err.contains("downgrade RLS"));
+        assert!(err.contains("docs (disable RLS)"));
+    }
+
+    #[test]
+    fn state_diff_checked_rejects_existing_table_force_rls_drop() {
+        let mut old = Schema::default();
+        let mut docs = Table::new("docs").column(Column::new("id", ColumnType::Int));
+        docs.enable_rls = true;
+        docs.force_rls = true;
+        old.add_table(docs);
+
+        let mut new = Schema::default();
+        let mut docs = Table::new("docs").column(Column::new("id", ColumnType::Int));
+        docs.enable_rls = true;
+        new.add_table(docs);
+
+        let err = diff_schemas_checked(&old, &new)
+            .expect_err("FORCE RLS removal should require an explicit migration");
+        assert!(err.contains("downgrade RLS"));
+        assert!(err.contains("docs (drop FORCE RLS)"));
+    }
+
+    #[test]
+    fn diff_dropped_tables_orders_child_before_parent_by_incoming_fk_topology() {
+        use super::super::types::ColumnType;
+
+        let mut old = Schema::default();
+        old.add_table(
