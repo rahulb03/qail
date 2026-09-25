@@ -1463,3 +1463,370 @@ mod tests {
 
         let mut cmd = Qail::get("events");
         cmd.columns.push(Expr::Aggregate {
+            col: "*".to_string(),
+            func: AggregateFunc::Count,
+            distinct: false,
+            filter: Some(vec![Condition {
+                left: Expr::Named("deleted_at".to_string()),
+                op: Operator::IsNull,
+                value: Value::Null,
+                is_array_unnest: false,
+            }]),
+            alias: Some("deleted_count".to_string()),
+            args: vec![],
+            order_by: vec![],
+            within_group: vec![],
+        });
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.contains("COUNT(*) FILTER (WHERE deleted_at IS NULL) AS deleted_count"),
+            "aggregate FILTER must not render an extra NULL operand: {sql}"
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_value_expr_subquery_shares_outer_params() {
+        use qail_core::ast::{Cage, CageKind, Condition, Expr, LogicalOp, Operator, Value};
+
+        let subquery = Qail::get("plans")
+            .columns(["id"])
+            .filter("tier", Operator::Eq, "gold");
+        let mut cmd = Qail::get("users");
+        cmd.cages.push(Cage {
+            kind: CageKind::Filter,
+            conditions: vec![Condition {
+                left: Expr::Named("plan_id".to_string()),
+                op: Operator::Eq,
+                value: Value::Expr(Box::new(Expr::Subquery {
+                    query: Box::new(subquery),
+                    alias: None,
+                })),
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::And,
+        });
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.contains("plan_id = (SELECT id FROM plans WHERE tier = $1)"),
+            "subquery expression value must share the outer parameter context: {sql}"
+        );
+        assert_eq!(params, vec![Some(b"gold".to_vec())]);
+    }
+
+    #[test]
+    fn test_encode_value_subquery_allows_read_only_cte() {
+        use qail_core::ast::{Action, Cage, CageKind, Condition, Expr, LogicalOp, Operator, Value};
+
+        let cte = Qail::get("plans")
+            .columns(["id"])
+            .filter("tier", Operator::Eq, "gold");
+        let mut subquery = Qail::get("eligible_plans")
+            .columns(["id"])
+            .with("eligible_plans", cte)
+            .filter("active", Operator::Eq, true);
+        subquery.action = Action::With;
+
+        let mut cmd = Qail::get("users");
+        cmd.cages.push(Cage {
+            kind: CageKind::Filter,
+            conditions: vec![Condition {
+                left: Expr::Named("plan_id".to_string()),
+                op: Operator::In,
+                value: Value::Subquery(Box::new(subquery)),
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::And,
+        });
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.contains(
+                "plan_id IN (WITH eligible_plans(id) AS (SELECT id FROM plans WHERE tier = $1) \
+                 SELECT id FROM eligible_plans WHERE active = $2)"
+            ),
+            "read-only CTE subquery value must encode through the SELECT path: {sql}"
+        );
+        assert_eq!(params, vec![Some(b"gold".to_vec()), Some(b"t".to_vec())]);
+    }
+
+    #[test]
+    fn test_encode_value_subquery_rejects_mutation() {
+        use qail_core::ast::{Cage, CageKind, Condition, Expr, LogicalOp, Operator, Value};
+
+        let mut cmd = Qail::get("users");
+        cmd.cages.push(Cage {
+            kind: CageKind::Filter,
+            conditions: vec![Condition {
+                left: Expr::Named("id".to_string()),
+                op: Operator::In,
+                value: Value::Subquery(Box::new(Qail::add("audit_log").set_value("user_id", "u1"))),
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::And,
+        });
+
+        let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("mutating subquery must fail");
+        assert!(
+            err.to_string()
+                .contains("read-only SELECT query slot requires get/with action"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_literal_timestamp_escapes_quotes() {
+        use qail_core::ast::{Expr, Value};
+
+        let mut cmd = Qail::get("events");
+        cmd.columns.push(Expr::Literal(Value::Timestamp(
+            "2026-05-24 00:00:00'::timestamp); SELECT 1 --".to_string(),
+        )));
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.contains("'2026-05-24 00:00:00''::timestamp); SELECT 1 --'"),
+            "timestamp literal must escape embedded quotes: {sql}"
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_select_with_multiple_and_cages() {
+        use qail_core::ast::{Cage, CageKind, Condition, Expr, LogicalOp, Operator, Value};
+
+        let mut cmd = Qail::get("orders").filter("id", Operator::Eq, "ord_1");
+        cmd.cages.push(Cage {
+            kind: CageKind::Filter,
+            conditions: vec![Condition {
+                left: Expr::Named("tenant_id".to_string()),
+                op: Operator::Eq,
+                value: Value::String("tenant_a".to_string()),
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::And,
+        });
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.contains("id = $1"),
+            "first AND cage condition must be encoded: {}",
+            sql
+        );
+        assert!(
+            sql.contains("tenant_id = $2"),
+            "second AND cage condition must be encoded: {}",
+            sql
+        );
+        assert_eq!(
+            params.len(),
+            2,
+            "both AND-cage filters must produce parameters"
+        );
+    }
+
+    #[test]
+    fn test_encode_select_with_multiple_and_cages_and_or_group() {
+        use qail_core::ast::{Cage, CageKind, Condition, Expr, LogicalOp, Operator, Value};
+
+        let mut cmd = Qail::get("orders")
+            .filter("status", Operator::Eq, "pending")
+            .or_filter("customer_name", Operator::ILike, "%john%");
+        cmd.cages.push(Cage {
+            kind: CageKind::Filter,
+            conditions: vec![Condition {
+                left: Expr::Named("tenant_id".to_string()),
+                op: Operator::Eq,
+                value: Value::String("tenant_a".to_string()),
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::And,
+        });
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.contains("status = $1"),
+            "primary AND condition must be encoded: {}",
+            sql
+        );
+        assert!(
+            sql.contains("tenant_id = $2"),
+            "second AND condition must be encoded before OR group: {}",
+            sql
+        );
+        assert!(
+            sql.contains("(customer_name ILIKE $3)"),
+            "OR group must still be encoded: {}",
+            sql
+        );
+        assert_eq!(params.len(), 3, "expected 3 params for AND+AND+OR");
+    }
+
+    #[test]
+    fn test_encode_select_keeps_multiple_or_cages_separate() {
+        use qail_core::ast::{Cage, CageKind, Condition, Expr, LogicalOp, Operator, Value};
+
+        let mut cmd = Qail::get("orders");
+        cmd.cages.push(Cage {
+            kind: CageKind::Filter,
+            conditions: vec![
+                Condition {
+                    left: Expr::Named("city".to_string()),
+                    op: Operator::Eq,
+                    value: Value::String("London".to_string()),
+                    is_array_unnest: false,
+                },
+                Condition {
+                    left: Expr::Named("city".to_string()),
+                    op: Operator::Eq,
+                    value: Value::String("Paris".to_string()),
+                    is_array_unnest: false,
+                },
+            ],
+            logical_op: LogicalOp::Or,
+        });
+        cmd.cages.push(Cage {
+            kind: CageKind::Filter,
+            conditions: vec![
+                Condition {
+                    left: Expr::Named("country".to_string()),
+                    op: Operator::Eq,
+                    value: Value::String("UK".to_string()),
+                    is_array_unnest: false,
+                },
+                Condition {
+                    left: Expr::Named("country".to_string()),
+                    op: Operator::Eq,
+                    value: Value::String("FR".to_string()),
+                    is_array_unnest: false,
+                },
+            ],
+            logical_op: LogicalOp::Or,
+        });
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.contains("(city = $1 OR city = $2) AND (country = $3 OR country = $4)"),
+            "distinct OR cages must remain AND-separated: {}",
+            sql
+        );
+        assert_eq!(params.len(), 4);
+    }
+
+    #[test]
+    fn test_encode_text_search_multiple_columns() {
+        use qail_core::ast::Operator;
+
+        let cmd =
+            Qail::get("products").filter("name,description", Operator::TextSearch, "fast ferry");
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.contains(
+                "to_tsvector('english', coalesce(name,'') || ' ' || coalesce(description,'')) @@ websearch_to_tsquery('english', $1)"
+            ),
+            "text search must encode each CSV column separately: {sql}"
+        );
+        assert_eq!(params, vec![Some(b"fast ferry".to_vec())]);
+    }
+
+    #[test]
+    fn test_encode_text_search_quotes_reserved_column_csv() {
+        use qail_core::ast::Operator;
+
+        let cmd =
+            Qail::get("products").filter("order,description", Operator::TextSearch, "fast ferry");
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.contains(
+                "to_tsvector('english', coalesce(\"order\",'') || ' ' || coalesce(description,'')) @@ websearch_to_tsquery('english', $1)"
+            ),
+            "text search must quote reserved CSV columns: {sql}"
+        );
+        assert_eq!(params, vec![Some(b"fast ferry".to_vec())]);
+    }
+
+    #[test]
+    fn test_encode_text_search_rejects_unsafe_column_csv() {
+        use qail_core::ast::Operator;
+
+        let cmd = Qail::get("products").filter(
+            "name,description;DROP",
+            Operator::TextSearch,
+            "fast ferry",
+        );
+
+        let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("unsafe text search column fails");
+
+        assert!(
+            err.to_string().contains("unsafe identifier"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_select_with_or_filter() {
+        use qail_core::ast::Operator;
+
+        // or_filter should produce: WHERE is_active = $1 AND (topic ILIKE $2 OR question ILIKE $3)
+        let cmd = Qail::get("kb")
+            .columns(["topic", "question"])
+            .eq("is_active", "true")
+            .or_filter("topic", Operator::ILike, "%test%")
+            .or_filter("question", Operator::ILike, "%test%");
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(sql.contains("WHERE"), "Should have WHERE: {}", sql);
+        assert!(sql.contains("is_active"), "Should have AND filter: {}", sql);
+        assert!(sql.contains("$1"), "Should have param $1: {}", sql);
+        assert!(sql.contains("$2"), "Should have param $2: {}", sql);
+        assert!(sql.contains("$3"), "Should have param $3: {}", sql);
+        assert!(
+            sql.contains(" OR "),
+            "Should have OR between conditions: {}",
+            sql
+        );
+        assert!(
+            sql.contains("(topic"),
+            "OR group should be wrapped in parens: {}",
+            sql
+        );
+        assert_eq!(params.len(), 3, "3 params: is_active + 2 ILIKE patterns");
+    }
+
+    #[test]
+    fn test_encode_select_or_filter_only() {
+        use qail_core::ast::Operator;
+
+        // Only OR conditions, no AND
+        let cmd = Qail::get("products")
+            .or_filter("name", Operator::ILike, "%coffee%")
+            .or_filter("description", Operator::ILike, "%coffee%");
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(sql.contains("WHERE"), "Should have WHERE: {}", sql);
+        assert!(
+            sql.contains("(name ILIKE $1 OR description ILIKE $2)"),
+            "Should have grouped OR: {}",
+            sql
+        );
+        assert_eq!(params.len(), 2);
+    }
+
+    #[test]
+    fn test_encode_update_with_or_filter() {
+        use qail_core::ast::Operator;
