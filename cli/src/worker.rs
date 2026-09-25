@@ -793,3 +793,117 @@ mod tests {
             ("ref_id", Some("42")),
             ("operation", Some("UPSERT")),
             ("payload", None),
+        ]);
+        let err = queue_item_from_row(&row).expect_err("id zero must fail");
+        assert!(err.to_string().contains("invalid id"));
+
+        let row = queue_row(&[
+            ("id", Some("7")),
+            ("ref_table", None),
+            ("ref_id", Some("42")),
+            ("operation", Some("UPSERT")),
+            ("payload", None),
+        ]);
+        let err = queue_item_from_row(&row).expect_err("null table must fail");
+        assert!(err.to_string().contains("ref_table"));
+
+        let row = queue_row(&[
+            ("id", Some("7")),
+            ("ref_table", Some("products")),
+            ("ref_id", Some("42")),
+            ("operation", Some("UPSERT")),
+            ("payload", Some("{")),
+        ]);
+        let err = queue_item_from_row(&row).expect_err("bad payload must fail");
+        assert!(err.to_string().contains("invalid payload JSON"));
+    }
+
+    #[test]
+    fn parse_queue_ref_point_id_accepts_numeric_and_uuid_ids() {
+        assert_eq!(
+            parse_queue_ref_point_id("42").expect("numeric id"),
+            qail_qdrant::PointId::Num(42)
+        );
+        assert_eq!(
+            parse_queue_ref_point_id("550E8400-E29B-41D4-A716-446655440000").expect("uuid id"),
+            qail_qdrant::PointId::Uuid("550e8400-e29b-41d4-a716-446655440000".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_queue_ref_point_id_rejects_invalid_ids() {
+        let err = parse_queue_ref_point_id("").expect_err("empty id must fail");
+        assert!(err.to_string().contains("empty"));
+
+        let err =
+            parse_queue_ref_point_id("not-a-valid-qdrant-id").expect_err("invalid id must fail");
+        assert!(err.to_string().contains("Invalid Qdrant queue ref_id"));
+
+        let err = parse_queue_ref_point_id("550e8400e29b41d4a716446655440000")
+            .expect_err("non-canonical uuid must fail closed");
+        assert!(err.to_string().contains("Invalid Qdrant queue ref_id"));
+    }
+
+    #[test]
+    fn parse_grpc_url_supports_host_port_and_scheme() {
+        assert_eq!(
+            parse_grpc_url("localhost:6334").expect("parse localhost"),
+            ("localhost".to_string(), 6334)
+        );
+        assert_eq!(
+            parse_grpc_url("https://cloud.qdrant.io:443").expect("parse https endpoint"),
+            ("cloud.qdrant.io".to_string(), 443)
+        );
+        assert_eq!(
+            parse_grpc_url("http://qdrant.internal:6334/grpc").expect("parse path endpoint"),
+            ("qdrant.internal".to_string(), 6334)
+        );
+    }
+
+    #[test]
+    fn parse_grpc_url_supports_bracketed_ipv6_and_default_port() {
+        assert_eq!(
+            parse_grpc_url("[::1]:6334").expect("parse ipv6"),
+            ("::1".to_string(), 6334)
+        );
+        assert_eq!(
+            parse_grpc_url("qdrant.internal").expect("parse host"),
+            ("qdrant.internal".to_string(), 6334)
+        );
+    }
+
+    #[test]
+    fn parse_grpc_url_rejects_empty() {
+        let err = parse_grpc_url("").expect_err("empty endpoint must fail");
+        assert!(err.to_string().contains("empty"));
+    }
+
+    #[test]
+    fn parse_grpc_url_rejects_invalid_port() {
+        let err = parse_grpc_url("qdrant.internal:notaport")
+            .expect_err("bad port must not silently default");
+        assert!(err.to_string().contains("Invalid Qdrant gRPC port"));
+
+        let err = parse_grpc_url("[::1]:bad").expect_err("bad ipv6 port must fail");
+        assert!(err.to_string().contains("Invalid Qdrant gRPC port"));
+    }
+
+    #[test]
+    fn parse_grpc_url_rejects_malformed_authority() {
+        assert!(parse_grpc_url(":6334").is_err());
+        assert!(parse_grpc_url("http://:6334").is_err());
+        assert!(parse_grpc_url("user:pass@qdrant.internal:6334").is_err());
+        assert!(parse_grpc_url("::1").is_err());
+    }
+
+    #[test]
+    fn parse_postgres_url_decodes_credentials() {
+        let (host, port, user, database, password) =
+            parse_postgres_url("postgres://us%40er:p%40ss@db.example.com:15432/app").unwrap();
+        assert_eq!(host, "db.example.com");
+        assert_eq!(port, 15432);
+        assert_eq!(user, "us@er");
+        assert_eq!(database, "app");
+        assert_eq!(password, Some("p@ss".to_string()));
+    }
+}
