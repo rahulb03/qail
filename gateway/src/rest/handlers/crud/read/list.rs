@@ -853,3 +853,217 @@ pub(crate) async fn list_handler(
             BranchReadConstraintInput {
                 filters,
                 policy_filter_cages: &branch_policy_filter_cages,
+                search: params.search.as_deref(),
+                search_columns: params.search_columns.as_deref(),
+                cursor: params.cursor.as_deref(),
+                sort: params.sort.as_deref(),
+                default_sort_column,
+                offset,
+                limit,
+                base_has_more: branch_base_has_more,
+                materialization_cap: state.config.max_result_rows,
+                distinct_columns: &branch_distinct_columns,
+            },
+        ) {
+            conn.release().await;
+            return Err(e);
+        }
+        if let Some(selected_columns) = branch_projection.as_ref() {
+            project_rows_to_selected_columns(&mut data, selected_columns);
+        }
+    }
+
+    // Deterministic cleanup — connection is no longer needed
+    conn.release_checked()
+        .await
+        .map_err(|e| ApiError::from_pg_driver_error(&e, Some(&table_name)))?;
+
+    // ── Tenant Boundary Invariant ────────────────────────────────────
+    // Skip guard for tables that are cross-tenant by design (e.g.,
+    // resellers need to see other tenants' pricing via active contracts).
+    if let Some((scope_column, tenant_id)) = tenant_scope.as_ref() {
+        let _proof = crate::tenant_guard::verify_tenant_boundary(
+            &data,
+            tenant_id,
+            scope_column,
+            &table_name,
+            "rest_list",
+        )
+        .map_err(|v| {
+            tracing::error!("{}", v);
+            ApiError::internal("Data integrity error")
+        })?;
+    }
+    let count = data.len();
+
+    // Nested FK expansion: `?expand=nested:users,nested:items`
+    // Runs sub-queries for each relation and stitches into nested JSON
+    if !nested_rels.is_empty() && !data.is_empty() {
+        expand_nested(&state, &table_name, &mut data, &nested_rels, &auth).await?;
+    }
+    for column in &strip_nested_parent_key_columns {
+        crate::tenant_guard::strip_tenant_column_from_json_rows(&mut data, column);
+    }
+    if strip_tenant_scope_column && let Some(scope_column) = tenant_scope_column {
+        crate::tenant_guard::strip_tenant_column_from_json_rows(&mut data, scope_column);
+    }
+
+    // NDJSON streaming: one JSON object per line
+    if is_streaming {
+        let body = encode_ndjson_rows(&data)?;
+        let mut response = Response::new(Body::from(body));
+        *response.status_mut() = StatusCode::OK;
+        response.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-ndjson"),
+        );
+        return Ok(response);
+    }
+
+    let response_body = ListResponse {
+        data,
+        count,
+        total: None,
+        limit,
+        offset,
+    };
+
+    // Store in cache for simple queries
+    if can_cache && let Ok(json) = serde_json::to_string(&response_body) {
+        let cache_table_refs: Vec<&str> = cache_tables.iter().map(String::as_str).collect();
+        state
+            .cache
+            .set_for_tables(&cache_key, &cache_table_refs, json);
+    }
+
+    let mut response = Json(response_body).into_response();
+    attach_rest_list_debug_headers(&mut response, debug, &table_name, &cmd);
+
+    Ok(response)
+}
+
+struct BranchReadConstraintInput<'a> {
+    filters: &'a [(String, Operator, QailValue)],
+    policy_filter_cages: &'a [qail_core::ast::Cage],
+    search: Option<&'a str>,
+    search_columns: Option<&'a str>,
+    cursor: Option<&'a str>,
+    sort: Option<&'a str>,
+    default_sort_column: &'a str,
+    offset: i64,
+    limit: i64,
+    base_has_more: bool,
+    materialization_cap: usize,
+    distinct_columns: &'a [String],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BranchSortKey {
+    column: String,
+    desc: bool,
+}
+
+fn branch_sort_default_column(default_sort_column: &str) -> &str {
+    if crate::rest::filters::is_safe_identifier(default_sort_column) {
+        default_sort_column
+    } else {
+        "id"
+    }
+}
+
+fn branch_sort_keys(
+    sort: Option<&str>,
+    default_sort_column: &str,
+) -> Result<Vec<BranchSortKey>, ApiError> {
+    let fallback = branch_sort_default_column(default_sort_column);
+    let Some(sort) = sort else {
+        return Ok(vec![BranchSortKey {
+            column: fallback.to_string(),
+            desc: false,
+        }]);
+    };
+
+    let mut keys = Vec::new();
+    for (idx, part) in sort.split(',').enumerate() {
+        if idx >= crate::rest::filters::MAX_SORT_COLUMNS {
+            return Err(ApiError::parse_error(format!(
+                "Sort contains more than {} columns",
+                crate::rest::filters::MAX_SORT_COLUMNS
+            )));
+        }
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(ApiError::parse_error("Sort contains an empty entry"));
+        }
+
+        if let Some(column) = part.strip_prefix('-') {
+            let column = column.trim();
+            if column.is_empty() || !crate::rest::filters::is_safe_identifier(column) {
+                return Err(ApiError::parse_error(format!(
+                    "Invalid sort column '{}'",
+                    column
+                )));
+            }
+            keys.push(BranchSortKey {
+                column: column.to_string(),
+                desc: true,
+            });
+            continue;
+        }
+
+        if let Some(column) = part.strip_prefix('+') {
+            let column = column.trim();
+            if column.is_empty() || !crate::rest::filters::is_safe_identifier(column) {
+                return Err(ApiError::parse_error(format!(
+                    "Invalid sort column '{}'",
+                    column
+                )));
+            }
+            keys.push(BranchSortKey {
+                column: column.to_string(),
+                desc: false,
+            });
+            continue;
+        }
+
+        if let Some((column, direction)) = part.split_once(':') {
+            let column = column.trim();
+            let direction = direction.trim();
+            if column.is_empty() || !crate::rest::filters::is_safe_identifier(column) {
+                return Err(ApiError::parse_error(format!(
+                    "Invalid sort column '{}'",
+                    column
+                )));
+            }
+            let desc = if direction.eq_ignore_ascii_case("desc") {
+                true
+            } else if direction.eq_ignore_ascii_case("asc") {
+                false
+            } else {
+                return Err(ApiError::parse_error(format!(
+                    "Invalid sort direction '{}'",
+                    direction
+                )));
+            };
+            keys.push(BranchSortKey {
+                column: column.to_string(),
+                desc,
+            });
+            continue;
+        }
+
+        if !crate::rest::filters::is_safe_identifier(part) {
+            return Err(ApiError::parse_error(format!(
+                "Invalid sort column '{}'",
+                part
+            )));
+        }
+        keys.push(BranchSortKey {
+            column: part.to_string(),
+            desc: false,
+        });
+    }
+
+    Ok(keys)
+}
+

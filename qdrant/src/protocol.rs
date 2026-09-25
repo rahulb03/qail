@@ -533,3 +533,136 @@ pub fn encode_conditions_to_filter(
         clauses.push(clause);
     }
 
+    // Use "should" for OR, "must" for AND
+    if is_or {
+        clauses.extend(
+            must_not_clauses
+                .into_iter()
+                .map(|clause| json!({ "must_not": [clause] })),
+        );
+        json!({ "should": clauses })
+    } else {
+        let mut filter = serde_json::Map::new();
+        filter.insert("must".to_string(), JsonValue::Array(clauses));
+        if !must_not_clauses.is_empty() {
+            filter.insert("must_not".to_string(), JsonValue::Array(must_not_clauses));
+        }
+        JsonValue::Object(filter)
+    }
+}
+
+fn normalize_filter_key(raw: &str) -> String {
+    raw.trim().trim_matches('"').trim().to_string()
+}
+
+fn point_id_value_to_json(value: &qail_core::ast::Value) -> Option<JsonValue> {
+    use qail_core::ast::Value;
+
+    match value {
+        Value::Int(id) if *id >= 0 => Some(json!(*id as u64)),
+        Value::String(id) if !id.trim().is_empty() => Some(json!(id)),
+        Value::Uuid(id) => Some(json!(id.to_string())),
+        _ => None,
+    }
+}
+
+fn point_id_values_to_json(value: &qail_core::ast::Value) -> Option<Vec<JsonValue>> {
+    let qail_core::ast::Value::Array(values) = value else {
+        return None;
+    };
+    if values.is_empty() {
+        return None;
+    }
+    values.iter().map(point_id_value_to_json).collect()
+}
+
+fn impossible_filter() -> JsonValue {
+    json!({
+        "must": [{
+            "key": "__qail_unrepresentable_filter__",
+            "range": { "gt": 1, "lt": 0 }
+        }]
+    })
+}
+
+fn values_to_json(values: &[qail_core::ast::Value]) -> Option<Vec<JsonValue>> {
+    if values.is_empty() {
+        return None;
+    }
+    if values.iter().all(|value| {
+        matches!(
+            value,
+            qail_core::ast::Value::String(_) | qail_core::ast::Value::Uuid(_)
+        )
+    }) || values
+        .iter()
+        .all(|value| matches!(value, qail_core::ast::Value::Int(_)))
+    {
+        return values.iter().map(value_to_json).collect();
+    }
+    None
+}
+
+/// Convert Value to JsonValue for filter match-any encoding.
+fn value_to_json(value: &qail_core::ast::Value) -> Option<JsonValue> {
+    use qail_core::ast::Value;
+    match value {
+        Value::String(s) => Some(json!(s)),
+        Value::Uuid(u) => Some(json!(u.to_string())),
+        Value::Int(n) => Some(json!(n)),
+        _ => None,
+    }
+}
+
+/// Decode search response from JSON.
+pub fn decode_search_response(data: &[u8]) -> QdrantResult<Vec<ScoredPoint>> {
+    let response: JsonValue = serde_json::from_slice(data)
+        .map_err(|e| crate::error::QdrantError::Decode(e.to_string()))?;
+
+    let results = response["result"]
+        .as_array()
+        .ok_or_else(|| crate::error::QdrantError::Decode("Missing 'result' array".to_string()))?;
+
+    results
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let id = item.get("id").and_then(parse_point_id).ok_or_else(|| {
+                crate::error::QdrantError::Decode(format!("Missing point id at result index {idx}"))
+            })?;
+            let score = item
+                .get("score")
+                .and_then(JsonValue::as_f64)
+                .filter(|score| score.is_finite())
+                .ok_or_else(|| {
+                    crate::error::QdrantError::Decode(format!(
+                        "Invalid score at result index {idx}"
+                    ))
+                })?;
+            let score = score as f32;
+            if !score.is_finite() {
+                return Err(crate::error::QdrantError::Decode(format!(
+                    "Invalid score at result index {idx}"
+                )));
+            }
+            let payload = match item.get("payload") {
+                Some(payload) => parse_payload_checked(payload, idx)?,
+                None => crate::point::Payload::new(),
+            };
+            let vector = decode_result_vector(item.get("vector"), idx)?;
+
+            Ok(ScoredPoint {
+                id,
+                score,
+                payload,
+                vector,
+            })
+        })
+        .collect()
+}
+
+fn decode_result_vector(
+    value: Option<&JsonValue>,
+    result_idx: usize,
+) -> QdrantResult<Option<Vec<f32>>> {
+    let Some(value) = value else {

@@ -512,3 +512,106 @@ mod tests {
         }
     }
 
+    fn payload_json() -> String {
+        serde_json::json!({
+            "trigger": "order_created",
+            "table": "orders",
+            "operation": "INSERT",
+            "data": {
+                "new": {"id": 1}
+            },
+            "timestamp": "2026-01-01T00:00:00Z"
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn parses_claimed_outbox_row() {
+        let row = row(&[
+            Some("evt_1"),
+            Some("order_created"),
+            Some("https://example.com/hook"),
+            Some(r#"{"x-api-key":"secret"}"#),
+            Some(&payload_json()),
+            Some("3"),
+            Some("1"),
+            Some("2026-01-01 00:00:00+00"),
+        ]);
+
+        let item = parse_claimed_outbox_row(&row).expect("row should parse");
+        assert_eq!(item.id, "evt_1");
+        assert_eq!(item.trigger_name, "order_created");
+        assert_eq!(item.retry_count, 3);
+        assert_eq!(item.attempts, 1);
+        assert_eq!(item.locked_at, "2026-01-01 00:00:00+00");
+        assert_eq!(
+            item.headers.get("x-api-key").map(String::as_str),
+            Some("secret")
+        );
+    }
+
+    #[test]
+    fn rejects_claimed_outbox_row_with_invalid_payload() {
+        let row = row(&[
+            Some("evt_bad"),
+            Some("order_created"),
+            Some("https://example.com/hook"),
+            Some("{}"),
+            Some("{bad-json"),
+            Some("3"),
+            Some("0"),
+            Some("2026-01-01 00:00:00+00"),
+        ]);
+
+        let err = parse_claimed_outbox_row(&row).expect_err("payload must be rejected");
+        assert_eq!(err.id, "evt_bad");
+        assert!(err.reason.contains("invalid payload JSON"));
+        assert_eq!(err.locked_at, "2026-01-01 00:00:00+00");
+    }
+
+    #[test]
+    fn rejects_claimed_outbox_row_with_invalid_headers() {
+        let row = row(&[
+            Some("evt_bad"),
+            Some("order_created"),
+            Some("https://example.com/hook"),
+            Some("[\"not\", \"headers\"]"),
+            Some(&payload_json()),
+            Some("3"),
+            Some("0"),
+            Some("2026-01-01 00:00:00+00"),
+        ]);
+
+        let err = parse_claimed_outbox_row(&row).expect_err("headers must be rejected");
+        assert_eq!(err.id, "evt_bad");
+        assert!(err.reason.contains("invalid headers JSON"));
+        assert_eq!(err.locked_at, "2026-01-01 00:00:00+00");
+    }
+
+    #[test]
+    fn rejects_claimed_outbox_row_with_reserved_headers() {
+        let row = row(&[
+            Some("evt_bad"),
+            Some("order_created"),
+            Some("https://example.com/hook"),
+            Some(r#"{"Content-Type":"text/plain"}"#),
+            Some(&payload_json()),
+            Some("3"),
+            Some("0"),
+            Some("2026-01-01 00:00:00+00"),
+        ]);
+
+        let err = parse_claimed_outbox_row(&row).expect_err("reserved headers must be rejected");
+        assert_eq!(err.id, "evt_bad");
+        assert!(err.reason.contains("invalid headers"));
+        assert!(err.reason.contains("reserved header"));
+        assert_eq!(err.locked_at, "2026-01-01 00:00:00+00");
+    }
+
+    #[test]
+    fn rejects_claimed_outbox_row_with_invalid_webhook_url() {
+        let row = row(&[
+            Some("evt_bad"),
+            Some("order_created"),
+            Some("http://127.0.0.1/hook"),
+            Some("{}"),
