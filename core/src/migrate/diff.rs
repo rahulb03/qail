@@ -3218,3 +3218,325 @@ table agents {
 
         let mut old = Schema::default();
         old.add_table(
+            Table::new("root_a").column(Column::new("id", ColumnType::Int).primary_key()),
+        );
+        old.add_table(
+            Table::new("root_b").column(Column::new("id", ColumnType::Int).primary_key()),
+        );
+        old.add_table(
+            Table::new("parent")
+                .column(Column::new("id", ColumnType::Int).primary_key())
+                .column(Column::new("root_a_id", ColumnType::Int).references("root_a", "id"))
+                .column(Column::new("root_b_id", ColumnType::Int).references("root_b", "id")),
+        );
+        old.add_table(
+            Table::new("child")
+                .column(Column::new("id", ColumnType::Int))
+                .column(Column::new("parent_id", ColumnType::Int).references("parent", "id")),
+        );
+
+        let mut new = Schema::default();
+        new.add_table(
+            Table::new("root_a").column(Column::new("id", ColumnType::Int).primary_key()),
+        );
+        new.add_table(
+            Table::new("root_b").column(Column::new("id", ColumnType::Int).primary_key()),
+        );
+
+        let cmds = diff_schemas_checked(&old, &new).expect("dropped tables should diff");
+        let child_drop_idx = cmds
+            .iter()
+            .position(|cmd| matches!(cmd.action, Action::Drop) && cmd.table == "child")
+            .expect("child drop should be present");
+        let parent_drop_idx = cmds
+            .iter()
+            .position(|cmd| matches!(cmd.action, Action::Drop) && cmd.table == "parent")
+            .expect("parent drop should be present");
+
+        assert!(
+            child_drop_idx < parent_drop_idx,
+            "child table must be dropped before referenced parent table"
+        );
+    }
+
+    #[test]
+    fn diff_new_table_preserves_column_check_constraint() {
+        use super::super::types::ColumnType;
+        use crate::transpiler::ToSql;
+
+        let old = Schema::default();
+        let mut new = Schema::default();
+        new.add_table(
+            Table::new("inventory").column(
+                Column::new("quantity", ColumnType::Int).not_null().check(
+                    CheckExpr::GreaterOrEqual {
+                        column: "quantity".to_string(),
+                        value: 0,
+                    },
+                ),
+            ),
+        );
+
+        let cmds =
+            diff_schemas_checked(&old, &new).expect("new table with checked column should diff");
+        let make_cmd = cmds
+            .iter()
+            .find(|cmd| matches!(cmd.action, Action::Make) && cmd.table == "inventory")
+            .expect("create-table command should be present");
+
+        let Expr::Def { constraints, .. } = &make_cmd.columns[0] else {
+            panic!("expected quantity column definition");
+        };
+        assert!(constraints.iter().any(|constraint| {
+            matches!(
+                constraint,
+                Constraint::Check(vals) if vals.len() == 1 && vals[0] == "quantity >= 0"
+            )
+        }));
+
+        let sql = make_cmd.to_sql();
+        assert!(
+            sql.contains("CHECK (quantity >= 0)"),
+            "create-table SQL should preserve CHECK constraint, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn diff_new_partial_unique_index_preserves_predicate() {
+        use super::super::types::ColumnType;
+        use crate::transpiler::ToSql;
+
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("users")
+                .column(Column::new("email", ColumnType::Text))
+                .column(Column::new("deleted_at", ColumnType::Text)),
+        );
+
+        let mut new = old.clone();
+        new.add_index(
+            Index::new("idx_users_email_active", "users", vec!["email".to_string()])
+                .unique()
+                .partial(CheckExpr::Sql("deleted_at IS NULL".to_string())),
+        );
+
+        let cmds = diff_schemas_checked(&old, &new).expect("new partial index should diff");
+        let index_cmd = cmds
+            .iter()
+            .find(|cmd| matches!(cmd.action, Action::Index))
+            .expect("index command should be present");
+        let index_def = index_cmd
+            .index_def
+            .as_ref()
+            .expect("index command should carry index definition");
+
+        assert!(index_def.unique);
+        assert_eq!(index_def.index_type.as_deref(), Some("btree"));
+        assert_eq!(
+            index_def.where_clause.as_deref(),
+            Some("deleted_at IS NULL")
+        );
+
+        let sql = index_cmd.to_sql();
+        assert!(
+            sql.contains("WHERE deleted_at IS NULL"),
+            "index SQL should preserve partial predicate, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn diff_new_covering_concurrent_index_preserves_options() {
+        use super::super::types::ColumnType;
+        use crate::transpiler::ToSql;
+
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("users")
+                .column(Column::new("email", ColumnType::Text))
+                .column(Column::new("name", ColumnType::Text))
+                .column(Column::new("created_at", ColumnType::Timestamp)),
+        );
+
+        let mut new = old.clone();
+        new.add_index(
+            Index::new("idx_users_email_cover", "users", vec!["email".to_string()])
+                .include(vec!["name".to_string(), "created_at".to_string()])
+                .concurrently(),
+        );
+
+        let cmds =
+            diff_schemas_checked(&old, &new).expect("new covering concurrent index should diff");
+        let index_cmd = cmds
+            .iter()
+            .find(|cmd| matches!(cmd.action, Action::Index))
+            .expect("index command should be present");
+        let index_def = index_cmd
+            .index_def
+            .as_ref()
+            .expect("index command should carry index definition");
+
+        assert!(index_def.concurrently);
+        assert_eq!(
+            index_def.include,
+            vec!["name".to_string(), "created_at".to_string()]
+        );
+
+        let sql = index_cmd.to_sql();
+        assert!(
+            sql.contains("CREATE INDEX CONCURRENTLY idx_users_email_cover"),
+            "index SQL should preserve CONCURRENTLY, got: {sql}"
+        );
+        assert!(
+            sql.contains("INCLUDE (name, created_at)"),
+            "index SQL should preserve INCLUDE columns, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_diff_rename_with_hint() {
+        use super::super::types::ColumnType;
+        let mut old = Schema::default();
+        old.add_table(Table::new("users").column(Column::new("username", ColumnType::Text)));
+
+        let mut new = Schema::default();
+        new.add_table(Table::new("users").column(Column::new("name", ColumnType::Text)));
+        new.add_hint(MigrationHint::Rename {
+            from: "users.username".into(),
+            to: "users.name".into(),
+        });
+
+        let cmds = diff_schemas(&old, &new);
+        // Should have rename, NOT drop + add
+        assert!(cmds.iter().any(|c| matches!(c.action, Action::Mod)));
+        assert!(!cmds.iter().any(|c| matches!(c.action, Action::AlterDrop)));
+    }
+
+    #[test]
+    fn rename_hint_does_not_suppress_same_named_add_column_in_other_table() {
+        use super::super::types::ColumnType;
+
+        let mut old = Schema::default();
+        old.add_table(Table::new("users").column(Column::new("username", ColumnType::Text)));
+        old.add_table(Table::new("profiles").column(Column::new("id", ColumnType::Int)));
+
+        let mut new = Schema::default();
+        new.add_table(Table::new("users").column(Column::new("name", ColumnType::Text)));
+        new.add_table(
+            Table::new("profiles")
+                .column(Column::new("id", ColumnType::Int))
+                .column(Column::new("name", ColumnType::Text)),
+        );
+        new.add_hint(MigrationHint::Rename {
+            from: "users.username".into(),
+            to: "users.name".into(),
+        });
+
+        let cmds = diff_schemas_checked(&old, &new).expect("schema should diff");
+
+        assert!(cmds.iter().any(|cmd| {
+            matches!(cmd.action, Action::Alter)
+                && cmd.table == "profiles"
+                && matches!(
+                    cmd.columns.first(),
+                    Some(Expr::Def { name, .. }) if name == "name"
+                )
+        }));
+    }
+
+    #[test]
+    fn rename_hint_does_not_suppress_same_named_drop_column_in_other_table() {
+        use super::super::types::ColumnType;
+
+        let mut old = Schema::default();
+        old.add_table(Table::new("users").column(Column::new("username", ColumnType::Text)));
+        old.add_table(
+            Table::new("profiles")
+                .column(Column::new("id", ColumnType::Int))
+                .column(Column::new("username", ColumnType::Text)),
+        );
+
+        let mut new = Schema::default();
+        new.add_table(Table::new("users").column(Column::new("name", ColumnType::Text)));
+        new.add_table(Table::new("profiles").column(Column::new("id", ColumnType::Int)));
+        new.add_hint(MigrationHint::Rename {
+            from: "users.username".into(),
+            to: "users.name".into(),
+        });
+
+        let cmds = diff_schemas_checked(&old, &new).expect("schema should diff");
+
+        assert!(cmds.iter().any(|cmd| {
+            matches!(cmd.action, Action::AlterDrop)
+                && cmd.table == "profiles"
+                && matches!(
+                    cmd.columns.first(),
+                    Some(Expr::Named(name)) if name == "username"
+                )
+        }));
+    }
+
+    /// Regression test: FK parent tables must be created before child tables
+    #[test]
+    fn test_fk_ordering_parent_before_child() {
+        use super::super::types::ColumnType;
+
+        let old = Schema::default();
+
+        let mut new = Schema::default();
+        // Child table with FK to parent
+        new.add_table(
+            Table::new("child")
+                .column(Column::new("id", ColumnType::Serial).primary_key())
+                .column(Column::new("parent_id", ColumnType::Int).references("parent", "id")),
+        );
+        // Parent table (no FK)
+        new.add_table(
+            Table::new("parent")
+                .column(Column::new("id", ColumnType::Serial).primary_key())
+                .column(Column::new("name", ColumnType::Text)),
+        );
+
+        let cmds = diff_schemas(&old, &new);
+
+        // Should have 2 CREATE TABLE commands
+        let make_cmds: Vec<_> = cmds
+            .iter()
+            .filter(|c| matches!(c.action, Action::Make))
+            .collect();
+        assert_eq!(make_cmds.len(), 2);
+
+        // Parent (0 FKs) should come BEFORE child (1 FK)
+        let parent_idx = make_cmds.iter().position(|c| c.table == "parent").unwrap();
+        let child_idx = make_cmds.iter().position(|c| c.table == "child").unwrap();
+        assert!(
+            parent_idx < child_idx,
+            "parent table should be created before child with FK"
+        );
+    }
+
+    /// Regression test: Multiple FK dependencies should be sorted correctly
+    #[test]
+    fn test_fk_ordering_multiple_dependencies() {
+        use super::super::types::ColumnType;
+
+        let old = Schema::default();
+
+        let mut new = Schema::default();
+        // Table with 2 FKs (should be last)
+        new.add_table(
+            Table::new("order_items")
+                .column(Column::new("id", ColumnType::Serial).primary_key())
+                .column(Column::new("order_id", ColumnType::Int).references("orders", "id"))
+                .column(Column::new("product_id", ColumnType::Int).references("products", "id")),
+        );
+        // Table with 1 FK (should be middle)
+        new.add_table(
+            Table::new("orders")
+                .column(Column::new("id", ColumnType::Serial).primary_key())
+                .column(Column::new("user_id", ColumnType::Int).references("users", "id")),
+        );
+        // Table with 0 FKs (should be first)
+        new.add_table(
+            Table::new("users").column(Column::new("id", ColumnType::Serial).primary_key()),
+        );
+        new.add_table(
