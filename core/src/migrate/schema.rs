@@ -2747,3 +2747,396 @@ pub fn to_qail_string(schema: &Schema) -> String {
             ""
         };
         let cols = if !idx.expressions.is_empty() {
+            idx.expressions.join(", ")
+        } else {
+            idx.columns.join(", ")
+        };
+        let mut line = format!(
+            "{}index {}{} on {}",
+            unique, concurrently, idx.name, idx.table
+        );
+        if idx.method != IndexMethod::BTree {
+            line.push_str(" using ");
+            line.push_str(index_method_str(&idx.method));
+        }
+        line.push_str(" (");
+        line.push_str(&cols);
+        line.push(')');
+        if !idx.include.is_empty() {
+            line.push_str(" include (");
+            line.push_str(&idx.include.join(", "));
+            line.push(')');
+        }
+        if idx.nulls_not_distinct {
+            line.push_str(" nulls_not_distinct");
+        }
+        if !idx.storage_params.is_empty() {
+            line.push_str(" with (");
+            line.push_str(&idx.storage_params.join(", "));
+            line.push(')');
+        }
+        if let Some(where_clause) = &idx.where_clause {
+            line.push_str(" where ");
+            line.push_str(&check_expr_str(where_clause));
+        }
+        output.push_str(&line);
+        output.push('\n');
+    }
+
+    for hint in &schema.migrations {
+        match hint {
+            MigrationHint::Rename { from, to } => {
+                output.push_str(&format!("rename {} -> {}\n", from, to));
+            }
+            MigrationHint::Transform { expression, target } => {
+                output.push_str(&format!("transform {} -> {}\n", expression, target));
+            }
+            MigrationHint::Drop { target, confirmed } => {
+                let confirm = if *confirmed { " confirm" } else { "" };
+                output.push_str(&format!("drop {}{}\n", target, confirm));
+            }
+        }
+    }
+
+    // Views
+    for view in &schema.views {
+        let prefix = if view.materialized {
+            "materialized view"
+        } else {
+            "view"
+        };
+        let body = dollar_quote_qail_body(&view.query);
+        let mut modifier = String::new();
+        if view.security_invoker {
+            modifier.push_str(" security_invoker");
+        }
+        if view.security_barrier {
+            modifier.push_str(" security_barrier");
+        }
+        match view.check_option {
+            Some(ViewCheckOption::Local) => modifier.push_str(" check_option local"),
+            Some(ViewCheckOption::Cascaded) => modifier.push_str(" check_option cascaded"),
+            None => {}
+        }
+        output.push_str(&format!(
+            "{} {}{} {}\n\n",
+            prefix, view.name, modifier, body
+        ));
+    }
+
+    // Functions
+    for func in &schema.functions {
+        let args = func.args.join(", ");
+        let volatility = func
+            .volatility
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| format!(" {}", v))
+            .unwrap_or_default();
+        let options = function_options_qail(&func.options);
+        let body = dollar_quote_qail_body(&func.body);
+        output.push_str(&format!(
+            "function {}({}) returns {} language {}{}{} {}\n\n",
+            func.name, args, func.returns, func.language, volatility, options, body
+        ));
+    }
+
+    // Triggers
+    for trigger in &schema.triggers {
+        let mut events = Vec::new();
+        for evt in &trigger.events {
+            if evt.eq_ignore_ascii_case("UPDATE") && !trigger.update_columns.is_empty() {
+                events.push(format!("UPDATE OF {}", trigger.update_columns.join(", ")));
+            } else {
+                events.push(evt.clone());
+            }
+        }
+        let mut clauses = String::new();
+        if !trigger.for_each_row {
+            clauses.push_str(" for_each_statement");
+        }
+        if let Some(old_table) = &trigger.old_table {
+            clauses.push_str(&format!(" old_table {}", old_table));
+        }
+        if let Some(new_table) = &trigger.new_table {
+            clauses.push_str(&format!(" new_table {}", new_table));
+        }
+        let when = trigger
+            .condition
+            .as_deref()
+            .map(|condition| format!(" when ({})", condition))
+            .unwrap_or_default();
+        let call = if trigger.execute_args.is_empty() {
+            trigger.execute_function.clone()
+        } else {
+            format!(
+                "{}({})",
+                trigger.execute_function,
+                trigger.execute_args_literal()
+            )
+        };
+        output.push_str(&format!(
+            "trigger {} on {} {} {}{} execute {}{}\n",
+            trigger.name,
+            trigger.table,
+            trigger.timing.to_lowercase(),
+            events.join(" or ").to_lowercase(),
+            clauses,
+            call,
+            when
+        ));
+    }
+    if !schema.triggers.is_empty() {
+        output.push('\n');
+    }
+
+    // Policies
+    for policy in &schema.policies {
+        let cmd = match policy.target {
+            PolicyTarget::All => "all",
+            PolicyTarget::Select => "select",
+            PolicyTarget::Insert => "insert",
+            PolicyTarget::Update => "update",
+            PolicyTarget::Delete => "delete",
+        };
+        let perm = match policy.permissiveness {
+            PolicyPermissiveness::Permissive => "",
+            PolicyPermissiveness::Restrictive => " restrictive",
+        };
+        let roles = policy.roles();
+        let role_str = if roles.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " to {}",
+                roles
+                    .iter()
+                    .map(|role| format_policy_role(role))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        output.push_str(&format!(
+            "policy {} on {} for {}{}{}",
+            policy.name, policy.table, cmd, role_str, perm
+        ));
+        if let Some(ref using) = policy.using {
+            output.push_str(&format!("\n  using $$ {} $$", using));
+        }
+        if let Some(ref wc) = policy.with_check {
+            output.push_str(&format!("\n  with_check $$ {} $$", wc));
+        }
+        output.push_str("\n\n");
+    }
+
+    // Grants
+    for grant in &schema.grants {
+        let privs: Vec<String> = grant
+            .privileges
+            .iter()
+            .map(|p| p.to_string().to_lowercase())
+            .collect();
+        match grant.action {
+            GrantAction::Grant => {
+                output.push_str(&format!(
+                    "grant {} on {} to {}\n",
+                    privs.join(", "),
+                    grant.on_object,
+                    grant.to_role
+                ));
+            }
+            GrantAction::Revoke => {
+                output.push_str(&format!(
+                    "revoke {} on {} from {}\n",
+                    privs.join(", "),
+                    grant.on_object,
+                    grant.to_role
+                ));
+            }
+        }
+    }
+    if !schema.grants.is_empty() {
+        output.push('\n');
+    }
+
+    // Comments last (tables must exist first)
+    for comment in &schema.comments {
+        let text = quote_qail_string(&comment.text);
+        match &comment.target {
+            CommentTarget::Table(t) => {
+                output.push_str(&format!("comment on {} {}\n", t, text));
+            }
+            CommentTarget::Column { table, column } => {
+                output.push_str(&format!("comment on {}.{} {}\n", table, column, text));
+            }
+            CommentTarget::Raw(target) => {
+                output.push_str(&format!("comment on {} {}\n", target, text));
+            }
+        }
+    }
+
+    output
+}
+
+/// `.qail` FK column list; a temporal FK marks its last column `period col`.
+fn fk_columns_qail(columns: &[String], period: bool) -> String {
+    match columns.split_last() {
+        Some((last, leading)) if period => leading
+            .iter()
+            .map(|column| format!("{column}, "))
+            .chain(std::iter::once(format!("period {last}")))
+            .collect(),
+        _ => columns.join(", "),
+    }
+}
+
+fn quote_qail_string(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+/// `(start 100 increment 5 ...)` for identity options, or empty when unset.
+fn identity_options_qail(options: &crate::ast::IdentityOptions) -> String {
+    let mut parts = Vec::new();
+    if let Some(v) = options.start {
+        parts.push(format!("start {v}"));
+    }
+    if let Some(v) = options.increment {
+        parts.push(format!("increment {v}"));
+    }
+    if let Some(v) = options.min_value {
+        parts.push(format!("minvalue {v}"));
+    }
+    if let Some(v) = options.max_value {
+        parts.push(format!("maxvalue {v}"));
+    }
+    if let Some(v) = options.cache {
+        parts.push(format!("cache {v}"));
+    }
+    if options.cycle {
+        parts.push("cycle".to_string());
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("({})", parts.join(" "))
+    }
+}
+
+/// Function header options after volatility (leading space included).
+fn function_options_qail(options: &crate::ast::FunctionOptions) -> String {
+    let mut out = String::new();
+    if options.strict {
+        out.push_str(" strict");
+    }
+    if options.security_definer {
+        out.push_str(" security_definer");
+    }
+    if options.leakproof {
+        out.push_str(" leakproof");
+    }
+    if let Some(parallel) = &options.parallel {
+        out.push_str(&format!(" parallel {}", parallel.to_ascii_lowercase()));
+    }
+    if let Some(cost) = &options.cost {
+        out.push_str(&format!(" cost {cost}"));
+    }
+    if let Some(rows) = &options.rows {
+        out.push_str(&format!(" rows {rows}"));
+    }
+    for setting in &options.config {
+        out.push_str(&format!(" set {}", quote_qail_string(setting)));
+    }
+    out
+}
+
+/// Convert a Schema to a list of Qail commands (CREATE TABLE, CREATE INDEX).
+/// Used by shadow migration to apply the base schema before applying diffs.
+pub fn schema_to_commands(schema: &Schema) -> Vec<crate::ast::Qail> {
+    use crate::ast::{Action, Constraint, Expr, IndexDef, Qail};
+
+    let mut cmds = Vec::new();
+
+    // Topologically sort tables by FK dependencies:
+    // referenced targets must be created before dependent tables.
+    let mut indegree: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut reverse_adj: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+
+    for name in schema.tables.keys() {
+        indegree.insert(name.clone(), 0);
+    }
+
+    for table in schema.tables.values() {
+        let mut deps = std::collections::HashSet::new();
+        for col in &table.columns {
+            if let Some(fk) = &col.foreign_key
+                && fk.table != table.name
+                && schema.tables.contains_key(&fk.table)
+            {
+                deps.insert(fk.table.clone());
+            }
+        }
+        for fk in &table.multi_column_fks {
+            if fk.ref_table != table.name && schema.tables.contains_key(&fk.ref_table) {
+                deps.insert(fk.ref_table.clone());
+            }
+        }
+
+        indegree.insert(table.name.clone(), deps.len());
+        for dep in deps {
+            reverse_adj.entry(dep).or_default().push(table.name.clone());
+        }
+    }
+
+    let mut ready = std::collections::BTreeSet::new();
+    for (name, deg) in &indegree {
+        if *deg == 0 {
+            ready.insert(name.clone());
+        }
+    }
+
+    let mut ordered_names: Vec<String> = Vec::with_capacity(schema.tables.len());
+    while let Some(next) = ready.pop_first() {
+        ordered_names.push(next.clone());
+        if let Some(dependents) = reverse_adj.get(&next) {
+            for dep_name in dependents {
+                if let Some(d) = indegree.get_mut(dep_name)
+                    && *d > 0
+                {
+                    *d -= 1;
+                    if *d == 0 {
+                        ready.insert(dep_name.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // If there is an FK cycle, append remaining names in lexical order
+    // so output is deterministic (runtime may still reject unresolved cycle).
+    if ordered_names.len() < schema.tables.len() {
+        let mut leftovers: Vec<String> = schema
+            .tables
+            .keys()
+            .filter(|name| !ordered_names.contains(*name))
+            .cloned()
+            .collect();
+        leftovers.sort();
+        ordered_names.extend(leftovers);
+    }
+
+    for table_name in ordered_names {
+        let table = &schema.tables[&table_name];
+        // Build columns using Expr::Def exactly like diff.rs does
+        let columns: Vec<Expr> = table
+            .columns
+            .iter()
+            .map(|col| {
+                let mut constraints = Vec::new();
+
+                if col.primary_key {
+                    constraints.push(Constraint::PrimaryKey);
+                }
+                if col.nullable {
+                    constraints.push(Constraint::Nullable);
+                }

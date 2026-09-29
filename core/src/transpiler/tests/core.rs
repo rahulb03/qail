@@ -568,3 +568,117 @@ fn test_right_join() {
     use crate::ast::*;
     let mut cmd = Qail::get("users");
     cmd.joins.push(Join {
+        table: "posts".to_string(),
+        kind: JoinKind::Right,
+        on: None,
+        on_true: false,
+    });
+    let sql = cmd.to_sql();
+    assert!(sql.contains("RIGHT JOIN"));
+}
+
+#[test]
+fn test_distinct() {
+    use crate::ast::*;
+    let mut cmd = Qail::get("users");
+    cmd.distinct = true;
+    cmd.columns.push(Expr::Named("role".to_string()));
+    let sql = cmd.to_sql();
+    assert!(sql.contains("SELECT DISTINCT"));
+    assert!(sql.contains("role"));
+}
+
+#[test]
+fn test_transactions() {
+    use crate::ast::{Action, Qail};
+    let mut cmd = Qail::get("users");
+    cmd.action = Action::TxnStart;
+    assert!(cmd.to_sql().contains("BEGIN"));
+
+    cmd.action = Action::TxnCommit;
+    assert!(cmd.to_sql().contains("COMMIT"));
+
+    cmd.action = Action::TxnRollback;
+    assert!(cmd.to_sql().contains("ROLLBACK"));
+}
+
+#[test]
+fn test_parameterized_sql() {
+    use crate::transpiler::ToSqlParameterized;
+
+    // Test with named parameters (current implementation supports this)
+    let cmd = parse("get users fields * where name = :name and age = :age").unwrap();
+    let result = cmd.to_sql_parameterized();
+
+    // SQL should have positional placeholders, not named params
+    assert!(
+        result.sql.contains("$1"),
+        "SQL should have $1 placeholder: {}",
+        result.sql
+    );
+    assert!(
+        result.sql.contains("$2"),
+        "SQL should have $2 placeholder: {}",
+        result.sql
+    );
+    assert!(
+        !result.sql.contains(":name"),
+        "SQL should NOT contain ':name': {}",
+        result.sql
+    );
+    assert!(
+        !result.sql.contains(":age"),
+        "SQL should NOT contain ':age': {}",
+        result.sql
+    );
+
+    // Named params should be extracted in order
+    assert_eq!(result.named_params.len(), 2);
+    assert_eq!(result.named_params[0], "name");
+    assert_eq!(result.named_params[1], "age");
+}
+
+#[test]
+fn test_parameterized_sql_ignores_param_markers_inside_literals() {
+    use crate::transpiler::ToSqlParameterized;
+
+    let cmd =
+        parse("get messages fields * where body = \":not_a_param\" and owner = :owner").unwrap();
+
+    let result = cmd.to_sql_parameterized();
+
+    assert!(
+        result.sql.contains("':not_a_param'"),
+        "SQL literal should remain intact: {}",
+        result.sql
+    );
+    assert!(
+        result.sql.contains("$1"),
+        "named param outside the literal should still be replaced: {}",
+        result.sql
+    );
+    assert_eq!(result.named_params, vec!["owner"]);
+}
+
+#[test]
+fn test_non_finite_float_preview_never_renders_an_identifier() {
+    use crate::ast::{Operator, Qail, Value};
+
+    // `inf` / `NaN` unquoted are column references to PostgreSQL; the native
+    // encoder rejects these values, so the preview must not run either.
+    for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        let sql = Qail::get("readings")
+            .filter("x", Operator::Eq, Value::Float(value))
+            .to_sql();
+        assert_eq!(
+            sql,
+            format!(
+                "SELECT * FROM readings WHERE x = (/* ERROR: float value must be finite, got {value} */)"
+            )
+        );
+    }
+    let finite = Qail::get("readings")
+        .filter("x", Operator::Eq, Value::Float(1.5))
+        .to_sql();
+    assert_eq!(finite, "SELECT * FROM readings WHERE x = 1.5");
+}

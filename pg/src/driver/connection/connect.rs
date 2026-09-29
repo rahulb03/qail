@@ -838,3 +838,123 @@ impl PgConnection {
             replication_stream_active: false,
             replication_mode_enabled,
             last_replication_wal_end: None,
+            io_desynced: false,
+            pending_statement_closes: Vec::new(),
+            draining_statement_closes: false,
+        };
+
+        conn.send(FrontendMessage::Startup {
+            user: user.to_string(),
+            database: database.to_string(),
+            protocol_version: protocol_version_from_minor(protocol_minor),
+            startup_params,
+        })
+        .await?;
+
+        conn.handle_startup(user, password, auth_settings, gss_token_provider)
+            .await?;
+
+        Ok(conn)
+    }
+
+    /// Connect with mutual TLS (client certificate authentication).
+    /// # Arguments
+    /// * `host` - PostgreSQL server hostname
+    /// * `port` - PostgreSQL server port
+    /// * `user` - Database user
+    /// * `database` - Database name
+    /// * `config` - TLS configuration with client cert/key
+    /// # Example
+    /// ```ignore
+    /// let config = TlsConfig {
+    ///     client_cert_pem: include_bytes!("client.crt").to_vec(),
+    ///     client_key_pem: include_bytes!("client.key").to_vec(),
+    ///     ca_cert_pem: Some(include_bytes!("ca.crt").to_vec()),
+    /// };
+    /// let conn = PgConnection::connect_mtls("localhost", 5432, "user", "db", config).await?;
+    /// ```
+    pub async fn connect_mtls(
+        host: &str,
+        port: u16,
+        user: &str,
+        database: &str,
+        config: TlsConfig,
+    ) -> PgResult<Self> {
+        Self::connect_mtls_with_password_and_auth(
+            host,
+            port,
+            user,
+            database,
+            None,
+            config,
+            AuthSettings::default(),
+        )
+        .await
+    }
+
+    /// Connect with mutual TLS and optional password fallback.
+    pub async fn connect_mtls_with_password_and_auth(
+        host: &str,
+        port: u16,
+        user: &str,
+        database: &str,
+        password: Option<&str>,
+        config: TlsConfig,
+        auth_settings: AuthSettings,
+    ) -> PgResult<Self> {
+        Self::connect_mtls_with_password_and_auth_and_gss(
+            ConnectParams {
+                host,
+                port,
+                user,
+                database,
+                password,
+                auth_settings,
+                gss_token_provider: None,
+                io_uring: false,
+                protocol_minor: Self::default_protocol_minor(),
+                startup_params: Vec::new(),
+            },
+            config,
+        )
+        .await
+    }
+
+    async fn connect_mtls_with_password_and_auth_and_gss(
+        params: ConnectParams<'_>,
+        config: TlsConfig,
+    ) -> PgResult<Self> {
+        let first =
+            Self::connect_mtls_with_password_and_auth_and_gss_once(params.clone(), config.clone())
+                .await;
+        if let Err(err) = &first
+            && params.protocol_minor > 0
+            && is_explicit_protocol_version_rejection(err)
+        {
+            let mut downgraded = params;
+            downgraded.protocol_minor = (PROTOCOL_VERSION_3_0 & 0xFFFF) as u16;
+            return Self::connect_mtls_with_password_and_auth_and_gss_once(downgraded, config)
+                .await;
+        }
+        first
+    }
+
+    async fn connect_mtls_with_password_and_auth_and_gss_once(
+        params: ConnectParams<'_>,
+        config: TlsConfig,
+    ) -> PgResult<Self> {
+        let connect_started = Instant::now();
+        record_connect_attempt(CONNECT_TRANSPORT_MTLS, CONNECT_BACKEND_TOKIO);
+        let result = tokio::time::timeout(
+            DEFAULT_CONNECT_TIMEOUT,
+            Self::connect_mtls_inner(params, config),
+        )
+        .await
+        .map_err(|_| {
+            PgError::Connection(format!(
+                "mTLS connection timeout after {:?}",
+                DEFAULT_CONNECT_TIMEOUT
+            ))
+        })?;
+        record_connect_result(
+            CONNECT_TRANSPORT_MTLS,
