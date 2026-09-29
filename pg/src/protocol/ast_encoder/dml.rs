@@ -1891,3 +1891,213 @@ fn encode_insert_scoped(
         buf.extend_from_slice(b")");
     }
 
+    if let Some(overriding) = &cmd.overriding {
+        match overriding {
+            OverridingKind::SystemValue => buf.extend_from_slice(b" OVERRIDING SYSTEM VALUE"),
+            OverridingKind::UserValue => buf.extend_from_slice(b" OVERRIDING USER VALUE"),
+        }
+    }
+
+    // INSERT ... SELECT source query takes the place of VALUES.
+    if cmd.default_values {
+        buf.extend_from_slice(b" DEFAULT VALUES");
+    } else if let Some(source_query) = &cmd.source_query {
+        buf.extend_from_slice(b" ");
+        encode_select(source_query, buf, params)?;
+    } else {
+        buf.extend_from_slice(b" VALUES (");
+        for (i, cond) in insert_values(cmd).iter().enumerate() {
+            if i > 0 {
+                buf.extend_from_slice(b", ");
+            }
+            encode_value(&cond.value, buf, params)?;
+        }
+        buf.extend_from_slice(b")");
+    }
+
+    // ON CONFLICT clause (UPSERT support)
+    if let Some(ref on_conflict) = cmd.on_conflict {
+        use qail_core::ast::ConflictAction;
+
+        buf.extend_from_slice(b" ON CONFLICT ");
+
+        // Conflict target: named constraint, inferred columns, or none
+        if let Some(constraint) = &on_conflict.constraint {
+            buf.extend_from_slice(b"ON CONSTRAINT ");
+            push_identifier_ref(buf, constraint, false);
+            buf.extend_from_slice(b" ");
+        } else if !on_conflict.columns.is_empty() {
+            buf.extend_from_slice(b"(");
+            for (i, col) in on_conflict.columns.iter().enumerate() {
+                if i > 0 {
+                    buf.extend_from_slice(b", ");
+                }
+                push_identifier_ref(buf, col, false);
+            }
+            buf.extend_from_slice(b") ");
+        }
+
+        // Conflict action
+        match &on_conflict.action {
+            ConflictAction::DoNothing => {
+                buf.extend_from_slice(b"DO NOTHING");
+            }
+            ConflictAction::DoUpdate { assignments } => {
+                buf.extend_from_slice(b"DO UPDATE SET ");
+                for (i, (col, expr)) in assignments.iter().enumerate() {
+                    if i > 0 {
+                        buf.extend_from_slice(b", ");
+                    }
+                    push_identifier_ref(buf, col, false);
+                    buf.extend_from_slice(b" = ");
+                    encode_ref_expr(expr, buf, Some(params))?;
+                }
+                encode_where(cmd, buf, params)?;
+                if !on_conflict.where_conditions.is_empty() {
+                    // Conflict guards (including injected tenant scope) must also
+                    // restrict the existing row when command filters are present.
+                    let has_filters = cmd
+                        .cages
+                        .iter()
+                        .any(|cage| cage.kind == CageKind::Filter && !cage.conditions.is_empty());
+                    buf.extend_from_slice(if has_filters { b" AND " } else { b" WHERE " });
+                    encode_conditions(&on_conflict.where_conditions, buf, params)?;
+                }
+            }
+        }
+    }
+
+    encode_returning(cmd, buf, params)
+}
+
+/// RETURNING contract shared by INSERT, UPDATE, DELETE and MERGE (and the
+/// transpiler): `None` and `Some(empty)` emit no clause; `[Expr::Star]` is
+/// `RETURNING *`. Output expressions share the statement's `$N` numbering.
+fn encode_returning(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    if let Some(ret_cols) = &cmd.returning
+        && !ret_cols.is_empty()
+    {
+        buf.extend_from_slice(b" RETURNING ");
+        // PG 18 `RETURNING WITH (OLD AS o, NEW AS n)` precedes the items.
+        encode_returning_aliases(cmd, buf);
+        encode_columns_with_params(ret_cols, buf, Some(params))?;
+    }
+    Ok(())
+}
+
+/// Encode an UPDATE statement.
+///
+/// # Arguments
+///
+/// * `cmd` — Qail AST command with `Action::Set`.
+/// * `buf` — Output buffer to append the SQL bytes to.
+/// * `params` — Accumulator for parameterized bind values.
+pub fn encode_update(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    encode_update_scoped(cmd, buf, params, WithScope::TopLevel)
+}
+
+fn encode_update_scoped(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+    with_scope: WithScope,
+) -> Result<(), crate::protocol::EncodeError> {
+    validate_dml_command(cmd, &cmd.columns)?;
+    validate_update_shape(cmd)?;
+
+    encode_cte_prefix_scoped(cmd, buf, params, with_scope)?;
+    buf.extend_from_slice(b"UPDATE ");
+    if cmd.only_table {
+        buf.extend_from_slice(b"ONLY ");
+    }
+    push_table_ref(buf, &cmd.table);
+    buf.extend_from_slice(b" SET ");
+
+    // SET clause: explicit columns pair with positional values, else each
+    // named payload condition assigns its own column (shared with the
+    // transpiler via qail_core::ast::write_payload). A target may be a
+    // `col[1]` / `col.field` chain, validated by validate_update_shape.
+    for (i, (col, cond)) in update_assignments(cmd).into_iter().enumerate() {
+        if i > 0 {
+            buf.extend_from_slice(b", ");
+        }
+        encode_update_target(col, buf);
+        buf.extend_from_slice(b" = ");
+        encode_value(&cond.value, buf, params)?;
+    }
+
+    if !cmd.from_tables.is_empty() {
+        buf.extend_from_slice(b" FROM ");
+        for (i, table) in cmd.from_tables.iter().enumerate() {
+            if i > 0 {
+                buf.extend_from_slice(b", ");
+            }
+            push_table_ref(buf, table);
+        }
+    }
+
+    // WHERE (supports AND + OR filter cages)
+    encode_where(cmd, buf, params)?;
+
+    encode_returning(cmd, buf, params)
+}
+
+/// Encode a DELETE statement.
+///
+/// # Arguments
+///
+/// * `cmd` — Qail AST command with `Action::Del`.
+/// * `buf` — Output buffer to append the SQL bytes to.
+/// * `params` — Accumulator for parameterized bind values.
+pub fn encode_delete(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    encode_delete_scoped(cmd, buf, params, WithScope::TopLevel)
+}
+
+fn encode_delete_scoped(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+    with_scope: WithScope,
+) -> Result<(), crate::protocol::EncodeError> {
+    validate_dml_command(cmd, &cmd.columns)?;
+
+    encode_cte_prefix_scoped(cmd, buf, params, with_scope)?;
+    buf.extend_from_slice(b"DELETE FROM ");
+    if cmd.only_table {
+        buf.extend_from_slice(b"ONLY ");
+    }
+    push_table_ref(buf, &cmd.table);
+
+    if !cmd.using_tables.is_empty() {
+        buf.extend_from_slice(b" USING ");
+        for (i, table) in cmd.using_tables.iter().enumerate() {
+            if i > 0 {
+                buf.extend_from_slice(b", ");
+            }
+            push_table_ref(buf, table);
+        }
+    }
+
+    // WHERE (supports AND + OR filter cages)
+    encode_where(cmd, buf, params)?;
+
+    encode_returning(cmd, buf, params)
+}
+
+/// Encode a PostgreSQL MERGE statement.
+pub fn encode_merge(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,

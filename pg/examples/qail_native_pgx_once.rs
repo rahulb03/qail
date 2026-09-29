@@ -986,3 +986,127 @@ async fn run_single_iteration_encoded(
 }
 
 async fn run_pipeline_iteration(
+    conn: &mut PgConnection,
+    stmt: &qail_pg::driver::PreparedStatement,
+    params_batch: &[Vec<Option<Vec<u8>>>],
+    result_mode: ResultMode,
+) -> Result<BatchStats, Box<dyn std::error::Error>> {
+    let mut stats = BatchStats {
+        completed: params_batch.len(),
+        ..BatchStats::default()
+    };
+
+    let completed = match result_mode {
+        ResultMode::ScalarInt => {
+            conn.pipeline_execute_prepared_visit_first_column_bytes(stmt, params_batch, |value| {
+                consume_scalar_value(value, &mut stats);
+                Ok(())
+            })
+            .await?
+        }
+        ResultMode::AggregateScalars => {
+            conn.pipeline_execute_prepared_visit_first_four_columns_bytes(
+                stmt,
+                params_batch,
+                |columns| {
+                    consume_aggregate_columns(columns, &mut stats);
+                    Ok(())
+                },
+            )
+            .await?
+        }
+        _ => {
+            conn.pipeline_execute_prepared_visit_bytes_rows(stmt, params_batch, |row| {
+                consume_bytes_row(row, result_mode, &mut stats);
+                Ok(())
+            })
+            .await?
+        }
+    };
+
+    if completed != params_batch.len() {
+        return Err(format!(
+            "pipeline completed {} queries, expected {}",
+            completed,
+            params_batch.len()
+        )
+        .into());
+    }
+    Ok(stats)
+}
+
+async fn run_single_mode(
+    cfg: &BenchDbConfig,
+    spec: WorkloadSpec,
+    cmds: &[Qail],
+) -> Result<BenchmarkResult, Box<dyn std::error::Error>> {
+    ensure_workload_ready(cfg, spec).await?;
+    let mut conn = connect_bench_connection(cfg).await?;
+    let prepared = encode_prepared_batch(cmds)?;
+    let stmt = conn.prepare(&prepared.sql).await?;
+    let wire_batch = encode_prepared_singles_wire_batch(&stmt, &prepared.params_batch, 0)?;
+    let profile_single = want_single_profile();
+
+    let warmup =
+        run_single_iteration_encoded(&mut conn, &wire_batch, spec.result_mode, None).await?;
+    if warmup.completed != wire_batch.wires.len() {
+        return Err(format!(
+            "warmup completed {} queries, expected {}",
+            warmup.completed,
+            wire_batch.wires.len()
+        )
+        .into());
+    }
+
+    let mut total = Duration::ZERO;
+    let mut aggregate = BatchStats::default();
+    let mut single_profile = SingleProfile::default();
+    for _ in 0..spec.iterations {
+        let start = Instant::now();
+        let stats = if profile_single {
+            run_single_iteration_encoded(
+                &mut conn,
+                &wire_batch,
+                spec.result_mode,
+                Some(&mut single_profile),
+            )
+            .await?
+        } else {
+            run_single_iteration_encoded(&mut conn, &wire_batch, spec.result_mode, None).await?
+        };
+        total += start.elapsed();
+        if stats.completed != wire_batch.wires.len() {
+            return Err(format!(
+                "run completed {} queries, expected {}",
+                stats.completed,
+                wire_batch.wires.len()
+            )
+            .into());
+        }
+        aggregate.add(stats);
+    }
+
+    if profile_single && single_profile.calls > 0 {
+        let calls = single_profile.calls as f64;
+        eprintln!(
+            "single split avg/call: send={:.3}ms consume={:.3}ms calls={}",
+            single_profile.send.as_secs_f64() * 1000.0 / calls,
+            single_profile.consume.as_secs_f64() * 1000.0 / calls,
+            single_profile.calls
+        );
+    }
+
+    Ok(make_benchmark_result(aggregate, total))
+}
+
+async fn run_pipeline_mode(
+    cfg: &BenchDbConfig,
+    spec: WorkloadSpec,
+    cmds: &[Qail],
+) -> Result<BenchmarkResult, Box<dyn std::error::Error>> {
+    ensure_workload_ready(cfg, spec).await?;
+    let mut conn = connect_bench_connection(cfg).await?;
+    let prepared = encode_prepared_batch(cmds)?;
+    let stmt = conn.prepare(&prepared.sql).await?;
+
+    let warmup =

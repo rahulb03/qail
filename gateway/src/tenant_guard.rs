@@ -641,3 +641,132 @@ fn scope_merge_insert_values(
             } else {
                 values.push(tenant_expr);
             }
+        } else {
+            columns.push(tenant_column.to_string());
+            values.push(tenant_expr);
+        }
+    }
+
+    Ok(())
+}
+
+fn scope_merge_target(
+    cmd: &mut Qail,
+    tenant_column: &str,
+    tenant_id: &str,
+    source_condition: Option<Condition>,
+) -> Result<(), TenantProjectionError> {
+    reject_merge_tenant_update_mutation(cmd, tenant_column)?;
+
+    let target_column = merge_target_tenant_column(cmd, tenant_column);
+    let target_condition = tenant_filter_condition(target_column.clone(), tenant_id);
+    let source_column = source_condition.as_ref().and_then(|condition| {
+        if let Expr::Named(column) = &condition.left {
+            Some(column.clone())
+        } else {
+            None
+        }
+    });
+
+    if let Some(merge) = &mut cmd.merge {
+        merge
+            .on
+            .retain(|condition| !condition_references_tenant_column(condition, tenant_column));
+        if let Some(source_column) = source_column {
+            merge.on.push(Condition {
+                left: Expr::Named(target_column),
+                op: Operator::Eq,
+                value: Value::Column(source_column),
+                is_array_unnest: false,
+            });
+        } else {
+            merge.on.push(target_condition.clone());
+        }
+
+        for clause in &mut merge.clauses {
+            clause
+                .condition
+                .retain(|condition| !condition_references_tenant_column(condition, tenant_column));
+            match clause.match_kind {
+                MergeMatchKind::Matched | MergeMatchKind::NotMatchedBySource => {
+                    clause.condition.push(target_condition.clone());
+                }
+                MergeMatchKind::NotMatchedByTarget => {
+                    if let Some(condition) = &source_condition {
+                        clause.condition.push(condition.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    scope_merge_insert_values(cmd, tenant_column, tenant_id)
+}
+
+fn prepare_value_subquery_guards(
+    state: &crate::GatewayState,
+    auth: &crate::auth::AuthContext,
+    value: &mut Value,
+    plan: &mut Option<TenantGuardPlan>,
+) -> Result<(), TenantProjectionError> {
+    match value {
+        Value::Array(values) => {
+            for value in values {
+                prepare_value_subquery_guards(state, auth, value, plan)?;
+            }
+        }
+        Value::Subquery(query) => {
+            if let Some(subquery_plan) = prepare_tenant_guarded_query_inner(
+                state,
+                auth,
+                query,
+                TenantGuardMode::InsertSource,
+            )? {
+                merge_tenant_guard_plan(plan, subquery_plan);
+            }
+        }
+        Value::Expr(expr) => prepare_expr_subquery_guards(state, auth, expr, plan)?,
+        _ => {}
+    }
+
+    Ok(())
+}
+
+fn prepare_condition_subquery_guards(
+    state: &crate::GatewayState,
+    auth: &crate::auth::AuthContext,
+    condition: &mut Condition,
+    plan: &mut Option<TenantGuardPlan>,
+) -> Result<(), TenantProjectionError> {
+    prepare_expr_subquery_guards(state, auth, &mut condition.left, plan)?;
+    prepare_value_subquery_guards(state, auth, &mut condition.value, plan)
+}
+
+fn prepare_expr_subquery_guards(
+    state: &crate::GatewayState,
+    auth: &crate::auth::AuthContext,
+    expr: &mut Expr,
+    plan: &mut Option<TenantGuardPlan>,
+) -> Result<(), TenantProjectionError> {
+    match expr {
+        Expr::Aggregate {
+            filter,
+            args,
+            order_by,
+            within_group,
+            ..
+        } => {
+            for expr in args {
+                prepare_expr_subquery_guards(state, auth, expr, plan)?;
+            }
+            for condition in filter.iter_mut().flatten() {
+                prepare_condition_subquery_guards(state, auth, condition, plan)?;
+            }
+            for cage in order_by.iter_mut().chain(within_group.iter_mut()) {
+                for condition in &mut cage.conditions {
+                    prepare_condition_subquery_guards(state, auth, condition, plan)?;
+                }
+            }
+        }
+        Expr::Cast { expr, .. } | Expr::Mod { col: expr, .. } | Expr::Collate { expr, .. } => {
+            prepare_expr_subquery_guards(state, auth, expr, plan)?;
