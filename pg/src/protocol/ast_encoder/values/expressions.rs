@@ -613,3 +613,127 @@ fn encode_subscript_base(
     encode_column_expr_inner(expr, buf, params)?;
     if wrap {
         buf.extend_from_slice(b")");
+    }
+    Ok(())
+}
+
+/// Where a condition's right-hand operands go.
+///
+/// The predicate shape (arity, lists, ranges, function syntax) is written
+/// once by [`encode_condition`]; contexts differ only in how operands are
+/// written, so plain comparisons keep the SQL text each context had.
+pub(crate) enum OperandMode<'a> {
+    /// Every scalar is a bind parameter (WHERE, MERGE, FILTER in a projection).
+    Bind(&'a mut Vec<Option<Vec<u8>>>),
+    /// JOIN ON: columns stay identifiers, NULL/bool/integers are inlined,
+    /// other scalars bind.
+    Join(&'a mut Vec<Option<Vec<u8>>>),
+    /// CASE WHEN, and FILTER without a parameter buffer: scalars are SQL
+    /// literals; nested subqueries share the buffer when there is one.
+    Literal(Option<&'a mut Vec<Option<Vec<u8>>>>),
+}
+
+impl OperandMode<'_> {
+    fn params(&mut self) -> Option<&mut Vec<Option<Vec<u8>>>> {
+        match self {
+            OperandMode::Bind(params) | OperandMode::Join(params) => Some(&mut **params),
+            OperandMode::Literal(params) => params.as_deref_mut(),
+        }
+    }
+
+    fn operand(
+        &mut self,
+        value: &Value,
+        buf: &mut BytesMut,
+    ) -> Result<(), crate::protocol::EncodeError> {
+        match self {
+            OperandMode::Bind(params) => encode_value(value, buf, params),
+            OperandMode::Join(params) => encode_join_value(value, buf, params),
+            OperandMode::Literal(params) => {
+                encode_literal_operand(value, buf, params.as_deref_mut())
+            }
+        }
+    }
+}
+
+fn encode_literal_operand(
+    value: &Value,
+    buf: &mut BytesMut,
+    mut params: Option<&mut Vec<Option<Vec<u8>>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    match value {
+        Value::Expr(expr) => encode_column_expr_inner(expr, buf, params)?,
+        Value::Column(column) => push_identifier_ref(buf, column, false),
+        Value::Array(values) => {
+            buf.extend_from_slice(b"(");
+            for (i, value) in values.iter().enumerate() {
+                if i > 0 {
+                    buf.extend_from_slice(b", ");
+                }
+                encode_literal_operand(value, buf, params.as_deref_mut())?;
+            }
+            buf.extend_from_slice(b")");
+        }
+        Value::Subquery(query) => encode_subquery_operand(query, buf, params)?,
+        _ => encode_inline_value(value, buf)?,
+    }
+    Ok(())
+}
+
+/// `(SELECT ...)`, sharing `params` so `$N` stays continuous. Without a
+/// buffer a subquery that would bind is rejected rather than dropping binds.
+fn encode_subquery_operand(
+    query: &qail_core::ast::Qail,
+    buf: &mut BytesMut,
+    params: Option<&mut Vec<Option<Vec<u8>>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    buf.extend_from_slice(b"(");
+    if let Some(params) = params {
+        super::super::dml::encode_select(query, buf, params)?;
+    } else {
+        let mut sub_params = Vec::new();
+        super::super::dml::encode_select(query, buf, &mut sub_params)?;
+        if !sub_params.is_empty() {
+            return Err(crate::protocol::EncodeError::InvalidAst(
+                "subquery operand requires a parameter context".to_string(),
+            ));
+        }
+    }
+    buf.extend_from_slice(b")");
+    Ok(())
+}
+
+/// Encode one condition. WHERE, CASE WHEN, JOIN ON, FILTER and MERGE all
+/// come through here; see [`OperandMode`].
+pub(crate) fn encode_condition(
+    cond: &Condition,
+    buf: &mut BytesMut,
+    mut mode: OperandMode<'_>,
+) -> Result<(), crate::protocol::EncodeError> {
+    use crate::protocol::EncodeError;
+
+    if cond.is_array_unnest {
+        return encode_array_membership(cond, buf, mode);
+    }
+
+    match cond.op {
+        Operator::Exists | Operator::NotExists => {
+            // The left side is ignored: EXISTS is a standalone predicate.
+            let Value::Subquery(query) = &cond.value else {
+                return Err(EncodeError::InvalidAst(
+                    "EXISTS condition requires a subquery value".to_string(),
+                ));
+            };
+            if cond.op == Operator::NotExists {
+                buf.extend_from_slice(b"NOT ");
+            }
+            buf.extend_from_slice(b"EXISTS ");
+            return encode_subquery_operand(query, buf, mode.params());
+        }
+        Operator::TextSearch => {
+            // The left side is a comma-separated column list.
+            buf.extend_from_slice(b"to_tsvector('english', ");
+            encode_text_search_vector(&cond.left, buf)?;
+            buf.extend_from_slice(b") @@ websearch_to_tsquery('english', ");
+            mode.operand(&cond.value, buf)?;
+            buf.extend_from_slice(b")");

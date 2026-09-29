@@ -500,3 +500,128 @@ EXAMPLES:
         #[arg(short, long, default_value = "seed.qail")]
         file: String,
         /// Database URL
+        #[arg(short, long)]
+        url: Option<String>,
+        /// SSH host for tunneling
+        #[arg(long)]
+        ssh: Option<String>,
+        /// Wrap all statements in a transaction
+        #[arg(long)]
+        tx: bool,
+        /// Dry-run: print generated SQL without executing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Generate typed Rust schema from schema.qail
+    Types {
+        /// Path to schema.qail file
+        #[arg(default_value = "schema.qail")]
+        schema: String,
+        /// Output file path (prints to stdout if not specified)
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+    /// Database branching for data virtualization
+    #[command(after_help = r#"DATA VIRTUALIZATION:
+    Create database branches for isolated experimentation.
+    Changes on a branch are stored as overlay rows — no schema changes needed.
+
+SUBCOMMANDS:
+    create  - Create a new branch
+    list    - List all branches
+    delete  - Soft-delete a branch
+    merge   - Mark a branch as merged
+
+EXAMPLES:
+    qail branch create feature-auth --url postgres://localhost/mydb
+    qail branch list --url postgres://localhost/mydb
+    qail branch merge feature-auth --url postgres://localhost/mydb
+    qail branch delete feature-auth --url postgres://localhost/mydb"#)]
+    Branch {
+        #[command(subcommand)]
+        action: BranchAction,
+    },
+    /// Modular schema tooling
+    Schema {
+        #[command(subcommand)]
+        action: SchemaAction,
+    },
+}
+
+#[derive(Subcommand, Clone)]
+enum SyncAction {
+    /// Generate trigger migrations from [[sync]] rules in qail.toml
+    Generate,
+    /// List configured sync rules
+    List,
+}
+
+#[derive(Subcommand, Clone)]
+enum SchemaAction {
+    /// Diagnose module-order and schema integrity issues
+    Doctor {
+        /// Schema source path (schema.qail, schema/, or module file)
+        #[arg(default_value = "schema.qail")]
+        schema: String,
+        /// Fail on warnings (not just errors)
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Split monolithic schema into modular schema/ directory
+    Split {
+        /// Input schema source (usually schema.qail)
+        #[arg(default_value = "schema.qail")]
+        input: String,
+        /// Output directory for modules
+        #[arg(short, long, default_value = "schema")]
+        out: String,
+        /// Overwrite files in output directory
+        #[arg(long)]
+        force: bool,
+    },
+    /// Merge modular schema source into one .qail file
+    Merge {
+        /// Input schema source (schema/ or schema.qail)
+        #[arg(default_value = "schema")]
+        input: String,
+        /// Output merged schema file
+        #[arg(short, long, default_value = "schema.qail")]
+        output: String,
+    },
+}
+
+#[derive(Subcommand, Clone)]
+enum BranchAction {
+    /// Create a new database branch
+    Create {
+        /// Branch name
+        name: String,
+        /// Parent branch (default: main)
+        #[arg(long)]
+        parent: Option<String>,
+        /// Database URL
+        #[arg(short, long)]
+        url: Option<String>,
+    },
+    /// List all branches
+    List {
+        /// Database URL
+        #[arg(short, long)]
+        url: Option<String>,
+    },
+    /// Soft-delete a branch
+    Delete {
+        /// Branch name
+        name: String,
+        /// Database URL
+        #[arg(short, long)]
+        url: Option<String>,
+    },
+    /// Merge a branch (mark overlay as merged)
+    Merge {
+        /// Branch name
+        name: String,
+        /// Database URL
+        #[arg(short, long)]
+        url: Option<String>,
+    },

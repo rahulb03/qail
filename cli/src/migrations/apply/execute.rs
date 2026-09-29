@@ -2402,3 +2402,347 @@ pub(crate) fn compute_expected_migration_checksums(
 /// The checksums qail 3.0.2 and earlier stored for this file, which read
 /// CHECK expressions their own way (`qail_core::migrate::with_qail_302_check_parse`).
 /// A receipt equal to one is this unchanged file, applied by those releases:
+/// 2 engine deltas (`x IS NULL or x in [..]`) have such receipts.
+pub(crate) fn qail_302_migration_checksums(
+    content: &str,
+    phase: MigrationPhase,
+    backfill_chunk_size: usize,
+) -> Vec<String> {
+    if phase == MigrationPhase::Backfill
+        && matches!(
+            parse_backfill_spec(content, backfill_chunk_size),
+            Ok(Some(_))
+        )
+    {
+        // A chunked backfill's checksum is its text; no CHECK is parsed.
+        return Vec::new();
+    }
+    qail_core::migrate::with_qail_302_check_parse(|| {
+        let cmds = parse_qail_to_commands_strict(content).ok()?;
+        let sql = commands_to_sql(&cmds);
+        Some(vec![
+            stable_cmds_checksum(&cmds),
+            crate::time::md5_hex(&sql),
+        ])
+    })
+    .unwrap_or_default()
+}
+
+fn active_contract_baseline_group(applied_migrations: &HashMap<String, String>) -> Option<String> {
+    applied_migrations
+        .keys()
+        .filter_map(|version| version.strip_suffix("/expand.qail"))
+        .filter(|group| group.ends_with("_contract_baseline"))
+        .max()
+        .map(str::to_string)
+}
+
+fn validate_receipts_against_local(
+    discovered_up: &[MigrationFile],
+    applied_migrations: &HashMap<String, String>,
+    applied_receipts: &HashMap<String, StoredMigrationReceipt>,
+    mode: ReceiptValidationMode,
+    backfill_chunk_size: usize,
+) -> Result<()> {
+    if discovered_up.is_empty() || applied_migrations.is_empty() {
+        return Ok(());
+    }
+
+    let local_versions = discovered_up
+        .iter()
+        .map(|m| m.display_name.clone())
+        .collect::<HashSet<_>>();
+
+    let mut missing_local = Vec::<String>::new();
+    for version in applied_migrations.keys() {
+        if !version.ends_with(".qail") {
+            continue;
+        }
+        if !local_versions.contains(version) {
+            missing_local.push(version.clone());
+        }
+    }
+    missing_local.sort();
+
+    if !missing_local.is_empty() {
+        let detail = missing_local
+            .iter()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let msg = format!(
+            "Migration receipt drift detected: {} applied migration version(s) exist in _qail_migrations but no matching local file in deltas/migrations (examples: {}).",
+            missing_local.len(),
+            detail
+        );
+        match mode {
+            ReceiptValidationMode::Warn => {
+                eprintln!("  {} {}", "⚠".yellow(), msg.yellow());
+            }
+            ReceiptValidationMode::Error => bail!("{}", msg),
+        }
+    }
+
+    for mig in discovered_up {
+        let Some(stored_checksum) = applied_migrations.get(&mig.display_name) else {
+            continue;
+        };
+        let content = std::fs::read_to_string(&mig.path)
+            .with_context(|| format!("Failed to read {}", mig.path.display()))?;
+        let expected_checksum =
+            compute_expected_migration_checksums(&content, mig.phase, backfill_chunk_size)?;
+        if stored_checksum == &expected_checksum.current
+            || expected_checksum.legacy.as_ref() == Some(stored_checksum)
+            || qail_302_migration_checksums(&content, mig.phase, backfill_chunk_size)
+                .contains(stored_checksum)
+        {
+            continue;
+        }
+        let msg = format!(
+            "Migration checksum drift detected for '{}': stored={}, local={}",
+            mig.display_name, stored_checksum, expected_checksum.current
+        );
+        match mode {
+            ReceiptValidationMode::Warn => {
+                eprintln!("  {} {}", "⚠".yellow(), msg.yellow());
+            }
+            ReceiptValidationMode::Error => bail!("{}", msg),
+        }
+    }
+
+    let mut missing_signature = Vec::<String>::new();
+    let mut invalid_signature = Vec::<String>::new();
+    for (version, stored) in applied_receipts {
+        if !version.ends_with(".qail") {
+            continue;
+        }
+        match verify_stored_receipt_signature(stored) {
+            ReceiptSignatureStatus::DisabledNoKey | ReceiptSignatureStatus::Valid => {}
+            ReceiptSignatureStatus::Missing => missing_signature.push(version.clone()),
+            ReceiptSignatureStatus::Invalid => invalid_signature.push(version.clone()),
+        }
+    }
+    missing_signature.sort();
+    invalid_signature.sort();
+
+    if !missing_signature.is_empty() {
+        let detail = missing_signature
+            .iter()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let msg = format!(
+            "Migration receipt signature missing for {} applied version(s) (examples: {}). \
+             Set migrations.policy.receipt_validation=warn to bypass temporarily while backfilling signatures.",
+            missing_signature.len(),
+            detail
+        );
+        match mode {
+            ReceiptValidationMode::Warn => eprintln!("  {} {}", "⚠".yellow(), msg.yellow()),
+            ReceiptValidationMode::Error => bail!("{}", msg),
+        }
+    }
+
+    if !invalid_signature.is_empty() {
+        let detail = invalid_signature
+            .iter()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let msg = format!(
+            "Migration receipt signature verification failed for {} applied version(s) (examples: {}). \
+             Refusing to proceed with untrusted migration history.",
+            invalid_signature.len(),
+            detail
+        );
+        match mode {
+            ReceiptValidationMode::Warn => eprintln!("  {} {}", "⚠".yellow(), msg.yellow()),
+            ReceiptValidationMode::Error => bail!("{}", msg),
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_i64_field(value: Option<&String>) -> Option<i64> {
+    value.and_then(|v| v.parse::<i64>().ok())
+}
+
+fn ensure_up_down_pairing(up: &[MigrationFile], down: &[MigrationFile]) -> Result<()> {
+    if up.is_empty() {
+        return Ok(());
+    }
+
+    let mut down_groups: HashMap<&str, usize> = HashMap::new();
+    let mut down_display = HashSet::<String>::new();
+    for mig in down {
+        *down_groups.entry(mig.group_key.as_str()).or_insert(0) += 1;
+        down_display.insert(mig.display_name.clone());
+    }
+
+    let mut missing_groups = BTreeSet::<String>::new();
+    let mut ambiguous_groups = BTreeSet::<String>::new();
+    let mut missing_flat_pairs = BTreeSet::<String>::new();
+
+    for mig in up {
+        match down_groups.get(mig.group_key.as_str()) {
+            None => {
+                missing_groups.insert(mig.group_key.clone());
+            }
+            Some(count) if *count > 1 => {
+                ambiguous_groups.insert(mig.group_key.clone());
+            }
+            Some(_) => {}
+        }
+
+        if mig.display_name.ends_with(".up.qail") {
+            let expected_down = mig.display_name.replacen(".up.qail", ".down.qail", 1);
+            if !down_display.contains(&expected_down) {
+                missing_flat_pairs.insert(format!("{} -> {}", mig.display_name, expected_down));
+            }
+        }
+    }
+
+    if !missing_groups.is_empty() {
+        let groups = missing_groups
+            .into_iter()
+            .take(8)
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "Missing rollback migrations (*.down.qail or <dir>/down.qail) for group(s): {}",
+            groups
+        );
+    }
+    if !ambiguous_groups.is_empty() {
+        let groups = ambiguous_groups
+            .into_iter()
+            .take(8)
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "Ambiguous rollback mapping: multiple down migrations found for group(s): {}",
+            groups
+        );
+    }
+    if !missing_flat_pairs.is_empty() {
+        let pairs = missing_flat_pairs
+            .into_iter()
+            .take(8)
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!("Missing flat rollback pair(s): {}", pairs);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ApplyDownContext, ApplyReceiptContext, LiveColumnDefinition,
+        active_contract_baseline_group, apply_commands_and_record_receipt_atomic,
+        apply_down_commands_and_reconcile_history_atomic, collect_constraint_final_expectations,
+        collect_policy_final_expectations, column_type_matches, constraint_columns_match,
+        deferrable_matches, enforce_apply_destructive_policy,
+        enforce_apply_down_destructive_policy, ensure_applied_checksum_matches,
+        ensure_up_down_pairing, fk_rule_matches, foreign_key_constraint_matches, live_type_label,
+        normalize_column_type, parse_qail_to_commands_strict, parse_rename_expr,
+        resolve_apply_shadow_receipt_policy, should_adopt_existing_error,
+        should_run_apply_lock_risk_preflight, split_schema_ident, strip_optional_if_exists_prefix,
+        validate_receipts_against_local, verify_applied_commands_effects,
+    };
+    use super::{ExpectedForeignKeyConstraint, LiveForeignKeyConstraint};
+    use super::{ReceiptMatch, compute_expected_migration_checksums, qail_302_migration_checksums};
+    use crate::migrations::apply::MigrationFile;
+    use crate::migrations::apply::types::{MigrateDirection, MigrationPhase};
+    use crate::migrations::{EnforcementMode, MigrationPolicy, ReceiptValidationMode};
+    use qail_core::ast::{Action, Constraint, Expr, TableConstraint};
+    use qail_core::prelude::Qail;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn mig(group_key: &str, display_name: &str) -> MigrationFile {
+        MigrationFile {
+            group_key: group_key.to_string(),
+            sort_key: display_name.to_string(),
+            display_name: display_name.to_string(),
+            path: PathBuf::from(display_name),
+            phase: MigrationPhase::Expand,
+        }
+    }
+
+    #[test]
+    fn native_folder_apply_does_not_require_shadow_receipts() {
+        let policy = MigrationPolicy {
+            require_shadow_receipt: true,
+            allow_no_shadow_receipt: false,
+            ..MigrationPolicy::default()
+        };
+
+        assert!(
+            !resolve_apply_shadow_receipt_policy(&policy, false)
+                .expect("folder apply shadow policy should resolve")
+        );
+        assert!(
+            !resolve_apply_shadow_receipt_policy(&policy, true)
+                .expect("compat bypass flag should not be required for folder apply")
+        );
+    }
+
+    #[test]
+    fn applied_checksum_match_passes() {
+        assert_eq!(
+            ensure_applied_checksum_matches("001_init.up.qail", "abc", "abc", None, Vec::new)
+                .unwrap(),
+            ReceiptMatch::Current
+        );
+    }
+
+    #[test]
+    fn applied_checksum_accepts_legacy_sql_checksum() {
+        assert_eq!(
+            ensure_applied_checksum_matches(
+                "001_init.up.qail",
+                "legacy",
+                "current",
+                Some("legacy"),
+                Vec::new,
+            )
+            .unwrap(),
+            ReceiptMatch::Current
+        );
+    }
+
+    #[test]
+    fn applied_checksum_mismatch_fails() {
+        let err = ensure_applied_checksum_matches("001_init.up.qail", "abc", "def", None, || {
+            vec!["ghi".to_string()]
+        })
+        .expect_err("mismatch must fail");
+        assert!(
+            err.to_string().contains("checksum drift"),
+            "error should mention checksum drift"
+        );
+    }
+
+    /// A CHECK whose parse changed after qail 3.0.2. The receipt literal is what
+    /// qail 3.0.2 stored when it applied this exact file (lab, 2026-11-18).
+    const QAIL_302_APPLIED: &str = "table t {
+  id INT primary_key
+  status TEXT check(status IS NULL or status in [a, b]) check_name t_status_check
+}
+";
+    const QAIL_302_RECEIPT: &str = "3095a558c8be651d86751e7cd7a46ae0";
+
+    #[test]
+    fn applied_checksum_accepts_the_qail_302_receipt_of_an_unchanged_file() {
+        let expected =
+            compute_expected_migration_checksums(QAIL_302_APPLIED, MigrationPhase::Expand, 5000)
+                .unwrap();
+        assert_ne!(
+            expected.current, QAIL_302_RECEIPT,

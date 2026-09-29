@@ -4053,3 +4053,408 @@ mod tests {
     }
 
     #[test]
+    fn view_reloptions_preserve_barrier_and_check_option() {
+        let options = parse_view_reloptions(Some(
+            "{security_invoker=true,security_barrier=on,check_option=cascaded}",
+        ))
+        .unwrap();
+        assert_eq!(
+            options,
+            ViewOptions {
+                security_invoker: true,
+                security_barrier: true,
+                check_option: Some(qail_core::ast::ViewCheckOption::Cascaded),
+            }
+        );
+        assert_eq!(
+            parse_view_reloptions(Some("{check_option=local,security_barrier=false}"))
+                .unwrap()
+                .check_option,
+            Some(qail_core::ast::ViewCheckOption::Local)
+        );
+        assert_eq!(parse_view_reloptions(None).unwrap(), ViewOptions::default());
+        assert!(parse_view_reloptions(Some("{some_future_option=true}")).is_err());
+        assert!(parse_view_reloptions(Some("{check_option=sideways}")).is_err());
+    }
+
+    #[test]
+    fn partitioning_and_inheritance_become_markers() {
+        assert_eq!(
+            table_hierarchy_marker("events", "p", false, None, Some("RANGE (created_at)"), None)
+                .as_deref(),
+            Some("table events is partitioned (RANGE (created_at)); partitioning is not modelled")
+        );
+        assert!(
+            table_hierarchy_marker(
+                "events_2026",
+                "r",
+                true,
+                Some("events"),
+                None,
+                Some("FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')")
+            )
+            .unwrap()
+            .contains("partition of events")
+        );
+        assert!(
+            table_hierarchy_marker("child", "r", false, Some("parent"), None, None)
+                .unwrap()
+                .contains("inherits from parent")
+        );
+        assert_eq!(
+            table_hierarchy_marker("plain", "r", false, None, None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn nulls_not_distinct_unique_constraint_becomes_flagged_index() {
+        let single = IntrospectedUniqueConstraint::Single {
+            table: "handles".to_string(),
+            column: "handle".to_string(),
+        };
+        let IntrospectedUniqueConstraint::Multi(index) =
+            unique_constraint_with_nulls_not_distinct("handles_handle_key", single, true)
+        else {
+            panic!("NULLS NOT DISTINCT cannot stay a column unique flag");
+        };
+        assert!(index.unique && index.nulls_not_distinct);
+        assert_eq!(index.columns, vec!["handle"]);
+
+        let plain = IntrospectedUniqueConstraint::Single {
+            table: "handles".to_string(),
+            column: "handle".to_string(),
+        };
+        assert!(matches!(
+            unique_constraint_with_nulls_not_distinct("handles_handle_key", plain, false),
+            IntrospectedUniqueConstraint::Single { .. }
+        ));
+    }
+
+    #[test]
+    fn constraint_catalog_query_selects_version_gated_columns() {
+        use qail_core::transpiler::ToSql;
+
+        let pg17 = constraint_catalog_cmd("2200".into(), 170_000).to_sql();
+        assert!(
+            pg17.contains("confdelsetcols") && !pg17.contains("conenforced"),
+            "{pg17}"
+        );
+        let pg14 = constraint_catalog_cmd("2200".into(), 140_000).to_sql();
+        assert!(!pg14.contains("confdelsetcols"), "{pg14}");
+        let pg18 = constraint_catalog_cmd("2200".into(), 180_000).to_sql();
+        assert!(pg18.contains("conenforced"), "{pg18}");
+    }
+
+    #[test]
+    fn comment_introspection_queries_encode_safe_catalog_joins() {
+        let cases = [
+            (
+                table_comment_cmd("2200".to_string()),
+                "FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_description d ON d.objoid = c.oid AND d.objsubid = 0",
+            ),
+            (
+                column_comment_cmd("2200".to_string()),
+                "FROM pg_catalog.pg_attribute a INNER JOIN pg_catalog.pg_class c ON a.attrelid = c.oid LEFT JOIN pg_catalog.pg_description d ON d.objoid = c.oid AND d.objsubid = a.attnum",
+            ),
+            (
+                function_comment_cmd("2200".to_string()),
+                "FROM pg_catalog.pg_proc p LEFT JOIN pg_catalog.pg_description d ON d.objoid = p.oid AND d.objsubid = 0",
+            ),
+            (
+                type_comment_cmd("2200".to_string()),
+                "FROM pg_catalog.pg_type t LEFT JOIN pg_catalog.pg_description d ON d.objoid = t.oid AND d.objsubid = 0",
+            ),
+            (
+                policy_comment_cmd("2200".to_string()),
+                "FROM pg_catalog.pg_policy p INNER JOIN pg_catalog.pg_class c ON c.oid = p.polrelid LEFT JOIN pg_catalog.pg_description d ON d.objoid = p.oid AND d.objsubid = 0",
+            ),
+        ];
+
+        for (cmd, expected_join) in cases {
+            let (sql, _) =
+                qail_pg::protocol::AstEncoder::encode_cmd_sql(&cmd).expect("query encodes");
+            assert!(sql.contains(expected_join), "{sql}");
+        }
+    }
+
+    #[test]
+    fn maps_stored_generated_expression_to_generated_column() {
+        let generated = introspected_column_generation(
+            false,
+            None,
+            Some("ALWAYS"),
+            Some("first_name || ' ' || last_name"),
+            "s",
+        )
+        .expect("stored generation");
+
+        assert!(matches!(
+            generated,
+            Some(Generated::AlwaysStored(expr)) if expr == "first_name || ' ' || last_name"
+        ));
+    }
+
+    #[test]
+    fn maps_virtual_generated_expression_by_attgenerated() {
+        // information_schema says ALWAYS for both kinds; attgenerated decides.
+        let generated =
+            introspected_column_generation(false, None, Some("ALWAYS"), Some("(a * 2)"), "v")
+                .expect("virtual generation");
+        assert!(matches!(
+            generated,
+            Some(Generated::AlwaysVirtual(expr)) if expr == "(a * 2)"
+        ));
+
+        let err = introspected_column_generation(false, None, Some("ALWAYS"), Some("a"), "x")
+            .expect_err("unknown generation kind fails closed");
+        assert!(err.to_string().contains("attgenerated"), "{err}");
+    }
+
+    #[test]
+    fn identity_generation_takes_precedence_over_stored_generation_metadata() {
+        let generated = introspected_column_generation(
+            true,
+            Some("BY DEFAULT"),
+            Some("ALWAYS"),
+            Some("ignored_expr"),
+            "",
+        )
+        .expect("identity");
+
+        assert!(matches!(generated, Some(Generated::ByDefaultIdentity)));
+    }
+
+    #[test]
+    fn lossy_header_lists_every_unrepresented_detail() {
+        let qail = "# QAIL Schema\n";
+        assert_eq!(with_lossy_header(qail, &[]), qail);
+        let out = with_lossy_header(
+            qail,
+            &[
+                "schema 'other' is not pulled".to_string(),
+                "a\nb".to_string(),
+            ],
+        );
+        assert!(out.starts_with("# LOSSY PULL:"), "{out}");
+        assert!(
+            out.contains("#   - schema 'other' is not pulled\n"),
+            "{out}"
+        );
+        assert!(out.contains("#   - a b\n"), "{out}");
+        assert!(out.ends_with(qail), "{out}");
+        qail_core::migrate::parse_qail(&out).expect("header lines are comments");
+    }
+
+    #[test]
+    fn resolves_duplicate_named_foreign_keys_with_qualified_identity() {
+        let mut constraint_columns = std::collections::HashMap::from([
+            (
+                IntrospectedConstraintIdentity::new("orders".to_string(), "tenant_fk".to_string()),
+                vec![key("orders", "tenant_id", 1)],
+            ),
+            (
+                IntrospectedConstraintIdentity::new(
+                    "invoices".to_string(),
+                    "tenant_fk".to_string(),
+                ),
+                vec![key("invoices", "tenant_id", 1)],
+            ),
+            (
+                IntrospectedConstraintIdentity::new(
+                    "tenants".to_string(),
+                    "tenants_pkey".to_string(),
+                ),
+                vec![key("tenants", "id", 1)],
+            ),
+        ]);
+        sort_qualified_introspected_key_columns(&mut constraint_columns);
+
+        let references = [
+            IntrospectedForeignKeyReference {
+                constraint: IntrospectedConstraintIdentity::new(
+                    "orders".to_string(),
+                    "tenant_fk".to_string(),
+                ),
+                referenced_constraint: IntrospectedConstraintIdentity::new(
+                    "tenants".to_string(),
+                    "tenants_pkey".to_string(),
+                ),
+                on_delete: FkAction::Cascade,
+                on_update: FkAction::NoAction,
+                deferrable: Deferrable::NotDeferrable,
+            },
+            IntrospectedForeignKeyReference {
+                constraint: IntrospectedConstraintIdentity::new(
+                    "invoices".to_string(),
+                    "tenant_fk".to_string(),
+                ),
+                referenced_constraint: IntrospectedConstraintIdentity::new(
+                    "tenants".to_string(),
+                    "tenants_pkey".to_string(),
+                ),
+                on_delete: FkAction::Restrict,
+                on_update: FkAction::NoAction,
+                deferrable: Deferrable::NotDeferrable,
+            },
+        ];
+
+        let resolved: Vec<_> = references
+            .iter()
+            .map(|reference| {
+                resolve_qualified_introspected_foreign_key(reference, &constraint_columns)
+                    .expect("duplicate named FK should resolve by table-qualified identity")
+            })
+            .collect();
+
+        let IntrospectedForeignKey::Single {
+            table,
+            column,
+            foreign_key,
+        } = &resolved[0]
+        else {
+            panic!("expected orders single-column FK");
+        };
+        assert_eq!(table, "orders");
+        assert_eq!(column, "tenant_id");
+        assert_eq!(foreign_key.table, "tenants");
+        assert_eq!(foreign_key.column, "id");
+        assert_eq!(foreign_key.on_delete, FkAction::Cascade);
+
+        let IntrospectedForeignKey::Single {
+            table,
+            column,
+            foreign_key,
+        } = &resolved[1]
+        else {
+            panic!("expected invoices single-column FK");
+        };
+        assert_eq!(table, "invoices");
+        assert_eq!(column, "tenant_id");
+        assert_eq!(foreign_key.table, "tenants");
+        assert_eq!(foreign_key.column, "id");
+        assert_eq!(foreign_key.on_delete, FkAction::Restrict);
+    }
+
+    #[test]
+    fn resolves_single_column_foreign_key() {
+        let resolved = resolve_introspected_foreign_key(
+            "trips_schedule_fk",
+            &[key("trips", "schedule_id", 1)],
+            &[key("schedules", "id", 1)],
+            &FkAction::Cascade,
+            &FkAction::Restrict,
+            Deferrable::InitiallyDeferred,
+        )
+        .expect("single-column FK should resolve");
+
+        let IntrospectedForeignKey::Single {
+            table,
+            column,
+            foreign_key,
+        } = resolved
+        else {
+            panic!("expected single-column FK");
+        };
+
+        assert_eq!(table, "trips");
+        assert_eq!(column, "schedule_id");
+        assert_eq!(foreign_key.table, "schedules");
+        assert_eq!(foreign_key.column, "id");
+        assert_eq!(foreign_key.on_delete, FkAction::Cascade);
+        assert_eq!(foreign_key.on_update, FkAction::Restrict);
+        assert_eq!(foreign_key.deferrable, Deferrable::InitiallyDeferred);
+    }
+
+    #[test]
+    fn parse_index_parts_preserves_vector_index_methods() {
+        let hnsw_def =
+            "CREATE INDEX idx_docs_embedding ON documents USING hnsw (embedding vector_l2_ops)";
+        let (hnsw_cols, hnsw_include, hnsw_where, hnsw_method) = parse_index_parts(hnsw_def);
+
+        assert_eq!(hnsw_cols, vec!["embedding vector_l2_ops".to_string()]);
+        assert!(hnsw_include.is_empty());
+        assert_eq!(hnsw_where, None);
+        assert_eq!(hnsw_method, qail_core::migrate::schema::IndexMethod::Hnsw);
+
+        let ivfflat_def = "CREATE INDEX idx_docs_embedding_cosine ON documents USING ivfflat (embedding vector_cosine_ops) WHERE tenant_id IS NOT NULL";
+        let (ivfflat_cols, ivfflat_include, ivfflat_where, ivfflat_method) =
+            parse_index_parts(ivfflat_def);
+
+        assert_eq!(
+            ivfflat_cols,
+            vec!["embedding vector_cosine_ops".to_string()]
+        );
+        assert!(ivfflat_include.is_empty());
+        assert_eq!(ivfflat_where, Some("tenant_id IS NOT NULL".to_string()));
+        assert_eq!(
+            ivfflat_method,
+            qail_core::migrate::schema::IndexMethod::IvfFlat
+        );
+    }
+
+    #[test]
+    fn parse_index_parts_ignores_literals_inside_columns_and_predicates() {
+        let def = "CREATE INDEX idx_docs_expr ON documents USING btree (regexp_replace(title, ')', '', 'g'), lower(slug)) WHERE notes <> 'keep WHERE literal'";
+
+        let (cols, include, where_clause, method) = parse_index_parts(def);
+
+        assert_eq!(
+            cols,
+            vec![
+                "regexp_replace(title, ')', '', 'g')".to_string(),
+                "lower(slug)".to_string()
+            ]
+        );
+        assert!(include.is_empty());
+        assert_eq!(
+            where_clause,
+            Some("notes <> 'keep WHERE literal'".to_string())
+        );
+        assert_eq!(method, qail_core::migrate::schema::IndexMethod::BTree);
+    }
+
+    #[test]
+    fn parse_index_parts_preserves_covering_include_columns() {
+        let def = "CREATE UNIQUE INDEX idx_orders_cover ON orders USING btree (tenant_id, created_at DESC) INCLUDE (status, total_cents) WHERE deleted_at IS NULL";
+
+        let (cols, include, where_clause, method) = parse_index_parts(def);
+
+        assert_eq!(
+            cols,
+            vec!["tenant_id".to_string(), "created_at DESC".to_string()]
+        );
+        assert_eq!(
+            include,
+            vec!["status".to_string(), "total_cents".to_string()]
+        );
+        assert_eq!(where_clause, Some("deleted_at IS NULL".to_string()));
+        assert_eq!(method, qail_core::migrate::schema::IndexMethod::BTree);
+    }
+
+    #[test]
+    fn parse_index_parts_ignores_include_keyword_inside_predicate() {
+        let def = "CREATE INDEX idx_orders_predicate ON orders USING btree (tenant_id) WHERE include(status)";
+
+        let (cols, include, where_clause, _) = parse_index_parts(def);
+
+        assert_eq!(cols, vec!["tenant_id".to_string()]);
+        assert!(include.is_empty());
+        assert_eq!(where_clause, Some("include(status)".to_string()));
+    }
+
+    #[test]
+    fn unique_index_detection_uses_create_unique_prefix_only() {
+        assert!(is_unique_index_definition(
+            "CREATE UNIQUE INDEX idx_users_email ON users USING btree (email)"
+        ));
+        assert!(!is_unique_index_definition(
+            "CREATE INDEX idx_unique_email ON users USING btree (email)"
+        ));
+        assert!(!is_unique_index_definition(
+            "CREATE INDEX idx_users_email ON users USING btree (email) WHERE note = 'UNIQUE'"
+        ));
+    }
+
+    #[test]
+    fn simple_index_column_allows_sort_modifiers_and_quoted_identifiers() {

@@ -1249,3 +1249,159 @@ async fn test_execute_simple_with_timeout_marks_connection_desynced() {
     let err = execute_simple_with_timeout(
         &mut conn,
         "SELECT 1",
+        Duration::from_millis(1),
+        "unit-test timeout",
+    )
+    .await
+    .expect_err("expected timeout");
+    assert!(matches!(err, PgError::Timeout(_)));
+    assert!(conn.is_io_desynced());
+}
+
+#[test]
+fn test_hot_preprepare_message_tracks_parse_complete_and_ready() {
+    let mut parse_complete_count = 0usize;
+    let mut error: Option<PgError> = None;
+
+    let done = handle_hot_preprepare_message(
+        &crate::protocol::BackendMessage::ParseComplete,
+        &mut parse_complete_count,
+        &mut error,
+    )
+    .expect("parse complete accepted");
+    assert!(!done);
+    assert_eq!(parse_complete_count, 1);
+    assert!(error.is_none());
+
+    let done = handle_hot_preprepare_message(
+        &crate::protocol::BackendMessage::ReadyForQuery(crate::protocol::TransactionStatus::Idle),
+        &mut parse_complete_count,
+        &mut error,
+    )
+    .expect("ready accepted");
+    assert!(done);
+}
+
+#[test]
+fn test_hot_preprepare_message_captures_error() {
+    let mut parse_complete_count = 0usize;
+    let mut error: Option<PgError> = None;
+    let err_fields = crate::protocol::ErrorFields {
+        severity: "ERROR".to_string(),
+        code: "42601".to_string(),
+        message: "syntax error".to_string(),
+        detail: None,
+        hint: None,
+    };
+
+    let done = handle_hot_preprepare_message(
+        &crate::protocol::BackendMessage::ErrorResponse(err_fields),
+        &mut parse_complete_count,
+        &mut error,
+    )
+    .expect("error response accepted for drain");
+    assert!(!done);
+    assert_eq!(parse_complete_count, 0);
+    assert!(matches!(error, Some(PgError::QueryServer(_))));
+}
+
+#[test]
+fn test_hot_preprepare_message_rejects_unexpected_data_row() {
+    let mut parse_complete_count = 0usize;
+    let mut error: Option<PgError> = None;
+    let err = handle_hot_preprepare_message(
+        &crate::protocol::BackendMessage::DataRow(vec![]),
+        &mut parse_complete_count,
+        &mut error,
+    )
+    .expect_err("unexpected DataRow should fail");
+    assert!(err.to_string().contains("Unexpected backend message"));
+}
+
+#[test]
+fn test_parse_pg_url_strips_query_string() {
+    let (host, port, user, db, password) = parse_pg_url(
+        "postgresql://alice:secret@db.internal:5433/app?sslmode=require&channel_binding=require",
+    )
+    .unwrap();
+    assert_eq!(host, "db.internal");
+    assert_eq!(port, 5433);
+    assert_eq!(user, "alice");
+    assert_eq!(db, "app");
+    assert_eq!(password, Some("secret".to_string()));
+}
+
+#[test]
+fn test_pool_config_from_url_applies_auth_and_query_params() {
+    let config =
+        PoolConfig::from_url("postgresql://alice:s%40cret@db.internal:5433/app?sslmode=require")
+            .unwrap();
+
+    assert_eq!(config.host, "db.internal");
+    assert_eq!(config.port, 5433);
+    assert_eq!(config.user, "alice");
+    assert_eq!(config.database, "app");
+    assert_eq!(config.password, Some("s@cret".to_string()));
+    assert_eq!(config.tls_mode, TlsMode::Require);
+    assert!(!config.io_uring);
+}
+
+#[test]
+fn test_pool_config_from_url_applies_io_uring_query_param() {
+    let config =
+        PoolConfig::from_url("postgresql://alice@db.internal:5433/app?io_uring=true").unwrap();
+
+    assert!(config.io_uring);
+}
+
+#[test]
+fn test_from_qail_config_maps_io_uring() {
+    let mut qail = qail_core::config::QailConfig::default();
+    qail.postgres.io_uring = true;
+
+    let config = PoolConfig::from_qail_config(&qail).expect("expected valid config");
+
+    assert!(config.io_uring);
+}
+
+#[test]
+fn test_parse_pg_url_defaults_port_only_when_omitted() {
+    let (host, port, user, db, password) =
+        parse_pg_url("postgresql://alice:secret@db.internal/app").unwrap();
+    assert_eq!(host, "db.internal");
+    assert_eq!(port, 5432);
+    assert_eq!(user, "alice");
+    assert_eq!(db, "app");
+    assert_eq!(password, Some("secret".to_string()));
+}
+
+#[test]
+fn test_parse_pg_url_decodes_percent_encoded_user_password_and_database() {
+    let (host, port, user, db, password) =
+        parse_pg_url("postgresql://us%40er:p%40ss%2Fword@db.internal/my%2Fdb").unwrap();
+    assert_eq!(host, "db.internal");
+    assert_eq!(port, 5432);
+    assert_eq!(user, "us@er");
+    assert_eq!(db, "my/db");
+    assert_eq!(password, Some("p@ss/word".to_string()));
+}
+
+#[test]
+fn test_parse_pg_url_splits_credentials_at_last_at_sign() {
+    let (host, port, user, db, password) =
+        parse_pg_url("postgresql://alice:p@ss@db.internal:5433/app").unwrap();
+
+    assert_eq!(host, "db.internal");
+    assert_eq!(port, 5433);
+    assert_eq!(user, "alice");
+    assert_eq!(db, "app");
+    assert_eq!(password, Some("p@ss".to_string()));
+}
+
+#[test]
+fn test_parse_pg_url_decodes_utf8_percent_encoding() {
+    let (host, _port, user, db, password) =
+        parse_pg_url("postgresql://caf%C3%A9:p%C3%A9ss@db.internal/app_%E2%9C%93").unwrap();
+    assert_eq!(host, "db.internal");
+    assert_eq!(user, "café");
+    assert_eq!(db, "app_✓");
