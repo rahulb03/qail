@@ -491,3 +491,126 @@ mod offline {
         let parse = frames
             .iter()
             .find(|f| f.0 == b'P')
+            .expect("victim SQL must be parsed");
+        assert_eq!(cstr_at(&parse.1, 1), encoded_sql(&victim));
+        result.expect("collision path must succeed");
+        assert_eq!(
+            driver
+                .connection
+                .prepared_statements
+                .get("qail_owner")
+                .map(String::as_str),
+            Some(other_sql),
+            "owner statement record must be untouched"
+        );
+    }
+
+    /// Non-colliding SQL: Parse + Describe once, then Bind + Execute only.
+    #[tokio::test]
+    async fn stmt_identity_cached_miss_then_hit_keeps_parse_count() {
+        let (mut driver, peer) = peer_driver();
+        let cmd = owner_cmd("t");
+
+        push_miss_reply(&mut driver);
+        driver.fetch_all_cached(&cmd).await.expect("miss");
+        let first: Vec<u8> = written_frames(&peer).iter().map(|f| f.0).collect();
+
+        push_hit_reply(&mut driver);
+        let rows = driver.fetch_all_cached(&cmd).await.expect("hit");
+        let second: Vec<u8> = written_frames(&peer).iter().map(|f| f.0).collect();
+
+        assert_eq!(first, b"PDBES".to_vec());
+        assert_eq!(second, b"BES".to_vec());
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].column_info.is_some(),
+            "hit must reuse the cached column metadata"
+        );
+        assert_eq!(driver.connection.stmt_cache.len(), 1);
+        assert_eq!(driver.connection.prepared_statements.len(), 1);
+    }
+
+    fn ast_name(hash: u64) -> String {
+        crate::driver::prepared::ast_stmt_name_from_hash(hash)
+    }
+
+    #[tokio::test]
+    async fn stmt_identity_resolve_branches() {
+        use crate::driver::connection::{RecordedName, StatementSlot};
+
+        let (mut driver, _peer) = peer_driver();
+        let conn = &mut driver.connection;
+        let (sql, other) = (b"SELECT 1".as_slice(), "SELECT 2");
+
+        // Key cached for other SQL: unnamed, nothing touched.
+        conn.stmt_cache.put(7, "qail_owner".to_string());
+        conn.prepared_statements
+            .insert("qail_owner".to_string(), other.to_string());
+        assert_eq!(
+            conn.resolve_cached_statement(7, sql, ast_name, RecordedName::Reparse),
+            StatementSlot::Unnamed
+        );
+        assert_eq!(conn.stmt_cache.peek(&7), Some("qail_owner"));
+        assert!(conn.pending_statement_closes.is_empty());
+
+        // Derived name recorded for other SQL (key not cached): unnamed.
+        conn.prepared_statements
+            .insert(ast_name(8), other.to_string());
+        assert_eq!(
+            conn.resolve_cached_statement(8, sql, ast_name, RecordedName::Reuse),
+            StatementSlot::Unnamed
+        );
+        assert!(!conn.stmt_cache.contains(&8));
+
+        // Cached entry without a record: dropped and closed, then parsed.
+        conn.stmt_cache.put(9, "qail_stale".to_string());
+        assert_eq!(
+            conn.resolve_cached_statement(9, sql, ast_name, RecordedName::Reparse),
+            StatementSlot::Parse(ast_name(9))
+        );
+        assert!(!conn.stmt_cache.contains(&9));
+        assert_eq!(
+            conn.pending_statement_closes,
+            vec!["qail_stale".to_string()]
+        );
+        conn.pending_statement_closes.clear();
+
+        // Recorded for the same SQL but dropped from the cache.
+        conn.prepared_statements
+            .insert(ast_name(10), "SELECT 1".to_string());
+        assert_eq!(
+            conn.resolve_cached_statement(10, sql, ast_name, RecordedName::Reuse),
+            StatementSlot::Reuse(ast_name(10))
+        );
+        assert_eq!(conn.stmt_cache.peek(&10), Some(ast_name(10).as_str()));
+        conn.stmt_cache.remove(&10);
+        assert_eq!(
+            conn.resolve_cached_statement(10, sql, ast_name, RecordedName::Reparse),
+            StatementSlot::Parse(ast_name(10))
+        );
+        assert!(!conn.prepared_statements.contains_key(&ast_name(10)));
+        assert_eq!(conn.pending_statement_closes, vec![ast_name(10)]);
+    }
+
+    fn bench_cmd() -> Qail {
+        Qail::get("harbors")
+            .columns(["id", "name", "region", "country_code", "created_at"])
+            .eq("region", "bali")
+            .eq("active", true)
+            .limit(50)
+    }
+
+    /// Cache-hit encode + lookup, unverified (the code before this check)
+    /// against verified, interleaved in one binary.
+    #[tokio::test]
+    #[ignore = "timing; run in release"]
+    async fn stmt_identity_bench_cache_hit_lookup() {
+        use crate::driver::connection::{RecordedName, StatementSlot};
+        const ROUNDS: usize = 9;
+        const ITERS: usize = 1_000_000;
+
+        let (mut driver, _peer) = peer_driver();
+        let conn = &mut driver.connection;
+        let cmd = bench_cmd();
+        let sql = encoded_sql(&cmd);
+        let hash = sql_bytes_hash(sql.as_bytes());
