@@ -625,3 +625,129 @@ enum BranchAction {
         #[arg(short, long)]
         url: Option<String>,
     },
+}
+
+#[derive(Subcommand, Clone)]
+enum MigrateAction {
+    /// Show migration status and history
+    #[command(after_help = r#"EXAMPLES:
+    qail migrate status
+    qail migrate status --url postgres://user:pass@localhost:5432/mydb
+
+    Output includes version, name, applied_at, and checksum for each migration."#)]
+    Status {
+        /// Database URL (reads from qail.toml if not provided)
+        #[arg(short, long)]
+        url: Option<String>,
+    },
+    /// Analyze migration impact on codebase before executing
+    #[command(after_help = r#"EXAMPLES:
+    # Scan ./src for queries affected by schema changes
+    qail migrate analyze v1.qail:v2.qail -c ./src
+    
+    # CI mode: exits 1 if breaking changes found, outputs GitHub annotations
+    qail migrate analyze v1.qail:v2.qail --ci
+
+    # Machine-readable output for CI gates
+    qail migrate analyze v1.qail:v2.qail --json"#)]
+    Analyze {
+        /// Schema diff (old.qail:new.qail)
+        schema_diff: String,
+        /// Codebase path to scan
+        #[arg(short, long, default_value = "./src")]
+        codebase: String,
+        /// CI/CD mode: output GitHub Actions annotations, exit code 1 on errors
+        #[arg(long)]
+        ci: bool,
+        /// Output analysis as JSON (suitable for CI parsing)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview migration SQL without executing (dry-run)
+    #[command(after_help = r#"EXAMPLES:
+    # Preview migration between two schema versions
+    qail migrate plan v1.qail:v2.qail
+    
+    # Save generated SQL to a file
+    qail migrate plan v1.qail:v2.qail -o migration.sql"#)]
+    Plan {
+        /// Schema diff (old.qail:new.qail)
+        schema_diff: String,
+        /// Save SQL to file
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+    /// Apply migrations (forward)
+    #[command(after_help = r#"SCHEMA DIFF FORMAT:
+    old.qail:new.qail — two schema files separated by colon
+
+EXAMPLES:
+    # Apply migration
+    qail migrate up v1.qail:v2.qail postgres://user@localhost/mydb
+    
+    # Apply with breaking-change check against source code
+    qail migrate up v1.qail:v2.qail postgres://... -c ./src
+    
+    # Force apply even if breaking changes detected
+    qail migrate up v1.qail:v2.qail postgres://... -c ./src --force
+
+    # Explicitly allow destructive operations (DROP / narrowing type / SET NOT NULL on non-empty tables)
+    qail migrate up v1.qail:v2.qail postgres://... --allow-destructive
+
+    # Override lock-risk preflight guardrails (not recommended)
+    qail migrate up v1.qail:v2.qail postgres://... --allow-lock-risk
+
+    # Wait until global migration lock is available
+    qail migrate up v1.qail:v2.qail postgres://... --wait-for-lock
+    qail migrate up v1.qail:v2.qail postgres://... --lock-timeout-secs 30"#)]
+    Up {
+        /// Schema diff file or inline diff
+        schema_diff: String,
+        /// Database URL (reads from qail.toml if not provided)
+        #[arg(short, long)]
+        url: Option<String>,
+        /// Codebase path to scan for breaking changes (blocks if found)
+        #[arg(short, long)]
+        codebase: Option<String>,
+        /// Force migration even if breaking changes detected
+        #[arg(long)]
+        force: bool,
+        /// Explicitly allow destructive migration operations
+        #[arg(long)]
+        allow_destructive: bool,
+        /// Skip shadow receipt verification gate (not recommended)
+        #[arg(long)]
+        allow_no_shadow_receipt: bool,
+        /// Skip lock-risk preflight guardrails (not recommended)
+        #[arg(long)]
+        allow_lock_risk: bool,
+        /// Wait for the global migration lock instead of failing fast
+        #[arg(long)]
+        wait_for_lock: bool,
+        /// Max seconds to wait for lock (implies wait-for-lock)
+        #[arg(long)]
+        lock_timeout_secs: Option<u64>,
+    },
+    /// Rollback migrations
+    #[command(after_help = r#"EXAMPLES:
+    # Rollback from current schema to target schema
+    qail migrate down current.qail:target.qail postgres://user@localhost/mydb
+    qail migrate down v2.qail:v1.qail postgres://user@localhost/mydb
+
+    # Force rollback on unsafe type narrowing changes (non-interactive/CI)
+    qail migrate down current.qail:target.qail postgres://... --force
+
+    # Wait until global migration lock is available
+    qail migrate down current.qail:target.qail postgres://... --wait-for-lock
+    qail migrate down current.qail:target.qail postgres://... --lock-timeout-secs 30"#)]
+    Down {
+        /// Schema diff file or inline diff
+        schema_diff: String,
+        /// Database URL (reads from qail.toml if not provided)
+        #[arg(short, long)]
+        url: Option<String>,
+        /// Force rollback even when unsafe type narrowing is detected
+        #[arg(long)]
+        force: bool,
+        /// Wait for the global migration lock instead of failing fast
+        #[arg(long)]

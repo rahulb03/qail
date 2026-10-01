@@ -700,3 +700,237 @@ mod tests {
         assert_eq!(
             primary_key_columns,
             std::collections::HashSet::from([
+                ("orders".to_string(), "tenant_id".to_string()),
+                ("orders".to_string(), "order_no".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn primary_key_resolution_keeps_same_named_constraints_table_scoped() {
+        let pk_constraints =
+            std::collections::HashSet::from([("orders".to_string(), "pkey".to_string())]);
+        let constraint_columns = std::collections::HashMap::from([
+            (
+                ("orders".to_string(), "pkey".to_string()),
+                vec![IntrospectedKeyColumn::new(
+                    "orders".to_string(),
+                    "order_no".to_string(),
+                    1,
+                )],
+            ),
+            (
+                ("line_items".to_string(), "pkey".to_string()),
+                vec![IntrospectedKeyColumn::new(
+                    "line_items".to_string(),
+                    "line_no".to_string(),
+                    1,
+                )],
+            ),
+        ]);
+
+        let primary_key_columns =
+            resolve_introspected_primary_key_columns(&pk_constraints, &constraint_columns);
+
+        assert_eq!(
+            primary_key_columns,
+            std::collections::HashSet::from([("orders".to_string(), "order_no".to_string(),)])
+        );
+    }
+
+    #[test]
+    fn parse_column_type_preserves_unknown_and_user_defined_types() {
+        assert_eq!(
+            parse_column_type(
+                "USER-DEFINED",
+                Some("booking_status"),
+                None,
+                None,
+                None,
+                false
+            ),
+            ColumnType::Range("BOOKING_STATUS".to_string())
+        );
+        assert_eq!(
+            parse_column_type("ltree", None, None, None, None, false),
+            ColumnType::Range("LTREE".to_string())
+        );
+        assert_eq!(
+            parse_column_type("ARRAY", Some("_int4"), None, None, None, false),
+            ColumnType::Array(Box::new(ColumnType::Int))
+        );
+        assert_ne!(
+            parse_column_type("ltree", None, None, None, None, false),
+            ColumnType::Text
+        );
+    }
+
+    #[test]
+    fn parse_column_type_preserves_serial_pseudo_types_from_nextval_default() {
+        assert_eq!(
+            parse_column_type("integer", Some("int4"), None, None, None, true),
+            ColumnType::Serial
+        );
+        assert_eq!(
+            parse_column_type("bigint", Some("int8"), None, None, None, true),
+            ColumnType::BigSerial
+        );
+        assert_eq!(
+            parse_column_type("bigint", Some("int8"), None, None, None, false),
+            ColumnType::BigInt
+        );
+    }
+
+    #[test]
+    fn parse_column_type_preserves_typmods_for_shadow_validation() {
+        assert_eq!(
+            parse_column_type(
+                "character varying",
+                Some("varchar"),
+                Some("100"),
+                None,
+                None,
+                false
+            ),
+            ColumnType::Varchar(Some(100))
+        );
+        assert_eq!(
+            parse_column_type(
+                "numeric",
+                Some("numeric"),
+                None,
+                Some("12"),
+                Some("6"),
+                false
+            ),
+            ColumnType::Decimal(Some((12, 6)))
+        );
+        assert_eq!(
+            parse_column_type(
+                "character varying",
+                Some("varchar"),
+                Some("70000"),
+                None,
+                None,
+                false,
+            ),
+            ColumnType::Range("VARCHAR(70000)".to_string())
+        );
+        assert_eq!(
+            parse_column_type(
+                "numeric",
+                Some("numeric"),
+                None,
+                Some("1000"),
+                Some("2"),
+                false,
+            ),
+            ColumnType::Range("DECIMAL(1000,2)".to_string())
+        );
+    }
+
+    #[test]
+    fn shadow_metadata_parsing_fails_closed() {
+        let valid = qail_pg::PgRow {
+            columns: vec![Some(b"7".to_vec())],
+            column_info: None,
+        };
+        assert_eq!(
+            required_shadow_metadata_i32(&valid, 0, "ordinal_position").unwrap(),
+            7
+        );
+
+        let missing = qail_pg::PgRow {
+            columns: vec![None],
+            column_info: None,
+        };
+        assert!(required_shadow_metadata_string(&missing, 0, "column_name").is_err());
+        assert!(required_shadow_metadata_i32(&missing, 0, "ordinal_position").is_err());
+
+        let malformed = qail_pg::PgRow {
+            columns: vec![Some(b"not-an-int".to_vec())],
+            column_info: None,
+        };
+        assert!(required_shadow_metadata_i32(&malformed, 0, "ordinal_position").is_err());
+    }
+
+    #[test]
+    fn shadow_rls_status_query_is_scoped_to_public_namespace() {
+        let cmd = public_rls_status_cmd("2200".to_string());
+
+        assert!(cmd.cages.iter().any(|cage| {
+            cage.conditions.iter().any(|condition| {
+                matches!(&condition.left, Expr::Named(name) if name == "relnamespace")
+                    && condition.value == qail_core::ast::Value::String("2200".to_string())
+            })
+        }));
+    }
+
+    #[test]
+    fn shadow_receipt_verification_requires_decodable_matching_payload() {
+        let diff_cmds = vec![Qail::get("users")];
+        let diff_json = qail_core::wire::encode_cmds_text(&diff_cmds);
+        let checksum = diff_cmds_checksum(&diff_cmds);
+
+        let valid = qail_pg::PgRow {
+            columns: vec![
+                Some(diff_json.as_bytes().to_vec()),
+                Some(checksum.as_bytes().to_vec()),
+            ],
+            column_info: None,
+        };
+        assert!(shadow_receipt_row_matches_expected(&valid, &checksum));
+
+        let malformed_payload = qail_pg::PgRow {
+            columns: vec![
+                Some(b"not qail wire text".to_vec()),
+                Some(checksum.as_bytes().to_vec()),
+            ],
+            column_info: None,
+        };
+        assert!(!shadow_receipt_row_matches_expected(
+            &malformed_payload,
+            &checksum
+        ));
+
+        let checksum_drift = qail_pg::PgRow {
+            columns: vec![
+                Some(diff_json.as_bytes().to_vec()),
+                Some(b"different-checksum".to_vec()),
+            ],
+            column_info: None,
+        };
+        assert!(!shadow_receipt_row_matches_expected(
+            &checksum_drift,
+            &checksum
+        ));
+    }
+
+    #[test]
+    fn shadow_receipt_lookup_uses_verified_status_only() {
+        let cmd = shadow_receipt_lookup_cmd();
+
+        assert!(cmd.cages.iter().any(|cage| {
+            cage.conditions.iter().any(|condition| {
+                matches!(&condition.left, Expr::Named(name) if name == "status")
+                    && condition.value == qail_core::ast::Value::String("verified".to_string())
+            })
+        }));
+        assert!(!cmd.cages.iter().any(|cage| {
+            cage.conditions.iter().any(|condition| {
+                condition.value == qail_core::ast::Value::String("pending".to_string())
+            })
+        }));
+    }
+
+    /// Creates and drops two uniquely named tables in `public`; needs
+    /// PostgreSQL 18 (`pg_constraint.conperiod`) and `btree_gist`.
+    #[tokio::test]
+    #[ignore = "Requires PostgreSQL 18 at QAIL_TEST_DB_URL"]
+    async fn live_shadow_introspection_reads_temporal_keys() {
+        let url = std::env::var("QAIL_TEST_DB_URL").unwrap_or_else(|_| {
+            "postgres://qail_lab:qail_lab@127.0.0.1:55432/qail_engine_lab".to_string()
+        });
+        let mut driver = PgDriver::connect_url(&url)
+            .await
+            .expect("connect QAIL_TEST_DB_URL");

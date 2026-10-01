@@ -1106,3 +1106,127 @@ fn import_gss_target_name(host: &str) -> Result<GssHandshakeGuard, String> {
 }
 
 /// Perform the GSSAPI session encryption handshake on a TCP stream that
+/// already received a `G` response to GSSENCRequest.
+///
+/// This runs `gss_init_sec_context` in a loop, exchanging length-prefixed
+/// tokens with the server, until the context is established.
+///
+/// Returns a `GssEncStream` ready for encrypted I/O.
+/// GSS resources are cleaned up on all error paths via `GssHandshakeGuard`.
+pub(crate) async fn gssenc_handshake(
+    mut tcp: TcpStream,
+    host: &str,
+) -> Result<GssEncStream, String> {
+    let mut minor: OmUint32 = 0;
+    // Guard cleans up target_name + context on any error path.
+    let mut guard = import_gss_target_name(host)?;
+
+    let mut input_token: Option<Vec<u8>> = None;
+    let mut roundtrips = 0u32;
+    const MAX_GSSENC_ROUNDTRIPS: u32 = 10;
+
+    loop {
+        roundtrips += 1;
+        if roundtrips > MAX_GSSENC_ROUNDTRIPS {
+            return Err(format!(
+                "GSSENC handshake exceeded {} roundtrips",
+                MAX_GSSENC_ROUNDTRIPS
+            ));
+        }
+
+        let (major, ret_flags, token) = {
+            let mut output = GssBufferDesc {
+                length: 0,
+                value: std::ptr::null_mut(),
+            };
+            let mut input = GssBufferDesc {
+                length: 0,
+                value: std::ptr::null_mut(),
+            };
+            let input_ptr = if let Some(ref bytes) = input_token {
+                input.length = bytes.len();
+                input.value = bytes.as_ptr() as *mut c_void;
+                &input as *const GssBufferDesc
+            } else {
+                std::ptr::null()
+            };
+
+            let mut ret_flags: OmUint32 = 0;
+            // SAFETY: Input/output token buffers live for the call; the output
+            // buffer is copied and released through `take_gss_buffer`.
+            let major = unsafe {
+                gss_init_sec_context(
+                    &mut minor,
+                    std::ptr::null_mut(), // use default credentials
+                    &mut guard.context,
+                    guard.target_name,
+                    std::ptr::null_mut(), // default mechanism
+                    GSS_C_MUTUAL_FLAG | GSS_C_SEQUENCE_FLAG | GSS_C_CONF_FLAG,
+                    0,
+                    std::ptr::null_mut(), // no channel bindings
+                    input_ptr,
+                    std::ptr::null_mut(), // actual_mech
+                    &mut output,
+                    &mut ret_flags,
+                    std::ptr::null_mut(), // time_rec
+                )
+            };
+
+            let token = take_gss_buffer(&mut output);
+            (major, ret_flags, token)
+        };
+
+        if is_gss_error(major) {
+            return Err(format!(
+                "GSSENC gss_init_sec_context failed: {}",
+                format_gss_error(major, minor)
+            ));
+        }
+
+        // Send the output token to the server (length-prefixed).
+        if !token.is_empty() {
+            let len_bytes = (token.len() as u32).to_be_bytes();
+            tcp.write_all(&len_bytes)
+                .await
+                .map_err(|e| format!("GSSENC send token: {e}"))?;
+            tcp.write_all(&token)
+                .await
+                .map_err(|e| format!("GSSENC send token payload: {e}"))?;
+            tcp.flush()
+                .await
+                .map_err(|e| format!("GSSENC flush: {e}"))?;
+        }
+
+        if major == GSS_S_COMPLETE {
+            // Verify confidentiality was negotiated.
+            if (ret_flags & GSS_C_CONF_FLAG) == 0 {
+                return Err("GSSENC context established without confidentiality — \
+                     server does not support encryption"
+                    .to_string());
+            }
+            // Transfer ownership — guard won't release resources.
+            return Ok(guard.into_stream(tcp));
+        }
+
+        // GSS_S_CONTINUE_NEEDED: read server’s response token.
+        let mut len_buf = [0u8; 4];
+        tcp.read_exact(&mut len_buf)
+            .await
+            .map_err(|e| format!("GSSENC read token length: {e}"))?;
+        let server_len = u32::from_be_bytes(len_buf) as usize;
+
+        if server_len == 0 || server_len > PQ_GSS_AUTH_BUFFER {
+            return Err(format!(
+                "GSSENC server token invalid length: {}",
+                server_len
+            ));
+        }
+
+        let mut server_token = vec![0u8; server_len];
+        tcp.read_exact(&mut server_token)
+            .await
+            .map_err(|e| format!("GSSENC read server token: {e}"))?;
+
+        input_token = Some(server_token);
+    }
+}

@@ -1405,3 +1405,160 @@ fn test_parse_pg_url_decodes_utf8_percent_encoding() {
     assert_eq!(host, "db.internal");
     assert_eq!(user, "café");
     assert_eq!(db, "app_✓");
+    assert_eq!(password, Some("péss".to_string()));
+}
+
+#[test]
+fn test_parse_pg_url_rejects_invalid_percent_encoded_utf8() {
+    let err = parse_pg_url("postgresql://caf%C3%A9:%FF@db.internal/app")
+        .expect_err("invalid percent-decoded UTF-8 must fail");
+
+    assert!(err.to_string().contains("percent-encoding"));
+}
+
+#[test]
+fn test_parse_pg_url_rejects_malformed_percent_encoding() {
+    let err = parse_pg_url("postgresql://app:bad%ZZ@db.internal/app")
+        .expect_err("malformed percent escape must fail");
+    assert!(err.to_string().contains("two hex digits"));
+
+    let err = parse_pg_url("postgresql://app:bad%@db.internal/app")
+        .expect_err("trailing percent escape must fail");
+    assert!(err.to_string().contains("two hex digits"));
+}
+
+#[test]
+fn test_parse_pg_url_supports_bracketed_ipv6() {
+    let (host, port, user, db, password) =
+        parse_pg_url("postgresql://alice:secret@[::1]:5544/app").unwrap();
+    assert_eq!(host, "[::1]");
+    assert_eq!(port, 5544);
+    assert_eq!(user, "alice");
+    assert_eq!(db, "app");
+    assert_eq!(password, Some("secret".to_string()));
+
+    let err = match parse_pg_url("postgresql://alice@[::1:5544/app") {
+        Ok(_) => panic!("malformed IPv6 URL must be rejected"),
+        Err(PgError::Connection(msg)) => msg,
+        Err(other) => panic!("unexpected error: {other:?}"),
+    };
+    assert!(err.contains("IPv6"));
+}
+
+#[test]
+fn test_parse_pg_url_rejects_non_postgres_scheme_and_missing_host() {
+    let err = match parse_pg_url("mysql://alice:secret@db.internal/app") {
+        Ok(_) => panic!("non-postgres URL scheme must be rejected"),
+        Err(PgError::Connection(msg)) => msg,
+        Err(other) => panic!("unexpected error: {other:?}"),
+    };
+    assert!(err.contains("postgres://"));
+
+    let err = match parse_pg_url("postgres://:5432/app") {
+        Ok(_) => panic!("missing host must be rejected"),
+        Err(PgError::Connection(msg)) => msg,
+        Err(other) => panic!("unexpected error: {other:?}"),
+    };
+    assert!(err.contains("missing host"));
+
+    let err = match parse_pg_url("postgres://db.internal/") {
+        Ok(_) => panic!("missing database must be rejected"),
+        Err(PgError::Connection(msg)) => msg,
+        Err(other) => panic!("unexpected error: {other:?}"),
+    };
+    assert!(err.contains("missing database"));
+
+    let err = match parse_pg_url("postgres://@db.internal/app") {
+        Ok(_) => panic!("missing user must be rejected"),
+        Err(PgError::Connection(msg)) => msg,
+        Err(other) => panic!("unexpected error: {other:?}"),
+    };
+    assert!(err.contains("missing user"));
+}
+
+#[test]
+fn test_from_qail_config_rejects_non_numeric_postgres_port() {
+    let mut qail = qail_core::config::QailConfig::default();
+    qail.postgres.url = "postgres://app@db.example.com:notaport/app".to_string();
+
+    let err = match PoolConfig::from_qail_config(&qail) {
+        Ok(_) => panic!("non-numeric URL port must be rejected"),
+        Err(PgError::Connection(msg)) => msg,
+        Err(other) => panic!("unexpected error: {other:?}"),
+    };
+
+    assert!(err.contains("Invalid PostgreSQL URL port 'notaport'"));
+}
+
+#[test]
+fn test_from_qail_config_rejects_out_of_range_postgres_port() {
+    let mut qail = qail_core::config::QailConfig::default();
+    qail.postgres.url = "postgres://app@db.example.com:70000/app".to_string();
+
+    let err = match PoolConfig::from_qail_config(&qail) {
+        Ok(_) => panic!("out-of-range URL port must be rejected"),
+        Err(PgError::Connection(msg)) => msg,
+        Err(other) => panic!("unexpected error: {other:?}"),
+    };
+
+    assert!(err.contains("Invalid PostgreSQL URL port '70000'"));
+}
+
+#[test]
+fn test_parse_bool_param_variants() {
+    assert_eq!(parse_bool_param("true"), Some(true));
+    assert_eq!(parse_bool_param("YES"), Some(true));
+    assert_eq!(parse_bool_param("0"), Some(false));
+    assert_eq!(parse_bool_param("off"), Some(false));
+    assert_eq!(parse_bool_param("invalid"), None);
+}
+
+#[test]
+fn test_from_qail_config_rejects_invalid_gss_provider() {
+    let mut qail = qail_core::config::QailConfig::default();
+    qail.postgres.url =
+        "postgres://alice:secret@db.internal:5432/app?gss_provider=unknown".to_string();
+
+    let err = match PoolConfig::from_qail_config(&qail) {
+        Ok(_) => panic!("expected invalid gss_provider error"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("Invalid gss_provider value"));
+}
+
+#[test]
+fn test_from_qail_config_rejects_empty_gss_service() {
+    let mut qail = qail_core::config::QailConfig::default();
+    qail.postgres.url = "postgres://alice:secret@db.internal:5432/app?gss_service=".to_string();
+
+    let err = match PoolConfig::from_qail_config(&qail) {
+        Ok(_) => panic!("expected empty gss_service error"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("gss_service must not be empty"));
+}
+
+#[test]
+fn test_from_qail_config_rejects_empty_krbsrvname_alias() {
+    let mut qail = qail_core::config::QailConfig::default();
+    qail.postgres.url = "postgres://alice:secret@db.internal:5432/app?krbsrvname=".to_string();
+
+    let err = match PoolConfig::from_qail_config(&qail) {
+        Ok(_) => panic!("expected empty krbsrvname alias error"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("gss_service must not be empty"));
+}
+
+#[test]
+fn test_from_qail_config_rejects_empty_gsshostname_alias() {
+    let mut qail = qail_core::config::QailConfig::default();
+    qail.postgres.url = "postgres://alice:secret@db.internal:5432/app?gsshostname=".to_string();
+
+    let err = match PoolConfig::from_qail_config(&qail) {
+        Ok(_) => panic!("expected empty gsshostname alias error"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("gss_target must not be empty"));
+}
+

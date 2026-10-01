@@ -814,3 +814,139 @@ drop policy users_isolation on users
         ));
         assert_eq!(cmds[7].table, "users.trg_users_updated");
         assert!(matches!(cmds[8].action, qail_core::ast::Action::DropPolicy));
+        assert_eq!(cmds[8].table, "users");
+        assert_eq!(cmds[8].payload.as_deref(), Some("users_isolation"));
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_policy_replace_roundtrip() {
+        let input = r#"
+drop policy tenant_contracts_policy on tenant_contracts
+
+policy tenant_contracts_policy on tenant_contracts for all
+  using $$ ((COALESCE(current_setting('app.is_super_admin'::text, true), 'false'::text) = 'true'::text) OR (principal_tenant_id = (NULLIF(current_setting('app.current_tenant_id'::text, true), ''::text))::uuid) OR ((reseller_tenant_id = (NULLIF(current_setting('app.current_tenant_id'::text, true), ''::text))::uuid) AND (is_active = true))) $$
+
+drop policy tenant_isolation on reseller_pricing_overrides
+
+policy tenant_isolation on reseller_pricing_overrides for all
+  using $$ (is_super_admin() OR (tenant_id = get_current_tenant_id())) $$
+"#;
+
+        let cmds = parse_qail_to_commands_strict(input).expect("policy replacement should compile");
+
+        let first_create_policy_idx = cmds
+            .iter()
+            .position(|c| matches!(c.action, qail_core::ast::Action::CreatePolicy))
+            .expect("expected at least one CREATE POLICY");
+        let last_drop_policy_idx = cmds
+            .iter()
+            .rposition(|c| matches!(c.action, qail_core::ast::Action::DropPolicy))
+            .expect("expected at least one DROP POLICY");
+        assert!(
+            last_drop_policy_idx < first_create_policy_idx,
+            "drop policy hints must execute before create policy commands"
+        );
+
+        let drop_policies: Vec<_> = cmds
+            .iter()
+            .filter(|c| matches!(c.action, qail_core::ast::Action::DropPolicy))
+            .collect();
+        assert_eq!(drop_policies.len(), 2, "expected two drop policy commands");
+        assert!(
+            drop_policies.iter().any(|c| {
+                c.table == "tenant_contracts"
+                    && c.payload.as_deref() == Some("tenant_contracts_policy")
+            }),
+            "expected tenant_contracts policy drop"
+        );
+        assert!(
+            drop_policies.iter().any(|c| {
+                c.table == "reseller_pricing_overrides"
+                    && c.payload.as_deref() == Some("tenant_isolation")
+            }),
+            "expected reseller_pricing_overrides policy drop"
+        );
+
+        let create_policies: Vec<_> = cmds
+            .iter()
+            .filter(|c| matches!(c.action, qail_core::ast::Action::CreatePolicy))
+            .collect();
+        assert_eq!(
+            create_policies.len(),
+            2,
+            "expected two create policy commands"
+        );
+        assert!(
+            create_policies.iter().any(|c| {
+                c.policy_def
+                    .as_ref()
+                    .map(|p| p.name == "tenant_contracts_policy" && p.table == "tenant_contracts")
+                    .unwrap_or(false)
+            }),
+            "expected tenant_contracts policy create"
+        );
+        assert!(
+            create_policies.iter().any(|c| {
+                c.policy_def
+                    .as_ref()
+                    .map(|p| {
+                        p.name == "tenant_isolation" && p.table == "reseller_pricing_overrides"
+                    })
+                    .unwrap_or(false)
+            }),
+            "expected reseller_pricing_overrides policy create"
+        );
+    }
+
+    #[test]
+    fn test_parse_qail_to_commands_strict_supports_function_args() {
+        let input = r#"
+function sum_one(v int) returns int language plpgsql $$ BEGIN RETURN v + 1; END; $$
+"#;
+        let cmds =
+            parse_qail_to_commands_strict(input).expect("function args should compile strictly");
+        let func = cmds
+            .iter()
+            .find(|c| matches!(c.action, qail_core::ast::Action::CreateFunction))
+            .expect("expected CREATE FUNCTION command");
+        let args = func
+            .function_def
+            .as_ref()
+            .expect("function_def should be present")
+            .args
+            .clone();
+        assert_eq!(args, vec!["v int".to_string()]);
+    }
+
+    #[test]
+    fn test_detect_phase_from_name() {
+        assert_eq!(
+            detect_phase("20260101010101_add_users.expand.up.qail"),
+            MigrationPhase::Expand
+        );
+        assert_eq!(
+            detect_phase("20260101010101_users_backfill.up.qail"),
+            MigrationPhase::Backfill
+        );
+        assert_eq!(
+            detect_phase("20260101010101_contract_cleanup.up.qail"),
+            MigrationPhase::Contract
+        );
+        assert_eq!(
+            detect_phase("20260101010101_add_tenant_contracts.up.qail"),
+            MigrationPhase::Expand
+        );
+        assert_eq!(
+            detect_phase("20260101010101_backfilled_status.up.qail"),
+            MigrationPhase::Expand
+        );
+    }
+
+    #[test]
+    fn test_parse_drop_targets_from_sql() {
+        let sql = r#"
+            ALTER TABLE users DROP COLUMN old_email;
+            DROP TABLE IF EXISTS audit_logs;
+        "#;
+        let (tables, columns) = parse_drop_targets(sql);
+        assert_eq!(tables, vec!["audit_logs".to_string()]);
