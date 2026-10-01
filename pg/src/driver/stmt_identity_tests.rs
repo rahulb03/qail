@@ -367,3 +367,127 @@ mod offline {
                     continue;
                 }
                 assert!(
+                    matches!(result, Err(super::super::PgError::Query(ref message)) if message.contains("Statement not prepared")),
+                    "{path:?}: {result:?}"
+                );
+                assert!(frames.is_empty(), "{path:?} wrote frames: {frames:?}");
+                assert_eq!(driver.connection.buffer, buffered);
+                assert_eq!(driver.connection.write_buf, pending);
+                assert_eq!(callbacks, 0);
+                assert!(!driver.connection.is_io_desynced());
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "unverified handles executed: {accepted:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_handle_identity_valid_paths_keep_one_execution_exchange() {
+        for path in HANDLE_PATHS {
+            let (mut driver, peer) = peer_driver();
+            let stmt = PreparedStatement::from_sql("SELECT 1");
+            driver
+                .connection
+                .prepared_statements
+                .insert(stmt.name.clone(), "SELECT 1".into());
+            push(&mut driver, b'2', &[]);
+            push(&mut driver, b'C', b"SELECT 0\0");
+            push(&mut driver, b'Z', b"I");
+            execute_handle_path(&mut driver.connection, &stmt, &[], path, &mut 0)
+                .await
+                .unwrap();
+            let frames = written_frames(&peer);
+            assert_eq!(
+                frames.iter().map(|f| f.0).collect::<Vec<_>>(),
+                b"BES",
+                "{path:?}"
+            );
+            assert_eq!(frame_stmt_name(&frames[0]), stmt.name());
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_handle_identity_ast_recovery_binds_the_reprepared_name() {
+        let (mut driver, peer) = peer_driver();
+        let sql = "SELECT 1";
+        let root = raw_stmt_name(sql);
+        let mut stmt = PreparedStatement::from_sql(sql);
+        stmt.name = format!("{root}_1");
+        driver
+            .connection
+            .prepared_statements
+            .insert(root.clone(), "SELECT 2".into());
+        driver
+            .connection
+            .prepared_statements
+            .insert(stmt.name.clone(), "SELECT 3".into());
+        let prepared = super::super::prepared::PreparedAstQuery {
+            stmt,
+            params: Vec::new(),
+            sql: sql.into(),
+            sql_hash: sql_bytes_hash(sql.as_bytes()),
+        };
+        driver.connection.column_info_cache.insert(
+            prepared.sql_hash,
+            std::sync::Arc::new(super::super::ColumnInfo::from_fields(&[])),
+        );
+        push(&mut driver, b'1', &[]);
+        push(&mut driver, b'Z', b"I");
+        push_hit_reply(&mut driver);
+        let result = driver.fetch_all_prepared_ast(&prepared).await;
+        let frames = written_frames(&peer);
+        assert_eq!(
+            frames.iter().map(|f| f.0).collect::<Vec<_>>(),
+            b"PSBES",
+            "{frames:?}"
+        );
+        assert_eq!(frame_stmt_name(&frames[0]), format!("{root}_2"));
+        assert_eq!(frame_stmt_name(&frames[2]), frame_stmt_name(&frames[0]));
+        assert_eq!(text_cells(&result.unwrap()), owner_rows());
+        assert!(
+            !driver
+                .connection
+                .column_info_cache
+                .contains_key(&prepared.sql_hash)
+        );
+
+        push_hit_reply(&mut driver);
+        driver.fetch_all_prepared_ast(&prepared).await.unwrap();
+        let frames = written_frames(&peer);
+        assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), b"BES");
+        assert_eq!(frame_stmt_name(&frames[0]), format!("{root}_2"));
+    }
+
+    #[tokio::test]
+    async fn stmt_identity_cached_hit_with_forged_key_reparses_own_sql() {
+        let (mut driver, peer) = peer_driver();
+        let victim = victim_cmd("t");
+        let other_sql = "SELECT label FROM t WHERE id = $1";
+
+        driver
+            .connection
+            .prepared_statements
+            .insert("qail_owner".to_string(), other_sql.to_string());
+        driver
+            .connection
+            .stmt_cache
+            .put(cmd_hash(&victim), "qail_owner".to_string());
+
+        push_miss_reply(&mut driver);
+        let result = driver.fetch_all_cached(&victim).await;
+        let frames = written_frames(&peer);
+        let types: Vec<u8> = frames.iter().map(|f| f.0).collect();
+
+        assert!(
+            frames
+                .iter()
+                .filter(|f| f.0 == b'B')
+                .all(|f| frame_stmt_name(f) != "qail_owner"),
+            "victim SQL was bound to the statement parsed from other SQL; wire {:?}",
+            String::from_utf8_lossy(&types)
+        );
+        let parse = frames
+            .iter()
+            .find(|f| f.0 == b'P')

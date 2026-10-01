@@ -706,3 +706,121 @@ impl PgEncoder {
         // Single reserve - no more allocations
         buf.reserve(1 + 4 + content_len);
 
+        // Message type 'B'
+        buf.put_u8(b'B');
+
+        // Length (includes itself) - DIRECT WRITE
+        Self::put_i32_be(buf, wire_len);
+
+        // Portal name (empty, null-terminated)
+        buf.put_u8(0);
+
+        // Statement name (null-terminated)
+        buf.extend_from_slice(statement.as_bytes());
+        buf.put_u8(0);
+
+        // Parameter format codes
+        Self::encode_param_formats_bytesmut(buf, param_format);
+
+        // Parameter count
+        let param_count = Self::usize_to_i16(params.len())?;
+        Self::put_i16_be(buf, param_count);
+
+        // Parameters - ZERO COPY from borrowed slices
+        for param in params {
+            match param {
+                Param::Null => Self::put_i32_be(buf, -1),
+                Param::Bytes(data) => {
+                    let data_len = Self::usize_to_i32(data.len())?;
+                    Self::put_i32_be(buf, data_len);
+                    buf.extend_from_slice(data);
+                }
+            }
+        }
+
+        // Result format codes
+        Self::encode_result_formats_bytesmut(buf, result_format);
+        Ok(())
+    }
+
+    /// Encode Execute message - ULTRA OPTIMIZED.
+    #[inline(always)]
+    pub fn encode_execute_ultra(buf: &mut BytesMut) {
+        // Execute: 'E' + len(9) + portal("") + max_rows(0)
+        // = 'E' 00 00 00 09 00 00 00 00 00
+        buf.extend_from_slice(&[b'E', 0, 0, 0, 9, 0, 0, 0, 0, 0]);
+    }
+
+    /// Encode Sync message - ULTRA OPTIMIZED.
+    #[inline(always)]
+    pub fn encode_sync_ultra(buf: &mut BytesMut) {
+        buf.extend_from_slice(&[b'S', 0, 0, 0, 4]);
+    }
+
+    /// Encode Bind message directly into existing buffer (ZERO ALLOCATION).
+    /// This is the hot path optimization - no intermediate Vec allocation.
+    #[inline]
+    pub fn encode_bind_to(
+        buf: &mut BytesMut,
+        statement: &str,
+        params: &[Option<Vec<u8>>],
+    ) -> Result<(), EncodeError> {
+        Self::encode_bind_to_with_result_format(buf, statement, params, Self::FORMAT_TEXT)
+    }
+
+    /// Encode Bind into existing buffer with explicit result-column format.
+    #[inline]
+    pub fn encode_bind_to_with_result_format(
+        buf: &mut BytesMut,
+        statement: &str,
+        params: &[Option<Vec<u8>>],
+        result_format: i16,
+    ) -> Result<(), EncodeError> {
+        Self::encode_bind_to_with_formats(buf, statement, params, Self::FORMAT_TEXT, result_format)
+    }
+
+    /// Encode Bind into existing buffer with explicit parameter and result formats.
+    #[inline]
+    pub fn encode_bind_to_with_formats(
+        buf: &mut BytesMut,
+        statement: &str,
+        params: &[Option<Vec<u8>>],
+        param_format: i16,
+        result_format: i16,
+    ) -> Result<(), EncodeError> {
+        Self::validate_format_codes(param_format, result_format)?;
+        if Self::has_nul(statement) {
+            return Err(EncodeError::NullByte);
+        }
+        if params.len() > i16::MAX as usize {
+            return Err(EncodeError::TooManyParameters(params.len()));
+        }
+
+        // Calculate content length upfront
+        // portal(1) + statement(len+1) + param_formats + param_count(2)
+        // + params_data + result_formats(2 or 4)
+        let params_size = Self::params_wire_len(params)?;
+        let param_formats_size = Self::param_format_wire_len(param_format);
+        let result_formats_size = Self::result_format_wire_len(result_format);
+        let content_len = 1usize
+            .checked_add(statement.len())
+            .and_then(|v| v.checked_add(1))
+            .and_then(|v| v.checked_add(2))
+            .and_then(|v| v.checked_add(param_formats_size))
+            .and_then(|v| v.checked_add(params_size))
+            .and_then(|v| v.checked_add(result_formats_size))
+            .ok_or(EncodeError::MessageTooLarge(usize::MAX))?;
+        let wire_len = Self::content_len_to_wire_len(content_len)?;
+
+        buf.reserve(1 + 4 + content_len);
+
+        // Message type 'B'
+        buf.put_u8(b'B');
+
+        // Length (includes itself) - DIRECT WRITE
+        Self::put_i32_be(buf, wire_len);
+
+        // Portal name (empty, null-terminated)
+        buf.put_u8(0);
+
+        // Statement name (null-terminated)

@@ -666,3 +666,137 @@ fn decode_result_vector(
     result_idx: usize,
 ) -> QdrantResult<Option<Vec<f32>>> {
     let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+
+    if let Some(arr) = value.as_array() {
+        return decode_result_vector_array(arr, result_idx, "vector").map(Some);
+    }
+
+    if let Some(named) = value.as_object() {
+        return decode_named_result_vector(named, result_idx);
+    }
+
+    Err(crate::error::QdrantError::Decode(format!(
+        "Invalid vector at result index {result_idx}"
+    )))
+}
+
+fn decode_result_vector_array(
+    arr: &[JsonValue],
+    result_idx: usize,
+    label: &str,
+) -> QdrantResult<Vec<f32>> {
+    if arr.is_empty() {
+        return Err(crate::error::QdrantError::Decode(format!(
+            "Empty {label} at result index {result_idx}"
+        )));
+    }
+
+    let mut vector = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let value = item
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| {
+                crate::error::QdrantError::Decode(format!(
+                    "Invalid {label} value at result index {result_idx}, vector index {idx}"
+                ))
+            })?;
+        let value = value as f32;
+        if !value.is_finite() {
+            return Err(crate::error::QdrantError::Decode(format!(
+                "Invalid {label} value at result index {result_idx}, vector index {idx}"
+            )));
+        }
+        vector.push(value);
+    }
+
+    Ok(vector)
+}
+
+fn decode_named_result_vector(
+    named: &serde_json::Map<String, JsonValue>,
+    result_idx: usize,
+) -> QdrantResult<Option<Vec<f32>>> {
+    if named.is_empty() {
+        return Ok(None);
+    }
+
+    let mut vector = None;
+    for (name, value) in named {
+        ensure_named_vector_name(name, &format!("search result {result_idx}"))
+            .map_err(crate::error::QdrantError::Decode)?;
+        let Some(arr) = value.as_array() else {
+            return Err(crate::error::QdrantError::Decode(format!(
+                "Invalid named vector '{name}' at result index {result_idx}"
+            )));
+        };
+        let next = decode_result_vector_array(arr, result_idx, &format!("named vector '{name}'"))?;
+        if vector.is_some() {
+            return Err(crate::error::QdrantError::Decode(format!(
+                "Multiple named vectors at result index {result_idx} cannot be represented as a single dense vector"
+            )));
+        }
+        vector = Some(next);
+    }
+
+    Ok(vector)
+}
+
+/// Parse a point ID from JSON.
+pub fn parse_point_id(value: &JsonValue) -> Option<PointId> {
+    if let Some(s) = value.as_str() {
+        if s.trim().is_empty() {
+            None
+        } else {
+            Some(PointId::Uuid(s.to_string()))
+        }
+    } else {
+        value.as_u64().map(PointId::Num)
+    }
+}
+
+/// Parse payload from JSON object.
+pub fn parse_payload(value: &JsonValue) -> crate::point::Payload {
+    parse_payload_checked(value, 0).unwrap_or_default()
+}
+
+fn parse_payload_checked(
+    value: &JsonValue,
+    result_idx: usize,
+) -> QdrantResult<crate::point::Payload> {
+    let mut payload = crate::point::Payload::new();
+
+    match value {
+        JsonValue::Null => Ok(payload),
+        JsonValue::Object(obj) => {
+            for (key, value) in obj {
+                ensure_payload_key(key).map_err(crate::error::QdrantError::Decode)?;
+                let payload_value = json_to_payload_value_checked(
+                    value,
+                    &format!("result[{result_idx}].payload.{key}"),
+                )?;
+                payload.insert(key.clone(), payload_value);
+            }
+            Ok(payload)
+        }
+        _ => Err(crate::error::QdrantError::Decode(format!(
+            "Invalid payload object at result index {result_idx}"
+        ))),
+    }
+}
+
+/// Convert PayloadValue to JSON.
+fn payload_value_to_json(value: &PayloadValue) -> Result<JsonValue, String> {
+    match value {
+        PayloadValue::String(s) => Ok(json!(s)),
+        PayloadValue::Integer(n) => Ok(json!(n)),
+        PayloadValue::Float(f) if f.is_finite() => Ok(json!(f)),
+        PayloadValue::Float(f) => Err(format!(
+            "Qdrant payload contains non-finite float value: {f}"
+        )),
+        PayloadValue::Bool(b) => Ok(json!(b)),

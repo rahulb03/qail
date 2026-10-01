@@ -129,3 +129,135 @@ pub fn decode_cmds_text(input: &str) -> Result<Vec<Qail>, String> {
         let cmd = if magic == CMDS_AST_TEXT_MAGIC {
             decode_ast_json(payload.as_bytes())?
         } else {
+            crate::parse(payload).map_err(|e| e.to_string())?
+        };
+        out.push(cmd);
+    }
+
+    if idx != bytes.len() {
+        return Err("trailing bytes after batch payload".to_string());
+    }
+
+    Ok(out)
+}
+
+/// Canonical text for v1, only when the v1 decoder rebuilds exactly `cmd`.
+///
+/// `Display` drops values, set operations, DISTINCT, HAVING, window frames,
+/// locks, conflict clauses and applied scope, and some output does not parse.
+fn exact_text_payload(cmd: &Qail) -> Option<String> {
+    // Invalid/oversized ASTs go to v2, whose decoder rejects them with the
+    // binary-transport limits instead of reparsing their text unchecked.
+    validate_binary_ast_limits(cmd).ok()?;
+    let text = cmd.to_string();
+    let decoded = crate::parse(&text).ok()?;
+    (decoded == *cmd).then_some(text)
+}
+
+fn ast_json_payload(cmd: &Qail) -> String {
+    // Qail has no non-string map keys or fallible custom value serializers.
+    // Should that change, the empty payload is not JSON, so every reader
+    // rejects the command instead of decoding something else.
+    serde_json::to_string(cmd).unwrap_or_default()
+}
+
+/// Encode an AST using QWB2, or QWB3 when any nested command has applied scope.
+pub fn encode_cmd_binary(cmd: &Qail) -> Result<Vec<u8>, String> {
+    let scoped = validate_binary_ast_limits(cmd)?.applied_scope;
+    crate::sanitize::validate_ast(cmd).map_err(|e| e.to_string())?;
+
+    let payload = serde_json::to_vec(cmd).map_err(|e| format!("binary AST encode failed: {e}"))?;
+    if payload.len() > MAX_CMD_BINARY_PAYLOAD_BYTES {
+        return Err(format!(
+            "binary AST payload too large: {} bytes (max {})",
+            payload.len(),
+            MAX_CMD_BINARY_PAYLOAD_BYTES
+        ));
+    }
+
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| format!("binary AST payload exceeds u32 length: {}", payload.len()))?;
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(if scoped {
+        &CMD_SCOPED_BIN_MAGIC
+    } else {
+        &CMD_BIN_MAGIC
+    });
+    out.extend_from_slice(&payload_len.to_be_bytes());
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+/// Decode one command from strict QWB2/QWB3 AST-binary wire format.
+///
+/// This path rejects legacy QWB1/raw-text payloads.
+pub fn decode_cmd_binary(input: &[u8]) -> Result<Qail, String> {
+    let payload = decode_cmd_binary_payload(input)?;
+    let cmd = decode_ast_json(payload)?;
+    let scoped = validate_binary_ast_limits(&cmd)?.applied_scope;
+    if scoped != (input[..4] == CMD_SCOPED_BIN_MAGIC) {
+        return Err("applied scope requires QWB3 framing; unscoped AST requires QWB2".to_string());
+    }
+    Ok(cmd)
+}
+
+fn decode_ast_json(payload: &[u8]) -> Result<Qail, String> {
+    if payload.len() > MAX_CMD_BINARY_PAYLOAD_BYTES {
+        return Err("AST payload exceeds transport size limit".to_string());
+    }
+    let mut deserializer = serde_json::Deserializer::from_slice(payload);
+    let cmd = serde::Deserialize::deserialize(&mut deserializer)
+        .map_err(|e| format!("binary AST decode failed: {e}"))?;
+    deserializer
+        .end()
+        .map_err(|_| "trailing bytes after AST payload".to_string())?;
+    validate_binary_ast_limits(&cmd)?;
+    crate::sanitize::validate_ast(&cmd).map_err(|e| e.to_string())?;
+    Ok(cmd)
+}
+
+/// Decode and validate strict QWB2/QWB3-framed payload bytes.
+///
+/// This validates framing and payload-size limits only.
+pub fn decode_cmd_binary_payload(input: &[u8]) -> Result<&[u8], String> {
+    if input.len() < 8 {
+        return Err("invalid wire header".to_string());
+    }
+    if input[0..4] != CMD_BIN_MAGIC && input[0..4] != CMD_SCOPED_BIN_MAGIC {
+        if input[0..4] == CMD_BIN_LEGACY_MAGIC {
+            return Err(
+                "legacy QWB1 text payload is not supported on parse-free binary path".to_string(),
+            );
+        }
+        return Err("invalid wire header".to_string());
+    }
+
+    let len = u32::from_be_bytes([input[4], input[5], input[6], input[7]]) as usize;
+    if len > MAX_CMD_BINARY_PAYLOAD_BYTES {
+        return Err(format!(
+            "binary AST payload too large: header={len}, max={MAX_CMD_BINARY_PAYLOAD_BYTES}"
+        ));
+    }
+    if input.len() != 8 + len {
+        return Err(format!(
+            "invalid payload length: header={len}, actual={}",
+            input.len().saturating_sub(8)
+        ));
+    }
+    Ok(&input[8..])
+}
+
+#[derive(Default)]
+struct AstLimitState {
+    nodes: usize,
+    applied_scope: bool,
+}
+
+impl AstLimitState {
+    fn bump(&mut self, kind: &str) -> Result<(), String> {
+        self.nodes = self
+            .nodes
+            .checked_add(1)
+            .ok_or_else(|| "AST node counter overflow".to_string())?;
+        if self.nodes > MAX_AST_NODES {
+            return Err(format!(

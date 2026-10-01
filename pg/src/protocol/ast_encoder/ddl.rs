@@ -2084,3 +2084,235 @@ pub fn encode_create_trigger(
         TriggerTiming::InsteadOf => "INSTEAD OF",
     };
 
+    let mut first = true;
+    let mut events = String::new();
+    for evt in &trig.events {
+        if !first {
+            events.push_str(" OR ");
+        }
+        first = false;
+        let evt_str = match evt {
+            TriggerEvent::Insert => "INSERT",
+            TriggerEvent::Update => {
+                if !trig.update_columns.is_empty() {
+                    events.push_str("UPDATE OF ");
+                    for (idx, column) in trig.update_columns.iter().enumerate() {
+                        if idx > 0 {
+                            events.push_str(", ");
+                        }
+                        events.push_str(&escape_identifier(column));
+                    }
+                    continue;
+                }
+                "UPDATE"
+            }
+            TriggerEvent::Delete => "DELETE",
+            TriggerEvent::Truncate => "TRUNCATE",
+        };
+        events.push_str(evt_str);
+    }
+
+    if events.is_empty() {
+        return Err(super::super::EncodeError::UnsupportedAction(
+            Action::CreateTrigger,
+        ));
+    }
+
+    let for_each = if trig.for_each_row {
+        "FOR EACH ROW"
+    } else {
+        "FOR EACH STATEMENT"
+    };
+    let referencing = qail_core::transpiler::ddl::trigger_referencing_sql(
+        trig.old_table.as_deref(),
+        trig.new_table.as_deref(),
+    )
+    .map_err(crate::protocol::EncodeError::InvalidAst)?;
+    let when = qail_core::transpiler::ddl::trigger_when_sql(trig.condition.as_deref())
+        .map_err(crate::protocol::EncodeError::InvalidAst)?;
+
+    buf.extend_from_slice(b"CREATE TRIGGER ");
+    push_identifier(buf, &trig.name);
+    buf.extend_from_slice(b" ");
+    buf.extend_from_slice(timing.as_bytes());
+    buf.extend_from_slice(b" ");
+    buf.extend_from_slice(events.as_bytes());
+    buf.extend_from_slice(b" ON ");
+    push_identifier(buf, &trig.table);
+    buf.extend_from_slice(referencing.as_bytes());
+    buf.extend_from_slice(b" ");
+    buf.extend_from_slice(for_each.as_bytes());
+    buf.extend_from_slice(when.as_bytes());
+    buf.extend_from_slice(b" EXECUTE FUNCTION ");
+    push_identifier(buf, &trig.execute_function);
+    buf.extend_from_slice(b"()");
+    Ok(())
+}
+
+/// Encode DROP TRIGGER statement.
+///
+/// Expects `cmd.table` in `table.trigger` form.
+pub fn encode_drop_trigger(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), super::super::EncodeError> {
+    let Some((table, trigger)) = cmd.table.rsplit_once('.') else {
+        return Err(super::super::EncodeError::UnsupportedAction(
+            Action::DropTrigger,
+        ));
+    };
+    buf.extend_from_slice(b"DROP TRIGGER IF EXISTS ");
+    push_identifier(buf, trigger);
+    buf.extend_from_slice(b" ON ");
+    push_identifier(buf, table);
+    Ok(())
+}
+
+/// Encode CREATE EXTENSION statement.
+pub fn encode_create_extension(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), super::super::EncodeError> {
+    buf.extend_from_slice(b"CREATE EXTENSION IF NOT EXISTS ");
+    buf.extend_from_slice(quote_double_string(&cmd.table).as_bytes());
+
+    for col in &cmd.columns {
+        match col {
+            Expr::Named(opt) => {
+                let Some(option) = extension_option_to_sql(opt) else {
+                    return Err(crate::protocol::EncodeError::InvalidAst(format!(
+                        "invalid extension option: {opt:?}"
+                    )));
+                };
+                buf.extend_from_slice(b" ");
+                buf.extend_from_slice(option.as_bytes());
+            }
+            _ => {
+                return Err(crate::protocol::EncodeError::InvalidAst(
+                    "extension options must be named expressions".to_string(),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Encode DROP EXTENSION statement.
+pub fn encode_drop_extension(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"DROP EXTENSION IF EXISTS ");
+    buf.extend_from_slice(quote_double_string(&cmd.table).as_bytes());
+}
+
+/// Encode COMMENT ON TABLE/COLUMN statement.
+pub fn encode_comment_on(cmd: &Qail, buf: &mut BytesMut) {
+    let comment_text = cmd
+        .columns
+        .first()
+        .and_then(|c| match c {
+            Expr::Named(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .unwrap_or("");
+    let escaped = escape_sql_string_literal(comment_text);
+    let target = comment_target_to_sql(&cmd.table);
+
+    buf.extend_from_slice(b"COMMENT ON ");
+    buf.extend_from_slice(target.as_bytes());
+    buf.extend_from_slice(b" IS '");
+    buf.extend_from_slice(escaped.as_bytes());
+    buf.extend_from_slice(b"'");
+}
+
+fn is_explicit_comment_target(trimmed: &str) -> bool {
+    let upper = trimmed.to_ascii_uppercase();
+    upper.starts_with("TABLE ")
+        || upper.starts_with("COLUMN ")
+        || upper.starts_with("FUNCTION ")
+        || upper.starts_with("TYPE ")
+        || upper.starts_with("POLICY ")
+        || upper.starts_with("CONSTRAINT ")
+        || upper.starts_with("INDEX ")
+        || upper.starts_with("SEQUENCE ")
+        || upper.starts_with("VIEW ")
+        || upper.starts_with("MATERIALIZED VIEW ")
+        || upper.starts_with("SCHEMA ")
+}
+
+fn comment_target_to_sql(target: &str) -> String {
+    let trimmed = target.trim();
+    if is_explicit_comment_target(trimmed) {
+        if contains_unquoted_statement_delimiter(trimmed) {
+            format!("TABLE {}", escape_identifier(trimmed))
+        } else {
+            trimmed.to_string()
+        }
+    } else if trimmed.contains('.') {
+        let mut parts = trimmed.splitn(2, '.');
+        let table = parts.next().unwrap_or_default();
+        let col = parts.next().unwrap_or_default();
+        format!(
+            "COLUMN {}.{}",
+            escape_identifier(table),
+            escape_identifier(col)
+        )
+    } else {
+        format!("TABLE {}", escape_identifier(trimmed))
+    }
+}
+
+/// Encode CREATE SEQUENCE statement.
+pub fn encode_create_sequence(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), super::super::EncodeError> {
+    buf.extend_from_slice(b"CREATE SEQUENCE ");
+    push_identifier(buf, &cmd.table);
+
+    for col in &cmd.columns {
+        match col {
+            Expr::Named(opt) => {
+                let Some(option) = sequence_option_to_sql(opt) else {
+                    return Err(crate::protocol::EncodeError::InvalidAst(format!(
+                        "invalid sequence option: {opt:?}"
+                    )));
+                };
+                buf.extend_from_slice(b" ");
+                buf.extend_from_slice(option.as_bytes());
+            }
+            _ => {
+                return Err(crate::protocol::EncodeError::InvalidAst(
+                    "sequence options must be named expressions".to_string(),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Encode ALTER SEQUENCE statement (same option grammar as CREATE SEQUENCE).
+pub fn encode_alter_sequence(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), super::super::EncodeError> {
+    if cmd.columns.is_empty() {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "ALTER SEQUENCE requires at least one option".to_string(),
+        ));
+    }
+    buf.extend_from_slice(b"ALTER SEQUENCE ");
+    push_identifier(buf, &cmd.table);
+    for col in &cmd.columns {
+        let Expr::Named(opt) = col else {
+            return Err(crate::protocol::EncodeError::InvalidAst(
+                "sequence options must be named expressions".to_string(),
+            ));
+        };
+        let Some(option) = sequence_option_to_sql(opt) else {
+            return Err(crate::protocol::EncodeError::InvalidAst(format!(
+                "invalid sequence option: {opt:?}"
+            )));
+        };
+        buf.extend_from_slice(b" ");
+        buf.extend_from_slice(option.as_bytes());
