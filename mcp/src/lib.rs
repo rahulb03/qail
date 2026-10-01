@@ -529,3 +529,135 @@ fn handle_tool_call(params: &Value) -> Result<Value, McpError> {
     let Some(tool) = tools().into_iter().find(|t| t["name"] == name) else {
         return Err(McpError::invalid_params(format!("Unknown tool: {name}")));
     };
+    validate_tool_args(&tool, &args)?;
+
+    match name {
+        "qail_parse_query" => Ok(parse_query_tool(&args)),
+        "qail_format_query" => Ok(format_query_tool(&args)),
+        "qail_transpile_query" => Ok(transpile_query_tool(&args)),
+        "qail_explain_query" => Ok(explain_query_tool(&args)),
+        "qail_schema_summary" => Ok(schema_summary_tool(&args)),
+        "qail_builder_cookbook" => Ok(builder_cookbook_tool(&args)),
+        other => Err(McpError::invalid_params(format!("Unknown tool: {other}"))),
+    }
+}
+
+fn parse_query_tool(args: &Value) -> Value {
+    let query = match required_str(args, "query") {
+        Ok(query) => query,
+        Err(err) => return tool_error(err.message),
+    };
+    let dialect = match dialect_arg(args) {
+        Ok(dialect) => dialect,
+        Err(err) => return tool_error(err),
+    };
+    let include_parameterized = optional_bool(args, "parameterized", true);
+
+    let cmd = match qail_core::parse(query) {
+        Ok(cmd) => cmd,
+        Err(err) => return tool_error(err.to_string()),
+    };
+
+    let formatted = match Formatter::new().format(&cmd) {
+        Ok(formatted) => formatted,
+        Err(err) => return tool_error(format!("Format error: {err}")),
+    };
+    let sql = cmd.to_sql_with_dialect(dialect);
+    let mut structured = json!({
+        "ok": true,
+        "query": query,
+        "ast": cmd,
+        "formatted": formatted,
+        "sql": sql,
+        "dialect": dialect_name(dialect)
+    });
+
+    if include_parameterized {
+        structured["parameterized"] = parameterized_json(&cmd, dialect);
+    }
+
+    tool_structured(structured)
+}
+
+fn format_query_tool(args: &Value) -> Value {
+    let query = match required_str(args, "query") {
+        Ok(query) => query,
+        Err(err) => return tool_error(err.message),
+    };
+    let cmd = match qail_core::parse(query) {
+        Ok(cmd) => cmd,
+        Err(err) => return tool_error(err.to_string()),
+    };
+    let formatted = match Formatter::new().format(&cmd) {
+        Ok(formatted) => formatted,
+        Err(err) => return tool_error(format!("Format error: {err}")),
+    };
+
+    tool_structured(json!({
+        "ok": true,
+        "formatted": formatted
+    }))
+}
+
+fn transpile_query_tool(args: &Value) -> Value {
+    let query = match required_str(args, "query") {
+        Ok(query) => query,
+        Err(err) => return tool_error(err.message),
+    };
+    let dialect = match dialect_arg(args) {
+        Ok(dialect) => dialect,
+        Err(err) => return tool_error(err),
+    };
+    let include_parameterized = optional_bool(args, "parameterized", true);
+
+    let cmd = match qail_core::parse(query) {
+        Ok(cmd) => cmd,
+        Err(err) => return tool_error(err.to_string()),
+    };
+
+    let mut structured = json!({
+        "ok": true,
+        "dialect": dialect_name(dialect),
+        "sql": cmd.to_sql_with_dialect(dialect)
+    });
+
+    if include_parameterized {
+        structured["parameterized"] = parameterized_json(&cmd, dialect);
+    }
+
+    tool_structured(structured)
+}
+
+fn explain_query_tool(args: &Value) -> Value {
+    let query = match required_str(args, "query") {
+        Ok(query) => query,
+        Err(err) => return tool_error(err.message),
+    };
+    let cmd = match qail_core::parse(query) {
+        Ok(cmd) => cmd,
+        Err(err) => return tool_error(err.to_string()),
+    };
+
+    tool_structured(json!({
+        "ok": true,
+        "explanation": explain_query(&cmd),
+        "formatted": Formatter::new().format(&cmd).unwrap_or_default(),
+        "sql": cmd.to_sql()
+    }))
+}
+
+fn schema_summary_tool(args: &Value) -> Value {
+    let schema_source = match required_str(args, "schema") {
+        Ok(schema) => schema,
+        Err(err) => return tool_error(err.message),
+    };
+    let schema = match parse_qail(schema_source) {
+        Ok(schema) => schema,
+        Err(err) => return tool_error(paren_dialect_hint(schema_source, &err)),
+    };
+
+    tool_structured(schema_summary(&schema))
+}
+
+fn builder_cookbook_tool(args: &Value) -> Value {
+    let topic = args.get("topic").and_then(Value::as_str).unwrap_or("all");

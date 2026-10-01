@@ -538,3 +538,112 @@ async fn weird_scroll_pagination() {
         assert_eq!(page4.points.len(), 0, "Page 4 should be empty");
         println!("    Page 4: 0 points (end of data)");
     }
+
+    // Total unique IDs across all pages should be 15
+    let mut all_ids: Vec<_> = page1
+        .points
+        .iter()
+        .chain(page2.points.iter())
+        .chain(page3.points.iter())
+        .map(|p| format!("{:?}", p.id))
+        .collect();
+    all_ids.sort();
+    all_ids.dedup();
+    assert_eq!(
+        all_ids.len(),
+        15,
+        "Should see all 15 unique IDs across pages"
+    );
+    println!("  ✓ Pagination works: 15 points across 3 pages of 5");
+
+    d.delete_collection("weird_paginate").await.ok();
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 10. Reconnection resilience — drop connection, then query again
+// ═══════════════════════════════════════════════════════════════════
+#[tokio::test]
+#[ignore = "Requires live Qdrant server"]
+async fn weird_reconnection() {
+    println!("▸ Reconnection resilience...");
+    let mut d = driver().await;
+    ensure_collection(&mut d, "weird_reconnect", 2).await;
+
+    let points = vec![Point::new(1u64, vec![1.0, 0.0]).with_payload("name", "survivor")];
+    d.upsert("weird_reconnect", &points, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // Force the internal sender to "break" by doing a sequence of rapid requests
+    for i in 0..5 {
+        let r = d.search("weird_reconnect", &[1.0, 0.0], 1, None).await;
+        match r {
+            Ok(results) => println!("    Rapid query {}: {} results", i, results.len()),
+            Err(e) => println!(
+                "    Rapid query {}: error (expected during stress): {}",
+                i, e
+            ),
+        }
+    }
+
+    // After rapid fire, the driver should still work (auto-reconnect)
+    let results = d
+        .search("weird_reconnect", &[1.0, 0.0], 1, None)
+        .await
+        .expect("Should recover after rapid requests");
+    assert_eq!(results.len(), 1);
+    println!("  ✓ Driver resilient after rapid sequential requests");
+
+    d.delete_collection("weird_reconnect").await.ok();
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 11. Batch upsert — 1000 points in a single call
+// ═══════════════════════════════════════════════════════════════════
+#[tokio::test]
+#[ignore = "Requires live Qdrant server"]
+async fn weird_batch_upsert_1000() {
+    println!("▸ Batch upsert 1000 points...");
+    let mut d = driver().await;
+    ensure_collection(&mut d, "weird_batch", 8).await;
+
+    let start = std::time::Instant::now();
+    let points: Vec<Point> = (1..=1000)
+        .map(|i| {
+            let mut vec = vec![0.0f32; 8];
+            for (j, v) in vec.iter_mut().enumerate() {
+                *v = ((i * 8 + j) as f32 * 0.01).sin();
+            }
+            Point::new(i as u64, vec).with_payload("batch_id", i as i64)
+        })
+        .collect();
+
+    d.upsert("weird_batch", &points, false)
+        .await
+        .expect("Batch upsert of 1000 should work");
+    let elapsed = start.elapsed();
+    println!("    Upserted 1000 points in {:?}", elapsed);
+
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+
+    // Verify with scroll
+    let mut total = 0;
+    let mut offset = None;
+    loop {
+        let page = d
+            .scroll("weird_batch", 100, offset.as_ref(), false)
+            .await
+            .unwrap();
+        total += page.points.len();
+        if page.next_offset.is_none() || page.points.is_empty() {
+            break;
+        }
+        offset = page.next_offset;
+    }
+    assert_eq!(total, 1000, "Should scroll all 1000 points, got {}", total);
+    println!(
+        "  ✓ 1000 points upserted and scrolled in {:?}",
+        start.elapsed()
+    );
+
+    d.delete_collection("weird_batch").await.ok();
+}
