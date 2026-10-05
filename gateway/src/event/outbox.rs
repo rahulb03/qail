@@ -615,3 +615,106 @@ mod tests {
             Some("order_created"),
             Some("http://127.0.0.1/hook"),
             Some("{}"),
+            Some(&payload_json()),
+            Some("3"),
+            Some("0"),
+            Some("2026-01-01 00:00:00+00"),
+        ]);
+
+        let err = parse_claimed_outbox_row(&row).expect_err("webhook_url must be SSRF-checked");
+        assert_eq!(err.id, "evt_bad");
+        assert!(err.reason.contains("invalid webhook_url"));
+        assert_eq!(err.locked_at, "2026-01-01 00:00:00+00");
+    }
+
+    #[test]
+    fn rejects_claimed_outbox_row_without_lock_token() {
+        let row = row(&[
+            Some("evt_bad"),
+            Some("order_created"),
+            Some("https://example.com/hook"),
+            Some("{}"),
+            Some(&payload_json()),
+            Some("3"),
+            Some("0"),
+            None,
+        ]);
+
+        let err = parse_claimed_outbox_row(&row).expect_err("locked_at must be required");
+        assert_eq!(err.id, "evt_bad");
+        assert!(err.reason.contains("missing locked_at"));
+        assert_eq!(err.locked_at, "<missing>");
+    }
+
+    #[test]
+    fn rejects_claimed_outbox_row_without_lock_token_before_payload_validation() {
+        let row = row(&[
+            Some("evt_bad"),
+            Some("order_created"),
+            Some("https://example.com/hook"),
+            Some("{}"),
+            Some("{bad-json"),
+            Some("3"),
+            Some("0"),
+            None,
+        ]);
+
+        let err = parse_claimed_outbox_row(&row).expect_err("locked_at must be required first");
+        assert_eq!(err.id, "evt_bad");
+        assert!(err.reason.contains("missing locked_at"));
+        assert_eq!(err.locked_at, "<missing>");
+    }
+
+    #[test]
+    fn rejects_claimed_outbox_row_without_id() {
+        let row = row(&[
+            None,
+            Some("order_created"),
+            Some("https://example.com/hook"),
+            Some("{}"),
+            Some(&payload_json()),
+            Some("3"),
+            Some("0"),
+            Some("2026-01-01 00:00:00+00"),
+        ]);
+
+        let err = parse_claimed_outbox_row(&row).expect_err("id must be required");
+        assert_eq!(err.id, "<missing>");
+        assert!(err.reason.contains("missing id"));
+    }
+
+    #[test]
+    fn rejects_claimed_outbox_row_with_negative_counters() {
+        let retry_row = row(&[
+            Some("evt_bad"),
+            Some("order_created"),
+            Some("https://example.com/hook"),
+            Some("{}"),
+            Some(&payload_json()),
+            Some("-1"),
+            Some("0"),
+            Some("2026-01-01 00:00:00+00"),
+        ]);
+
+        let err =
+            parse_claimed_outbox_row(&retry_row).expect_err("retry_count must be non-negative");
+        assert_eq!(err.id, "evt_bad");
+        assert!(err.reason.contains("negative retry_count"));
+
+        let attempts_row = row(&[
+            Some("evt_bad"),
+            Some("order_created"),
+            Some("https://example.com/hook"),
+            Some("{}"),
+            Some(&payload_json()),
+            Some("3"),
+            Some("-1"),
+            Some("2026-01-01 00:00:00+00"),
+        ]);
+
+        let err =
+            parse_claimed_outbox_row(&attempts_row).expect_err("attempts must be non-negative");
+        assert_eq!(err.id, "evt_bad");
+        assert!(err.reason.contains("negative attempts"));
+    }
+}

@@ -330,3 +330,113 @@ pub fn parse_operator(input: &str) -> IResult<&str, Operator> {
             value(Operator::Ne, tag("<>")),
         )),
         // Single char operators
+        alt((
+            value(Operator::Eq, tag("=")),
+            value(Operator::Gt, tag(">")),
+            value(Operator::Lt, tag("<")),
+            value(Operator::KeyExists, tag("?")),
+            value(Operator::Fuzzy, tag("~")),
+        )),
+    ))
+    .parse(input)
+}
+
+/// Parse action keyword: get, export, set, del, add, make, merge, cnt
+pub fn parse_action(input: &str) -> IResult<&str, (Action, bool)> {
+    alt((
+        // get distinct
+        map(
+            (tag_no_case("get"), multispace1, tag_no_case("distinct")),
+            |_| (Action::Get, true),
+        ),
+        // get
+        value((Action::Get, false), tag_no_case("get")),
+        // export
+        value((Action::Export, false), tag_no_case("export")),
+        // cnt / count (must come before general keywords)
+        alt((
+            value((Action::Cnt, false), tag_no_case("count")),
+            value((Action::Cnt, false), tag_no_case("cnt")),
+        )),
+        // set
+        value((Action::Set, false), tag_no_case("set")),
+        // merge
+        value((Action::Merge, false), tag_no_case("merge")),
+        // del / delete
+        alt((
+            value((Action::Del, false), tag_no_case("delete")),
+            value((Action::Del, false), tag_no_case("del")),
+        )),
+        // add / insert
+        alt((
+            value((Action::Add, false), tag_no_case("insert")),
+            value((Action::Add, false), tag_no_case("add")),
+        )),
+        // make / create
+        alt((
+            value((Action::Make, false), tag_no_case("create")),
+            value((Action::Make, false), tag_no_case("make")),
+        )),
+    ))
+    .parse(input)
+}
+
+/// Parse transaction commands: begin, commit, rollback
+pub fn parse_txn_command(input: &str) -> IResult<&str, Qail> {
+    let (input, action) = alt((
+        value(Action::TxnStart, tag_no_case("begin")),
+        value(Action::TxnCommit, tag_no_case("commit")),
+        value(Action::TxnRollback, tag_no_case("rollback")),
+    ))
+    .parse(input)?;
+
+    Ok((
+        input,
+        Qail {
+            action,
+            table: String::new(),
+            columns: vec![],
+            joins: vec![],
+            cages: vec![],
+            distinct: false,
+            distinct_on: vec![],
+            index_def: None,
+            table_constraints: vec![],
+            set_ops: vec![],
+            having: vec![],
+            group_by_mode: GroupByMode::default(),
+            ctes: vec![],
+            returning: None,
+            returning_aliases: None,
+            from_source: None,
+            on_conflict: None,
+            conflict_update_scope: Vec::new(),
+            merge: None,
+            source_query: None,
+            channel: None,
+            payload: None,
+            savepoint_name: None,
+            from_tables: vec![],
+            using_tables: vec![],
+            lock_mode: None,
+            skip_locked: false,
+            lock_nowait: false,
+            lock_of: vec![],
+            fetch: None,
+            default_values: false,
+            overriding: None,
+            sample: None,
+            only_table: false,
+            vector: None,
+            score_threshold: None,
+            vector_name: None,
+            with_vector: false,
+            vector_size: None,
+            distance: None,
+            on_disk: None,
+            function_def: None,
+            trigger_def: None,
+            policy_def: None,
+            view_security_invoker: false,
+            view_security_barrier: false,
+            view_check_option: None,
