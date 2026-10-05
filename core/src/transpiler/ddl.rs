@@ -1356,3 +1356,154 @@ pub fn build_create_extension(cmd: &Qail, dialect: Dialect) -> String {
                     return "/* ERROR: Invalid extension option */".to_string();
                 };
                 sql.push(' ');
+                sql.push_str(&option);
+            }
+            _ => return "/* ERROR: Invalid extension option */".to_string(),
+        }
+    }
+
+    sql
+}
+
+/// Generate DROP EXTENSION IF EXISTS SQL.
+pub fn build_drop_extension(cmd: &Qail, _dialect: Dialect) -> String {
+    format!(
+        "DROP EXTENSION IF EXISTS {}",
+        quote_double_string(&cmd.table)
+    )
+}
+
+/// Generate COMMENT ON SQL.
+pub fn build_comment_on(cmd: &Qail, dialect: Dialect) -> String {
+    let generator = dialect.generator();
+
+    // table field holds the target: "TABLE tablename" or "COLUMN table.column"
+    // columns[0] holds the comment text as Expr::Named
+    let comment_text = cmd
+        .columns
+        .first()
+        .map(|c| match c {
+            Expr::Named(s) => s.clone(),
+            _ => String::new(),
+        })
+        .unwrap_or_default();
+
+    // Escape single quotes in comment text
+    let escaped = escape_single_string(&comment_text);
+
+    format!(
+        "COMMENT ON {} IS '{}'",
+        comment_target_to_sql(&cmd.table, generator.as_ref()),
+        escaped
+    )
+}
+
+fn is_explicit_comment_target(trimmed: &str) -> bool {
+    let upper = trimmed.to_ascii_uppercase();
+    upper.starts_with("TABLE ")
+        || upper.starts_with("COLUMN ")
+        || upper.starts_with("FUNCTION ")
+        || upper.starts_with("TYPE ")
+        || upper.starts_with("POLICY ")
+        || upper.starts_with("CONSTRAINT ")
+        || upper.starts_with("INDEX ")
+        || upper.starts_with("SEQUENCE ")
+        || upper.starts_with("VIEW ")
+        || upper.starts_with("MATERIALIZED VIEW ")
+        || upper.starts_with("SCHEMA ")
+}
+
+fn comment_target_to_sql(target: &str, generator: &dyn SqlGenerator) -> String {
+    let trimmed = target.trim();
+    if is_explicit_comment_target(trimmed) {
+        if contains_unquoted_statement_delimiter(trimmed) {
+            format!("TABLE {}", generator.quote_identifier(trimmed))
+        } else {
+            trimmed.to_string()
+        }
+    } else if trimmed.contains('.') {
+        let parts: Vec<&str> = trimmed.splitn(2, '.').collect();
+        format!(
+            "COLUMN {}.{}",
+            generator.quote_identifier(parts[0]),
+            generator.quote_identifier(parts[1])
+        )
+    } else {
+        format!("TABLE {}", generator.quote_identifier(trimmed))
+    }
+}
+
+/// Generate CREATE SEQUENCE SQL.
+pub fn build_create_sequence(cmd: &Qail, dialect: Dialect) -> String {
+    let generator = dialect.generator();
+    let mut sql = format!("CREATE SEQUENCE {}", generator.quote_identifier(&cmd.table));
+
+    for col in &cmd.columns {
+        match col {
+            Expr::Named(opt) => {
+                let Some(option) = sequence_option_to_sql(opt, generator.as_ref()) else {
+                    return "/* ERROR: Invalid sequence option */".to_string();
+                };
+                sql.push(' ');
+                sql.push_str(&option);
+            }
+            _ => return "/* ERROR: Invalid sequence option */".to_string(),
+        }
+    }
+
+    sql
+}
+
+/// Generate ALTER SEQUENCE SQL (same option grammar as CREATE SEQUENCE).
+pub fn build_alter_sequence(cmd: &Qail, dialect: Dialect) -> String {
+    let generator = dialect.generator();
+    if cmd.columns.is_empty() {
+        return "/* ERROR: ALTER SEQUENCE requires at least one option */".to_string();
+    }
+    let mut sql = format!("ALTER SEQUENCE {}", generator.quote_identifier(&cmd.table));
+    for col in &cmd.columns {
+        match col {
+            Expr::Named(opt) => {
+                let Some(option) = sequence_option_to_sql(opt, generator.as_ref()) else {
+                    return "/* ERROR: Invalid sequence option */".to_string();
+                };
+                sql.push(' ');
+                sql.push_str(&option);
+            }
+            _ => return "/* ERROR: Invalid sequence option */".to_string(),
+        }
+    }
+    sql
+}
+
+/// Generate DROP SEQUENCE SQL.
+pub fn build_drop_sequence(cmd: &Qail, dialect: Dialect) -> String {
+    let generator = dialect.generator();
+    format!(
+        "DROP SEQUENCE IF EXISTS {}",
+        generator.quote_identifier(&cmd.table)
+    )
+}
+
+/// Generate `CREATE TYPE ... AS ENUM` SQL from an AST command.
+///
+/// Enum values are taken from `cmd.columns` (each as a `Named` expression).
+///
+/// # Arguments
+///
+/// * `cmd` — Qail AST command whose `table` is the type name and `columns` are enum values.
+/// * `dialect` — Target SQL dialect for identifier quoting.
+pub fn build_create_enum(cmd: &Qail, dialect: Dialect) -> String {
+    let generator = dialect.generator();
+    let values: Vec<String> = cmd
+        .columns
+        .iter()
+        .filter_map(|c| match c {
+            Expr::Named(v) => Some(format!("'{}'", v.replace('\'', "''"))),
+            _ => None,
+        })
+        .collect();
+
+    format!(
+        "CREATE TYPE {} AS ENUM ({})",
+        generator.quote_identifier(&cmd.table),

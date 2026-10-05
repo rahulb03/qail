@@ -833,3 +833,122 @@ Detailed changelog: [QAIL.rs v1.3.0: Native Vertical Policy and the Audit Pass B
 - **Core:** All RLS integration tests updated to use named constructors
 
 ## [0.20.6] - 2026-01-05
+
+### Changed
+
+- **Docs:** Comprehensive documentation coverage sweep — all 6 crates now grade A+ (0 missing items)
+  - `qail-core`: 28 items fixed (typed builders, validator, schema registry, transpiler DDL, transformer, migrate schema, AST builders, parser)
+  - `qail-pg`: 14 items fixed (temporal types, driver, pool, connection, encoder, batch, DML encoders, expressions)
+  - `qail-gateway`: 8 items fixed (cache, policy, metrics, schema)
+  - `qail-qdrant`: 32 items fixed (PointId, PayloadValue, Point, ScoredPoint, VectorData, FieldType, Distance, DimensionMismatch)
+  - `qail-workflow`: 24 items fixed (PaymentKind, Currency, ChargeStatus, ChannelKind, StateChange, WorkflowError)
+  - `qail-cli`: 3 items fixed (parse_pg_url, parse_url_parts, snapshot_download)
+- **Docs:** Added `# Arguments` sections to 41 complex functions across all crates
+- **Docs:** Expanded 12 short/placeholder doc comments with full descriptions
+
+## [0.20.5] - 2025-12-15
+
+### Changed
+
+- **Deps:** `rand` 0.9.2 → 0.10.0 (`Rng` trait renamed to `RngExt`)
+- **Deps:** `thiserror` 2.0.17 → 2.0.18
+- **Deps:** `proptest` 1.9.0 → 1.10.0
+- **Deps:** `metrics-exporter-prometheus` 0.16.2 → 0.18.1
+- **Docs:** Fixed overclaims in README (version badge, architecture tree, connection features, Hasura comparison)
+- **Docs:** Updated ROADMAP to v0.20.4 — LSP marked WIP, Redis marked removed (Moka + LRU), Infra Compiler deferred
+- **Project:** Added Dependabot for weekly Cargo dependency updates
+- **Project:** Closed `bincode` 3.0.0 PR — tombstone release (project abandoned)
+- **Gateway:** Migrated binary endpoint from `bincode` to `postcard` — actively maintained, smaller payloads
+
+## [0.20.4] - 2025-12-15
+
+### Added
+
+- **Gateway:** `qdrant` feature flag — `qail-qdrant` is now an optional dependency (default = on)
+  - Build without Qdrant: `cargo build -p qail-gateway --no-default-features`
+  - Vector operations return descriptive error when feature is disabled
+- **Project:** `SECURITY.md` — vulnerability disclosure policy with GitHub Security Advisories
+
+### Fixed
+
+- **Gateway:** 14 integration tests (`bench_pg_vs_qdrant`, `hybrid_rag`, `e2e_qdrant`, `e2e_weird`) marked `#[ignore]` — no longer block `cargo test --workspace` without live infra
+- **Git:** Scrubbed ~150 MB of build artifacts from history (`.so`, `.dylib`, `.a`, `.o`, `zig-cache/`, `docs/book/`, PHP build cache)
+- **Git:** Removed `schema.qail` (production DB schema) from all historical commits
+
+## [0.20.3] - 2025-12-15
+
+### Added
+
+- **Gateway:** Split monolithic `handler.rs` (1,049 lines) into modular `handler/` directory:
+  - `handler/mod.rs` — shared types (`QueryResponse`, `BatchRequest`) and re-exports
+  - `handler/query.rs` — query execution (text, binary, fast, batch)
+  - `handler/admin.rs` — health checks and Swagger UI
+  - `handler/convert.rs` — PgRow→JSON conversion with OID-directed type mapping
+  - `handler/qdrant.rs` — Qdrant vector operations
+- **Gateway:** 22 new unit tests for `handler/convert.rs` covering all OID branches, fallback guessing, and `pg_array_to_json` edge cases (gateway tests: 81 → 103)
+- **Project:** Added `CONTRIBUTING.md` — build instructions, project structure, code style, PR process
+
+### Fixed
+
+- **Gateway:** Replaced 4 `eprintln!()` calls with `tracing` macros in `concurrency.rs` and `tenant_guard.rs`
+- **Gateway:** Implemented `From<GatewayError> for ApiError` to bridge gateway and API error types
+- **Gateway:** Fixed 6 rustdoc errors (private intra-doc links, unclosed HTML tag, bare URLs)
+- **Docs:** Corrected license badge and footer in README.md from MIT to Apache-2.0
+
+## [0.20.2] - 2025-12-09
+
+### Added
+
+- **CLI:** Fix primary key introspection for composite keys
+- **SDK:** Generated build artifacts for Swift, TypeScript, and Kotlin SDKs
+- **Gateway:** Fast query execution endpoint (`/qail/fast`) with shape-based caching
+
+## [0.20.1] - 2025-11-11
+
+### Added
+
+- **PG:** Transaction-local RLS — tenant context now scoped to transaction lifetime
+- **PG:** Prepared statement caching for repeated query patterns
+
+## [0.20.0] - 2025-11-06
+
+### Added
+
+- **PG:** PostgreSQL `EXPLAIN` pre-check support — rejects expensive queries before execution
+- **Core:** `SuperAdminToken` — cryptographic proof for RLS bypass authorization
+- **PG:** Wire protocol security tests — SQL injection and binary smuggling hardening
+- **Gateway:** Comprehensive cache correctness and TTL expiry tests
+
+### Changed
+
+- **Gateway:** License updated to BSL-1.1
+
+### Removed
+
+- **Core:** Redis module removed (replaced by PostgreSQL-native caching)
+
+## [0.19.1] - 2025-10-24
+
+### Changed
+
+- **Core:** Replaced stringly-typed column schema with `ColumnType` AST — type-safe schema representation
+- **Docs:** README update with improved examples
+
+## [0.19.0] - 2025-10-24
+
+### Added
+
+- **Gateway:** Data virtualization branching with CLI commands
+- **Gateway:** Column-level access control policies
+
+### Fixed
+
+- **Gateway:** P0 fixes — rate limiter correctness, REST response caching, compression middleware
+- **Gateway:** Clippy cleanup across workspace
+
+## [0.18.6] - 2025-10-14
+
+### Added
+
+- **Core:** Codegen emits `RequiresRls` / `DirectBuild` markers for compile-time tenant safety
+- **Core:** `rls_proof_demo` and `spark_safety_demo` — comprehensive compile-time safety showcases
