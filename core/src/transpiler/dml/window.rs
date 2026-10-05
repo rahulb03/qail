@@ -225,3 +225,117 @@ fn render_window_expr(expr: &Expr, generator: &dyn SqlGenerator, cmd: &Qail) -> 
             render_window_expr(expr, generator, cmd),
             render_qualified_identifier(collation, generator)
         ),
+        Expr::FieldAccess { expr, field, .. } => format!(
+            "({}).{}",
+            render_window_expr(expr, generator, cmd),
+            render_qualified_identifier(field, generator)
+        ),
+        Expr::ArrayConstructor { elements, .. } => {
+            let elements = elements
+                .iter()
+                .map(|element| render_window_expr(element, generator, cmd))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("ARRAY[{elements}]")
+        }
+        Expr::RowConstructor { elements, .. } => {
+            let elements = elements
+                .iter()
+                .map(|element| render_window_expr(element, generator, cmd))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("ROW({elements})")
+        }
+        Expr::Subscript { expr, index, .. } => subscript_sql(
+            expr,
+            render_window_expr(expr, generator, cmd),
+            &render_window_expr(index, generator, cmd),
+        ),
+        Expr::ArraySlice {
+            expr, lower, upper, ..
+        } => subscript_sql(
+            expr,
+            render_window_expr(expr, generator, cmd),
+            &slice_bounds_sql(lower, upper, |bound| {
+                render_window_expr(bound, generator, cmd)
+            }),
+        ),
+        _ => "/* ERROR: Invalid window expression */".to_string(),
+    }
+}
+
+fn render_named_expr(name: &str, generator: &dyn SqlGenerator) -> String {
+    if name == "*"
+        || name.starts_with('\'')
+        || name.starts_with('"')
+        || name.starts_with(':')
+        || name.starts_with('$')
+        || name.parse::<f64>().is_ok()
+        || name.eq_ignore_ascii_case("NULL")
+        || name.eq_ignore_ascii_case("TRUE")
+        || name.eq_ignore_ascii_case("FALSE")
+    {
+        name.to_string()
+    } else {
+        generator.quote_identifier(name)
+    }
+}
+
+fn render_function_name(name: &str) -> Option<String> {
+    if name.is_empty()
+        || name.contains('\0')
+        || name.split('.').any(str::is_empty)
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+    {
+        None
+    } else {
+        Some(name.to_uppercase())
+    }
+}
+
+fn checked_sql_type_fragment(fragment: &str) -> Option<String> {
+    let fragment = fragment.trim();
+    if fragment.is_empty()
+        || fragment.contains('\0')
+        || fragment.contains(';')
+        || fragment.contains('\'')
+        || fragment.contains('"')
+        || fragment.contains("--")
+        || fragment.contains("/*")
+        || fragment.contains("*/")
+        || !fragment.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'.' | b' ' | b'(' | b')' | b',' | b'[' | b']' | b'%' | b'+' | b'-'
+                )
+        })
+    {
+        None
+    } else {
+        Some(fragment.to_string())
+    }
+}
+
+fn render_qualified_identifier(value: &str, generator: &dyn SqlGenerator) -> String {
+    if value.is_empty() || value.as_bytes().contains(&0) || value.split('.').any(str::is_empty) {
+        "/* ERROR: Invalid identifier */".to_string()
+    } else {
+        generator.quote_identifier(value)
+    }
+}
+
+fn render_json_access(
+    column: &str,
+    path_segments: &[(JsonPathSegment, bool)],
+    generator: &dyn SqlGenerator,
+) -> String {
+    let mut sql = generator.quote_identifier(column);
+    for (segment, as_text) in path_segments {
+        let op = if *as_text { "->>" } else { "->" };
+        sql.push_str(&format!("{}{}", op, segment));
+    }
+    sql
+}

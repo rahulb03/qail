@@ -801,3 +801,118 @@ impl AccessPolicy {
             }
             Expr::ArrayConstructor { elements, .. } | Expr::RowConstructor { elements, .. } => {
                 for element in elements {
+                    self.check_outer_expr_column_refs(table, rule, target_refs, element)?;
+                }
+                Ok(())
+            }
+            Expr::Case {
+                when_clauses,
+                else_value,
+                ..
+            } => {
+                for (condition, value) in when_clauses {
+                    self.check_outer_condition_column_refs(table, rule, target_refs, condition)?;
+                    self.check_outer_expr_column_refs(table, rule, target_refs, value)?;
+                }
+                if let Some(value) = else_value {
+                    self.check_outer_expr_column_refs(table, rule, target_refs, value)?;
+                }
+                Ok(())
+            }
+            Expr::Window {
+                params,
+                filter,
+                partition,
+                order,
+                ..
+            } => {
+                for param in params {
+                    self.check_outer_expr_column_refs(table, rule, target_refs, param)?;
+                }
+                for condition in filter.iter().flatten() {
+                    self.check_outer_condition_column_refs(table, rule, target_refs, condition)?;
+                }
+                for column in partition {
+                    check_qualified_read_column(table, rule, target_refs, column)?;
+                }
+                for cage in order {
+                    for condition in &cage.conditions {
+                        self.check_outer_condition_column_refs(
+                            table,
+                            rule,
+                            target_refs,
+                            condition,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Subquery { query, .. } | Expr::Exists { query, .. } => {
+                self.check_outer_command_column_refs(table, rule, target_refs, query)
+            }
+            Expr::Star | Expr::Def { .. } | Expr::Default => Ok(()),
+        }
+    }
+
+    fn check_outer_value_column_refs(
+        &self,
+        table: &str,
+        rule: &ColumnRule,
+        target_refs: &BTreeSet<String>,
+        value: &Value,
+    ) -> Result<(), AccessError> {
+        match value {
+            Value::Column(name) => check_qualified_read_column(table, rule, target_refs, name),
+            Value::Expr(expr) => self.check_outer_expr_column_refs(table, rule, target_refs, expr),
+            Value::Array(values) => {
+                for value in values {
+                    self.check_outer_value_column_refs(table, rule, target_refs, value)?;
+                }
+                Ok(())
+            }
+            Value::Subquery(query) => {
+                self.check_outer_command_column_refs(table, rule, target_refs, query)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn check_read_columns(
+        &self,
+        table: &str,
+        operation: AccessOperation,
+        columns: &[Expr],
+    ) -> Result<(), AccessError> {
+        let rule = self
+            .table_policy(table)
+            .map(|policy| &policy.read_columns)
+            .unwrap_or(&ColumnRule::Any);
+        check_projection_rule(table, operation, rule, columns, "read projection")
+    }
+
+    fn check_write_columns(
+        &self,
+        table: &str,
+        operation: AccessOperation,
+        columns: &[String],
+    ) -> Result<(), AccessError> {
+        let rule = self
+            .table_policy(table)
+            .map(|policy| &policy.write_columns)
+            .unwrap_or(&ColumnRule::Any);
+        if !rule.is_restrictive() {
+            return Ok(());
+        }
+        if columns.is_empty() {
+            return Err(AccessError::new(
+                table.to_string(),
+                Some(operation),
+                AccessErrorKind::ExplicitWriteColumnsRequired,
+            ));
+        }
+        for column in columns {
+            if !rule.allows(column) {
+                return Err(AccessError::new(
+                    table.to_string(),
+                    Some(operation),
+                    AccessErrorKind::ColumnDenied {
