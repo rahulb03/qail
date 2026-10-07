@@ -853,3 +853,125 @@ fn strip_line_comment(line: &str) -> &str {
     line
 }
 
+fn brace_delta(line: &str) -> i32 {
+    let line = strip_line_comment(line);
+    let mut in_string = false;
+    let mut prev = '\0';
+    let mut depth = 0i32;
+    for ch in line.chars() {
+        if ch == '"' && prev != '\\' {
+            in_string = !in_string;
+        } else if !in_string {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        prev = ch;
+    }
+    depth
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_public_enum_with_tuple_and_named_variants() {
+        let source = r#"
+/// Value docs
+pub enum Value {
+    /// Boolean docs
+    Bool(bool),
+    /// Interval docs
+    Interval {
+        /// Amount docs
+        amount: i64,
+        unit: IntervalUnit,
+    },
+    Unit,
+}
+"#;
+
+        let start = source.find("pub enum").expect("enum start");
+        let parsed = parse_pub_item(source, start, ItemKind::Enum, "Value docs".to_string())
+            .expect("parse enum");
+        let parsed_enum = parse_enum_item(parsed);
+
+        assert_eq!(parsed_enum.name, "Value");
+        assert_eq!(parsed_enum.doc, "Value docs");
+        assert_eq!(parsed_enum.variants.len(), 3);
+        assert_eq!(parsed_enum.variants[0].name, "Bool");
+        assert_eq!(parsed_enum.variants[0].fields[0].ty, "bool");
+        assert_eq!(parsed_enum.variants[1].name, "Interval");
+        assert_eq!(parsed_enum.variants[1].fields[0].name, "amount");
+        assert_eq!(parsed_enum.variants[1].fields[0].doc, "Amount docs");
+    }
+
+    #[test]
+    fn parses_public_struct_and_normalizes_field_types() {
+        let source = r#"
+/// Demo docs
+pub struct Demo {
+    pub name: String,
+    pub(crate) payload: Option < Box < Qail > >,
+}
+"#;
+
+        let start = source.find("pub struct").expect("struct start");
+        let parsed = parse_pub_item(source, start, ItemKind::Struct, "Demo docs".to_string())
+            .expect("parse struct");
+        let parsed_struct = parse_struct_item(parsed);
+
+        assert_eq!(parsed_struct.name, "Demo");
+        assert_eq!(parsed_struct.doc, "Demo docs");
+        assert_eq!(parsed_struct.fields.len(), 2);
+        assert_eq!(parsed_struct.fields[0].name, "name");
+        assert_eq!(parsed_struct.fields[0].ty, "String");
+        assert_eq!(parsed_struct.fields[1].name, "payload");
+        assert_eq!(parsed_struct.fields[1].ty, "Option<Box<Qail>>");
+    }
+
+    #[test]
+    fn generated_zig_has_no_trailing_whitespace_for_empty_doc_lines() {
+        // Regression: the emitters used to write "/// " for empty doc lines,
+        // which made the committed qail-zig generated files fail
+        // `git diff --check` (whitespace errors).
+        let s = RustStruct {
+            name: "Demo".to_string(),
+            doc: "First line.\n\nAfter a blank line.".to_string(),
+            fields: vec![StructField {
+                name: "field".to_string(),
+                doc: "Field first.\n\nField after blank.".to_string(),
+                ty: "String".to_string(),
+            }],
+        };
+        let out = gen_zig_struct(&s, None);
+        assert!(out.contains("///\n"), "blank doc lines survive: {out}");
+        for line in out.lines() {
+            assert_eq!(
+                line,
+                line.trim_end(),
+                "generated line carries trailing whitespace: {line:?}"
+            );
+        }
+
+        let e = RustEnum {
+            name: "DemoKind".to_string(),
+            doc: "Docs.\n\nMore.".to_string(),
+            variants: vec![EnumVariant {
+                name: "A".to_string(),
+                doc: "Variant.\n\nMore.".to_string(),
+                fields: vec![],
+            }],
+        };
+        for out in [gen_zig_enum(&e), gen_zig_tagged_union(&e)] {
+            for line in out.lines() {
+                assert_eq!(
+                    line,
+                    line.trim_end(),
+                    "generated enum line carries trailing whitespace: {line:?}"
+                );
+            }
+        }

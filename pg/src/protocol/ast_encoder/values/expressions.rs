@@ -737,3 +737,126 @@ pub(crate) fn encode_condition(
             buf.extend_from_slice(b") @@ websearch_to_tsquery('english', ");
             mode.operand(&cond.value, buf)?;
             buf.extend_from_slice(b")");
+            return Ok(());
+        }
+        Operator::JsonExists | Operator::JsonQuery | Operator::JsonValue => {
+            buf.extend_from_slice(cond.op.sql_symbol().as_bytes());
+            buf.extend_from_slice(b"(");
+            encode_ref_expr(&cond.left, buf, mode.params())?;
+            buf.extend_from_slice(b", ");
+            mode.operand(&cond.value, buf)?;
+            buf.extend_from_slice(b")");
+            if cond.op != Operator::JsonExists {
+                buf.extend_from_slice(b" IS NOT NULL");
+            }
+            return Ok(());
+        }
+        Operator::ArrayElemContainedInText => {
+            return Err(EncodeError::InvalidAst(
+                "ArrayElemContainedInText requires is_array_unnest".to_string(),
+            ));
+        }
+        _ => {}
+    }
+
+    encode_ref_expr(&cond.left, buf, mode.params())?;
+    buf.extend_from_slice(b" ");
+    buf.extend_from_slice(cond.op.sql_symbol().as_bytes());
+
+    if cond.op.is_postfix() {
+        return Ok(());
+    }
+
+    match cond.op {
+        Operator::In | Operator::NotIn => {
+            buf.extend_from_slice(b" ");
+            match &cond.value {
+                Value::Array(values) if !values.is_empty() => {
+                    buf.extend_from_slice(b"(");
+                    for (i, value) in values.iter().enumerate() {
+                        if i > 0 {
+                            buf.extend_from_slice(b", ");
+                        }
+                        mode.operand(value, buf)?;
+                    }
+                    buf.extend_from_slice(b")");
+                }
+                Value::Subquery(query) => encode_subquery_operand(query, buf, mode.params())?,
+                _ => {
+                    return Err(EncodeError::InvalidAst(
+                        "IN condition requires a non-empty array or subquery value".to_string(),
+                    ));
+                }
+            }
+        }
+        op if op.is_range() => {
+            let Value::Array(values) = &cond.value else {
+                return Err(EncodeError::InvalidAst(
+                    "BETWEEN condition requires exactly two array values".to_string(),
+                ));
+            };
+            let [low, high] = values.as_slice() else {
+                return Err(EncodeError::InvalidAst(
+                    "BETWEEN condition requires exactly two array values".to_string(),
+                ));
+            };
+            buf.extend_from_slice(b" ");
+            mode.operand(low, buf)?;
+            buf.extend_from_slice(b" AND ");
+            mode.operand(high, buf)?;
+        }
+        Operator::Fuzzy => {
+            buf.extend_from_slice(b" '%' || ");
+            mode.operand(&cond.value, buf)?;
+            buf.extend_from_slice(b" || '%'");
+        }
+        // An untyped `@@` operand would resolve to text search on a text
+        // left side; every context casts the path operand.
+        Operator::JsonPathExists | Operator::JsonPathMatch => {
+            buf.extend_from_slice(b" CAST(");
+            mode.operand(&cond.value, buf)?;
+            buf.extend_from_slice(b" AS jsonpath)");
+        }
+        _ => {
+            buf.extend_from_slice(b" ");
+            mode.operand(&cond.value, buf)?;
+        }
+    }
+    Ok(())
+}
+
+/// `EXISTS (SELECT 1 FROM unnest(left) _el WHERE _el <op> value)`.
+fn encode_array_membership(
+    cond: &Condition,
+    buf: &mut BytesMut,
+    mut mode: OperandMode<'_>,
+) -> Result<(), crate::protocol::EncodeError> {
+    if !matches!(
+        cond.op,
+        Operator::Eq
+            | Operator::Ne
+            | Operator::Gt
+            | Operator::Gte
+            | Operator::Lt
+            | Operator::Lte
+            | Operator::Fuzzy
+            | Operator::ArrayElemContainedInText
+    ) {
+        return Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "is_array_unnest supports comparisons, Fuzzy and ArrayElemContainedInText, got {:?}",
+            cond.op
+        )));
+    }
+
+    buf.extend_from_slice(b"EXISTS (SELECT 1 FROM unnest(");
+    encode_ref_expr(&cond.left, buf, mode.params())?;
+    buf.extend_from_slice(b") _el WHERE ");
+    match cond.op {
+        Operator::Fuzzy => {
+            buf.extend_from_slice(b"_el ILIKE '%' || ");
+            mode.operand(&cond.value, buf)?;
+            buf.extend_from_slice(b" || '%'");
+        }
+        Operator::ArrayElemContainedInText => {
+            buf.extend_from_slice(b"LOWER(");
+            mode.operand(&cond.value, buf)?;
