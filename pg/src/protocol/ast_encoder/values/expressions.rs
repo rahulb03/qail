@@ -860,3 +860,126 @@ fn encode_array_membership(
         Operator::ArrayElemContainedInText => {
             buf.extend_from_slice(b"LOWER(");
             mode.operand(&cond.value, buf)?;
+            buf.extend_from_slice(b") LIKE '%' || LOWER(_el) || '%'");
+        }
+        _ => {
+            buf.extend_from_slice(b"_el ");
+            buf.extend_from_slice(cond.op.sql_symbol().as_bytes());
+            buf.extend_from_slice(b" ");
+            mode.operand(&cond.value, buf)?;
+        }
+    }
+    buf.extend_from_slice(b")");
+    Ok(())
+}
+
+fn encode_inline_value(
+    value: &Value,
+    buf: &mut BytesMut,
+) -> Result<(), crate::protocol::EncodeError> {
+    match value {
+        Value::String(value) | Value::Timestamp(value) => {
+            if value.as_bytes().contains(&0) {
+                return Err(crate::protocol::EncodeError::NullByte);
+            }
+            buf.extend_from_slice(b"'");
+            buf.extend_from_slice(value.replace('\'', "''").as_bytes());
+            buf.extend_from_slice(b"'");
+        }
+        Value::Json(value) => {
+            if value.as_bytes().contains(&0) {
+                return Err(crate::protocol::EncodeError::NullByte);
+            }
+            buf.extend_from_slice(b"'");
+            buf.extend_from_slice(value.replace('\'', "''").as_bytes());
+            buf.extend_from_slice(b"'::jsonb");
+        }
+        Value::Bool(value) => buf.extend_from_slice(if *value { b"TRUE" } else { b"FALSE" }),
+        Value::Column(column) => push_identifier_ref(buf, column, false),
+        Value::Expr(expr) => {
+            super::super::dml::validate_expr_ref("expression", expr)?;
+            encode_column_expr_inner(expr, buf, None)?;
+        }
+        Value::Param(n) => {
+            return Err(crate::protocol::EncodeError::InvalidAst(format!(
+                "unresolved positional parameter ${n} cannot be encoded without a bind value"
+            )));
+        }
+        Value::NamedParam(name) => {
+            return Err(crate::protocol::EncodeError::InvalidAst(format!(
+                "unresolved named parameter :{name} cannot be encoded by the PostgreSQL AST encoder"
+            )));
+        }
+        Value::Function(function) => {
+            if function.len() > 1024
+                || function.contains(';')
+                || function.contains("--")
+                || function.contains("/*")
+                || function.contains("*/")
+            {
+                return Err(crate::protocol::EncodeError::UnsafeExpression(format!(
+                    "Value::Function rejected: suspicious content in '{}'",
+                    &function[..function.len().min(80)]
+                )));
+            }
+            buf.extend_from_slice(function.as_bytes());
+        }
+        Value::Subquery(query) => {
+            let mut sub_params = Vec::new();
+            buf.extend_from_slice(b"(");
+            super::super::dml::encode_select(query, buf, &mut sub_params)?;
+            if !sub_params.is_empty() {
+                return Err(crate::protocol::EncodeError::InvalidAst(
+                    "inline subquery value requires a parameter context".to_string(),
+                ));
+            }
+            buf.extend_from_slice(b")");
+        }
+        Value::Array(values) => {
+            buf.extend_from_slice(b"(");
+            for (i, value) in values.iter().enumerate() {
+                if i > 0 {
+                    buf.extend_from_slice(b", ");
+                }
+                encode_inline_value(value, buf)?;
+            }
+            buf.extend_from_slice(b")");
+        }
+        Value::Float(value) => {
+            reject_non_finite_f64("inline float value", *value)?;
+            buf.extend_from_slice(value.to_string().as_bytes());
+        }
+        Value::Vector(values) => {
+            buf.extend_from_slice(b"[");
+            for (idx, value) in values.iter().enumerate() {
+                reject_non_finite_f32("inline vector value", *value)?;
+                if idx > 0 {
+                    buf.extend_from_slice(b", ");
+                }
+                buf.extend_from_slice(value.to_string().as_bytes());
+            }
+            buf.extend_from_slice(b"]");
+        }
+        _ => buf.extend_from_slice(value.to_string().as_bytes()),
+    }
+    Ok(())
+}
+
+/// Encode simple expression (for WHERE left side).
+pub fn encode_expr(expr: &Expr, buf: &mut BytesMut) -> Result<(), crate::protocol::EncodeError> {
+    encode_ref_expr(expr, buf, None)
+}
+
+/// Encode an expression used as a reference (condition left side, ORDER BY,
+/// GROUP BY, DISTINCT ON, assignment value): an alias is not rendered.
+/// `params` lets bound subqueries share the statement's `$N` numbering.
+pub fn encode_ref_expr(
+    expr: &Expr,
+    buf: &mut BytesMut,
+    params: Option<&mut Vec<Option<Vec<u8>>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    match expr {
+        Expr::Named(name) => push_identifier_ref(buf, name, true),
+        Expr::Star => buf.extend_from_slice(b"*"),
+        Expr::Aliased { name, .. } => push_identifier_ref(buf, name, true),
+        _ => {

@@ -2196,3 +2196,369 @@ mod tests {
         );
     }
 
+    // ================================================================
+    // Edge case tests — wire protocol safety
+    // ================================================================
+
+    #[test]
+    fn test_encode_null_parameter() {
+        use qail_core::ast::Operator;
+
+        let cmd = Qail::get("users").filter("deleted_at", Operator::IsNull, true);
+
+        let (wire, params) = AstEncoder::encode_cmd(&cmd).unwrap();
+        let wire_str = String::from_utf8_lossy(&wire);
+        // IS NULL should not create a parameter — it's a keyword
+        assert!(wire_str.contains("IS NULL") || wire_str.contains("$1"));
+        // At most 1 param (depends on filter encoding)
+        assert!(params.len() <= 1);
+    }
+
+    #[test]
+    fn test_encode_sql_injection_in_string_value() {
+        use qail_core::ast::Operator;
+
+        // Attempt SQL injection via a filter value
+        let malicious = "'; DROP TABLE users; --";
+        let cmd = Qail::get("users").filter("name", Operator::Eq, malicious);
+
+        // Use SQL output (not wire bytes which include Bind params)
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        // The injection string must NOT appear in the SQL —
+        // it must be in a parameter slot ($1)
+        assert!(
+            !sql.contains("DROP TABLE"),
+            "SQL injection detected in SQL: {}",
+            sql
+        );
+        assert!(sql.contains("$1"), "Should use parameterized query");
+        assert_eq!(params.len(), 1, "Injection should be captured as a param");
+    }
+
+    #[test]
+    fn test_encode_unicode_and_emoji() {
+        use qail_core::ast::Operator;
+
+        let cmd = Qail::get("products").filter("name", Operator::Eq, "日本語テスト 🚀");
+
+        let (wire, params) = AstEncoder::encode_cmd(&cmd).unwrap();
+        let wire_str = String::from_utf8_lossy(&wire);
+
+        assert!(wire_str.contains("$1"));
+        assert_eq!(params.len(), 1);
+    }
+
+    #[test]
+    fn test_encode_empty_string_filter() {
+        use qail_core::ast::Operator;
+
+        let cmd = Qail::get("users").filter("email", Operator::Eq, "");
+
+        let (_wire, params) = AstEncoder::encode_cmd(&cmd).unwrap();
+        assert_eq!(params.len(), 1, "Empty string should still produce a param");
+    }
+
+    #[test]
+    fn test_encode_large_offset_limit() {
+        let cmd = Qail::get("orders").limit(100_000).offset(999_999);
+
+        let (sql, _) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert!(
+            sql.contains("LIMIT 100000"),
+            "Large limit should appear: {}",
+            sql
+        );
+        assert!(
+            sql.contains("OFFSET 999999"),
+            "Large offset should appear: {}",
+            sql
+        );
+    }
+
+    #[test]
+    fn test_encode_multi_filter_and_chain() {
+        use qail_core::ast::Operator;
+
+        let cmd = Qail::get("orders")
+            .filter("status", Operator::Eq, "active")
+            .filter("total", Operator::Gte, 100)
+            .filter("created_at", Operator::Lte, "2026-01-01");
+
+        let (wire, params) = AstEncoder::encode_cmd(&cmd).unwrap();
+        let wire_str = String::from_utf8_lossy(&wire);
+
+        // Should have 3 parameters: $1, $2, $3
+        assert!(wire_str.contains("$1"));
+        assert!(wire_str.contains("$2"));
+        assert!(wire_str.contains("$3"));
+        assert_eq!(params.len(), 3, "Should have 3 params for 3 filters");
+    }
+
+    #[test]
+    fn test_encode_update_with_mixed_types() {
+        let cmd = Qail::set("users")
+            .set_value("name", "Alice")
+            .set_value("age", 30)
+            .set_value("active", true)
+            .set_value("bio", "");
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(sql.contains("UPDATE"), "Should be UPDATE: {}", sql);
+        assert_eq!(params.len(), 4, "Should have 4 params for 4 values");
+    }
+
+    // ================================================================
+    // Gap analysis fix tests
+    // ================================================================
+
+    #[test]
+    fn test_encode_function_expr() {
+        let cmd = Qail::get("users").columns_expr(vec![qail_core::ast::Expr::FunctionCall {
+            name: "NOW".to_string(),
+            args: vec![],
+            alias: None,
+        }]);
+
+        let (sql, _) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.contains("NOW()"),
+            "Function expr should emit NOW(), got: {}",
+            sql
+        );
+        assert!(
+            !sql.contains("SELECT *"),
+            "Function expr should NOT emit *, got: {}",
+            sql
+        );
+    }
+
+    #[test]
+    fn direct_column_encoder_rejects_unsafe_function_name() {
+        use qail_core::ast::Expr;
+
+        let expr = Expr::FunctionCall {
+            name: "now); DROP TABLE users; --".to_string(),
+            args: vec![],
+            alias: None,
+        };
+
+        let mut buf = bytes::BytesMut::with_capacity(128);
+        let err = super::values::encode_column_expr(&expr, &mut buf)
+            .expect_err("direct column expression encoder must validate function names");
+
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("unsafe identifier")),
+            "unexpected error: {err}"
+        );
+        assert!(
+            buf.is_empty(),
+            "unsafe expression must not be partially encoded"
+        );
+    }
+
+    #[test]
+    fn direct_columns_encoder_rejects_unsafe_nested_cast_target() {
+        use qail_core::ast::Expr;
+
+        let expr = Expr::Cast {
+            expr: Box::new(Expr::Named("name".to_string())),
+            target_type: "text); DROP TABLE users; --".to_string(),
+            alias: None,
+        };
+
+        let mut buf = bytes::BytesMut::with_capacity(128);
+        let err = super::values::encode_columns_with_params(&[expr], &mut buf, None)
+            .expect_err("direct column list encoder must validate nested cast targets");
+
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("SQL type")),
+            "unexpected error: {err}"
+        );
+        assert!(
+            buf.is_empty(),
+            "unsafe expression must not be partially encoded"
+        );
+    }
+
+    #[test]
+    fn direct_column_encoder_allows_quoted_semicolon_default_constraint() {
+        use qail_core::ast::{Constraint, Expr};
+
+        let def = Expr::Def {
+            name: "note".to_string(),
+            data_type: "text".to_string(),
+            constraints: vec![Constraint::Default("'semi;inside'".to_string())],
+        };
+
+        let mut buf = bytes::BytesMut::with_capacity(128);
+        super::values::encode_column_expr(&def, &mut buf)
+            .expect("quoted semicolon inside a literal should stay valid");
+
+        let result = String::from_utf8_lossy(&buf).to_string();
+        assert!(
+            result.contains("DEFAULT 'semi;inside'"),
+            "unexpected encoded definition: {result}"
+        );
+    }
+
+    #[test]
+    fn direct_column_encoder_rejects_unsafe_default_constraint() {
+        use qail_core::ast::{Constraint, Expr};
+
+        let def = Expr::Def {
+            name: "score".to_string(),
+            data_type: "int".to_string(),
+            constraints: vec![Constraint::Default("0; DROP TABLE users; --".to_string())],
+        };
+
+        let mut buf = bytes::BytesMut::with_capacity(128);
+        let err = super::values::encode_column_expr(&def, &mut buf)
+            .expect_err("direct definition encoder must validate default fragments");
+
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("default")),
+            "unexpected error: {err}"
+        );
+        assert!(
+            buf.is_empty(),
+            "unsafe definition must not be partially encoded"
+        );
+    }
+
+    #[test]
+    fn direct_column_encoder_rejects_unsafe_reference_constraint() {
+        use qail_core::ast::{Constraint, Expr};
+
+        let def = Expr::Def {
+            name: "user_id".to_string(),
+            data_type: "uuid".to_string(),
+            constraints: vec![Constraint::References(
+                "users(id); DROP TABLE users; --".to_string(),
+            )],
+        };
+
+        let mut buf = bytes::BytesMut::with_capacity(128);
+        let err = super::values::encode_column_expr(&def, &mut buf)
+            .expect_err("direct definition encoder must validate reference fragments");
+
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("references")),
+            "unexpected error: {err}"
+        );
+        assert!(
+            buf.is_empty(),
+            "unsafe definition must not be partially encoded"
+        );
+    }
+
+    #[test]
+    fn test_encode_def_expr() {
+        use qail_core::ast::{Constraint, Expr};
+
+        let def = Expr::Def {
+            name: "email".to_string(),
+            data_type: "text".to_string(),
+            constraints: vec![Constraint::Unique],
+        };
+
+        let mut buf = bytes::BytesMut::with_capacity(128);
+        super::values::encode_column_expr(&def, &mut buf).unwrap();
+        let result = String::from_utf8_lossy(&buf).to_string();
+
+        assert!(
+            result.contains("email"),
+            "Should have column name: {}",
+            result
+        );
+        assert!(result.contains("TEXT"), "Should have type: {}", result);
+        assert!(
+            result.contains("UNIQUE"),
+            "Should have constraint: {}",
+            result
+        );
+    }
+
+    #[test]
+    fn test_encode_mod_expr() {
+        use qail_core::ast::{Expr, ModKind};
+
+        let mod_add = Expr::Mod {
+            kind: ModKind::Add,
+            col: Box::new(Expr::Named("email".to_string())),
+        };
+
+        let mut buf = bytes::BytesMut::with_capacity(128);
+        super::values::encode_column_expr(&mod_add, &mut buf).unwrap();
+        let result = String::from_utf8_lossy(&buf).to_string();
+
+        assert!(
+            result.contains("ADD COLUMN"),
+            "Should have ADD COLUMN: {}",
+            result
+        );
+        assert!(
+            result.contains("email"),
+            "Should have column name: {}",
+            result
+        );
+    }
+
+    #[test]
+    fn test_encode_batch_cnt() {
+        let cmd = Qail {
+            action: qail_core::ast::Action::Cnt,
+            table: "users".to_string(),
+            ..Default::default()
+        };
+
+        let result = AstEncoder::encode_batch(&[cmd]);
+        assert!(
+            result.is_ok(),
+            "Cnt should be supported in batch: {:?}",
+            result.err()
+        );
+
+        let buf = result.unwrap();
+        let wire_str = String::from_utf8_lossy(&buf);
+        assert!(
+            wire_str.contains("COUNT"),
+            "Batch Cnt should produce COUNT: {}",
+            wire_str
+        );
+    }
+
+    #[test]
+    fn test_encode_batch_export() {
+        let cmd = Qail::export("users").columns(["id", "name"]);
+
+        let result = AstEncoder::encode_batch(&[cmd]);
+        assert!(
+            result.is_ok(),
+            "Export should be supported in batch: {:?}",
+            result.err()
+        );
+
+        let buf = result.unwrap();
+        let wire_str = String::from_utf8_lossy(&buf);
+        assert!(
+            wire_str.contains("COPY"),
+            "Batch Export should produce COPY: {}",
+            wire_str
+        );
+    }
+
+    #[test]
+    fn test_encode_merge_sql() {
+        use qail_core::ast::{Expr, Operator};
+
+        let cmd = Qail::merge_into("users")
+            .target_alias("u")
+            .using_table_as("staging_users", "s")
+            .merge_on_column("u.id", Operator::Eq, "s.id")
+            .when_matched_update(&[("name", Expr::Named("s.name".to_string()))])
+            .when_not_matched_insert(
+                &["id", "name"],
+                &[

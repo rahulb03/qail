@@ -751,3 +751,129 @@ EXAMPLES:
         force: bool,
         /// Wait for the global migration lock instead of failing fast
         #[arg(long)]
+        wait_for_lock: bool,
+        /// Max seconds to wait for lock (implies wait-for-lock)
+        #[arg(long)]
+        lock_timeout_secs: Option<u64>,
+    },
+    /// Roll back applied folder migrations to a target version
+    #[command(after_help = r#"WHAT IT DOES:
+    Reads applied migration history from _qail_migrations and executes matching
+    *.down.qail files in reverse order until the target version is reached.
+
+TARGET:
+    --to <version>  Keep this version applied, roll back everything after it
+    --to base       Roll back all applied folder migrations
+
+EXAMPLES:
+    qail migrate rollback --to 20260318094500123_add_users.up.qail
+    qail migrate rollback --to base --url postgres://user@localhost/mydb
+    qail migrate rollback --to base --wait-for-lock
+    qail migrate rollback --to base --lock-timeout-secs 30"#)]
+    Rollback {
+        /// Target applied migration version to keep (or "base")
+        #[arg(long)]
+        to: String,
+        /// Database URL (reads from qail.toml if not provided)
+        #[arg(short, long)]
+        url: Option<String>,
+        /// Wait for the global migration lock instead of failing fast
+        #[arg(long)]
+        wait_for_lock: bool,
+        /// Max seconds to wait for lock (implies wait-for-lock)
+        #[arg(long)]
+        lock_timeout_secs: Option<u64>,
+    },
+    /// Apply migrations from deltas/ folder (reads .qail files)
+    #[command(after_help = r#"WHAT IT DOES:
+    Scans deltas/ directory for .qail files, determines which have not
+    been applied to the database, and runs them in order.
+
+EXAMPLES:
+    # Apply pending migrations (URL from qail.toml)
+    qail migrate apply
+    
+    # Apply with explicit URL
+    qail migrate apply --url postgres://user@localhost/mydb
+
+    # Apply pending rollback files (*.down.qail)
+    qail migrate apply --direction down
+
+    # Apply only expand/backfill/contract phase
+    qail migrate apply --phase expand
+    qail migrate apply --phase backfill --backfill-chunk-size 10000
+
+    # Contract safety guard with code reference scan
+    qail migrate apply --phase contract --codebase ./src
+
+    # Allow destructive operations and lock-risk overrides (if policy requires explicit flags)
+    qail migrate apply --allow-destructive
+    qail migrate apply --allow-lock-risk
+    qail migrate apply --adopt-existing
+
+    # Wait until global migration lock is available
+    qail migrate apply --wait-for-lock
+    qail migrate apply --lock-timeout-secs 30"#)]
+    Apply {
+        /// Database URL (reads from qail.toml if not provided)
+        #[arg(short, long)]
+        url: Option<String>,
+        /// Direction to apply from deltas folder
+        #[arg(long, value_enum, default_value = "up")]
+        direction: CliMigrateDirection,
+        /// Migration phase to apply (all, expand, backfill, contract)
+        #[arg(long, value_enum, default_value = "all")]
+        phase: CliApplyPhase,
+        /// Codebase path for contract-reference safety checks
+        #[arg(short, long)]
+        codebase: Option<String>,
+        /// Override contract guard even when references still exist in code
+        #[arg(long)]
+        allow_contract_with_references: bool,
+        /// Explicitly allow destructive migration operations
+        #[arg(long)]
+        allow_destructive: bool,
+        /// Compatibility no-op: native folder apply uses expand/backfill/contract guardrails
+        #[arg(long)]
+        allow_no_shadow_receipt: bool,
+        /// Skip lock-risk preflight guardrails (not recommended)
+        #[arg(long)]
+        allow_lock_risk: bool,
+        /// Treat duplicate-object create errors as already-adopted during baseline cutover
+        #[arg(long)]
+        adopt_existing: bool,
+        /// Default chunk size for chunked backfill runner directives
+        #[arg(long, default_value_t = 5000)]
+        backfill_chunk_size: usize,
+        /// Wait for the global migration lock instead of failing fast
+        #[arg(long)]
+        wait_for_lock: bool,
+        /// Max seconds to wait for lock (implies wait-for-lock)
+        #[arg(long)]
+        lock_timeout_secs: Option<u64>,
+    },
+    /// Create a new named migration file
+    #[command(after_help = r#"EXAMPLES:
+    qail migrate create add_user_avatars
+    qail migrate create add_user_avatars --author "orion" --depends add_users
+    
+    Creates: deltas/<timestamp>_add_user_avatars.qail"#)]
+    Create {
+        /// Name for the migration (e.g., add_user_avatars)
+        name: String,
+        /// Dependencies - migrations that must run first
+        #[arg(short, long)]
+        depends: Option<String>,
+        /// Author of the migration
+        #[arg(short, long)]
+        author: Option<String>,
+    },
+    /// Apply migration to shadow database (blue-green)
+    #[command(after_help = r#"BLUE-GREEN MIGRATION WORKFLOW:
+    1. qail migrate shadow v1:v2 postgres://...     # Create shadow + apply + sync
+    2. Test against shadow database
+    3. qail migrate promote postgres://...           # Apply to primary, drop shadow
+       OR qail migrate abort postgres://...          # Drop shadow, keep primary
+
+    With --live (drift-safe):
+    qail migrate shadow schema.qail postgres://... --live"#)]

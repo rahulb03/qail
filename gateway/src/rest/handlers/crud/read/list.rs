@@ -1067,3 +1067,217 @@ fn branch_sort_keys(
     Ok(keys)
 }
 
+fn apply_branch_read_constraints(
+    data: &mut Vec<Value>,
+    input: BranchReadConstraintInput<'_>,
+) -> Result<(), ApiError> {
+    let mut filtered = Vec::with_capacity(data.len());
+    for row in data.drain(..) {
+        if row_matches_filters(&row, input.filters)
+            && row_matches_policy_filter_cages(&row, input.policy_filter_cages)?
+            && row_matches_search(&row, input.search, input.search_columns)
+        {
+            filtered.push(row);
+        }
+    }
+    *data = filtered;
+
+    let sort_keys = branch_sort_keys(input.sort, input.default_sort_column)?;
+    let primary_sort = sort_keys.first().ok_or_else(|| {
+        ApiError::internal("Branch sort parser returned no sort keys after validation")
+    })?;
+    if let Some(cursor) = input.cursor {
+        let cursor_val = parse_cursor_value(cursor).map_err(ApiError::parse_error)?;
+        let cursor_op = if primary_sort.desc {
+            Operator::Lt
+        } else {
+            Operator::Gt
+        };
+        data.retain(|row| row_matches_filter(row, &primary_sort.column, cursor_op, &cursor_val));
+    }
+
+    data.sort_by(|left, right| compare_json_sort_keys(left, right, &sort_keys));
+    apply_branch_distinct(data, input.distinct_columns);
+
+    let required_window =
+        (input.offset.max(0) as usize).saturating_add(input.limit.max(0) as usize);
+    if input.base_has_more && data.len() < required_window {
+        return Err(ApiError::bad_request(
+            "BRANCH_REPLAY_WINDOW_TOO_LARGE",
+            format!(
+                "Branch replay cannot materialize the requested page within configured max_result_rows ({}) after overlay operations",
+                input.materialization_cap.max(1)
+            ),
+        ));
+    }
+
+    let start = input.offset.max(0) as usize;
+    let take = input.limit.max(0) as usize;
+    if start >= data.len() {
+        data.clear();
+        return Ok(());
+    }
+    let end = start.saturating_add(take).min(data.len());
+    if start > 0 {
+        data.drain(0..start);
+    }
+    data.truncate(end - start);
+    Ok(())
+}
+
+fn policy_filter_column_name(condition: &qail_core::ast::Condition) -> Result<&str, ApiError> {
+    match &condition.left {
+        Expr::Named(name) => Ok(name.as_str()),
+        other => Err(ApiError::forbidden(format!(
+            "Branch overlay policy filter cannot be safely enforced for expression {:?}",
+            other
+        ))),
+    }
+}
+
+fn row_matches_policy_condition(
+    row: &Value,
+    condition: &qail_core::ast::Condition,
+) -> Result<bool, ApiError> {
+    if condition.op != Operator::Eq {
+        return Err(ApiError::forbidden(
+            "Branch overlay policy filters support only equality conditions",
+        ));
+    }
+
+    let column = policy_filter_column_name(condition)?;
+    Ok(row_matches_filter(
+        row,
+        column,
+        condition.op,
+        &condition.value,
+    ))
+}
+
+pub(super) fn row_matches_policy_filter_cages(
+    row: &Value,
+    cages: &[qail_core::ast::Cage],
+) -> Result<bool, ApiError> {
+    for cage in cages
+        .iter()
+        .filter(|cage| matches!(cage.kind, qail_core::ast::CageKind::Filter))
+    {
+        match cage.logical_op {
+            qail_core::ast::LogicalOp::And => {
+                for condition in &cage.conditions {
+                    if !row_matches_policy_condition(row, condition)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            qail_core::ast::LogicalOp::Or => {
+                let mut any_condition_matches = false;
+                for condition in &cage.conditions {
+                    if row_matches_policy_condition(row, condition)? {
+                        any_condition_matches = true;
+                    }
+                }
+                if !any_condition_matches {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    Ok(true)
+}
+
+fn row_field<'a>(row: &'a Value, column: &str) -> Option<&'a Value> {
+    let object = row.as_object()?;
+    object
+        .get(column)
+        .or_else(|| column.rsplit('.').next().and_then(|last| object.get(last)))
+}
+
+fn qail_value_matches_json(value: &QailValue, json: &Value) -> bool {
+    match value {
+        QailValue::Null | QailValue::NullUuid => json.is_null(),
+        QailValue::Bool(expected) => json.as_bool() == Some(*expected),
+        QailValue::Int(expected) => json_number_equals_i64(json, *expected),
+        QailValue::Float(expected) => json
+            .as_f64()
+            .is_some_and(|actual| (actual - expected).abs() < f64::EPSILON),
+        QailValue::String(expected) | QailValue::Timestamp(expected) => {
+            json.as_str() == Some(expected.as_str())
+        }
+        QailValue::Json(expected) => {
+            serde_json::from_str::<Value>(expected).is_ok_and(|expected| expected == *json)
+        }
+        QailValue::Uuid(expected) => json.as_str() == Some(&expected.to_string()),
+        _ => false,
+    }
+}
+
+fn json_as_f64(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|s| s.parse::<f64>().ok()))
+}
+
+fn compare_json_to_qail(value: &Value, expected: &QailValue) -> Option<std::cmp::Ordering> {
+    match expected {
+        QailValue::Int(n) => compare_json_to_i64(value, *n),
+        QailValue::Float(n) => json_as_f64(value)?.partial_cmp(n),
+        QailValue::String(s) | QailValue::Json(s) | QailValue::Timestamp(s) => {
+            value.as_str()?.partial_cmp(s.as_str())
+        }
+        QailValue::Uuid(u) => value.as_str()?.partial_cmp(u.to_string().as_str()),
+        _ => None,
+    }
+}
+
+enum JsonInteger {
+    Signed(i64),
+    Unsigned(u64),
+}
+
+fn json_integer(number: &serde_json::Number) -> Option<JsonInteger> {
+    if let Some(value) = number.as_i64() {
+        Some(JsonInteger::Signed(value))
+    } else {
+        number.as_u64().map(JsonInteger::Unsigned)
+    }
+}
+
+fn compare_json_integers(left: JsonInteger, right: JsonInteger) -> std::cmp::Ordering {
+    match (left, right) {
+        (JsonInteger::Signed(left), JsonInteger::Signed(right)) => left.cmp(&right),
+        (JsonInteger::Unsigned(left), JsonInteger::Unsigned(right)) => left.cmp(&right),
+        (JsonInteger::Signed(left), JsonInteger::Unsigned(right)) => {
+            if left < 0 {
+                std::cmp::Ordering::Less
+            } else {
+                (left as u64).cmp(&right)
+            }
+        }
+        (JsonInteger::Unsigned(left), JsonInteger::Signed(right)) => {
+            if right < 0 {
+                std::cmp::Ordering::Greater
+            } else {
+                left.cmp(&(right as u64))
+            }
+        }
+    }
+}
+
+fn compare_json_numbers(
+    left: &serde_json::Number,
+    right: &serde_json::Number,
+) -> Option<std::cmp::Ordering> {
+    match (json_integer(left), json_integer(right)) {
+        (Some(left), Some(right)) => Some(compare_json_integers(left, right)),
+        _ => left
+            .as_f64()
+            .and_then(|left| right.as_f64().and_then(|right| left.partial_cmp(&right))),
+    }
+}
+
+fn compare_json_number_to_i64(
+    number: &serde_json::Number,
+    expected: i64,
+) -> Option<std::cmp::Ordering> {

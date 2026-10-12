@@ -451,3 +451,116 @@ impl PgConnection {
                 BackendMessage::ReadyForQuery(TransactionStatus::Idle) => {
                     if !saw_auth_ok {
                         return Err(PgError::Protocol(
+                            "Startup completed without AuthenticationOk".to_string(),
+                        ));
+                    }
+                    return Ok(());
+                }
+                BackendMessage::ReadyForQuery(status) => {
+                    if !saw_auth_ok {
+                        return Err(PgError::Protocol(
+                            "Startup completed without AuthenticationOk".to_string(),
+                        ));
+                    }
+                    return Err(PgError::Protocol(format!(
+                        "Startup completed with non-idle transaction status: {:?}",
+                        status
+                    )));
+                }
+                BackendMessage::ErrorResponse(err) => {
+                    return Err(PgError::Connection(err.message));
+                }
+                BackendMessage::NoticeResponse(_) => {}
+                _ => {
+                    return Err(PgError::Protocol(
+                        "Unexpected backend message during startup".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Build SCRAM `tls-server-end-point` channel-binding bytes from the server leaf cert.
+    ///
+    /// PostgreSQL expects the hash of the peer certificate DER for
+    /// `SCRAM-SHA-256-PLUS` channel binding. We currently use SHA-256 here.
+    fn tls_server_end_point_channel_binding(&self) -> Option<Vec<u8>> {
+        let PgStream::Tls(tls) = &self.stream else {
+            return None;
+        };
+
+        let (_, conn) = tls.get_ref();
+        let certs = conn.peer_certificates()?;
+        let leaf_cert = certs.first()?;
+
+        let mut hasher = Sha256::new();
+        hasher.update(leaf_cert.as_ref());
+        Some(hasher.finalize().to_vec())
+    }
+
+    /// Gracefully close the connection by sending a Terminate message.
+    /// This tells the server we're done and allows proper cleanup.
+    pub async fn close(mut self) -> PgResult<()> {
+        use crate::protocol::PgEncoder;
+
+        // Send Terminate packet ('X')
+        let terminate = PgEncoder::encode_terminate();
+        self.write_all_with_timeout(&terminate, "stream write")
+            .await?;
+        self.flush_with_timeout("stream flush").await?;
+
+        Ok(())
+    }
+
+    /// Maximum prepared statements per connection before LRU eviction kicks in.
+    ///
+    /// This prevents memory spikes from dynamic batch filters generating
+    /// thousands of unique SQL shapes within a single request. Using LRU
+    /// eviction instead of nuclear `.clear()` preserves hot statements.
+    pub(crate) const MAX_PREPARED_PER_CONN: usize = 128;
+
+    /// Evict the least-recently-used prepared statement if at capacity.
+    ///
+    /// Called before every new statement registration to enforce
+    /// `MAX_PREPARED_PER_CONN`. Both `stmt_cache` (LRU ordering) and
+    /// `prepared_statements` (name→SQL map) are kept in sync.
+    pub(crate) fn evict_prepared_if_full(&mut self) {
+        if self.prepared_statements.len() >= Self::MAX_PREPARED_PER_CONN {
+            // Pop the LRU entry from the cache
+            if let Some((evicted_hash, evicted_name)) = self.stmt_cache.pop_lru() {
+                self.prepared_statements.remove(&evicted_name);
+                self.column_info_cache.remove(&evicted_hash);
+                self.pending_statement_closes.push(evicted_name);
+            } else {
+                // stmt_cache is empty but prepared_statements is full —
+                // shouldn't happen in normal flow, but handle defensively
+                // by clearing the oldest entry from the HashMap.
+                if let Some(key) = self.prepared_statements.keys().next().cloned() {
+                    self.prepared_statements.remove(&key);
+                    self.pending_statement_closes.push(key);
+                }
+            }
+        }
+    }
+
+    /// Clear all local prepared-statement state for this connection.
+    ///
+    /// Used by one-shot self-heal paths when server-side statement state
+    /// becomes invalid after DDL or failover.
+    pub(crate) fn clear_prepared_statement_state(&mut self) {
+        self.stmt_cache.clear();
+        self.prepared_statements.clear();
+        self.column_info_cache.clear();
+        self.pending_statement_closes.clear();
+    }
+
+    /// Decide how a cached path runs `sql` (cache key `sql_hash`).
+    ///
+    /// The key is a 64-bit SipHash with fixed public keys, so two SQL texts
+    /// can share it. A name is reused only when `prepared_statements`
+    /// records it as parsed from exactly `sql`; a key or derived name that
+    /// holds other SQL yields [`StatementSlot::Unnamed`].
+    ///
+    /// `derive_name` gives the statement name a fresh Parse would use.
+    /// A name recorded for `sql` but missing from `stmt_cache` (dropped by
+    /// the cache's capacity) is re-cached when `recorded` is
