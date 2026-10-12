@@ -1830,3 +1830,369 @@ mod tests {
     #[test]
     fn test_encode_update_with_or_filter() {
         use qail_core::ast::Operator;
+
+        let cmd = Qail::set("kb")
+            .set_value("archived", true)
+            .or_filter("topic", Operator::ILike, "%test%")
+            .or_filter("question", Operator::ILike, "%test%");
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(sql.contains("UPDATE kb SET archived = $1"), "{}", sql);
+        assert!(
+            sql.contains("WHERE (topic ILIKE $2 OR question ILIKE $3)"),
+            "{}",
+            sql
+        );
+        assert_eq!(params.len(), 3);
+    }
+
+    #[test]
+    fn test_encode_insert_conflict_update_with_filter_guard() {
+        use qail_core::ast::{Expr, Operator};
+
+        let cmd = Qail::add("orders")
+            .set_value("id", "order-1")
+            .set_value("status", "paid")
+            .on_conflict_update(
+                &["id"],
+                &[("status", Expr::Named("EXCLUDED.status".into()))],
+            )
+            .filter("operator_id", Operator::Eq, "operator-1");
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.contains(
+                "ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status WHERE operator_id = $3"
+            ),
+            "{}",
+            sql
+        );
+        assert_eq!(params.len(), 3);
+    }
+
+    #[test]
+    fn test_encode_insert_select_source_query() {
+        let mut cmd = Qail::add("archived_orders").columns(["id", "total"]);
+        cmd.source_query = Some(Box::new(Qail::get("orders").columns(["id", "total"])));
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert_eq!(
+            sql,
+            "INSERT INTO archived_orders (id, total) SELECT id, total FROM orders"
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_insert_positional_values_omits_fake_columns() {
+        let cmd = Qail::add("events").values([1, 2]);
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert_eq!(sql, "INSERT INTO events VALUES ($1, $2)");
+        assert_eq!(params, vec![Some(b"1".to_vec()), Some(b"2".to_vec())]);
+    }
+
+    #[test]
+    fn test_encode_insert_default_values_and_overriding() {
+        let default_cmd = Qail::add("events").default_values();
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&default_cmd).unwrap();
+
+        assert_eq!(sql, "INSERT INTO events DEFAULT VALUES");
+        assert!(params.is_empty());
+
+        let overriding_cmd = Qail::add("events")
+            .columns(["id"])
+            .values([1])
+            .overriding_system_value();
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&overriding_cmd).unwrap();
+
+        assert_eq!(
+            sql,
+            "INSERT INTO events (id) OVERRIDING SYSTEM VALUE VALUES ($1)"
+        );
+        assert_eq!(params, vec![Some(b"1".to_vec())]);
+    }
+
+    #[test]
+    fn test_encode_insert_rejects_mismatched_columns_and_values() {
+        let cmd = Qail::add("events").columns(["id", "name"]).values([1]);
+
+        let err = AstEncoder::encode_cmd_sql(&cmd)
+            .expect_err("mismatched insert columns and values must fail closed");
+
+        assert!(
+            err.to_string()
+                .contains("INSERT column count must match value count"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_insert_rejects_ambiguous_source_and_payload() {
+        let mut cmd = Qail::add("archived_orders").columns(["id"]).values([1]);
+        cmd.source_query = Some(Box::new(Qail::get("orders").columns(["id"])));
+
+        let err = AstEncoder::encode_cmd_sql(&cmd)
+            .expect_err("insert source query plus payload must fail closed");
+
+        assert!(
+            err.to_string()
+                .contains("INSERT cannot combine source query with VALUES payload"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_update_rejects_empty_or_mismatched_payload() {
+        use qail_core::ast::Operator;
+
+        let empty = Qail::set("events").filter("id", Operator::Eq, 1);
+        let err =
+            AstEncoder::encode_cmd_sql(&empty).expect_err("empty update payload must fail closed");
+        assert!(
+            err.to_string()
+                .contains("UPDATE requires at least one assignment"),
+            "unexpected error: {err}"
+        );
+
+        let mismatched = Qail::set("events")
+            .columns(["name", "status"])
+            .values(["ready"]);
+        let err = AstEncoder::encode_cmd_sql(&mismatched)
+            .expect_err("mismatched update columns and values must fail closed");
+        assert!(
+            err.to_string()
+                .contains("UPDATE column count must match value count"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_update_and_delete_only_table() {
+        let update = Qail::set("events").only().set_value("status", "closed");
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&update).unwrap();
+
+        assert_eq!(sql, "UPDATE ONLY events SET status = $1");
+        assert_eq!(params, vec![Some(b"closed".to_vec())]);
+
+        let delete = Qail::del("events").only();
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&delete).unwrap();
+
+        assert_eq!(sql, "DELETE FROM ONLY events");
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_insert_rejects_malformed_conflict_update() {
+        use qail_core::ast::Expr;
+
+        let no_target = Qail::add("events")
+            .set_value("id", 1)
+            .on_conflict_update::<&str>(&[], &[("name", Expr::Named("EXCLUDED.name".into()))]);
+        let err = AstEncoder::encode_cmd_sql(&no_target)
+            .expect_err("conflict update without target must fail closed");
+        assert!(
+            err.to_string()
+                .contains("ON CONFLICT DO UPDATE requires at least one conflict target"),
+            "unexpected error: {err}"
+        );
+
+        let no_assignments = Qail::add("events")
+            .set_value("id", 1)
+            .on_conflict_update::<&str>(&["id"], &[]);
+        let err = AstEncoder::encode_cmd_sql(&no_assignments)
+            .expect_err("conflict update without assignments must fail closed");
+        assert!(
+            err.to_string()
+                .contains("ON CONFLICT DO UPDATE requires at least one assignment"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_insert_rejects_mutating_source_query() {
+        let mut cmd = Qail::add("archived_orders").columns(["id", "total"]);
+        cmd.source_query = Some(Box::new(Qail::del("orders")));
+
+        let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("mutating source must fail");
+
+        assert!(
+            err.to_string()
+                .contains("read-only SELECT query slot requires get/with action"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_update_from_tables() {
+        let cmd = Qail::set("orders")
+            .set_value("status", "paid")
+            .update_from(["payments"])
+            .eq("orders.payment_id", 42);
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.contains(
+                "UPDATE orders SET status = $1 FROM payments WHERE orders.payment_id = $2"
+            ),
+            "{}",
+            sql
+        );
+        assert_eq!(params.len(), 2);
+    }
+
+    #[test]
+    fn test_encode_delete_using_tables() {
+        let cmd = Qail::del("orders")
+            .delete_using(["payments"])
+            .eq("orders.payment_id", 42);
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.contains("DELETE FROM orders USING payments WHERE orders.payment_id = $1"),
+            "{}",
+            sql
+        );
+        assert_eq!(params.len(), 1);
+    }
+
+    #[test]
+    fn test_encode_delete_with_or_filter() {
+        use qail_core::ast::Operator;
+
+        let cmd = Qail::del("kb")
+            .or_filter("topic", Operator::ILike, "%test%")
+            .or_filter("question", Operator::ILike, "%test%");
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.contains("DELETE FROM kb WHERE (topic ILIKE $1 OR question ILIKE $2)"),
+            "{}",
+            sql
+        );
+        assert_eq!(params.len(), 2);
+    }
+
+    #[test]
+    fn test_encode_export() {
+        let cmd = Qail::export("users").columns(["id", "name"]);
+
+        let (sql, _params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(sql.starts_with("COPY (SELECT"));
+        assert!(sql.contains("FROM users"));
+        assert!(sql.ends_with(") TO STDOUT"));
+    }
+
+    #[test]
+    fn test_encode_export_with_filter() {
+        use qail_core::ast::Operator;
+
+        let cmd =
+            Qail::export("users")
+                .columns(["id", "name"])
+                .filter("active", Operator::Eq, true);
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(sql.contains("COPY (SELECT"));
+        assert!(sql.contains("WHERE"));
+        assert!(sql.contains("$1"));
+        assert!(sql.ends_with(") TO STDOUT"));
+        assert_eq!(params.len(), 1);
+    }
+
+    #[test]
+    fn test_encode_cte_single() {
+        use qail_core::ast::Operator;
+
+        let users_query =
+            Qail::get("users")
+                .columns(["id", "name"])
+                .filter("active", Operator::Eq, true);
+
+        let cmd = Qail::get("active_users").with("active_users", users_query);
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.starts_with("WITH active_users"),
+            "SQL should start with WITH: {}",
+            sql
+        );
+        assert!(
+            sql.contains("AS (SELECT id, name FROM users"),
+            "CTE should have subquery: {}",
+            sql
+        );
+        assert!(
+            sql.contains("FROM active_users"),
+            "SQL should select from CTE: {}",
+            sql
+        );
+        assert_eq!(params.len(), 1);
+    }
+
+    #[test]
+    fn test_encode_cte_mutating_base_query_only_at_top_level() {
+        let cmd =
+            Qail::get("recent_orders").with("recent_orders", Qail::del("orders").returning(["id"]));
+        let (sql, _) = AstEncoder::encode_cmd_sql(&cmd).expect("top-level write CTE");
+        assert_eq!(
+            sql,
+            "WITH recent_orders AS (DELETE FROM orders RETURNING id) SELECT * FROM recent_orders"
+        );
+
+        // The same command in a subquery slot stays read-only.
+        let nested = Qail::get("orders").filter(
+            "id",
+            qail_core::ast::Operator::In,
+            qail_core::ast::Value::Subquery(Box::new(cmd)),
+        );
+        let err = AstEncoder::encode_cmd_sql(&nested).expect_err("nested mutating CTE must fail");
+        assert!(
+            err.to_string()
+                .contains("read-only SELECT query slot requires get/with action"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_cte_multiple() {
+        let users = Qail::get("users").columns(["id", "name"]);
+        let orders = Qail::get("orders").columns(["id", "user_id", "total"]);
+
+        let cmd = Qail::get("summary")
+            .with("active_users", users)
+            .with("recent_orders", orders);
+
+        let (sql, _) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.contains("active_users"),
+            "SQL should have first CTE: {}",
+            sql
+        );
+        assert!(
+            sql.contains("recent_orders"),
+            "SQL should have second CTE: {}",
+            sql
+        );
+        assert!(
+            sql.starts_with("WITH"),
+            "SQL should start with WITH: {}",
+            sql
+        );
+    }
+

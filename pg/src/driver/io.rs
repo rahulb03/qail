@@ -1389,3 +1389,177 @@ impl PgConnection {
                     let msg_type = self.buffer[0];
 
                     if msg_type == b'D' {
+                        let msg_bytes = self.buffer.split_to(msg_len + 1).freeze();
+                        let payload = msg_bytes.slice(5..);
+                        match parse_first_column_payload_zerocopy(payload) {
+                            Ok(column) => *first_column = column,
+                            Err(err) => return self.protocol_desync_error(err),
+                        }
+                        return Ok(msg_type);
+                    }
+
+                    let msg_bytes = self.buffer.split_to(msg_len + 1);
+                    if let Some(msg_type) = self.decode_fast_message_type(msg_bytes)? {
+                        return Ok(msg_type);
+                    }
+                    continue;
+                }
+            }
+
+            let n = self.read_with_timeout().await?;
+            if n == 0 {
+                return self.connection_desync("Connection closed".to_string());
+            }
+        }
+    }
+
+    /// FAST receive for fixed 4-column scalar result sets.
+    #[inline]
+    pub(crate) async fn recv_fill_first_four_columns_zerocopy_fast(
+        &mut self,
+        columns: &mut [Option<Bytes>; 4],
+    ) -> PgResult<u8> {
+        loop {
+            if self.buffer.len() >= 5 {
+                let msg_len = u32::from_be_bytes([
+                    self.buffer[1],
+                    self.buffer[2],
+                    self.buffer[3],
+                    self.buffer[4],
+                ]) as usize;
+
+                if msg_len < 4 {
+                    return self.protocol_desync(format!(
+                        "Invalid message length: {} (minimum 4)",
+                        msg_len
+                    ));
+                }
+
+                if msg_len > MAX_MESSAGE_SIZE {
+                    return self.protocol_desync(format!(
+                        "Message too large: {} bytes (max {})",
+                        msg_len, MAX_MESSAGE_SIZE
+                    ));
+                }
+
+                if self.buffer.len() > msg_len {
+                    let msg_type = self.buffer[0];
+
+                    if msg_type == b'D' {
+                        let msg_bytes = self.buffer.split_to(msg_len + 1).freeze();
+                        let payload = msg_bytes.slice(5..);
+                        if let Err(err) =
+                            parse_first_four_columns_payload_zerocopy(payload, columns)
+                        {
+                            return self.protocol_desync_error(err);
+                        }
+                        return Ok(msg_type);
+                    }
+
+                    let msg_bytes = self.buffer.split_to(msg_len + 1);
+                    if let Some(msg_type) = self.decode_fast_message_type(msg_bytes)? {
+                        return Ok(msg_type);
+                    }
+                    continue;
+                }
+            }
+
+            let n = self.read_with_timeout().await?;
+            if n == 0 {
+                return self.connection_desync("Connection closed".to_string());
+            }
+        }
+    }
+
+    /// ZERO-COPY receive for DataRow.
+    /// Uses bytes::Bytes for reference-counted slicing instead of Vec copy.
+    /// Returns: (msg_type, Option<row_data>)
+    /// For 'D' (DataRow): returns Bytes slices (no copy!)
+    /// For other types: returns None
+    #[inline]
+    pub(crate) async fn recv_data_zerocopy(
+        &mut self,
+    ) -> PgResult<(u8, Option<Vec<Option<bytes::Bytes>>>)> {
+        use bytes::Buf;
+
+        loop {
+            if self.buffer.len() >= 5 {
+                let msg_len = u32::from_be_bytes([
+                    self.buffer[1],
+                    self.buffer[2],
+                    self.buffer[3],
+                    self.buffer[4],
+                ]) as usize;
+
+                if msg_len < 4 {
+                    return self.protocol_desync(format!(
+                        "Invalid message length: {} (minimum 4)",
+                        msg_len
+                    ));
+                }
+
+                if msg_len > MAX_MESSAGE_SIZE {
+                    return self.protocol_desync(format!(
+                        "Message too large: {} bytes (max {})",
+                        msg_len, MAX_MESSAGE_SIZE
+                    ));
+                }
+
+                if self.buffer.len() > msg_len {
+                    let msg_type = self.buffer[0];
+
+                    // Fast path: DataRow - ZERO-COPY using Bytes
+                    if msg_type == b'D' {
+                        // Split off the entire message
+                        let mut msg_bytes = self.buffer.split_to(msg_len + 1);
+
+                        // Skip type byte (1) + length (4) = 5 bytes
+                        msg_bytes.advance(5);
+
+                        if msg_bytes.len() >= 2 {
+                            let raw_count = msg_bytes.get_i16();
+                            if raw_count < 0 {
+                                return self.protocol_desync(format!(
+                                    "DataRow invalid column count: {}",
+                                    raw_count
+                                ));
+                            }
+                            let column_count = raw_count as usize;
+                            if column_count > msg_bytes.remaining() / 4 + 1 {
+                                return self.protocol_desync(format!(
+                                    "DataRow claims {} columns but payload is only {} bytes",
+                                    column_count,
+                                    msg_bytes.remaining() + 2
+                                ));
+                            }
+                            let mut columns = Vec::with_capacity(column_count);
+
+                            for _ in 0..column_count {
+                                if msg_bytes.remaining() < 4 {
+                                    return self.protocol_desync(
+                                        "DataRow truncated: missing column length".into(),
+                                    );
+                                }
+
+                                let len = msg_bytes.get_i32();
+
+                                if len == -1 {
+                                    columns.push(None);
+                                } else {
+                                    if len < -1 {
+                                        return self.protocol_desync(format!(
+                                            "DataRow invalid column length: {}",
+                                            len
+                                        ));
+                                    }
+                                    let len = len as usize;
+                                    if msg_bytes.remaining() < len {
+                                        return self.protocol_desync(
+                                            "DataRow truncated: column data exceeds payload".into(),
+                                        );
+                                    }
+                                    let col_data = msg_bytes.split_to(len).freeze();
+                                    columns.push(Some(col_data));
+                                }
+                            }
+

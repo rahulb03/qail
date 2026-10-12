@@ -886,3 +886,114 @@ mod validation_tests {
     use qail_core::ast::{Condition, Expr, Operator, Qail, Value};
 
     use crate::point::{PayloadValue, Point};
+
+    use super::{
+        QdrantError, qdrant_ast_should_request_vectors, validate_collection_name,
+        validate_condition_groups_finite, validate_conditions_finite, validate_payload_field_name,
+        validate_payload_finite, validate_point_id, validate_point_ids_non_empty,
+        validate_points_finite, validate_score_threshold, validate_scroll_limit,
+        validate_search_limit, validate_search_request, validate_vector_finite,
+        validate_vector_name, validate_vector_size,
+    };
+
+    fn assert_encode_error(result: crate::error::QdrantResult<()>, needle: &str) {
+        let err = result.expect_err("non-finite value should be rejected");
+        assert!(matches!(err, QdrantError::Encode(_)));
+        assert!(
+            err.to_string().contains(needle),
+            "expected {needle:?} in {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_non_finite_search_vectors_and_thresholds() {
+        assert_encode_error(
+            validate_vector_finite("search request", &[]),
+            "must not be empty",
+        );
+        assert_encode_error(
+            validate_vector_finite("search request", &[0.1, f32::NAN]),
+            "non-finite vector value",
+        );
+        assert_encode_error(
+            validate_score_threshold(Some(f32::INFINITY)),
+            "score threshold",
+        );
+    }
+
+    #[test]
+    fn rejects_zero_search_and_scroll_limits() {
+        assert_encode_error(validate_search_limit(0), "search limit");
+        validate_search_limit(1).expect("positive search limits should pass");
+
+        assert_encode_error(validate_scroll_limit(0), "scroll limit");
+        validate_scroll_limit(1).expect("positive scroll limits should pass");
+    }
+
+    #[test]
+    fn rejects_empty_collection_and_vector_names() {
+        assert_encode_error(validate_collection_name(""), "collection name");
+        assert_encode_error(validate_collection_name("   "), "collection name");
+        validate_collection_name("products").expect("non-empty collection names should pass");
+
+        assert_encode_error(validate_vector_name(Some("")), "vector name");
+        assert_encode_error(validate_vector_name(Some("  ")), "vector name");
+        validate_vector_name(Some("image")).expect("non-empty vector names should pass");
+        validate_vector_name(None).expect("unnamed vector searches should pass");
+    }
+
+    #[test]
+    fn rejects_empty_field_index_names() {
+        assert_encode_error(validate_payload_field_name(""), "payload field name");
+        assert_encode_error(validate_payload_field_name("  "), "payload field name");
+        validate_payload_field_name("tenant_id")
+            .expect("non-empty payload field names should pass");
+    }
+
+    #[test]
+    fn rejects_empty_point_id_selectors() {
+        assert_encode_error(validate_point_ids_non_empty(0, "delete"), "point id list");
+        validate_point_ids_non_empty(1, "delete").expect("non-empty point ids should pass");
+        assert_encode_error(
+            validate_point_id(&crate::PointId::Uuid("  ".to_string()), "delete"),
+            "point id",
+        );
+        validate_point_id(&crate::PointId::Num(7), "delete")
+            .expect("numeric point ids should pass");
+    }
+
+    #[test]
+    fn rejects_invalid_shared_search_requests() {
+        let vector = [0.1_f32, 0.2];
+        let err = validate_search_request(&crate::encoder::SearchRequest {
+            collection: "",
+            vector: &vector,
+            limit: 10,
+            score_threshold: None,
+            vector_name: None,
+            with_vectors: false,
+        })
+        .expect_err("empty collection must fail before transport");
+        assert!(err.to_string().contains("collection name"));
+
+        let err = validate_search_request(&crate::encoder::SearchRequest {
+            collection: "products",
+            vector: &vector,
+            limit: 10,
+            score_threshold: None,
+            vector_name: Some(""),
+            with_vectors: false,
+        })
+        .expect_err("empty vector name must fail before transport");
+        assert!(err.to_string().contains("vector name"));
+    }
+
+    #[test]
+    fn ast_projection_vector_requests_vectors_without_explicit_flag() {
+        let cmd = Qail::search("embeddings")
+            .vector(vec![0.1, 0.2])
+            .columns(["id", "vector"]);
+
+        assert!(qdrant_ast_should_request_vectors(&cmd));
+    }
+

@@ -242,3 +242,125 @@ fn collect_subquery_references(
         for clause in &merge.clauses {
             collect_conditions_subquery_references(
                 path,
+                line,
+                &clause.condition,
+                cte_aliases,
+                refs,
+            );
+            match &clause.action {
+                MergeAction::Update { assignments } => {
+                    for (_, expr) in assignments {
+                        collect_expr_subquery_references(path, line, expr, cte_aliases, refs);
+                    }
+                }
+                MergeAction::Insert { values, .. } => {
+                    for expr in values {
+                        collect_expr_subquery_references(path, line, expr, cte_aliases, refs);
+                    }
+                }
+                MergeAction::Delete | MergeAction::DoNothing => {}
+            }
+        }
+    }
+    if let Some(source_query) = &cmd.source_query {
+        refs.extend(command_to_references_with_cte_aliases(
+            path,
+            line,
+            source_query,
+            cte_aliases,
+        ));
+    }
+    match &cmd.from_source {
+        Some(crate::ast::FromSource::Subquery { query, .. }) => {
+            refs.extend(command_to_references_with_cte_aliases(
+                path,
+                line,
+                query,
+                cte_aliases,
+            ));
+        }
+        Some(crate::ast::FromSource::Function { args, .. }) => {
+            for expr in args {
+                collect_expr_subquery_references(path, line, expr, cte_aliases, refs);
+            }
+        }
+        None => {}
+    }
+    for (_, set_query) in &cmd.set_ops {
+        refs.extend(command_to_references_with_cte_aliases(
+            path,
+            line,
+            set_query,
+            cte_aliases,
+        ));
+    }
+    let mut known_aliases = cte_aliases.to_vec();
+    for cte in &cmd.ctes {
+        if !known_aliases.iter().any(|alias| ident_eq(alias, &cte.name)) {
+            known_aliases.push(cte.name.clone());
+        }
+        refs.extend(command_to_references_with_cte_aliases(
+            path,
+            line,
+            &cte.base_query,
+            &known_aliases,
+        ));
+        if let Some(recursive_query) = &cte.recursive_query {
+            refs.extend(command_to_references_with_cte_aliases(
+                path,
+                line,
+                recursive_query,
+                &known_aliases,
+            ));
+        }
+    }
+}
+
+fn collect_expr_subquery_references(
+    path: &Path,
+    line: usize,
+    expr: &Expr,
+    cte_aliases: &[String],
+    refs: &mut Vec<CodeReference>,
+) {
+    match expr {
+        Expr::Aggregate {
+            filter,
+            args,
+            order_by,
+            within_group,
+            ..
+        } => {
+            for arg in args {
+                collect_expr_subquery_references(path, line, arg, cte_aliases, refs);
+            }
+            if let Some(conditions) = filter {
+                collect_conditions_subquery_references(path, line, conditions, cte_aliases, refs);
+            }
+            for cage in order_by.iter().chain(within_group) {
+                collect_cage_subquery_references(path, line, cage, cte_aliases, refs);
+            }
+        }
+        Expr::Cast { expr, .. }
+        | Expr::Mod { col: expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::FunctionArg { value: expr, .. } => {
+            collect_expr_subquery_references(path, line, expr, cte_aliases, refs)
+        }
+        Expr::Subscript { expr, index, .. } => {
+            collect_expr_subquery_references(path, line, expr, cte_aliases, refs);
+            collect_expr_subquery_references(path, line, index, cte_aliases, refs);
+        }
+        Expr::ArraySlice {
+            expr, lower, upper, ..
+        } => {
+            collect_expr_subquery_references(path, line, expr, cte_aliases, refs);
+            for bound in [lower, upper].into_iter().flatten() {
+                collect_expr_subquery_references(path, line, bound, cte_aliases, refs);
+            }
+        }
+        Expr::FunctionCall { args, .. } | Expr::ArrayConstructor { elements: args, .. } => {
+            for arg in args {
+                collect_expr_subquery_references(path, line, arg, cte_aliases, refs);
+            }
