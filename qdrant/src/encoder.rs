@@ -1457,3 +1457,246 @@ pub fn encode_scroll_points_proto(
     if let Some(id) = offset {
         ensure_point_id(id, "scroll offset")?;
     }
+
+    buf.clear();
+
+    // Field 1: collection_name
+    buf.put_u8(SCROLL_COLLECTION);
+    encode_varint(buf, collection.len());
+    buf.extend_from_slice(collection.as_bytes());
+
+    // Field 3: offset (optional PointId)
+    if let Some(id) = offset {
+        let id_buf = encode_point_id_message(id);
+        buf.put_u8(SCROLL_OFFSET);
+        encode_varint(buf, id_buf.len());
+        buf.extend_from_slice(&id_buf);
+    }
+
+    // Field 4: limit (uint32)
+    buf.put_u8(SCROLL_LIMIT);
+    encode_varint(buf, limit as usize);
+
+    // Field 6: with_payload = true
+    buf.put_u8(SCROLL_WITH_PAYLOAD);
+    encode_varint(buf, 2);
+    buf.put_u8(0x08);
+    buf.put_u8(0x01);
+
+    // Field 7: with_vectors
+    if with_vectors {
+        buf.put_u8(SCROLL_WITH_VECTORS);
+        encode_varint(buf, 2);
+        buf.put_u8(0x08);
+        buf.put_u8(0x01);
+    }
+    Ok(())
+}
+
+/// Encode a filtered ScrollPoints request.
+pub fn encode_scroll_points_with_filter_grouped_cages_proto(
+    buf: &mut BytesMut,
+    collection: &str,
+    limit: u32,
+    offset: Option<&crate::PointId>,
+    with_vectors: bool,
+    must_conditions: &[qail_core::ast::Condition],
+    should_groups: &[Vec<qail_core::ast::Condition>],
+) -> QdrantResult<()> {
+    ensure_collection_name(collection)?;
+    ensure_scroll_limit(limit)?;
+    if let Some(id) = offset {
+        ensure_point_id(id, "scroll offset")?;
+    }
+
+    buf.clear();
+
+    // Field 1: collection_name
+    buf.put_u8(SCROLL_COLLECTION);
+    encode_varint(buf, collection.len());
+    buf.extend_from_slice(collection.as_bytes());
+
+    // Field 2: filter
+    if !must_conditions.is_empty() || !should_groups.is_empty() {
+        let filter_buf = encode_filter_message_grouped_cages(must_conditions, should_groups)?;
+        buf.put_u8(SCROLL_FILTER);
+        encode_varint(buf, filter_buf.len());
+        buf.extend_from_slice(&filter_buf);
+    }
+
+    // Field 3: offset (optional PointId)
+    if let Some(id) = offset {
+        let id_buf = encode_point_id_message(id);
+        buf.put_u8(SCROLL_OFFSET);
+        encode_varint(buf, id_buf.len());
+        buf.extend_from_slice(&id_buf);
+    }
+
+    // Field 4: limit (uint32)
+    buf.put_u8(SCROLL_LIMIT);
+    encode_varint(buf, limit as usize);
+
+    // Field 6: with_payload = true
+    buf.put_u8(SCROLL_WITH_PAYLOAD);
+    encode_varint(buf, 2);
+    buf.put_u8(0x08);
+    buf.put_u8(0x01);
+
+    // Field 7: with_vectors
+    if with_vectors {
+        buf.put_u8(SCROLL_WITH_VECTORS);
+        encode_varint(buf, 2);
+        buf.put_u8(0x08);
+        buf.put_u8(0x01);
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// UpdatePayload Encoder
+// ============================================================================
+
+/// Encode a SetPayload request to protobuf wire format.
+///
+/// ```text
+/// message SetPayloadPoints {
+///   string collection_name = 1;
+///   bool wait = 2;
+///   map<string, Value> payload = 3;
+///   PointsSelector points_selector = 5;
+/// }
+/// ```
+pub fn encode_set_payload_proto(
+    buf: &mut BytesMut,
+    collection: &str,
+    point_ids: &[crate::PointId],
+    payload: &crate::point::Payload,
+    wait: bool,
+) -> QdrantResult<()> {
+    ensure_collection_name(collection)?;
+    ensure_point_ids(point_ids, "payload update")?;
+    if payload.is_empty() {
+        return Err(encode_error("Qdrant payload update must not be empty"));
+    }
+    ensure_payload(payload, "payload update")?;
+
+    buf.clear();
+
+    // Field 1: collection_name
+    buf.put_u8(0x0A);
+    encode_varint(buf, collection.len());
+    buf.extend_from_slice(collection.as_bytes());
+
+    // Field 2: wait
+    if wait {
+        buf.put_u8(0x10);
+        buf.put_u8(0x01);
+    }
+
+    // Field 3: payload (map<string, Value>)
+    for (key, value) in payload {
+        ensure_payload_key(key)?;
+        let mut entry_buf = BytesMut::with_capacity(key.len() + 32);
+        entry_buf.put_u8(0x0A); // key (field 1)
+        encode_varint(&mut entry_buf, key.len());
+        entry_buf.extend_from_slice(key.as_bytes());
+
+        let val_buf = encode_payload_value(value)?;
+        entry_buf.put_u8(0x12); // value (field 2)
+        encode_varint(&mut entry_buf, val_buf.len());
+        entry_buf.extend_from_slice(&val_buf);
+
+        buf.put_u8(0x1A); // field 3 (payload map entry)
+        encode_varint(buf, entry_buf.len());
+        buf.extend_from_slice(&entry_buf);
+    }
+
+    // Field 5: points_selector -> PointsIdsList
+    let selector_buf = encode_points_selector(point_ids);
+    buf.put_u8(0x2A); // (5 << 3) | 2 = 0x2A
+    encode_varint(buf, selector_buf.len());
+    buf.extend_from_slice(&selector_buf);
+    Ok(())
+}
+
+// ============================================================================
+// CreateFieldIndex Encoder
+// ============================================================================
+
+/// Encode a CreateFieldIndexCollection request.
+///
+/// ```text
+/// message CreateFieldIndexCollection {
+///   string collection_name = 1;
+///   bool wait = 2;
+///   string field_name = 3;
+///   optional FieldType field_type = 4;
+/// }
+/// ```
+///
+/// FieldType enum: 0=Keyword, 1=Integer, 2=Float, 3=Geo, 4=Text, 5=Bool, 6=Datetime
+pub fn encode_create_field_index_proto(
+    buf: &mut BytesMut,
+    collection: &str,
+    field_name: &str,
+    field_type: FieldType,
+    wait: bool,
+) -> QdrantResult<()> {
+    ensure_collection_name(collection)?;
+    ensure_payload_key(field_name)?;
+
+    buf.clear();
+
+    // Field 1: collection_name
+    buf.put_u8(0x0A);
+    encode_varint(buf, collection.len());
+    buf.extend_from_slice(collection.as_bytes());
+
+    // Field 2: wait
+    if wait {
+        buf.put_u8(0x10);
+        buf.put_u8(0x01);
+    }
+
+    // Field 3: field_name
+    buf.put_u8(0x1A);
+    encode_varint(buf, field_name.len());
+    buf.extend_from_slice(field_name.as_bytes());
+
+    // Field 4: field_type (optional enum)
+    buf.put_u8(0x20); // (4 << 3) | 0 = 0x20
+    encode_varint(buf, field_type as usize);
+    Ok(())
+}
+
+/// Qdrant payload index field types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FieldType {
+    /// Keyword (exact-match string) index.
+    Keyword = 0,
+    /// Integer index.
+    Integer = 1,
+    /// Float index.
+    Float = 2,
+    /// Geolocation index.
+    Geo = 3,
+    /// Full-text search index.
+    Text = 4,
+    /// Boolean index.
+    Bool = 5,
+    /// Datetime index.
+    Datetime = 6,
+}
+
+// ============================================================================
+// CreateCollection Field Tags
+// ============================================================================
+
+/// Field 1: collection_name (string) -> 0x0A
+const CREATE_COLLECTION_NAME: u8 = 0x0A;
+/// Field 10: vectors_config (VectorsConfig) -> (10 << 3) | 2 = 0x52
+const CREATE_VECTORS_CONFIG: u8 = 0x52;
+/// Field 8: on_disk_payload (bool) -> (8 << 3) | 0 = 0x40
+const CREATE_ON_DISK: u8 = 0x40;

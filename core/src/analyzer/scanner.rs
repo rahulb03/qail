@@ -231,3 +231,120 @@ impl CodebaseScanner {
             return refs;
         };
         let Some(candidate) = literal.text.get(start..end) else {
+            return refs;
+        };
+
+        // Keep scans bounded for very large embedded literals.
+        if candidate.len() > 16384 {
+            return refs;
+        }
+        let (line_number, _) = literal_offset_to_line_col(literal, start);
+
+        if looks_like_qail_query(candidate)
+            && let Ok(cmd) = parse(candidate)
+        {
+            refs.extend(command_to_references(path, line_number, &cmd));
+        }
+
+        let normalized = normalize_whitespace(candidate);
+        refs.extend(self.scan_sql_fragment(path, line_number, &normalized));
+
+        refs
+    }
+
+    fn scan_rust_raw_sql(&self, path: &Path) -> Vec<CodeReference> {
+        let mut refs = Vec::new();
+
+        for sql_match in detect_raw_sql_in_file(path) {
+            let normalized = normalize_whitespace(&sql_match.raw_sql);
+            if normalized.is_empty() {
+                continue;
+            }
+
+            refs.extend(self.scan_sql_fragment(path, sql_match.line, &normalized));
+        }
+
+        refs
+    }
+}
+
+fn mode_for_extension(ext: &std::ffi::OsStr) -> AnalysisMode {
+    if ext == "rs" {
+        AnalysisMode::RustAST
+    } else {
+        AnalysisMode::TextSemantic
+    }
+}
+
+fn is_supported_source_extension(ext: &std::ffi::OsStr) -> bool {
+    matches!(
+        ext.to_str(),
+        Some("rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "py" | "sql")
+    )
+}
+
+fn split_sql_document_statements(content: &str) -> Vec<(usize, String)> {
+    let bytes = content.as_bytes();
+    let mut statements = Vec::new();
+    let mut start = 0usize;
+    let mut start_line = 1usize;
+    let mut line = 1usize;
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            line += 1;
+        }
+
+        if let Some(quote) = in_quote {
+            if b == quote {
+                if matches!(quote, b'\'' | b'"') && bytes.get(i + 1).copied() == Some(quote) {
+                    i += 2;
+                    continue;
+                }
+                in_quote = None;
+            } else if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' | b'"' | b'`' => in_quote = Some(b),
+            b';' => {
+                if let Some(statement) = content.get(start..i) {
+                    statements.push((start_line, statement.to_string()));
+                }
+                start = i + 1;
+                start_line = line;
+            }
+            _ => {}
+        }
+
+        i += 1;
+    }
+
+    if let Some(statement) = content.get(start..)
+        && !statement.trim().is_empty()
+    {
+        statements.push((start_line, statement.to_string()));
+    }
+
+    statements
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_qail_candidate_from_line() {
+        let line = r#"const q = "get users fields name, email where id = $1";"#;
+        let (_, query) = extract_qail_candidate_from_line(line).expect("qail candidate expected");
+        assert_eq!(query, "get users fields name, email where id = $1");
+    }
+

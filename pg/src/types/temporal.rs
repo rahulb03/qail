@@ -789,3 +789,116 @@ mod tests {
     fn test_time_new_rejects_invalid_components() {
         assert!(Time::try_new(24, 0, 0, 0).is_err());
         assert!(Time::try_new(23, 60, 0, 0).is_err());
+        assert!(Time::try_new(23, 59, 60, 0).is_err());
+        assert!(Time::try_new(23, 59, 59, 1_000_000).is_err());
+        assert_eq!(Time::new(24, 0, 0, 0), Time { usec: 0 });
+    }
+
+    #[test]
+    fn test_time_from_pg_text() {
+        let time = parse_time_text("14:30:00").unwrap();
+        assert_eq!(time.hour(), 14);
+        assert_eq!(time.minute(), 30);
+        assert_eq!(time.second(), 0);
+    }
+
+    #[test]
+    fn test_timestamp_from_pg_text_preserves_time_components() {
+        let ts = parse_timestamp_text("2024-12-25 17:30:45.123456").unwrap();
+        let expected_days = days_from_ymd_checked(2024, 12, 25).unwrap() as i64;
+        let expected_usec = expected_days * 86_400_000_000
+            + 17 * 3_600_000_000
+            + 30 * 60_000_000
+            + 45 * 1_000_000
+            + 123_456;
+        assert_eq!(ts.usec, expected_usec);
+    }
+
+    #[test]
+    fn test_timestamp_from_pg_text_rejects_invalid_components() {
+        assert!(parse_timestamp_text("2024-12-25 xx:30:00").is_err());
+        assert!(parse_timestamp_text("2024-12-25 17:bad:00").is_err());
+        assert!(parse_timestamp_text("2024-12-25 17:30:bad").is_err());
+        assert!(parse_timestamp_text("2024-13-25 17:30:00").is_err());
+        assert!(parse_timestamp_text("2024-02-30 17:30:00").is_err());
+        assert!(parse_timestamp_text("2024-12-25 17:30:00+bad").is_err());
+        assert!(parse_timestamp_text("2024-12-25 17:30:00+25:00").is_err());
+    }
+
+    #[test]
+    fn test_timestamp_from_pg_text_ignores_timezone_suffix_without_trimming_time() {
+        let ts = parse_timestamp_text("2024-12-25 17:30:45+00").unwrap();
+        let expected_days = days_from_ymd_checked(2024, 12, 25).unwrap() as i64;
+        let expected_usec =
+            expected_days * 86_400_000_000 + 17 * 3_600_000_000 + 30 * 60_000_000 + 45 * 1_000_000;
+        assert_eq!(ts.usec, expected_usec);
+    }
+
+    #[test]
+    fn test_timestamp_from_pg_text_applies_timezone_offset() {
+        let ts = parse_timestamp_text("2024-12-25 17:30:45+02:30").unwrap();
+        let expected_days = days_from_ymd_checked(2024, 12, 25).unwrap() as i64;
+        let expected_usec = expected_days * 86_400_000_000 + 15 * 3_600_000_000 + 45 * 1_000_000;
+        assert_eq!(ts.usec, expected_usec);
+
+        let negative = parse_timestamp_text("2024-12-25 17:30:45-0330").unwrap();
+        let negative_expected =
+            expected_days * 86_400_000_000 + 21 * 3_600_000_000 + 45 * 1_000_000;
+        assert_eq!(negative.usec, negative_expected);
+    }
+
+    #[test]
+    fn test_date_from_pg_text_rejects_invalid_components() {
+        assert!(Date::from_pg(b"2024-13-01", oid::DATE, 0).is_err());
+        assert!(Date::from_pg(b"2024-aa-01", oid::DATE, 0).is_err());
+        assert!(Date::from_pg(b"2024-02-30", oid::DATE, 0).is_err());
+    }
+
+    #[test]
+    fn test_time_from_pg_text_rejects_invalid_components() {
+        assert_eq!(parse_time_text("24:00:00").unwrap(), Time::END_OF_DAY);
+        assert!(parse_time_text("24:00:00.000001").is_err());
+        assert!(parse_time_text("24:00:01").is_err());
+        assert!(parse_time_text("14:60:00").is_err());
+        assert!(parse_time_text("14:30:bad").is_err());
+        assert!(parse_time_text("14:30:00.bad").is_err());
+        assert!(parse_time_text("14:30:00.1234567").is_err());
+    }
+
+    #[cfg(feature = "chrono")]
+    #[test]
+    fn test_chrono_datetime_from_pg_binary() {
+        // PostgreSQL binary timestamp at Unix epoch.
+        let pg_usec = -PG_EPOCH_OFFSET_USEC;
+        let bytes = pg_usec.to_be_bytes();
+        let dt = chrono::DateTime::<chrono::Utc>::from_pg(&bytes, oid::TIMESTAMPTZ, 1).unwrap();
+        assert_eq!(dt.timestamp(), 0);
+    }
+
+    #[cfg(feature = "chrono")]
+    #[test]
+    fn test_chrono_datetime_from_pg_text_timestamptz() {
+        let dt = chrono::DateTime::<chrono::Utc>::from_pg(
+            b"2024-12-25 17:30:00+00",
+            oid::TIMESTAMPTZ,
+            0,
+        )
+        .unwrap();
+        assert_eq!(dt.year(), 2024);
+        assert_eq!(dt.month(), 12);
+        assert_eq!(dt.day(), 25);
+        assert_eq!(dt.hour(), 17);
+        assert_eq!(dt.minute(), 30);
+    }
+
+    #[cfg(feature = "chrono")]
+    #[test]
+    fn test_chrono_datetime_to_pg_binary() {
+        let dt =
+            chrono::DateTime::<chrono::Utc>::from_timestamp(1_704_067_200, 123_456_000).unwrap();
+        let (bytes, oid_val, format) = dt.to_pg();
+        assert_eq!(oid_val, oid::TIMESTAMPTZ);
+        assert_eq!(format, 1);
+        assert_eq!(bytes.len(), 8);
+    }
+}
