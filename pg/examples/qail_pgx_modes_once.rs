@@ -1166,3 +1166,120 @@ fn consume_scalar_value(value: Option<&[u8]>, stats: &mut BatchStats) {
             .ok()
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(value.len() as i64);
+        stats.checksum = stats.checksum.wrapping_add(parsed as u64);
+    } else {
+        stats.checksum = stats.checksum.wrapping_add(1);
+    }
+}
+
+fn consume_wide_cell(idx: usize, value: Option<&[u8]>, row_hash: &mut u64, stats: &mut BatchStats) {
+    match value {
+        Some(bytes) => {
+            stats.bytes += bytes.len();
+            match idx {
+                0 | 4 => {
+                    let parsed = std::str::from_utf8(bytes)
+                        .ok()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(bytes.len() as i64);
+                    *row_hash = row_hash.wrapping_add(parsed as u64);
+                }
+                5 => {
+                    *row_hash = row_hash.wrapping_add(usize::from(
+                        bytes.first().is_some_and(|b| matches!(*b, b't' | b'T')),
+                    ) as u64);
+                }
+                6 => {
+                    let parsed = std::str::from_utf8(bytes)
+                        .ok()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.0);
+                    *row_hash = row_hash.wrapping_add((parsed * 1000.0) as u64);
+                }
+                _ => *row_hash = mix_hash(*row_hash, bytes),
+            }
+        }
+        None => {
+            *row_hash = mix_hash(*row_hash, b"NULL");
+            *row_hash = row_hash.wrapping_add(idx as u64);
+        }
+    }
+}
+
+fn finish_wide_row(row_hash: u64, stats: &mut BatchStats) {
+    stats.rows += 1;
+    stats.checksum = stats.checksum.wrapping_add(row_hash);
+}
+
+fn consume_wide_bytes_row(row: &PgBytesRow, stats: &mut BatchStats) {
+    let mut row_hash = FNV_OFFSET;
+    row.for_each_column(|idx, value| consume_wide_cell(idx, value, &mut row_hash, stats));
+    finish_wide_row(row_hash, stats);
+}
+
+fn mix_hash(seed: u64, bytes: &[u8]) -> u64 {
+    let mut hash = seed;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn make_benchmark_result(stats: BatchStats, elapsed: Duration) -> BenchmarkResult {
+    let seconds = elapsed.as_secs_f64();
+    BenchmarkResult {
+        qps: stats.completed as f64 / seconds,
+        rows_per_sec: (stats.rows > 0).then(|| stats.rows as f64 / seconds),
+        mib_per_sec: (stats.bytes > 0).then(|| (stats.bytes as f64 / (1024.0 * 1024.0)) / seconds),
+        checksum: stats.checksum,
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut mode: Option<Mode> = None;
+    let mut workload = Workload::Point;
+    let mut statement_mode = StatementMode::Prepared;
+    let mut plain = false;
+    let mut expect_workload = false;
+    let mut expect_statement_mode = false;
+
+    for arg in std::env::args().skip(1) {
+        if expect_workload {
+            workload = Workload::parse(&arg)?;
+            expect_workload = false;
+            continue;
+        }
+        if expect_statement_mode {
+            statement_mode = StatementMode::parse(&arg)?;
+            expect_statement_mode = false;
+            continue;
+        }
+        if arg == "--plain" {
+            plain = true;
+            continue;
+        }
+        if arg == "--workload" || arg == "--scenario" {
+            expect_workload = true;
+            continue;
+        }
+        if arg == "--statement-mode" || arg == "--stmt-mode" {
+            expect_statement_mode = true;
+            continue;
+        }
+        if mode.is_none() {
+            mode = Some(Mode::parse(&arg)?);
+            continue;
+        }
+        return Err(format!("unexpected argument '{}'", arg).into());
+    }
+
+    if expect_workload {
+        return Err("missing workload value after --workload".into());
+    }
+    if expect_statement_mode {
+        return Err("missing statement mode after --statement-mode".into());
+    }
+
+    let mode = mode

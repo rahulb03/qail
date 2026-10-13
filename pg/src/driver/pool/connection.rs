@@ -339,3 +339,117 @@ impl PooledConnection {
 
     /// Rollback to a previously created savepoint.
     /// Discards changes since the savepoint, but keeps the transaction open.
+    pub async fn rollback_to(&mut self, name: &str) -> PgResult<()> {
+        self.conn_mut()?.rollback_to(name).await
+    }
+
+    /// Release a savepoint (free resources).
+    /// After release, the savepoint cannot be rolled back to.
+    pub async fn release_savepoint(&mut self, name: &str) -> PgResult<()> {
+        self.conn_mut()?.release_savepoint(name).await
+    }
+
+    /// Execute multiple QAIL commands in a single PG pipeline round-trip.
+    ///
+    /// Sends all queries as Parse+Bind+Execute in one write, receives all
+    /// responses in one read. Returns raw column data per query per row.
+    ///
+    /// This is the fastest path for batch operations — amortizes TCP
+    /// overhead across N queries into a single syscall pair.
+    pub async fn pipeline_execute_rows_ast(
+        &mut self,
+        cmds: &[qail_core::ast::Qail],
+    ) -> PgResult<Vec<Vec<Vec<Option<Vec<u8>>>>>> {
+        let conn = self.conn_mut()?;
+        conn.pipeline_execute_rows_ast(cmds).await
+    }
+
+    /// Run `EXPLAIN (FORMAT JSON)` on a Qail command and return cost estimates.
+    ///
+    /// Uses `simple_query` under the hood — no additional round-trips beyond
+    /// the single EXPLAIN statement. Returns `None` if parsing fails or
+    /// the EXPLAIN output is unexpected.
+    pub async fn explain_estimate(
+        &mut self,
+        cmd: &qail_core::ast::Qail,
+    ) -> PgResult<Option<crate::driver::explain::ExplainEstimate>> {
+        let (sql, params) = crate::protocol::AstEncoder::encode_cmd_sql(cmd)
+            .map_err(|e| crate::driver::PgError::Encode(e.to_string()))?;
+        let explain_sql = format!("EXPLAIN (FORMAT JSON) {}", sql);
+
+        let rows = self.conn_mut()?.query(&explain_sql, &params).await?;
+
+        // PostgreSQL returns the JSON plan as a single text column across one or more rows
+        let mut json_output = String::new();
+        for row in &rows {
+            if let Some(Some(val)) = row.first()
+                && let Ok(text) = std::str::from_utf8(val)
+            {
+                json_output.push_str(text);
+            }
+        }
+
+        Ok(crate::driver::explain::parse_explain_json(&json_output))
+    }
+
+    // ─── LISTEN / NOTIFY delegation ─────────────────────────────────
+
+    /// Subscribe to a PostgreSQL notification channel.
+    ///
+    /// Delegates to [`PgConnection::listen`].
+    pub async fn listen(&mut self, channel: &str) -> PgResult<()> {
+        self.conn_mut()?.listen(channel).await
+    }
+
+    /// Unsubscribe from a PostgreSQL notification channel.
+    ///
+    /// Delegates to [`PgConnection::unlisten`].
+    pub async fn unlisten(&mut self, channel: &str) -> PgResult<()> {
+        self.conn_mut()?.unlisten(channel).await
+    }
+
+    /// Unsubscribe from all notification channels.
+    ///
+    /// Delegates to [`PgConnection::unlisten_all`].
+    pub async fn unlisten_all(&mut self) -> PgResult<()> {
+        self.conn_mut()?.unlisten_all().await
+    }
+
+    /// Wait for the next notification, blocking until one arrives.
+    ///
+    /// Delegates to [`PgConnection::recv_notification`].
+    /// Useful for dedicated LISTEN connections in background tasks.
+    pub async fn recv_notification(
+        &mut self,
+    ) -> PgResult<crate::driver::notification::Notification> {
+        self.conn_mut()?.recv_notification().await
+    }
+}
+
+impl Drop for PooledConnection {
+    fn drop(&mut self) {
+        let Some(mut conn) = self.conn.take() else {
+            if let Some(slot) = self.slot.take() {
+                // finish_with_reset took the connection and was dropped at an
+                // await: the reset or the idle-queue return never finished,
+                // and the connection went with that future.
+                tracing::warn!(
+                    host = %self.pool.config.host,
+                    port = self.pool.config.port,
+                    user = %self.pool.config.user,
+                    db = %self.pool.config.database,
+                    rls_dirty = self.rls_dirty,
+                    "pool_release_cancelled: connection destroyed, slot returned"
+                );
+                // Metric only: counted as churn, a burst of client
+                // disconnects would open the breaker and reject every acquire.
+                record_pool_connection_destroy("release_cancelled");
+                drop(slot);
+            }
+            return;
+        };
+
+        // Safety net: connection was NOT released via `release()`.
+        // Best-effort strategy:
+        // 1) If connection is already desynced, destroy immediately.
+        // 2) Else, queue bounded async rollback+return cleanup.
