@@ -1562,3 +1562,159 @@ fn test_from_qail_config_rejects_empty_gsshostname_alias() {
     assert!(err.to_string().contains("gss_target must not be empty"));
 }
 
+#[test]
+fn test_from_qail_config_accepts_valid_gsslib_values() {
+    let mut qail = qail_core::config::QailConfig::default();
+    qail.postgres.url = "postgres://alice:secret@db.internal:5432/app?gsslib=gssapi".to_string();
+    assert!(PoolConfig::from_qail_config(&qail).is_ok());
+
+    qail.postgres.url = "postgres://alice:secret@db.internal:5432/app?gsslib=sspi".to_string();
+    assert!(PoolConfig::from_qail_config(&qail).is_ok());
+}
+
+#[test]
+fn test_from_qail_config_rejects_invalid_gsslib_value() {
+    let mut qail = qail_core::config::QailConfig::default();
+    qail.postgres.url = "postgres://alice:secret@db.internal:5432/app?gsslib=kerberos".to_string();
+
+    let err = match PoolConfig::from_qail_config(&qail) {
+        Ok(_) => panic!("expected invalid gsslib error"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("Invalid gsslib value"));
+}
+
+#[test]
+fn test_from_qail_config_parses_gss_retry_settings() {
+    let mut qail = qail_core::config::QailConfig::default();
+    qail.postgres.url =
+            "postgres://alice@db.internal:5432/app?gss_connect_retries=5&gss_retry_base_ms=400&gss_circuit_threshold=9&gss_circuit_window_ms=60000&gss_circuit_cooldown_ms=12000".to_string();
+
+    let cfg = PoolConfig::from_qail_config(&qail).expect("expected valid config");
+    assert_eq!(cfg.gss_connect_retries, 5);
+    assert_eq!(cfg.gss_retry_base_delay, Duration::from_millis(400));
+    assert_eq!(cfg.gss_circuit_breaker_threshold, 9);
+    assert_eq!(cfg.gss_circuit_breaker_window, Duration::from_secs(60));
+    assert_eq!(cfg.gss_circuit_breaker_cooldown, Duration::from_secs(12));
+}
+
+#[test]
+fn test_from_qail_config_rejects_invalid_gss_retry_base() {
+    let mut qail = qail_core::config::QailConfig::default();
+    qail.postgres.url = "postgres://alice@db.internal:5432/app?gss_retry_base_ms=0".to_string();
+
+    let err = match PoolConfig::from_qail_config(&qail) {
+        Ok(_) => panic!("expected invalid gss_retry_base_ms error"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string()
+            .contains("gss_retry_base_ms must be greater than 0")
+    );
+}
+
+#[test]
+fn test_from_qail_config_rejects_invalid_gss_connect_retries() {
+    let mut qail = qail_core::config::QailConfig::default();
+    qail.postgres.url = "postgres://alice@db.internal:5432/app?gss_connect_retries=100".to_string();
+
+    let err = match PoolConfig::from_qail_config(&qail) {
+        Ok(_) => panic!("expected invalid gss_connect_retries error"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string()
+            .contains("gss_connect_retries must be <= 20")
+    );
+}
+
+#[test]
+fn test_from_qail_config_rejects_invalid_gss_circuit_threshold() {
+    let mut qail = qail_core::config::QailConfig::default();
+    qail.postgres.url =
+        "postgres://alice@db.internal:5432/app?gss_circuit_threshold=500".to_string();
+
+    let err = match PoolConfig::from_qail_config(&qail) {
+        Ok(_) => panic!("expected invalid gss_circuit_threshold error"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string()
+            .contains("gss_circuit_threshold must be <= 100")
+    );
+}
+
+#[test]
+fn test_from_qail_config_rejects_invalid_gss_circuit_window() {
+    let mut qail = qail_core::config::QailConfig::default();
+    qail.postgres.url = "postgres://alice@db.internal:5432/app?gss_circuit_window_ms=0".to_string();
+
+    let err = match PoolConfig::from_qail_config(&qail) {
+        Ok(_) => panic!("expected invalid gss_circuit_window_ms error"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string()
+            .contains("gss_circuit_window_ms must be greater than 0")
+    );
+}
+
+#[test]
+fn test_from_qail_config_rejects_invalid_gss_circuit_cooldown() {
+    let mut qail = qail_core::config::QailConfig::default();
+    qail.postgres.url =
+        "postgres://alice@db.internal:5432/app?gss_circuit_cooldown_ms=0".to_string();
+
+    let err = match PoolConfig::from_qail_config(&qail) {
+        Ok(_) => panic!("expected invalid gss_circuit_cooldown_ms error"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string()
+            .contains("gss_circuit_cooldown_ms must be greater than 0")
+    );
+}
+
+#[cfg(not(all(feature = "enterprise-gssapi", target_os = "linux")))]
+#[test]
+fn test_from_qail_config_linux_krb5_requires_feature_on_linux() {
+    let mut qail = qail_core::config::QailConfig::default();
+    qail.postgres.url = "postgres://alice@db.internal:5432/app?gss_provider=linux_krb5".to_string();
+
+    let err = match PoolConfig::from_qail_config(&qail) {
+        Ok(_) => panic!("expected linux_krb5 feature-gate error"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string()
+            .contains("requires qail-pg feature enterprise-gssapi on Linux")
+    );
+}
+
+#[test]
+fn test_timeout_error_display() {
+    let err = PgError::Timeout("pool acquire after 30s (10 max connections)".to_string());
+    let msg = err.to_string();
+    assert!(msg.contains("Timeout"));
+    assert!(msg.contains("30s"));
+    assert!(msg.contains("10 max connections"));
+}
+
+#[test]
+fn test_should_retry_gss_connect_error_transient_auth() {
+    let config = PoolConfig::new("localhost", 5432, "user", "db")
+        .auth_settings(AuthSettings::gssapi_only())
+        .gss_connect_retries(3);
+    let err = PgError::Auth("temporary kerberos service unavailable".to_string());
+    assert!(should_retry_gss_connect_error(&config, 0, &err));
+}
+
+#[test]
+fn test_should_retry_gss_connect_error_non_transient_auth() {
+    let config = PoolConfig::new("localhost", 5432, "user", "db")
+        .auth_settings(AuthSettings::gssapi_only())
+        .gss_connect_retries(3);
+    let err = PgError::Auth(
+        "Kerberos V5 authentication requested but no GSS token provider is configured".to_string(),
+    );
+    assert!(!should_retry_gss_connect_error(&config, 0, &err));

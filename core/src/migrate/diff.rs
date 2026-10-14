@@ -3540,3 +3540,326 @@ table agents {
             Table::new("users").column(Column::new("id", ColumnType::Serial).primary_key()),
         );
         new.add_table(
+            Table::new("products").column(Column::new("id", ColumnType::Serial).primary_key()),
+        );
+
+        let cmds = diff_schemas(&old, &new);
+
+        let make_cmds: Vec<_> = cmds
+            .iter()
+            .filter(|c| matches!(c.action, Action::Make))
+            .collect();
+        assert_eq!(make_cmds.len(), 4);
+
+        // Get positions
+        let users_idx = make_cmds.iter().position(|c| c.table == "users").unwrap();
+        let products_idx = make_cmds
+            .iter()
+            .position(|c| c.table == "products")
+            .unwrap();
+        let orders_idx = make_cmds.iter().position(|c| c.table == "orders").unwrap();
+        let items_idx = make_cmds
+            .iter()
+            .position(|c| c.table == "order_items")
+            .unwrap();
+
+        // Tables with 0 FKs should come first
+        assert!(users_idx < orders_idx, "users (0 FK) before orders (1 FK)");
+        assert!(
+            products_idx < items_idx,
+            "products (0 FK) before order_items (2 FK)"
+        );
+
+        // orders (1 FK) should come before order_items (2 FKs)
+        assert!(
+            orders_idx < items_idx,
+            "orders (1 FK) before order_items (2 FK)"
+        );
+    }
+
+    #[test]
+    fn diff_new_table_preserves_multi_column_foreign_key() {
+        use super::super::types::ColumnType;
+        use crate::transpiler::ToSql;
+
+        let old = Schema::default();
+
+        let mut new = Schema::default();
+        new.add_table(
+            Table::new("schedules")
+                .column(Column::new("route_id", ColumnType::Text))
+                .column(Column::new("schedule_id", ColumnType::Text)),
+        );
+        new.add_index(
+            Index::new(
+                "idx_schedules_route_schedule",
+                "schedules",
+                vec!["route_id".to_string(), "schedule_id".to_string()],
+            )
+            .unique(),
+        );
+        new.add_table(
+            Table::new("trips")
+                .column(Column::new("route_id", ColumnType::Text))
+                .column(Column::new("schedule_id", ColumnType::Text))
+                .foreign_key(MultiColumnForeignKey::new(
+                    vec!["route_id".to_string(), "schedule_id".to_string()],
+                    "schedules",
+                    vec!["route_id".to_string(), "schedule_id".to_string()],
+                )),
+        );
+
+        let cmds = diff_schemas(&old, &new);
+        let schedules_idx = cmds
+            .iter()
+            .position(|c| matches!(c.action, Action::Make) && c.table == "schedules")
+            .expect("schedules create command should exist");
+        let trips_idx = cmds
+            .iter()
+            .position(|c| matches!(c.action, Action::Make) && c.table == "trips")
+            .expect("trips create command should exist");
+        let unique_idx = cmds
+            .iter()
+            .position(|c| {
+                matches!(c.action, Action::Index)
+                    && c.index_def
+                        .as_ref()
+                        .is_some_and(|idx| idx.name == "idx_schedules_route_schedule")
+            })
+            .expect("unique index command should exist");
+        let add_fk_idx = cmds
+            .iter()
+            .position(|c| matches!(c.action, Action::Alter) && c.table == "trips")
+            .expect("composite FK ALTER command should exist");
+
+        assert!(schedules_idx < unique_idx);
+        assert!(trips_idx < unique_idx);
+        assert!(unique_idx < add_fk_idx);
+
+        let trips_cmd = cmds
+            .iter()
+            .find(|c| matches!(c.action, Action::Make) && c.table == "trips")
+            .expect("trips create command should exist");
+        assert!(
+            trips_cmd.table_constraints.is_empty(),
+            "composite foreign keys should not be emitted inline on CREATE TABLE"
+        );
+
+        let add_fk_cmd = &cmds[add_fk_idx];
+        assert!(
+            add_fk_cmd
+                .table_constraints
+                .iter()
+                .any(|constraint| matches!(
+                    constraint,
+                    crate::ast::TableConstraint::ForeignKey {
+                        columns,
+                        ref_table,
+                        ref_columns,
+                        ..
+                    } if columns == &["route_id", "schedule_id"]
+                        && ref_table == "schedules"
+                        && ref_columns == &["route_id", "schedule_id"]
+                )),
+            "diff should preserve composite FK table constraint"
+        );
+
+        let sql = add_fk_cmd.to_sql();
+        assert!(
+            sql.contains(
+                "ALTER TABLE trips ADD FOREIGN KEY (route_id, schedule_id) REFERENCES schedules(route_id, schedule_id)"
+            ),
+            "generated SQL should include composite foreign key, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn diff_existing_table_adds_multi_column_foreign_key() {
+        use super::super::types::ColumnType;
+        use crate::transpiler::ToSql;
+
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("schedules")
+                .column(Column::new("route_id", ColumnType::Text))
+                .column(Column::new("schedule_id", ColumnType::Text)),
+        );
+        old.add_table(
+            Table::new("trips")
+                .column(Column::new("route_id", ColumnType::Text))
+                .column(Column::new("schedule_id", ColumnType::Text)),
+        );
+
+        let mut new = old.clone();
+        new.add_index(
+            Index::new(
+                "idx_schedules_route_schedule",
+                "schedules",
+                vec!["route_id".to_string(), "schedule_id".to_string()],
+            )
+            .unique(),
+        );
+        new.tables
+            .get_mut("trips")
+            .expect("trips table should exist")
+            .multi_column_fks
+            .push(MultiColumnForeignKey::new(
+                vec!["route_id".to_string(), "schedule_id".to_string()],
+                "schedules",
+                vec!["route_id".to_string(), "schedule_id".to_string()],
+            ));
+
+        let cmds = diff_schemas(&old, &new);
+        let unique_idx = cmds
+            .iter()
+            .position(|c| {
+                matches!(c.action, Action::Index)
+                    && c.index_def
+                        .as_ref()
+                        .is_some_and(|idx| idx.name == "idx_schedules_route_schedule")
+            })
+            .expect("unique index command should exist");
+        let add_fk_idx = cmds
+            .iter()
+            .position(|c| matches!(c.action, Action::Alter) && c.table == "trips")
+            .expect("composite FK ALTER command should exist");
+        assert!(unique_idx < add_fk_idx);
+
+        let add_fk_cmd = &cmds[add_fk_idx];
+        let sql = add_fk_cmd.to_sql();
+        assert!(
+            sql.contains(
+                "ALTER TABLE trips ADD FOREIGN KEY (route_id, schedule_id) REFERENCES schedules(route_id, schedule_id)"
+            ),
+            "generated SQL should add composite foreign key, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn state_diff_support_rejects_added_multi_column_foreign_key_on_existing_table() {
+        use super::super::types::ColumnType;
+
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("schedules")
+                .column(Column::new("route_id", ColumnType::Text))
+                .column(Column::new("schedule_id", ColumnType::Text)),
+        );
+        old.add_index(
+            Index::new(
+                "idx_schedules_route_schedule",
+                "schedules",
+                vec!["route_id".to_string(), "schedule_id".to_string()],
+            )
+            .unique(),
+        );
+        old.add_table(
+            Table::new("trips")
+                .column(Column::new("route_id", ColumnType::Text))
+                .column(Column::new("schedule_id", ColumnType::Text)),
+        );
+
+        let mut new = old.clone();
+        new.tables
+            .get_mut("trips")
+            .expect("trips table should exist")
+            .multi_column_fks
+            .push(MultiColumnForeignKey::new(
+                vec!["route_id".to_string(), "schedule_id".to_string()],
+                "schedules",
+                vec!["route_id".to_string(), "schedule_id".to_string()],
+            ));
+
+        let err =
+            diff_schemas_checked(&old, &new).expect_err("added composite FK should fail closed");
+        assert!(err.contains("add multi-column foreign keys"));
+        assert!(err.contains("trips."));
+    }
+
+    #[test]
+    fn state_diff_support_rejects_removed_multi_column_foreign_key() {
+        use super::super::types::ColumnType;
+
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("schedules")
+                .column(Column::new("route_id", ColumnType::Text))
+                .column(Column::new("schedule_id", ColumnType::Text)),
+        );
+        old.add_index(
+            Index::new(
+                "idx_schedules_route_schedule",
+                "schedules",
+                vec!["route_id".to_string(), "schedule_id".to_string()],
+            )
+            .unique(),
+        );
+        old.add_table(
+            Table::new("trips")
+                .column(Column::new("route_id", ColumnType::Text))
+                .column(Column::new("schedule_id", ColumnType::Text))
+                .foreign_key(MultiColumnForeignKey::new(
+                    vec!["route_id".to_string(), "schedule_id".to_string()],
+                    "schedules",
+                    vec!["route_id".to_string(), "schedule_id".to_string()],
+                )),
+        );
+
+        let mut new = old.clone();
+        new.tables
+            .get_mut("trips")
+            .expect("trips table should exist")
+            .multi_column_fks
+            .clear();
+
+        let err =
+            diff_schemas_checked(&old, &new).expect_err("removed composite FK should fail closed");
+        assert!(err.contains("multi-column foreign keys"));
+        assert!(err.contains("trips."));
+    }
+
+    #[test]
+    fn state_diff_support_rejects_changed_multi_column_foreign_key() {
+        use super::super::types::ColumnType;
+
+        let mut old = Schema::default();
+        old.add_table(
+            Table::new("schedules")
+                .column(Column::new("route_id", ColumnType::Text))
+                .column(Column::new("schedule_id", ColumnType::Text)),
+        );
+        old.add_index(
+            Index::new(
+                "idx_schedules_route_schedule",
+                "schedules",
+                vec!["route_id".to_string(), "schedule_id".to_string()],
+            )
+            .unique(),
+        );
+        old.add_table(
+            Table::new("trips")
+                .column(Column::new("route_id", ColumnType::Text))
+                .column(Column::new("schedule_id", ColumnType::Text))
+                .foreign_key(MultiColumnForeignKey::new(
+                    vec!["route_id".to_string(), "schedule_id".to_string()],
+                    "schedules",
+                    vec!["route_id".to_string(), "schedule_id".to_string()],
+                )),
+        );
+
+        let mut new = old.clone();
+        new.tables
+            .get_mut("trips")
+            .expect("trips table should exist")
+            .multi_column_fks[0] = MultiColumnForeignKey::new(
+            vec!["schedule_id".to_string(), "route_id".to_string()],
+            "schedules",
+            vec!["route_id".to_string(), "schedule_id".to_string()],
+        );
+
+        let err =
+            diff_schemas_checked(&old, &new).expect_err("changed composite FK should fail closed");
+        assert!(err.contains("multi-column foreign keys"));
+        assert!(err.contains("trips."));
+    }
+}

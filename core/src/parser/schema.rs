@@ -1418,3 +1418,181 @@ mod tests {
         assert_eq!(schema.tables.len(), 1);
 
         let users = &schema.tables[0];
+        assert_eq!(users.name, "users");
+        assert_eq!(users.columns.len(), 3);
+
+        let id = &users.columns[0];
+        assert_eq!(id.name, "id");
+        assert_eq!(id.typ, "uuid");
+        assert!(id.primary_key);
+        assert!(!id.nullable);
+
+        let email = &users.columns[1];
+        assert_eq!(email.name, "email");
+        assert!(!email.nullable);
+
+        let name = &users.columns[2];
+        assert!(name.nullable);
+    }
+
+    #[test]
+    fn test_parse_multiple_tables() {
+        let input = r#"
+            -- Users table
+            table users (
+                id uuid primary_key,
+                email text not null unique
+            )
+            
+            -- Orders table
+            table orders (
+                id uuid primary_key,
+                user_id uuid references users(id),
+                total i64 not null default 0
+            )
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        assert_eq!(schema.tables.len(), 2);
+
+        let orders = schema.find_table("orders").expect("orders not found");
+        let user_id = orders.find_column("user_id").expect("user_id not found");
+        assert_eq!(user_id.references, Some("users(id)".to_string()));
+
+        let total = orders.find_column("total").expect("total not found");
+        assert_eq!(total.default_value, Some("0".to_string()));
+    }
+
+    #[test]
+    fn test_parse_comments() {
+        let input = r#"
+            -- This is a comment
+            table foo (
+                bar text
+            )
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        assert_eq!(schema.tables.len(), 1);
+    }
+
+    #[test]
+    fn test_array_types() {
+        let input = r#"
+            table products (
+                id uuid primary_key,
+                tags text[],
+                prices decimal[]
+            )
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        let products = &schema.tables[0];
+
+        let tags = products.find_column("tags").expect("tags not found");
+        assert_eq!(tags.typ, "text");
+        assert!(tags.is_array);
+
+        let prices = products.find_column("prices").expect("prices not found");
+        assert!(prices.is_array);
+    }
+
+    #[test]
+    fn test_type_params() {
+        let input = r#"
+            table items (
+                id serial primary_key,
+                name varchar(255) not null,
+                price decimal(10,2),
+                code varchar(50) unique
+            )
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        let items = &schema.tables[0];
+
+        let id = items.find_column("id").expect("id not found");
+        assert!(id.is_serial);
+        assert!(!id.nullable); // Serial is implicitly not null
+
+        let name = items.find_column("name").expect("name not found");
+        assert_eq!(name.typ, "varchar");
+        assert_eq!(name.type_params, Some(vec!["255".to_string()]));
+
+        let price = items.find_column("price").expect("price not found");
+        assert_eq!(
+            price.type_params,
+            Some(vec!["10".to_string(), "2".to_string()])
+        );
+
+        let code = items.find_column("code").expect("code not found");
+        assert!(code.unique);
+    }
+
+    #[test]
+    fn test_rejects_invalid_identifiers_in_schema_shapes() {
+        for input in [
+            "table 1users (id uuid)",
+            "table users (1id uuid)",
+            "table users (id 1uuid)",
+            "index 1idx on users (id)",
+            "index idx on 1users (id)",
+            "policy 1policy on users using (id = 1)",
+            "policy users_policy on 1users using (id = 1)",
+        ] {
+            Schema::parse(input).expect_err("invalid identifier must fail");
+        }
+    }
+
+    #[test]
+    fn test_rejects_empty_tables_and_duplicate_schema_objects() {
+        for input in [
+            "table empty ()",
+            "table users (id uuid, id text)",
+            "table users (id uuid)\ntable users (id text)",
+            "index idx_users on users (id)\nindex idx_users on users (email)",
+            "policy users_filter on users using (id = 1)\npolicy users_filter on users using (id = 2)",
+        ] {
+            Schema::parse(input).expect_err("duplicate or empty schema object must fail");
+        }
+    }
+
+    #[test]
+    fn test_rejects_empty_type_parameters() {
+        for input in [
+            "table invoices (amount decimal())",
+            "table invoices (amount decimal(10,))",
+            "table invoices (amount decimal(,2))",
+            "table invoices (amount decimal(10,,2))",
+        ] {
+            Schema::parse(input).expect_err("empty type parameter must fail");
+        }
+    }
+
+    #[test]
+    fn test_custom_type_names_with_underscores_and_schema() {
+        let input = r#"
+            table bookings (
+                id uuid primary_key,
+                status booking_status not null,
+                gateway_state integrations.payment_state[]
+            )
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        let bookings = &schema.tables[0];
+
+        let status = bookings.find_column("status").expect("status not found");
+        assert_eq!(status.typ, "booking_status");
+        assert!(!status.nullable);
+
+        let gateway_state = bookings
+            .find_column("gateway_state")
+            .expect("gateway_state not found");
+        assert_eq!(gateway_state.typ, "integrations.payment_state");
+        assert!(gateway_state.is_array);
+    }
+
+    #[test]
+    fn test_malformed_type_params_return_parse_error_without_panic() {
+        let input = "table invoices ( amount decimal(";
