@@ -390,3 +390,102 @@ async fn fetch_all_with_rls_drains_extended_responses_after_setup_error() {
 
 #[tokio::test]
 async fn fetch_all_with_rls_retry_already_exists_rolls_back_before_retry() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        // First attempt (cache miss): expect Parse in this sequence.
+        let first = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(first.first().copied(), Some(b'Q'));
+        assert!(first.contains(&b'P'));
+
+        // RLS setup phase succeeds, extended phase fails with 42P05.
+        sock.write_all(&ready_in_block()).await.unwrap();
+        sock.write_all(&error_response(
+            "42P05",
+            "prepared statement \"qail_deadbeef\" already exists",
+        ))
+        .await
+        .unwrap();
+        sock.write_all(&ready_failed()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        // 42P05 means the server holds the name with SQL the client never
+        // recorded: the client closes it (flushed ahead of the ROLLBACK)
+        // instead of binding it.
+        let (msg_type, payload) = timeout(Duration::from_secs(2), read_frontend_frame(&mut sock))
+            .await
+            .expect("timed out waiting for statement Close");
+        assert_eq!(msg_type, b'C');
+        assert_eq!(payload[0], b'S');
+        assert!(payload_cstr(&payload[1..]).starts_with("qail_"));
+        let (msg_type, _) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'S');
+        sock.write_all(&backend_frame(b'3', &[])).await.unwrap();
+        sock.write_all(&ready_failed()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        // Retry path must rollback before retrying the RLS pipeline.
+        let (msg_type, payload) = timeout(Duration::from_secs(2), read_frontend_frame(&mut sock))
+            .await
+            .expect("timed out waiting for retry rollback");
+        assert_eq!(msg_type, b'Q');
+        assert_eq!(payload_cstr(&payload), "ROLLBACK");
+
+        sock.write_all(&command_complete("ROLLBACK")).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        // Second attempt parses afresh under the closed name and succeeds.
+        let second = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(second.first().copied(), Some(b'Q'));
+        assert!(
+            second.contains(&b'P'),
+            "retry after 42P05 must re-Parse, never bind the server's statement"
+        );
+
+        sock.write_all(&ready_in_block()).await.unwrap();
+        sock.write_all(&backend_frame(b'1', &[])).await.unwrap();
+        sock.write_all(&backend_frame(b't', &0i16.to_be_bytes()))
+            .await
+            .unwrap();
+        sock.write_all(&backend_frame(b'T', &0i16.to_be_bytes()))
+            .await
+            .unwrap();
+        sock.write_all(&bind_complete()).await.unwrap();
+        sock.write_all(&command_complete("SELECT 0")).await.unwrap();
+        sock.write_all(&ready_in_block()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, payload) = timeout(Duration::from_secs(2), read_frontend_frame(&mut sock))
+            .await
+            .expect("timed out waiting for release COMMIT");
+        assert_eq!(msg_type, b'Q');
+        assert_eq!(payload_cstr(&payload), release_commit_sql());
+
+        sock.write_all(&command_complete("COMMIT")).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let pool = PgPool::connect(pool_config(port)).await.unwrap();
+
+    let mut conn = pool.acquire_raw().await.unwrap();
+    let rows = conn
+        .fetch_all_with_rls(
+            &Qail::get("users").limit(1),
+            "BEGIN; SELECT set_config('app.current_tenant_id','tenant-a',true)",
+        )
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+    conn.release().await;
+
+    pool.close().await;
+    server.await.unwrap();
+}

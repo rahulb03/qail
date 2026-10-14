@@ -593,3 +593,122 @@ pub(crate) fn function_set_clauses(def: &str) -> Vec<String> {
             || line.starts_with(" RETURN ")
         {
             break;
+        }
+        if let Some(rest) = line.strip_prefix(" SET ") {
+            out.push(rest.trim().to_string());
+        }
+    }
+    out
+}
+
+/// Read execution properties for every plain function in `namespace_oid`,
+/// keyed by `proname_oid` (information_schema `specific_name`).
+pub(crate) async fn fetch_function_catalog(
+    driver: &mut PgDriver,
+    namespace_oid: &str,
+) -> Result<HashMap<String, FunctionCatalog>> {
+    let cmd = Qail::get("pg_catalog.pg_proc")
+        .table_alias("p")
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_language l",
+            "l.oid",
+            "p.prolang",
+        )
+        .columns_expr([
+            named("p.oid"),
+            named("p.proname"),
+            named("p.provolatile"),
+            named("p.prosecdef"),
+            named("p.proisstrict"),
+            named("p.proleakproof"),
+            named("p.proparallel"),
+            named("p.procost"),
+            named("p.prorows"),
+            named("p.proretset"),
+            named("l.lanname"),
+            named("p.proargmodes"),
+            catalog_call("pg_get_function_result", &["p.oid"]),
+            catalog_call("pg_get_functiondef", &["p.oid"]),
+        ])
+        .filter("p.pronamespace", Operator::Eq, namespace_oid.to_string())
+        .filter("p.prokind", Operator::Eq, "f");
+    let rows = driver
+        .fetch_all(&cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query function properties: {}", e))?;
+
+    let mut out = HashMap::new();
+    for row in rows {
+        let specific_name = format!("{}_{}", row.text(1), row.text(0));
+        let volatility = match row.text(2).as_str() {
+            "i" => Some("immutable".to_string()),
+            "s" => Some("stable".to_string()),
+            _ => None,
+        };
+        let lanname = row.text(10);
+        let default_cost = if matches!(lanname.as_str(), "c" | "internal") {
+            1.0
+        } else {
+            100.0
+        };
+        let cost_text = row.text(7);
+        let cost = cost_text
+            .parse::<f64>()
+            .map_err(|e| anyhow!("Invalid pg_proc.procost {:?}: {}", cost_text, e))?;
+        let returns_set = row.text(9) == "t";
+        let rows_text = row.text(8);
+        let rows_estimate = rows_text
+            .parse::<f64>()
+            .map_err(|e| anyhow!("Invalid pg_proc.prorows {:?}: {}", rows_text, e))?;
+        let options = FunctionOptions {
+            strict: row.text(4) == "t",
+            security_definer: row.text(3) == "t",
+            leakproof: row.text(5) == "t",
+            parallel: match row.text(6).as_str() {
+                "s" => Some("safe".to_string()),
+                "r" => Some("restricted".to_string()),
+                _ => None,
+            },
+            cost: (cost != default_cost).then_some(cost_text),
+            rows: (returns_set && rows_estimate != 1000.0).then_some(rows_text),
+            config: function_set_clauses(&row.text(13)),
+        };
+        let has_non_in_args = parse_text_array(&row.text(11))
+            .iter()
+            .any(|mode| matches!(mode.as_str(), "o" | "b" | "v"));
+        out.insert(
+            specific_name,
+            FunctionCatalog {
+                volatility,
+                returns: row.text(12),
+                options,
+                has_non_in_args,
+            },
+        );
+    }
+    Ok(out)
+}
+
+// ── Triggers ────────────────────────────────────────────────────────────
+
+// `pg_trigger.tgtype` bits (PostgreSQL's catalog/pg_trigger.h).
+const TRIGGER_TYPE_BEFORE: u16 = 1 << 1;
+const TRIGGER_TYPE_TRUNCATE: u16 = 1 << 5;
+const TRIGGER_TYPE_INSTEAD: u16 = 1 << 6;
+
+/// pg_trigger facts information_schema does not expose.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TriggerCatalog {
+    /// CONSTRAINT trigger (deferrable firing).
+    pub constraint: bool,
+    /// `pg_trigger.tgtype`: level, timing and event bits.
+    pub tgtype: u16,
+    /// `pg_get_triggerdef`. information_schema.triggers lists INSERT, UPDATE
+    /// and DELETE events only, so a trigger whose one event is TRUNCATE is
+    /// built from this.
+    pub definition: String,
+}
+
+impl TriggerCatalog {
+    pub fn fires_on_truncate(&self) -> bool {

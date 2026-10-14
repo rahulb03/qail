@@ -696,3 +696,119 @@ table posts {
 "#,
         )
         .expect("write schema 1");
+
+        let schema_without_fk = base.join("schema_without_fk.qail");
+        fs::write(
+            &schema_without_fk,
+            r#"
+table invoices {
+    id UUID primary_key
+}
+"#,
+        )
+        .expect("write schema 2");
+
+        let count1 = merge_schema_relations(schema_with_fk.to_str().expect("path utf8")).unwrap();
+        assert_eq!(count1, 1);
+        assert!(lookup_relation("posts", "users").is_some());
+
+        let count2 =
+            merge_schema_relations(schema_without_fk.to_str().expect("path utf8")).unwrap();
+        assert_eq!(count2, 0);
+        assert!(lookup_relation("posts", "users").is_some());
+
+        {
+            let mut reg = super::RUNTIME_RELATIONS.write().expect("registry lock");
+            *reg = RelationRegistry::new();
+        }
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn test_lookup_relation_state_errors_on_ambiguous_multi_fk_pair() {
+        let _guard = RELATION_TEST_LOCK.lock().expect("relation test lock");
+        let schema_content = r#"
+table users {
+    id UUID primary_key
+}
+
+table invoices {
+    id UUID primary_key
+    buyer_id UUID ref:users.id
+    seller_id UUID ref:users.id
+}
+"#;
+
+        let schema = crate::build::Schema::parse(schema_content).expect("schema parse");
+        let registry = RelationRegistry::from_build_schema(&schema);
+        {
+            let mut reg = super::RUNTIME_RELATIONS.write().expect("registry lock");
+            *reg = registry;
+        }
+
+        let err = lookup_relation_state("invoices", "users").expect_err("ambiguous relation");
+        assert!(err.to_string().contains("Ambiguous relation"));
+
+        {
+            let mut reg = super::RUNTIME_RELATIONS.write().expect("registry lock");
+            *reg = RelationRegistry::new();
+        }
+    }
+}
+
+use std::collections::HashMap;
+use std::sync::LazyLock;
+use std::sync::RwLock;
+
+/// Registry of table foreign-key relationships for auto-join inference.
+#[derive(Debug, Default)]
+pub struct RelationRegistry {
+    /// Forward lookups: (from_table, to_table) -> [(from_col, to_col), ...]
+    forward: HashMap<(String, String), Vec<(String, String)>>,
+    /// Reverse lookups: to_table -> list of tables that reference it
+    reverse: HashMap<String, Vec<String>>,
+}
+
+impl RelationRegistry {
+    /// Create a new empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a foreign-key relation from schema.
+    ///
+    /// # Arguments
+    ///
+    /// * `from_table` — Source (referencing) table.
+    /// * `from_col` — Foreign-key column in the source table.
+    /// * `to_table` — Target (referenced) table.
+    /// * `to_col` — Primary-key column in the target table.
+    pub fn register(&mut self, from_table: &str, from_col: &str, to_table: &str, to_col: &str) {
+        let entry = self
+            .forward
+            .entry((from_table.to_string(), to_table.to_string()))
+            .or_default();
+        let pair = (from_col.to_string(), to_col.to_string());
+        if !entry.iter().any(|existing| existing == &pair) {
+            entry.push(pair);
+        }
+
+        let entry = self.reverse.entry(to_table.to_string()).or_default();
+        if !entry.iter().any(|existing| existing == from_table) {
+            entry.push(from_table.to_string());
+        }
+    }
+
+    /// Lookup join columns for a relation.
+    ///
+    /// Returns `(from_col, to_col)` if the relation exists.
+    ///
+    /// # Arguments
+    ///
+    /// * `from_table` — Source table name.
+    /// * `to_table` — Target table name.
+    pub fn get(&self, from_table: &str, to_table: &str) -> Option<(&str, &str)> {
+        let options = self.get_all(from_table, to_table)?;
+        if options.len() != 1 {
+            return None;
+        }

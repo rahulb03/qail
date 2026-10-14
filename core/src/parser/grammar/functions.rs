@@ -528,3 +528,109 @@ fn parse_window_frame(input: &str) -> IResult<&str, WindowFrame> {
 
     // Parse end bound
     let (input, end) = parse_frame_bound(input)?;
+
+    let (input, exclude) = opt(preceded(
+        (multispace1, tag_no_case("exclude"), multispace1),
+        alt((
+            value(
+                FrameExclusion::CurrentRow,
+                (tag_no_case("current"), multispace1, tag_no_case("row")),
+            ),
+            value(FrameExclusion::Group, tag_no_case("group")),
+            value(FrameExclusion::Ties, tag_no_case("ties")),
+            value(
+                FrameExclusion::NoOthers,
+                (tag_no_case("no"), multispace1, tag_no_case("others")),
+            ),
+        )),
+    ))
+    .parse(input)?;
+    let exclude = exclude.unwrap_or_default();
+
+    let frame = match mode {
+        Mode::Rows => WindowFrame::Rows {
+            start,
+            end,
+            exclude,
+        },
+        Mode::Range => WindowFrame::Range {
+            start,
+            end,
+            exclude,
+        },
+        Mode::Groups => WindowFrame::Groups {
+            start,
+            end,
+            exclude,
+        },
+    };
+
+    Ok((input, frame))
+}
+
+/// Parse frame bound: UNBOUNDED PRECEDING, N PRECEDING, CURRENT ROW, N FOLLOWING,
+/// UNBOUNDED FOLLOWING, or an interval shorthand offset (`7d preceding`) for RANGE.
+fn parse_frame_bound(input: &str) -> IResult<&str, FrameBound> {
+    use nom::character::complete::i32 as parse_i32;
+    use nom::combinator::value;
+
+    let interval_bound = |input| -> IResult<&str, FrameBound> {
+        let (input, interval) = super::base::parse_interval(input)?;
+        let Value::Interval { amount, unit } = interval else {
+            return Err(nom::Err::Error(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::Verify,
+            )));
+        };
+        let (input, _) = multispace1(input)?;
+        alt((
+            value(
+                FrameBound::IntervalPreceding { amount, unit },
+                tag_no_case("preceding"),
+            ),
+            value(
+                FrameBound::IntervalFollowing { amount, unit },
+                tag_no_case("following"),
+            ),
+        ))
+        .parse(input)
+    };
+
+    alt((
+        interval_bound,
+        // UNBOUNDED PRECEDING
+        value(
+            FrameBound::UnboundedPreceding,
+            (
+                tag_no_case("unbounded"),
+                multispace1,
+                tag_no_case("preceding"),
+            ),
+        ),
+        // UNBOUNDED FOLLOWING
+        value(
+            FrameBound::UnboundedFollowing,
+            (
+                tag_no_case("unbounded"),
+                multispace1,
+                tag_no_case("following"),
+            ),
+        ),
+        // CURRENT ROW
+        value(
+            FrameBound::CurrentRow,
+            (tag_no_case("current"), multispace1, tag_no_case("row")),
+        ),
+        // N PRECEDING
+        map(
+            (parse_i32, multispace1, tag_no_case("preceding")),
+            |(n, _, _)| FrameBound::Preceding(n),
+        ),
+        // N FOLLOWING
+        map(
+            (parse_i32, multispace1, tag_no_case("following")),
+            |(n, _, _)| FrameBound::Following(n),
+        ),
+    ))
+    .parse(input)
+}
