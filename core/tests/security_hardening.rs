@@ -552,3 +552,142 @@ fn operator_between_with_injection() {
     assert!(
         sql.contains("0''; DROP TABLE orders; --"),
         "BETWEEN bound injection not escaped: {}",
+        sql
+    );
+}
+
+#[test]
+fn operator_between_rejects_wrong_arity() {
+    let cmd = select_where(
+        "orders",
+        "price",
+        Operator::Between,
+        Value::Array(vec![Value::Int(100)]),
+    );
+
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("FALSE /* ERROR: BETWEEN condition requires exactly two array values */"),
+        "invalid BETWEEN must fail closed: {}",
+        sql
+    );
+}
+
+#[test]
+fn operator_exists_with_subquery() {
+    let subquery = Box::new(Qail {
+        action: Action::Get,
+        table: "orders".to_string(),
+        columns: vec![Expr::Literal(Value::Int(1))],
+        cages: vec![filter_cage(vec![cond(
+            "status",
+            Operator::Eq,
+            Value::String("active".into()),
+        )])],
+        ..Default::default()
+    });
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        cages: vec![filter_cage(vec![Condition {
+            left: Expr::Named("id".to_string()),
+            op: Operator::Exists,
+            value: Value::Subquery(subquery),
+            is_array_unnest: false,
+        }])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.contains("EXISTS"), "Must contain EXISTS: {}", sql);
+    assert!(sql.contains("SELECT"), "Subquery must expand: {}", sql);
+}
+
+#[test]
+fn operator_exists_rejects_non_subquery_value() {
+    let cmd = select_where(
+        "users",
+        "id",
+        Operator::Exists,
+        Value::Function("SELECT 1); DROP TABLE users; --".into()),
+    );
+
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("FALSE /* ERROR: EXISTS condition requires subquery value */"),
+        "invalid EXISTS must fail closed: {}",
+        sql
+    );
+    assert!(
+        !sql.contains("DROP TABLE"),
+        "invalid EXISTS value leaked into SQL: {}",
+        sql
+    );
+}
+
+#[test]
+fn operator_in_rejects_mutating_subquery_value() {
+    let mut subquery = Qail::del("audit_log");
+    subquery = subquery.filter("tenant_id", Operator::Eq, Value::String("tenant_a".into()));
+
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        cages: vec![filter_cage(vec![Condition {
+            left: Expr::Named("id".to_string()),
+            op: Operator::In,
+            value: Value::Subquery(Box::new(subquery)),
+            is_array_unnest: false,
+        }])],
+        ..Default::default()
+    };
+
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("/* ERROR: subquery must be read-only SELECT, got DEL */"),
+        "mutating subquery must fail closed: {}",
+        sql
+    );
+    assert!(
+        !sql.contains("DELETE FROM"),
+        "mutating subquery SQL leaked into parent query: {}",
+        sql
+    );
+}
+
+#[test]
+fn operator_exists_rejects_mutating_subquery_parameterized() {
+    let subquery = Qail::set("users").set_value("role", Value::String("admin".into()));
+    let cmd = Qail {
+        action: Action::Get,
+        table: "sessions".to_string(),
+        cages: vec![filter_cage(vec![Condition {
+            left: Expr::Named("ignored".to_string()),
+            op: Operator::Exists,
+            value: Value::Subquery(Box::new(subquery)),
+            is_array_unnest: false,
+        }])],
+        ..Default::default()
+    };
+
+    let result = cmd.to_sql_parameterized();
+
+    assert!(
+        result
+            .sql
+            .contains("/* ERROR: subquery must be read-only SELECT, got SET */"),
+        "mutating parameterized subquery must fail closed: {}",
+        result.sql
+    );
+    assert!(
+        !result.sql.contains("UPDATE users"),
+        "mutating parameterized subquery SQL leaked: {}",
+        result.sql
+    );
+}
+
+#[test]
+fn condition_left_subquery_rejects_mutating_query() {
+    let cmd = Qail {

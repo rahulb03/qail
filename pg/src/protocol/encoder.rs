@@ -824,3 +824,121 @@ impl PgEncoder {
         buf.put_u8(0);
 
         // Statement name (null-terminated)
+        buf.extend_from_slice(statement.as_bytes());
+        buf.put_u8(0);
+
+        // Parameter format codes
+        Self::encode_param_formats_bytesmut(buf, param_format);
+
+        // Parameter count
+        let param_count = Self::usize_to_i16(params.len())?;
+        Self::put_i16_be(buf, param_count);
+
+        // Parameters
+        for param in params {
+            match param {
+                None => Self::put_i32_be(buf, -1),
+                Some(data) => {
+                    let data_len = Self::usize_to_i32(data.len())?;
+                    Self::put_i32_be(buf, data_len);
+                    buf.extend_from_slice(data);
+                }
+            }
+        }
+
+        // Result format codes
+        Self::encode_result_formats_bytesmut(buf, result_format);
+        Ok(())
+    }
+
+    /// Encode Execute message directly into existing buffer (ZERO ALLOCATION).
+    #[inline]
+    pub fn encode_execute_to(buf: &mut BytesMut) {
+        // Content: portal(1) + max_rows(4) = 5 bytes
+        buf.extend_from_slice(&[b'E', 0, 0, 0, 9, 0, 0, 0, 0, 0]);
+    }
+
+    /// Encode Sync message directly into existing buffer (ZERO ALLOCATION).
+    #[inline]
+    pub fn encode_sync_to(buf: &mut BytesMut) {
+        buf.extend_from_slice(&[b'S', 0, 0, 0, 4]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // NOTE: test_encode_simple_query removed - use AstEncoder instead
+    #[test]
+    fn test_encode_query_string() {
+        let sql = "SELECT 1";
+        let bytes = PgEncoder::try_encode_query_string(sql).unwrap();
+
+        // Message type
+        assert_eq!(bytes[0], b'Q');
+
+        // Length: 4 (length field) + 8 (query) + 1 (null) = 13
+        let len = i32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        assert_eq!(len, 13);
+
+        // Query content
+        assert_eq!(&bytes[5..13], b"SELECT 1");
+
+        // Null terminator
+        assert_eq!(bytes[13], 0);
+    }
+
+    #[test]
+    fn test_encode_terminate() {
+        let bytes = PgEncoder::encode_terminate();
+        assert_eq!(bytes.as_ref(), &[b'X', 0, 0, 0, 4]);
+    }
+
+    #[test]
+    fn test_encode_sync() {
+        let bytes = PgEncoder::encode_sync();
+        assert_eq!(bytes.as_ref(), &[b'S', 0, 0, 0, 4]);
+    }
+
+    #[test]
+    fn test_encode_parse() {
+        let bytes = PgEncoder::try_encode_parse("", "SELECT $1", &[]).unwrap();
+
+        // Message type 'P'
+        assert_eq!(bytes[0], b'P');
+
+        // Content should include query
+        let content = String::from_utf8_lossy(&bytes[5..]);
+        assert!(content.contains("SELECT $1"));
+    }
+
+    #[test]
+    fn test_encode_parse_to_matches_allocate_variant() {
+        let expected = PgEncoder::try_encode_parse("stmt", "SELECT $1::int4", &[23]).unwrap();
+
+        let mut buf = BytesMut::from(&b"prefix"[..]);
+        PgEncoder::try_encode_parse_to(&mut buf, "stmt", "SELECT $1::int4", &[23]).unwrap();
+
+        assert_eq!(&buf[6..], expected.as_ref());
+    }
+
+    #[test]
+    fn test_encode_bind() {
+        let params = vec![
+            Some(b"42".to_vec()),
+            None, // NULL
+        ];
+        let bytes = PgEncoder::encode_bind("", "", &params).unwrap();
+
+        // Message type 'B'
+        assert_eq!(bytes[0], b'B');
+
+        // Should have proper length
+        let len = i32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        assert!(len > 4); // At least header
+    }
+
+    #[test]
+    fn test_encode_bind_binary_result_format() {
+        let bytes =

@@ -446,3 +446,115 @@ pub fn alter_table_sql(alter: &AlterTable) -> Vec<String> {
                     constraint
                 {
                     match exclude_constraint_to_sql(method, elements) {
+                        Ok(constraint_sql) => format!(
+                            "ALTER TABLE {} ADD CONSTRAINT {} {}",
+                            table,
+                            escape_identifier(name),
+                            constraint_sql
+                        ),
+                        Err(err) => err,
+                    }
+                } else {
+                    let constraint_sql = match constraint {
+                        crate::migrate::alter::TableConstraint::PrimaryKey(cols) => {
+                            format!("PRIMARY KEY ({})", quoted_column_list(cols))
+                        }
+                        crate::migrate::alter::TableConstraint::Unique(cols) => {
+                            format!("UNIQUE ({})", quoted_column_list(cols))
+                        }
+                        crate::migrate::alter::TableConstraint::Check(_) => unreachable!(),
+                        crate::migrate::alter::TableConstraint::ForeignKey {
+                            columns,
+                            ref_table,
+                            ref_columns,
+                        } => {
+                            format!(
+                                "FOREIGN KEY ({}) REFERENCES {}({})",
+                                quoted_column_list(columns),
+                                escape_identifier(ref_table),
+                                quoted_column_list(ref_columns)
+                            )
+                        }
+                        crate::migrate::alter::TableConstraint::Exclude { .. } => unreachable!(),
+                    };
+                    format!(
+                        "ALTER TABLE {} ADD CONSTRAINT {} {}",
+                        table,
+                        escape_identifier(name),
+                        constraint_sql
+                    )
+                }
+            }
+            AlterOp::DropConstraint { name, cascade } => {
+                let cascade_str = if *cascade { " CASCADE" } else { "" };
+                format!(
+                    "ALTER TABLE {} DROP CONSTRAINT {}{}",
+                    table,
+                    escape_identifier(name),
+                    cascade_str
+                )
+            }
+        };
+        stmts.push(sql);
+    }
+
+    stmts
+}
+
+/// Generate a complete RLS setup for a table: enable RLS + force + create policy.
+///
+/// This is the common pattern for multi-tenant tables:
+/// 1. `ALTER TABLE t ENABLE ROW LEVEL SECURITY`
+/// 2. `ALTER TABLE t FORCE ROW LEVEL SECURITY`
+/// 3. `CREATE POLICY ... USING (...) WITH CHECK (...)`
+pub fn rls_setup_sql(table: &str, policy: &RlsPolicy) -> Vec<String> {
+    let alter = AlterTable::new(table).enable_rls().force_rls();
+    let mut stmts = alter_table_sql(&alter);
+    stmts.push(create_policy_sql(policy));
+    stmts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::migrate::policy::{PolicyTarget, RlsPolicy, or, session_bool_check, tenant_check};
+
+    #[test]
+    fn test_create_policy_basic() {
+        let policy = RlsPolicy::create("orders_isolation", "orders")
+            .for_all()
+            .using(tenant_check("tenant_id", "app.current_tenant_id", "uuid"))
+            .with_check(tenant_check("tenant_id", "app.current_tenant_id", "uuid"));
+
+        let sql = create_policy_sql(&policy);
+        assert!(sql.contains("CREATE POLICY"));
+        assert!(sql.contains("orders_isolation"));
+        assert!(sql.contains("orders"));
+        assert!(sql.contains("FOR ALL"));
+        assert!(sql.contains("USING"));
+        assert!(sql.contains("WITH CHECK"));
+        assert!(sql.contains("tenant_id"));
+        // Expr::FunctionCall::Display uppercases the function name
+        assert!(sql.contains("CURRENT_SETTING"));
+    }
+
+    #[test]
+    fn test_create_policy_restrictive() {
+        let policy = RlsPolicy::create("admin_only", "secrets")
+            .for_select()
+            .restrictive()
+            .to_role("app_user")
+            .using(session_bool_check("app.is_super_admin"));
+
+        let sql = create_policy_sql(&policy);
+        assert!(sql.contains("AS RESTRICTIVE"));
+        assert!(sql.contains("FOR SELECT"));
+        assert!(sql.contains("TO"));
+        assert!(sql.contains("app_user"));
+    }
+
+    #[test]
+    fn test_create_policy_expression_fragments_reject_invalid_fragments() {
+        let policy = RlsPolicy::create("unsafe_policy", "users")
+            .for_all()
+            .using(crate::ast::Expr::Named(

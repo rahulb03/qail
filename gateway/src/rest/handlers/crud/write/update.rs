@@ -319,3 +319,110 @@ pub(crate) async fn update_handler(
         }
     };
 
+    if let Err(e) = ensure_path_mutation_affected(rows.len(), &id) {
+        conn.release().await;
+        return Err(e);
+    }
+
+    let (data, event_new) = if response_requested_returning {
+        let returned_rows: Vec<Value> = rows.iter().map(row_to_json).collect();
+        let event_new = if has_update_triggers {
+            returned_rows.first().cloned()
+        } else {
+            None
+        };
+        let data =
+            project_mutation_returning_rows(returned_rows, mutation_params.returning.as_deref())?
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| json!({"updated": true}));
+        (data, event_new)
+    } else if has_update_triggers {
+        (json!({"updated": true}), rows.first().map(row_to_json))
+    } else {
+        (json!({"updated": true}), None)
+    };
+
+    if has_update_triggers
+        && let Some(new_data) = event_new
+        && let Err(e) = state
+            .event_engine
+            .enqueue_durable(
+                &mut conn,
+                &table_name,
+                OperationType::Update,
+                Some(new_data),
+                old_data,
+            )
+            .await
+    {
+        let _ = conn.rollback_and_release().await;
+        return Err(ApiError::from_pg_driver_error(&e, Some(&table_name)));
+    }
+
+    conn.release_checked()
+        .await
+        .map_err(|e| ApiError::from_pg_driver_error(&e, Some(&table_name)))?;
+
+    // Invalidate cache
+    state.cache.invalidate_table(&table_name);
+
+    Ok(Json(SingleResponse { data }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_branch_update_overlay_row, reject_primary_key_update, reject_tenant_column_update,
+    };
+    use serde_json::{Map, json};
+
+    #[test]
+    fn reject_tenant_column_update_blocks_scoped_mutation() {
+        let mut obj = Map::new();
+        obj.insert("tenant_id".to_string(), json!("tenant_b"));
+
+        let err = reject_tenant_column_update(&obj, "tenant_id", Some("tenant_a")).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn reject_tenant_column_update_blocks_case_variant_mutation() {
+        let mut obj = Map::new();
+        obj.insert("Tenant_ID".to_string(), json!("tenant_b"));
+
+        let err = reject_tenant_column_update(&obj, "tenant_id", Some("tenant_a")).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn reject_tenant_column_update_allows_unscoped_payloads() {
+        let mut obj = Map::new();
+        obj.insert("tenant_id".to_string(), json!("tenant_b"));
+
+        assert!(reject_tenant_column_update(&obj, "tenant_id", None).is_ok());
+    }
+
+    #[test]
+    fn reject_primary_key_update_blocks_path_identity_mutation() {
+        let mut obj = Map::new();
+        obj.insert("id".to_string(), json!("other-id"));
+
+        let err = reject_primary_key_update(&obj, "id").unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "VALIDATION_ERROR");
+    }
+
+    #[test]
+    fn reject_primary_key_update_blocks_case_and_qualified_variants() {
+        let mut case_variant = Map::new();
+        case_variant.insert("ID".to_string(), json!("other-id"));
+        assert!(reject_primary_key_update(&case_variant, "id").is_err());
+
+        let mut qualified = Map::new();
+        qualified.insert("orders.id".to_string(), json!("other-id"));
+        assert!(reject_primary_key_update(&qualified, "id").is_err());
+    }
+
+    #[test]
+    fn reject_primary_key_update_allows_other_fields() {
