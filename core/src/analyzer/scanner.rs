@@ -348,3 +348,120 @@ mod tests {
         assert_eq!(query, "get users fields name, email where id = $1");
     }
 
+    #[test]
+    fn test_non_rust_scan_uses_parser_and_sql_classifier() {
+        let scanner = CodebaseScanner::new();
+        let tmp_name = format!(
+            "qail_scanner_text_{}_{}.ts",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(tmp_name);
+
+        let source = r#"
+            const q = "get users fields id, email where active = true";
+            const s = "SELECT id, email FROM users WHERE active = true";
+        "#;
+
+        std::fs::write(&path, source).expect("write temp ts file");
+        let refs = scanner.scan(&path);
+        let _ = std::fs::remove_file(&path);
+
+        let qail_refs = refs
+            .iter()
+            .filter(|r| r.query_type == QueryType::Qail)
+            .collect::<Vec<_>>();
+        assert_eq!(qail_refs.len(), 1);
+        assert_eq!(qail_refs[0].table, "users");
+        assert_eq!(qail_refs[0].columns, vec!["id", "email", "active"]);
+
+        let raw_sql_refs = refs
+            .iter()
+            .filter(|r| r.query_type == QueryType::RawSql)
+            .collect::<Vec<_>>();
+        assert_eq!(raw_sql_refs.len(), 1);
+        assert_eq!(raw_sql_refs[0].table, "users");
+        assert_eq!(raw_sql_refs[0].columns, vec!["id", "email", "active"]);
+    }
+
+    #[test]
+    fn test_non_rust_scan_supports_multiline_literals() {
+        let scanner = CodebaseScanner::new();
+        let tmp_name = format!(
+            "qail_scanner_text_multiline_{}_{}.ts",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(tmp_name);
+
+        let source = r#"const q = `
+get users
+fields id, email
+where active = true
+`;
+const s = "
+SELECT id, email
+FROM users
+WHERE active = true
+";"#;
+
+        std::fs::write(&path, source).expect("write temp ts file");
+        let refs = scanner.scan(&path);
+        let _ = std::fs::remove_file(&path);
+
+        let qail_refs = refs
+            .iter()
+            .filter(|r| r.query_type == QueryType::Qail)
+            .collect::<Vec<_>>();
+        assert_eq!(qail_refs.len(), 1);
+        assert_eq!(qail_refs[0].table, "users");
+        assert_eq!(qail_refs[0].columns, vec!["id", "email", "active"]);
+
+        let raw_sql_refs = refs
+            .iter()
+            .filter(|r| r.query_type == QueryType::RawSql)
+            .collect::<Vec<_>>();
+        assert_eq!(raw_sql_refs.len(), 1);
+        assert_eq!(raw_sql_refs[0].table, "users");
+        assert_eq!(raw_sql_refs[0].columns, vec!["id", "email", "active"]);
+    }
+
+    #[test]
+    fn test_sql_file_scan_tracks_raw_sql_document_statements() {
+        let scanner = CodebaseScanner::new();
+        let tmp_name = format!(
+            "qail_scanner_sql_document_{}_{}.sql",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(tmp_name);
+
+        let source = r#"
+SELECT id, email FROM users WHERE active = true;
+UPDATE orders SET status = $1 WHERE id = $2;
+"#;
+
+        std::fs::write(&path, source).expect("write temp sql file");
+        let refs = scanner.scan(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(refs.len(), 2, "{refs:?}");
+
+        let users = refs
+            .iter()
+            .find(|reference| reference.table == "users")
+            .expect("users reference");
+        assert_eq!(users.line, 2);
+        assert_eq!(users.columns, vec!["id", "email", "active"]);
+
+        let orders = refs
+            .iter()

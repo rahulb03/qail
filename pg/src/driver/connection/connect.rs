@@ -958,3 +958,123 @@ impl PgConnection {
         })?;
         record_connect_result(
             CONNECT_TRANSPORT_MTLS,
+            CONNECT_BACKEND_TOKIO,
+            &result,
+            connect_started.elapsed(),
+        );
+        result
+    }
+
+    /// Inner mTLS connection logic without timeout wrapper.
+    async fn connect_mtls_inner(params: ConnectParams<'_>, config: TlsConfig) -> PgResult<Self> {
+        let ConnectParams {
+            host,
+            port,
+            user,
+            database,
+            password,
+            auth_settings,
+            gss_token_provider,
+            io_uring: _,
+            protocol_minor,
+            startup_params,
+        } = params;
+        let replication_mode_enabled = has_logical_replication_startup_mode(&startup_params);
+        use tokio::io::AsyncReadExt;
+        use tokio_rustls::TlsConnector;
+        use tokio_rustls::rustls::{
+            ClientConfig,
+            pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+        };
+
+        let addr = socket_addr(host, port);
+        let mut tcp_stream = TcpStream::connect(&addr).await?;
+
+        // Send SSLRequest
+        tcp_stream.write_all(&SSL_REQUEST).await?;
+
+        // Read response
+        let mut response = [0u8; 1];
+        tcp_stream.read_exact(&mut response).await?;
+
+        if response[0] != b'S' {
+            return Err(PgError::tls_unsupported_by_server());
+        }
+
+        let mut root_cert_store = tokio_rustls::rustls::RootCertStore::empty();
+
+        if let Some(ca_pem) = &config.ca_cert_pem {
+            let certs = CertificateDer::pem_slice_iter(ca_pem)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| PgError::Connection(format!("Invalid CA certificate PEM: {}", e)))?;
+            if certs.is_empty() {
+                return Err(PgError::Connection(
+                    "No CA certificates found in provided PEM".to_string(),
+                ));
+            }
+            for cert in certs {
+                let _ = root_cert_store.add(cert);
+            }
+        } else {
+            // Use system certs
+            let certs = rustls_native_certs::load_native_certs();
+            for cert in certs.certs {
+                let _ = root_cert_store.add(cert);
+            }
+        }
+
+        let client_certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(&config.client_cert_pem)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| PgError::Connection(format!("Invalid client cert PEM: {}", e)))?;
+        if client_certs.is_empty() {
+            return Err(PgError::Connection(
+                "No client certificates found in PEM".to_string(),
+            ));
+        }
+
+        let client_key = PrivateKeyDer::from_pem_slice(&config.client_key_pem)
+            .map_err(|e| PgError::Connection(format!("Invalid client key PEM: {}", e)))?;
+
+        ensure_crypto_provider();
+        let tls_config = ClientConfig::builder()
+            .with_root_certificates(root_cert_store)
+            .with_client_auth_cert(client_certs, client_key)
+            .map_err(|e| PgError::Connection(format!("Invalid client cert/key: {}", e)))?;
+
+        let connector = TlsConnector::from(Arc::new(tls_config));
+        let server_name = ServerName::try_from(host.to_string())
+            .map_err(|_| PgError::Connection("Invalid hostname for TLS".to_string()))?;
+
+        let tls_stream = connector
+            .connect(server_name, tcp_stream)
+            .await
+            .map_err(|e| PgError::Connection(format!("mTLS handshake failed: {}", e)))?;
+
+        let mut conn = Self {
+            stream: PgStream::Tls(Box::new(tls_stream)),
+            buffer: BytesMut::with_capacity(BUFFER_CAPACITY),
+            write_buf: BytesMut::with_capacity(BUFFER_CAPACITY),
+            sql_buf: BytesMut::with_capacity(512),
+            params_buf: Vec::with_capacity(16),
+            prepared_statements: HashMap::new(),
+            stmt_cache: StatementCache::new(STMT_CACHE_CAPACITY),
+            column_info_cache: HashMap::new(),
+            process_id: 0,
+            cancel_key_bytes: Vec::new(),
+            requested_protocol_minor: protocol_minor,
+            negotiated_protocol_minor: protocol_minor,
+            notifications: VecDeque::new(),
+            replication_stream_active: false,
+            replication_mode_enabled,
+            last_replication_wal_end: None,
+            io_desynced: false,
+            pending_statement_closes: Vec::new(),
+            draining_statement_closes: false,
+        };
+
+        conn.send(FrontendMessage::Startup {
+            user: user.to_string(),
+            database: database.to_string(),
+            protocol_version: protocol_version_from_minor(protocol_minor),
+            startup_params,
