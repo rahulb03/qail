@@ -1490,3 +1490,152 @@ const SCHEMA_REFERENCE = [
     "",
     "The type is mandatory and comes first: column_name TYPE [constraints] [ref:t.c] [protected].",
     "Dropping the type - writing author_id ref:users.id - is rejected by BOTH brace parsers.",
+    "",
+    "## The mistake everyone makes",
+    "",
+    "  default(true)    INVALID in all three parsers",
+    "  default true     correct",
+    "",
+    "The value follows the keyword; it is not a call. The same goes for the other options -",
+    "they are bare keywords, not functions.",
+    "",
+    "## Verifying",
+    "",
+    "Call qail_schema_summary with the schema source. It runs the real brace parser and returns",
+    "the parsed tables, columns, indexes and policies - or, if you passed the legacy paren dialect,",
+    "an error naming the canonical form. That is ground truth, not a lint.",
+].join("\n");
+
+/** Null-prototype so an unknown uri such as "constructor" reads as undefined. */
+const RESOURCE_BODIES: Record<string, string> = Object.assign(
+    Object.create(null) as Record<string, string>,
+    {
+        "qail://core/orientation": ORIENTATION,
+        "qail://core/cheatsheet": CHEATSHEET,
+        "qail://core/schema-reference": SCHEMA_REFERENCE,
+    },
+);
+
+export const KNOWLEDGE_RESOURCES: unknown[] = [
+    {
+        uri: "qail://core/orientation",
+        name: "orientation",
+        title: "QAIL Orientation",
+        description:
+            "What qail.rs is, the crate topology, a routing table from question shape to tool, and the schema-dialect warning. Load this before anything else.",
+        mimeType: "text/markdown",
+        annotations: { audience: ["assistant"], priority: 1.0 },
+    },
+    {
+        uri: "qail://core/cheatsheet",
+        name: "cheatsheet",
+        title: "QAIL Cheatsheet",
+        description:
+            "One page: action keywords, clause order, and ~20 canonical query forms with the SQL they actually transpile to. Every line is copied from a verified example.",
+        mimeType: "text/markdown",
+        annotations: { audience: ["assistant"], priority: 0.9 },
+    },
+    {
+        uri: "qail://core/schema-reference",
+        name: "schema-reference",
+        title: "QAIL Schema Reference",
+        description:
+            "The brace schema dialect, and which of the two brace parsers accepts what. Read before writing or editing any .qail schema.",
+        mimeType: "text/markdown",
+        annotations: { audience: ["assistant"], priority: 0.9 },
+    },
+];
+
+/* -------------------------------------------------------------------------- */
+/* Public surface consumed by index.ts                                        */
+/* -------------------------------------------------------------------------- */
+
+export function isKnowledgeTool(name: string): boolean {
+    return TOOL_NAMES.has(name);
+}
+
+export function callKnowledgeTool(name: string, args: any): unknown {
+    // Defensive: a malformed chunk or a corpus/index mismatch should surface as
+    // an MCP tool error, never as a 500 from the Worker. The WASM tools cannot
+    // throw; these must not either, or clients see two different failure modes
+    // for the same endpoint.
+    try {
+        switch (name) {
+            case "qail_search":
+                return toolSearch(args ?? {});
+            case "qail_doc":
+                return toolDoc(args ?? {});
+            case "qail_syntax":
+                return toolSyntax(args ?? {});
+            case "qail_examples":
+                return toolExamples(args ?? {});
+            case "qail_map":
+                return toolMap(args ?? {});
+            default:
+                return toolError("Unknown knowledge tool: " + name);
+        }
+    } catch (err) {
+        return toolError("Knowledge tool " + name + " failed: " + err);
+    }
+}
+
+export function readKnowledgeResource(uri: string): string | null {
+    return RESOURCE_BODIES[uri] ?? null;
+}
+
+/**
+ * Action verbs whose parse failures must be taught from the verb's OWN
+ * constructs, not from whatever token the parser choked on.
+ *
+ * `add` is the load-bearing case. A naive INSERT/upsert — `add users values ...`
+ * or `add ... conflict (col) update ...` — chokes the parser on the `values`
+ * token, and `values` ALSO names the SET/UPDATE assignment clause. Tail-word
+ * matching therefore hands an INSERT author the UPDATE `values` grammar (and, via
+ * the examples, two SET queries), steering them the exact wrong way. Priming the
+ * candidate list with the insert/conflict constructs — ranked ahead of anything
+ * derived from the tail word — makes the INSERT/ADD grammar win instead.
+ */
+const ACTION_CONSTRUCTS: Record<string, string[]> = Object.assign(
+    Object.create(null) as Record<string, string[]>,
+    {
+        add: ["insert_values", "on_conflict", "conflict_update", "conflict"],
+    },
+);
+
+/**
+ * Curated verified examples for actions the generated corpus cannot cover.
+ *
+ * The verified-example corpus (docs/generated/verified-examples.json) holds only
+ * positional `add` forms without a `fields` list (`INSERT INTO users VALUES (1)`),
+ * which depend on the table's column order; before 3.0 even those transpiled to
+ * invalid SQL. An agent who fails an insert/upsert needs a form that names its
+ * columns, not SET/UPDATE examples — the wrong direction. These two forms WERE run
+ * through qail_transpile_query (postgres) and produce exactly the SQL shown; the
+ * conformance suite checks that on every deploy.
+ */
+const CURATED_EXAMPLES: Record<string, { input: string; sql: string }[]> = Object.assign(
+    Object.create(null) as Record<string, { input: string; sql: string }[]>,
+    {
+        add: [
+            {
+                input: 'add users fields name, email values "Alice", "alice@example.com"',
+                sql: "INSERT INTO users (name, email) VALUES ('Alice', 'alice@example.com')",
+            },
+            {
+                input:
+                    'add users fields name, email values "Alice", "alice@example.com" conflict (email) update name = "Alice"',
+                sql:
+                    "INSERT INTO users (name, email) VALUES ('Alice', 'alice@example.com') ON CONFLICT (email) DO UPDATE SET name = 'Alice'",
+            },
+        ],
+    },
+);
+
+/**
+ * Turn a raw WASM parse failure into a corpus-derived "how to fix" block, or
+ * null when there is nothing relevant to say.
+ *
+ * The four WASM query tools answer a bad snippet with the parser's own error
+ * ("Unexpected trailing content: '...'") and nothing else. A first-contact
+ * agent that has not already found qail_syntax / qail_examples cannot recover
+ * from that. This reconstructs the guidance those tools would have surfaced,

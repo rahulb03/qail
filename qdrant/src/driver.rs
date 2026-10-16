@@ -997,3 +997,114 @@ mod validation_tests {
         assert!(qdrant_ast_should_request_vectors(&cmd));
     }
 
+    #[test]
+    fn ast_projection_preserves_quoted_payload_vector_name() {
+        let mut cmd = Qail::search("embeddings").vector(vec![0.1, 0.2]);
+        cmd.columns = vec![Expr::Named("\"embeddings.vector\"".to_string())];
+
+        assert!(!qdrant_ast_should_request_vectors(&cmd));
+    }
+
+    #[test]
+    fn rejects_non_finite_filter_values() {
+        let conditions = vec![Condition {
+            left: Expr::Named("score".to_string()),
+            op: Operator::Gt,
+            value: Value::Float(f64::NAN),
+            is_array_unnest: false,
+        }];
+
+        assert_encode_error(
+            validate_conditions_finite(&conditions, "filter condition"),
+            "non-finite float",
+        );
+    }
+
+    #[test]
+    fn rejects_non_finite_grouped_filter_values() {
+        let groups = vec![vec![Condition {
+            left: Expr::Named("score".to_string()),
+            op: Operator::Gt,
+            value: Value::Float(f64::INFINITY),
+            is_array_unnest: false,
+        }]];
+
+        assert_encode_error(
+            validate_condition_groups_finite(&groups, "filter condition"),
+            "non-finite float",
+        );
+    }
+
+    #[test]
+    fn rejects_non_finite_upsert_vectors_and_payloads() {
+        let mut payload = HashMap::new();
+        payload.insert("rank".to_string(), PayloadValue::Float(f64::INFINITY));
+
+        assert_encode_error(
+            validate_payload_finite(&payload, "payload update"),
+            "payload float",
+        );
+
+        let mut payload = HashMap::new();
+        payload.insert("  ".to_string(), PayloadValue::String("bad".to_string()));
+
+        assert_encode_error(
+            validate_payload_finite(&payload, "payload update"),
+            "payload field name",
+        );
+
+        let mut nested = HashMap::new();
+        nested.insert("".to_string(), PayloadValue::String("bad".to_string()));
+        let mut payload = HashMap::new();
+        payload.insert("metadata".to_string(), PayloadValue::Object(nested));
+
+        assert_encode_error(
+            validate_payload_finite(&payload, "payload update"),
+            "payload field name",
+        );
+
+        assert_encode_error(validate_points_finite(&[]), "point list");
+
+        let point = Point {
+            id: crate::PointId::Uuid(" ".to_string()),
+            vector: vec![1.0, 2.0],
+            payload: HashMap::new(),
+        };
+
+        assert_encode_error(validate_points_finite(&[point]), "point id");
+
+        let point = Point {
+            id: "p1".into(),
+            vector: vec![1.0, f32::NEG_INFINITY],
+            payload: HashMap::new(),
+        };
+
+        assert_encode_error(validate_points_finite(&[point]), "non-finite vector value");
+
+        let point = Point {
+            id: "p2".into(),
+            vector: Vec::new(),
+            payload: HashMap::new(),
+        };
+
+        assert_encode_error(validate_points_finite(&[point]), "must not be empty");
+    }
+
+    #[test]
+    fn rejects_zero_vector_size_for_collection_create() {
+        assert_encode_error(validate_vector_size(0), "greater than zero");
+        validate_vector_size(1).expect("positive vector sizes should pass");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_grpc_driver_struct() {
+        // Verify struct is constructible
+        let buffer = BytesMut::with_capacity(1024);
+        assert!(buffer.capacity() >= 1024);
+    }
+}

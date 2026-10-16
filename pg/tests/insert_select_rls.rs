@@ -518,3 +518,107 @@ async fn insert_select_scope_live_rejects_mutation_without_writes() -> PgResult<
         accepted.is_empty(),
         "scope mutations executed: {accepted:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires QAIL_TEST_DB_URL; synthetic TEMP tables only"]
+async fn insert_select_scope_live_isolates_preview_and_native() -> PgResult<()> {
+    setup();
+    let url = std::env::var("QAIL_TEST_DB_URL")
+        .unwrap_or_else(|_| "postgres://qail_lab:qail_lab@127.0.0.1:55432/qail_engine_lab".into());
+    let mut driver = PgDriver::connect_url(&url).await?;
+    driver
+        .execute_simple(&format!(
+            "CREATE TEMP TABLE {SOURCE} (id integer, tenant_id text, enabled boolean);
+         CREATE TEMP TABLE {TARGET} (id integer PRIMARY KEY, tenant_id text);
+         CREATE TEMP TABLE {OWNED} (id integer, tenant_id text, owner_id text);
+         CREATE TEMP TABLE {OWNER_SOURCE} (id integer, tenant_id text, owner_id text);
+         INSERT INTO {OWNER_SOURCE} VALUES (1, 'tenant-a', 'user-a'),
+         (2, 'tenant-a', 'user-b'), (3, 'tenant-b', 'user-a');
+         INSERT INTO {SOURCE} VALUES (1, 'tenant-a', true), (2, 'tenant-b', true),
+         (3, NULL, true), (4, 'tenant-a', false)"
+        ))
+        .await?;
+    for native in [false, true] {
+        for explicit in [false, true] {
+            driver.execute_simple(&format!("TRUNCATE {TARGET}")).await?;
+            let columns = if explicit {
+                vec!["id", "tenant_id"]
+            } else {
+                vec!["id"]
+            };
+            let cmd = insert(TARGET, &columns, &columns)
+                .returning(["id", "tenant_id"])
+                .with_rls(&RlsContext::tenant("tenant-a"))
+                .unwrap();
+            let rows = if native {
+                driver.fetch_all_uncached(&cmd).await?
+            } else {
+                driver.simple_query(&cmd.to_sql()).await?
+            };
+            let cells: Vec<_> = rows.iter().map(|r| (r.text(0), r.text(1))).collect();
+            println!("native={native} explicit={explicit}: {cells:?}");
+            assert_eq!(cells, vec![("1".into(), "tenant-a".into())]);
+        }
+        driver.execute_simple(&format!("TRUNCATE {TARGET}")).await?;
+        let mut forged = insert(TARGET, &["id", "tenant_id"], &["id", "tenant_id"]);
+        forged.source_query.as_mut().unwrap().columns[1] =
+            Expr::Literal(Value::String("tenant-b".into()));
+        let cmd = forged
+            .returning(["id", "tenant_id"])
+            .with_rls(&RlsContext::tenant("tenant-a"))
+            .unwrap();
+        let rows = if native {
+            driver.fetch_all_uncached(&cmd).await?
+        } else {
+            driver.simple_query(&cmd.to_sql()).await?
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text(1), "tenant-a");
+
+        driver.execute_simple(&format!("TRUNCATE {TARGET}")).await?;
+        let cmd = insert(TARGET, &["id"], &["id"])
+            .returning(["id", "tenant_id"])
+            .with_rls(&RlsContext::global())
+            .unwrap();
+        let rows = if native {
+            driver.fetch_all_uncached(&cmd).await?
+        } else {
+            driver.simple_query(&cmd.to_sql()).await?
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text(0), "3");
+        assert!(rows[0].columns[1].is_none());
+
+        driver.execute_simple(&format!("TRUNCATE {OWNED}")).await?;
+        let mut cmd = insert(
+            OWNED,
+            &["id", "tenant_id", "owner_id"],
+            &["id", "tenant_id", "id"],
+        );
+        cmd.source_query.as_mut().unwrap().columns[2] =
+            Expr::Literal(Value::String("user-b".into()));
+        let cmd = cmd
+            .returning(["id", "tenant_id", "owner_id"])
+            .with_rls(&RlsContext::tenant("tenant-a").with_user("user-a"))
+            .unwrap();
+        let rows = if native {
+            driver.fetch_all_uncached(&cmd).await?
+        } else {
+            driver.simple_query(&cmd.to_sql()).await?
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text(1), "tenant-a");
+        assert_eq!(rows[0].text(2), "user-a");
+        println!("native={native}: forged tenant/owner replaced; global NULL isolated");
+        driver.execute_simple(&format!("TRUNCATE {OWNED}")).await?;
+        let mut cmd = Qail::add(OWNED).columns(["id"]);
+        cmd.source_query = Some(Box::new(Qail::get(OWNER_SOURCE).columns(["id"])));
+        let cmd = cmd
+            .returning(["id", "tenant_id", "owner_id"])
+            .with_rls(&RlsContext::tenant("tenant-a").with_user("user-a"))
+            .unwrap();
+        let rows = if native {
+            driver.fetch_all_uncached(&cmd).await?
+        } else {

@@ -465,3 +465,120 @@ UPDATE orders SET status = $1 WHERE id = $2;
 
         let orders = refs
             .iter()
+            .find(|reference| reference.table == "orders")
+            .expect("orders reference");
+        assert_eq!(orders.line, 3);
+        assert_eq!(orders.columns, vec!["status", "id"]);
+    }
+
+    #[test]
+    fn test_sql_file_scan_ignores_comments_and_dollar_quoted_semicolons() {
+        let scanner = CodebaseScanner::new();
+        let tmp_name = format!(
+            "qail_scanner_sql_comments_dollar_{}_{}.sql",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(tmp_name);
+
+        let source = r#"
+-- SELECT id FROM ghosts;
+SELECT id FROM users WHERE note = $$fake; sql;$$;
+/* SELECT id FROM block_users; */
+SELECT total FROM orders WHERE status = 'paid';
+"#;
+
+        std::fs::write(&path, source).expect("write temp sql file");
+        let refs = scanner.scan(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(refs.len(), 2, "{refs:?}");
+
+        let users = refs
+            .iter()
+            .find(|reference| reference.table == "users")
+            .expect("users reference");
+        assert_eq!(users.columns, vec!["id", "note"]);
+
+        let orders = refs
+            .iter()
+            .find(|reference| reference.table == "orders")
+            .expect("orders reference");
+        assert_eq!(orders.columns, vec!["total", "status"]);
+    }
+
+    #[test]
+    fn test_non_rust_scan_tracks_multiple_sql_statements_in_one_literal() {
+        let scanner = CodebaseScanner::new();
+        let tmp_name = format!(
+            "qail_scanner_text_multi_sql_{}_{}.ts",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(tmp_name);
+
+        let source = r#"
+            const sql = `
+                SELECT id FROM users WHERE active = true;
+                UPDATE orders SET status = $1 WHERE id = $2;
+            `;
+        "#;
+
+        std::fs::write(&path, source).expect("write temp text file");
+        let refs = scanner.scan(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(refs.len(), 2, "{refs:?}");
+        assert!(refs.iter().any(|reference| reference.table == "users"));
+        assert!(refs.iter().any(|reference| reference.table == "orders"));
+    }
+
+    #[test]
+    fn test_rust_scan_uses_semantic_sql_detection() {
+        let scanner = CodebaseScanner::new();
+        let tmp_name = format!(
+            "qail_scanner_rust_sql_{}_{}.rs",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(tmp_name);
+
+        let source = r#"
+            // SELECT id FROM comments_should_not_match
+            fn demo() {
+                let sql = "SELECT id, email FROM users WHERE active = true";
+                let _ = query(sql);
+            }
+        "#;
+
+        std::fs::write(&path, source).expect("write temp rust file");
+        let refs = scanner.scan(&path);
+        let _ = std::fs::remove_file(&path);
+
+        let raw_sql_refs = refs
+            .iter()
+            .filter(|r| r.query_type == QueryType::RawSql)
+            .collect::<Vec<_>>();
+
+        assert_eq!(raw_sql_refs.len(), 1, "{raw_sql_refs:?}");
+        assert_eq!(raw_sql_refs[0].table, "users");
+        assert_eq!(raw_sql_refs[0].columns, vec!["id", "email", "active"]);
+    }
+
+    #[test]
+    fn test_non_rust_scan_tracks_raw_sql_cte_base_table() {
+        let scanner = CodebaseScanner::new();
+        let tmp_name = format!(
+            "qail_scanner_text_cte_{}_{}.ts",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
