@@ -558,3 +558,115 @@ mod tests {
         let policy = RlsPolicy::create("unsafe_policy", "users")
             .for_all()
             .using(crate::ast::Expr::Named(
+                "tenant_id = current_setting('app.tenant')::uuid; DROP TABLE users; --".to_string(),
+            ))
+            .with_check(crate::ast::Expr::Named("note = 'semi;inside'".to_string()));
+
+        let sql = create_policy_sql(&policy);
+        assert_eq!(sql, "/* ERROR: Invalid policy expression */");
+
+        let nul_policy =
+            RlsPolicy::create("nul_policy", "users")
+                .for_all()
+                .using(crate::ast::Expr::Named(
+                    "tenant_id = current_setting('app.tenant')::uuid\0".to_string(),
+                ));
+        let sql = create_policy_sql(&nul_policy);
+        assert_eq!(sql, "/* ERROR: Invalid policy expression */");
+
+        let safe_policy = RlsPolicy::create("safe_policy", "users")
+            .for_all()
+            .with_check(crate::ast::Expr::Named("note = 'semi;inside'".to_string()));
+        let sql = create_policy_sql(&safe_policy);
+        assert!(sql.contains("WITH CHECK (note = 'semi;inside')"));
+    }
+
+    #[test]
+    fn test_create_policy_with_or() {
+        let expr = or(
+            tenant_check("tenant_id", "app.current_tenant_id", "uuid"),
+            session_bool_check("app.is_super_admin"),
+        );
+
+        let policy = RlsPolicy::create("tenant_or_admin", "orders")
+            .for_all()
+            .using(expr);
+
+        let sql = create_policy_sql(&policy);
+        assert!(sql.contains("OR"));
+        assert!(sql.contains("tenant_id"));
+        assert!(sql.contains("is_super_admin"));
+    }
+
+    #[test]
+    fn test_drop_policy() {
+        let sql = drop_policy_sql("orders_isolation", "orders");
+        assert!(sql.contains("DROP POLICY IF EXISTS"));
+        assert!(sql.contains("orders_isolation"));
+        assert!(sql.contains("orders"));
+    }
+
+    #[test]
+    fn test_alter_table_enable_rls() {
+        let alter = AlterTable::new("orders").enable_rls().force_rls();
+        let stmts = alter_table_sql(&alter);
+        assert_eq!(stmts.len(), 2);
+        assert!(stmts[0].contains("ENABLE ROW LEVEL SECURITY"));
+        assert!(stmts[0].contains("orders"));
+        assert!(stmts[1].contains("FORCE ROW LEVEL SECURITY"));
+    }
+
+    #[test]
+    fn test_alter_table_disable_rls() {
+        let alter = AlterTable::new("orders").disable_rls().no_force_rls();
+        let stmts = alter_table_sql(&alter);
+        assert_eq!(stmts.len(), 2);
+        assert!(stmts[0].contains("DISABLE ROW LEVEL SECURITY"));
+        assert!(stmts[1].contains("NO FORCE ROW LEVEL SECURITY"));
+    }
+
+    #[test]
+    fn test_alter_table_expression_fragments_reject_invalid_fragments() {
+        use crate::migrate::alter::TableConstraint;
+        use crate::migrate::schema::CheckExpr;
+        use crate::migrate::types::ColumnType;
+
+        let alter = AlterTable::new("events")
+            .set_default("score", "0; DROP TABLE events; --")
+            .set_type_using(
+                "score",
+                ColumnType::Text,
+                "score::text; DROP TABLE events; --",
+            )
+            .add_constraint(
+                "raw_check",
+                TableConstraint::Check(CheckExpr::Sql(
+                    "score > 0; DROP TABLE events; --".to_string(),
+                )),
+            )
+            .add_constraint(
+                "kind_check",
+                TableConstraint::Check(CheckExpr::In {
+                    column: "kind".to_string(),
+                    values: vec!["O'Brien".to_string()],
+                }),
+            )
+            .add_constraint(
+                "pattern_check",
+                TableConstraint::Check(CheckExpr::Regex {
+                    column: "kind".to_string(),
+                    pattern: "^[a-z']+$".to_string(),
+                }),
+            );
+
+        let stmts = alter_table_sql(&alter);
+        assert_eq!(stmts[0], "/* ERROR: Invalid default expression */");
+        assert_eq!(stmts[1], "/* ERROR: Invalid USING expression */");
+        assert_eq!(stmts[2], "/* ERROR: Invalid check expression */");
+        assert_eq!(
+            stmts[3],
+            "ALTER TABLE events ADD CONSTRAINT kind_check CHECK (kind IN ('O''Brien'))"
+        );
+        assert_eq!(
+            stmts[4],
+            "ALTER TABLE events ADD CONSTRAINT pattern_check CHECK (kind ~ '^[a-z'']+$')"

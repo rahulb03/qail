@@ -2101,3 +2101,213 @@ pub fn encode_merge(
     cmd: &Qail,
     buf: &mut BytesMut,
     params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    validate_dml_command(cmd, &cmd.columns)?;
+
+    let merge = cmd
+        .merge
+        .as_ref()
+        .ok_or(crate::protocol::EncodeError::InvalidAst(
+            "MERGE requires merge specification".to_string(),
+        ))?;
+    // Command-level INSERT flags have no single arm to apply to.
+    if cmd.default_values {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "MERGE ignores command DEFAULT VALUES; use when_not_matched_insert_default_values"
+                .to_string(),
+        ));
+    }
+    if cmd.overriding.is_some() {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "MERGE ignores command OVERRIDING; use when_not_matched_insert_overriding".to_string(),
+        ));
+    }
+    validate_merge_shape(merge)?;
+
+    encode_cte_prefix(cmd, buf, params)?;
+    buf.extend_from_slice(b"MERGE INTO ");
+    if cmd.only_table {
+        buf.extend_from_slice(b"ONLY ");
+    }
+    push_table_ref(buf, &cmd.table);
+    if let Some(alias) = &merge.target_alias {
+        buf.extend_from_slice(b" AS ");
+        push_identifier_ref(buf, alias, false);
+    }
+
+    buf.extend_from_slice(b" USING ");
+    encode_merge_source(&merge.source, buf, params)?;
+
+    buf.extend_from_slice(b" ON ");
+    encode_conditions(&merge.on, buf, params)?;
+
+    for clause in &merge.clauses {
+        buf.extend_from_slice(b" WHEN ");
+        match clause.match_kind {
+            MergeMatchKind::Matched => buf.extend_from_slice(b"MATCHED"),
+            MergeMatchKind::NotMatchedByTarget => buf.extend_from_slice(b"NOT MATCHED BY TARGET"),
+            MergeMatchKind::NotMatchedBySource => buf.extend_from_slice(b"NOT MATCHED BY SOURCE"),
+        }
+        if !clause.condition.is_empty() {
+            buf.extend_from_slice(b" AND ");
+            encode_conditions(&clause.condition, buf, params)?;
+        }
+        buf.extend_from_slice(b" THEN ");
+        encode_merge_action(&clause.action, buf, params)?;
+    }
+
+    encode_returning(cmd, buf, params)
+}
+
+fn validate_merge_shape(merge: &Merge) -> Result<(), crate::protocol::EncodeError> {
+    match &merge.source {
+        MergeSource::Table { name, .. } if name.trim().is_empty() => {
+            return Err(crate::protocol::EncodeError::InvalidAst(
+                "MERGE requires a USING source table or query".to_string(),
+            ));
+        }
+        MergeSource::Query { query, .. } => {
+            validate_merge_source_query(query)?;
+        }
+        _ => {}
+    }
+    if merge.on.is_empty() {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "MERGE requires at least one ON condition".to_string(),
+        ));
+    }
+    if merge.clauses.is_empty() {
+        return Err(crate::protocol::EncodeError::InvalidAst(
+            "MERGE requires at least one WHEN clause".to_string(),
+        ));
+    }
+
+    for clause in &merge.clauses {
+        match (&clause.match_kind, &clause.action) {
+            (MergeMatchKind::Matched, MergeAction::Insert { .. }) => {
+                return Err(crate::protocol::EncodeError::InvalidAst(
+                    "WHEN MATCHED cannot INSERT".to_string(),
+                ));
+            }
+            (MergeMatchKind::NotMatchedByTarget, MergeAction::Update { .. })
+            | (MergeMatchKind::NotMatchedByTarget, MergeAction::Delete) => {
+                return Err(crate::protocol::EncodeError::InvalidAst(
+                    "WHEN NOT MATCHED BY TARGET can only INSERT or DO NOTHING".to_string(),
+                ));
+            }
+            (MergeMatchKind::NotMatchedBySource, MergeAction::Insert { .. }) => {
+                return Err(crate::protocol::EncodeError::InvalidAst(
+                    "WHEN NOT MATCHED BY SOURCE cannot INSERT".to_string(),
+                ));
+            }
+            (_, MergeAction::Update { assignments }) if assignments.is_empty() => {
+                return Err(crate::protocol::EncodeError::InvalidAst(
+                    "MERGE UPDATE requires at least one assignment".to_string(),
+                ));
+            }
+            (_, MergeAction::Update { assignments }) => {
+                validate_merge_write_targets(
+                    assignments.iter().map(|(column, _)| column.as_str()),
+                    "UPDATE",
+                )?;
+            }
+            (
+                _,
+                MergeAction::Insert {
+                    columns,
+                    values,
+                    overriding,
+                    default_values: true,
+                },
+            ) if !columns.is_empty() || !values.is_empty() || overriding.is_some() => {
+                return Err(crate::protocol::EncodeError::InvalidAst(
+                    "MERGE INSERT DEFAULT VALUES cannot have columns, values, or OVERRIDING"
+                        .to_string(),
+                ));
+            }
+            (
+                _,
+                MergeAction::Insert {
+                    default_values: true,
+                    ..
+                },
+            ) => {}
+            (
+                _,
+                MergeAction::Insert {
+                    columns, values, ..
+                },
+            ) => {
+                if values.is_empty() {
+                    return Err(crate::protocol::EncodeError::InvalidAst(
+                        "MERGE INSERT requires at least one value".to_string(),
+                    ));
+                }
+                if !columns.is_empty() && columns.len() != values.len() {
+                    return Err(crate::protocol::EncodeError::InvalidAst(
+                        "MERGE INSERT column count must match value count".to_string(),
+                    ));
+                }
+                validate_merge_write_targets(columns.iter().map(String::as_str), "INSERT")?;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_merge_write_targets<'a>(
+    columns: impl Iterator<Item = &'a str>,
+    action: &str,
+) -> Result<(), crate::protocol::EncodeError> {
+    let mut seen = HashSet::new();
+    for column in columns {
+        validate_ident_atom(&format!("merge.{action}.column"), column)?;
+        if !seen.insert(column.to_ascii_lowercase()) {
+            return Err(crate::protocol::EncodeError::InvalidAst(format!(
+                "MERGE {action} target column is assigned more than once: {column}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_merge_source_query(query: &Qail) -> Result<(), crate::protocol::EncodeError> {
+    validate_read_only_select_query_with_message(
+        query,
+        "MERGE source query must be read-only SELECT",
+    )
+}
+
+fn encode_merge_source(
+    source: &MergeSource,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    match source {
+        MergeSource::Table { name, alias, only } => {
+            if *only {
+                buf.extend_from_slice(b"ONLY ");
+            }
+            push_table_ref(buf, name);
+            if let Some(alias) = alias {
+                buf.extend_from_slice(b" AS ");
+                push_identifier_ref(buf, alias, false);
+            }
+        }
+        MergeSource::Query { query, alias } => {
+            buf.extend_from_slice(b"(");
+            encode_select(query, buf, params)?;
+            buf.extend_from_slice(b")");
+            if let Some(alias) = alias {
+                buf.extend_from_slice(b" AS ");
+                push_identifier_ref(buf, alias, false);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_merge_action(
+    action: &MergeAction,
