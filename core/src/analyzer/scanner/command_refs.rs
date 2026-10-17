@@ -364,3 +364,125 @@ fn collect_expr_subquery_references(
             for arg in args {
                 collect_expr_subquery_references(path, line, arg, cte_aliases, refs);
             }
+        }
+        Expr::SpecialFunction { args, .. } => {
+            for (_, arg) in args {
+                collect_expr_subquery_references(path, line, arg, cte_aliases, refs);
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_expr_subquery_references(path, line, left, cte_aliases, refs);
+            collect_expr_subquery_references(path, line, right, cte_aliases, refs);
+        }
+        Expr::Literal(value) => {
+            collect_value_subquery_references(path, line, value, cte_aliases, refs)
+        }
+        Expr::RowConstructor { elements, .. } => {
+            for expr in elements {
+                collect_expr_subquery_references(path, line, expr, cte_aliases, refs);
+            }
+        }
+        Expr::Case {
+            when_clauses,
+            else_value,
+            ..
+        } => {
+            for (condition, value) in when_clauses {
+                collect_condition_subquery_references(path, line, condition, cte_aliases, refs);
+                collect_expr_subquery_references(path, line, value, cte_aliases, refs);
+            }
+            if let Some(value) = else_value {
+                collect_expr_subquery_references(path, line, value, cte_aliases, refs);
+            }
+        }
+        Expr::Window {
+            params,
+            filter,
+            order,
+            ..
+        } => {
+            for param in params {
+                collect_expr_subquery_references(path, line, param, cte_aliases, refs);
+            }
+            if let Some(conditions) = filter {
+                collect_conditions_subquery_references(path, line, conditions, cte_aliases, refs);
+            }
+            for cage in order {
+                collect_cage_subquery_references(path, line, cage, cte_aliases, refs);
+            }
+        }
+        Expr::Subquery { query, .. } | Expr::Exists { query, .. } => {
+            refs.extend(command_to_references_with_cte_aliases(
+                path,
+                line,
+                query,
+                cte_aliases,
+            ));
+        }
+        Expr::Star
+        | Expr::Named(_)
+        | Expr::Aliased { .. }
+        | Expr::JsonAccess { .. }
+        | Expr::Def { .. }
+        | Expr::Default => {}
+    }
+}
+
+fn collect_cage_subquery_references(
+    path: &Path,
+    line: usize,
+    cage: &Cage,
+    cte_aliases: &[String],
+    refs: &mut Vec<CodeReference>,
+) {
+    collect_conditions_subquery_references(path, line, &cage.conditions, cte_aliases, refs);
+}
+
+fn collect_conditions_subquery_references(
+    path: &Path,
+    line: usize,
+    conditions: &[Condition],
+    cte_aliases: &[String],
+    refs: &mut Vec<CodeReference>,
+) {
+    for condition in conditions {
+        collect_condition_subquery_references(path, line, condition, cte_aliases, refs);
+    }
+}
+
+fn collect_condition_subquery_references(
+    path: &Path,
+    line: usize,
+    condition: &Condition,
+    cte_aliases: &[String],
+    refs: &mut Vec<CodeReference>,
+) {
+    collect_expr_subquery_references(path, line, &condition.left, cte_aliases, refs);
+    collect_value_subquery_references(path, line, &condition.value, cte_aliases, refs);
+}
+
+fn collect_value_subquery_references(
+    path: &Path,
+    line: usize,
+    value: &Value,
+    cte_aliases: &[String],
+    refs: &mut Vec<CodeReference>,
+) {
+    match value {
+        Value::Array(values) => {
+            for value in values {
+                collect_value_subquery_references(path, line, value, cte_aliases, refs);
+            }
+        }
+        Value::Subquery(query) => refs.extend(command_to_references_with_cte_aliases(
+            path,
+            line,
+            query,
+            cte_aliases,
+        )),
+        Value::Expr(expr) => collect_expr_subquery_references(path, line, expr, cte_aliases, refs),
+        _ => {}
+    }
+}
+
+fn is_cte_alias(table: &str, cte_aliases: &[String]) -> bool {

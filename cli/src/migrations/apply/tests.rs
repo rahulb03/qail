@@ -950,3 +950,139 @@ function sum_one(v int) returns int language plpgsql $$ BEGIN RETURN v + 1; END;
         "#;
         let (tables, columns) = parse_drop_targets(sql);
         assert_eq!(tables, vec!["audit_logs".to_string()]);
+        assert_eq!(
+            columns,
+            vec![("users".to_string(), "old_email".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_parse_drop_targets_collects_multi_action_drops() {
+        let sql = r#"
+            ALTER TABLE IF EXISTS ONLY users
+                DROP COLUMN old_email,
+                DROP COLUMN IF EXISTS old_name;
+            DROP TABLE IF EXISTS audit_logs, old_events CASCADE;
+            DROP TABLE ONLY archived_events RESTRICT;
+        "#;
+        let (tables, columns) = parse_drop_targets(sql);
+        assert_eq!(
+            tables,
+            vec![
+                "audit_logs".to_string(),
+                "old_events".to_string(),
+                "archived_events".to_string()
+            ]
+        );
+        assert_eq!(
+            columns,
+            vec![
+                ("users".to_string(), "old_email".to_string()),
+                ("users".to_string(), "old_name".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_drop_targets_ignores_quoted_and_dollar_quoted_sql() {
+        let sql = r#"
+            SELECT 'marker; DROP TABLE fake_table';
+            CREATE FUNCTION cleanup_later() RETURNS void AS $$
+            BEGIN
+                PERFORM 1;
+                DROP TABLE audit_logs;
+                ALTER TABLE users DROP COLUMN old_email;
+            END;
+            $$ LANGUAGE plpgsql;
+            DROP TABLE real_drop;
+        "#;
+        let (tables, columns) = parse_drop_targets(sql);
+        assert_eq!(tables, vec!["real_drop".to_string()]);
+        assert!(columns.is_empty());
+    }
+
+    #[test]
+    fn test_contract_safety_matches_schema_qualified_qail_refs() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "qail_contract_schema_ref_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&root).expect("create temp codebase dir");
+        fs::write(
+            root.join("app.ts"),
+            r#"const q = "get app.users fields old_email";"#,
+        )
+        .expect("write code reference");
+
+        let err = enforce_contract_safety(
+            "contract_drop_email",
+            "ALTER TABLE app.users DROP COLUMN old_email;",
+            Some(root.to_str().expect("temp path utf8")),
+            false,
+        )
+        .expect_err("schema-qualified QAIL refs should block contract drop");
+
+        let _ = fs::remove_dir_all(&root);
+        let msg = err.to_string();
+        assert!(msg.contains("old_email"), "got: {msg}");
+        assert!(msg.contains("app.users"), "got: {msg}");
+    }
+
+    #[test]
+    fn test_parse_backfill_spec_directives() {
+        let content = r#"
+-- @backfill.table: users
+-- @backfill.pk: id
+-- @backfill.set: name_ci = lower(name)
+-- @backfill.where: name_ci IS NULL
+-- @backfill.chunk_size: 2048
+"#;
+        let spec = parse_backfill_spec(content, 5000)
+            .expect("spec parse should work")
+            .expect("spec should exist");
+        assert_eq!(spec.table, "users");
+        assert_eq!(spec.pk_column, "id");
+        assert_eq!(spec.set_column, "name_ci");
+        assert_eq!(spec.source_column, "name");
+        assert!(matches!(spec.transform, BackfillTransform::Lower));
+        assert_eq!(spec.chunk_size, 2048);
+        assert_eq!(spec.where_null_column.as_deref(), Some("name_ci"));
+    }
+
+    #[test]
+    fn test_parse_backfill_spec_nested_set_transform() {
+        let content = r#"
+-- @backfill.table: users
+-- @backfill.pk: id
+-- @backfill.set: name_ci = trim(lower(name))
+"#;
+        let spec = parse_backfill_spec(content, 5000)
+            .expect("spec parse should work")
+            .expect("spec should exist");
+        assert_eq!(spec.source_column, "name");
+        assert!(matches!(
+            spec.transform,
+            BackfillTransform::Pipeline(ref ops)
+                if ops
+                    == &vec![BackfillTransformOp::Lower, BackfillTransformOp::Trim]
+        ));
+    }
+
+    #[test]
+    fn test_parse_backfill_spec_structured_transform_pipeline() {
+        let content = r#"
+-- @backfill.table: users
+-- @backfill.pk: id
+-- @backfill.set_column: name_ci
+-- @backfill.set_source: name
+-- @backfill.set_transform: lower|trim
+"#;
+        let spec = parse_backfill_spec(content, 5000)
+            .expect("spec parse should work")
+            .expect("spec should exist");
+        assert_eq!(spec.source_column, "name");

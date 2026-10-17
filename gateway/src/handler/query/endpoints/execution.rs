@@ -289,3 +289,100 @@ pub(super) async fn execute_qail_cmd(
                 .set_for_tables(&cache_key, &cache_table_refs, json);
             tracing::debug!("Cache STORE for table '{}' ({} rows)", table, count);
         }
+    } else if !is_read_only {
+        for cache_table in cache_tables_for_qail(&cmd) {
+            state.cache.invalidate_table(&cache_table);
+            tracing::debug!("Cache INVALIDATED for table '{}' (mutation)", cache_table);
+        }
+    }
+
+    Ok(Json(response))
+}
+
+fn command_is_read_only_for_release(cmd: &qail_core::ast::Qail) -> bool {
+    qail_command_is_read_only(cmd)
+}
+
+fn command_is_cacheable_query(cmd: &qail_core::ast::Qail) -> bool {
+    matches!(cmd.action, Action::Get)
+        && command_is_read_only_for_release(cmd)
+        && !qail_command_takes_row_locks(cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{command_is_cacheable_query, command_is_read_only_for_release};
+    use crate::handler::query::{cache_tables_for_qail, query_complexity};
+    use qail_core::ast::{
+        CTEDef, Cage, CageKind, Condition, Expr, LogicalOp, Operator, Qail, SetOp, Value,
+    };
+
+    #[test]
+    fn cache_tables_include_cte_body_not_alias() {
+        let cmd = Qail::get("recent").with("recent", Qail::get("orders"));
+
+        assert_eq!(cache_tables_for_qail(&cmd), vec!["orders"]);
+    }
+
+    #[test]
+    fn cache_tables_include_from_subquery_body_not_alias() {
+        let cmd = Qail::get("o").from_source(qail_core::ast::FromSource::subquery(
+            Qail::get("orders").columns(["id"]),
+            "o",
+        ));
+
+        assert_eq!(cache_tables_for_qail(&cmd), vec!["orders"]);
+        assert_eq!(query_complexity(&cmd).0, 1, "the FROM subquery adds depth");
+        assert!(command_is_cacheable_query(&cmd));
+
+        let writing = Qail::get("o").from_source(qail_core::ast::FromSource::subquery(
+            Qail::del("orders"),
+            "o",
+        ));
+        assert!(!command_is_read_only_for_release(&writing));
+    }
+
+    #[test]
+    fn cache_tables_include_set_op_dependencies() {
+        let mut cmd = Qail::get("orders");
+        cmd.set_ops
+            .push((SetOp::UnionAll, Box::new(Qail::get("archived_orders"))));
+
+        assert_eq!(
+            cache_tables_for_qail(&cmd),
+            vec!["orders", "archived_orders"]
+        );
+    }
+
+    #[test]
+    fn cache_tables_include_expression_subquery_dependencies() {
+        let mut cmd = Qail::get("orders");
+        cmd.columns.push(Expr::Subquery {
+            query: Box::new(Qail::get("profiles")),
+            alias: Some("profile_count".to_string()),
+        });
+        cmd.cages.push(Cage {
+            kind: CageKind::Filter,
+            conditions: vec![Condition {
+                left: Expr::Named("customer_id".to_string()),
+                op: Operator::Exists,
+                value: Value::Subquery(Box::new(Qail::get("invoices"))),
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::And,
+        });
+
+        assert_eq!(
+            cache_tables_for_qail(&cmd),
+            vec!["orders", "profiles", "invoices"]
+        );
+        assert_eq!(
+            query_complexity(&cmd),
+            (2, 1, 0),
+            "expression subqueries must count toward complexity limits"
+        );
+    }
+
+    #[test]
+    fn nested_mutating_cte_is_not_read_only_or_cacheable() {
+        let cmd = Qail::get("audit_view").with("audit_view", Qail::add("audit_log"));

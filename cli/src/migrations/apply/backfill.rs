@@ -570,3 +570,117 @@ pub(super) async fn run_chunked_backfill(
             )
             .dimmed()
         );
+        return Ok(BackfillRun {
+            resumed: false,
+            rows_updated,
+            chunks: 0,
+        });
+    }
+
+    let resumed = match pk_kind {
+        BackfillPkKind::Integer => last_pk_int > 0 || rows_updated > 0,
+        BackfillPkKind::TextComparable => {
+            last_pk_text.as_ref().is_some_and(|v| !v.is_empty()) || rows_updated > 0
+        }
+    };
+    if resumed {
+        let cursor = match pk_kind {
+            BackfillPkKind::Integer => last_pk_int.to_string(),
+            BackfillPkKind::TextComparable => {
+                last_pk_text.clone().unwrap_or_else(|| "<none>".into())
+            }
+        };
+        println!(
+            "{}",
+            format!(
+                "↳ resuming checkpoint from last_pk={} rows_done={}",
+                cursor, rows_updated
+            )
+            .dimmed()
+        );
+    }
+
+    let set_expr = build_set_expr(spec);
+
+    let mut chunks = 0i64;
+    loop {
+        let mut batch_cmd = Qail::get(spec.table.as_str())
+            .column(spec.pk_column.as_str())
+            .order_asc(spec.pk_column.as_str())
+            .limit(spec.chunk_size as i64);
+        match pk_kind {
+            BackfillPkKind::Integer => {
+                batch_cmd = batch_cmd.gt(spec.pk_column.as_str(), last_pk_int);
+            }
+            BackfillPkKind::TextComparable => {
+                if let Some(cursor) = &last_pk_text {
+                    batch_cmd = batch_cmd.gt(spec.pk_column.as_str(), cursor.as_str());
+                }
+            }
+        }
+
+        if let Some(where_null_col) = &spec.where_null_column {
+            batch_cmd = batch_cmd.is_null(where_null_col.as_str());
+        }
+
+        let batch_rows = pg
+            .fetch_all(&batch_cmd)
+            .await
+            .map_err(|e| anyhow!("Chunked backfill execution failed: {}", e))?;
+        if batch_rows.is_empty() {
+            break;
+        }
+
+        let mut batch_ids_int = Vec::<i64>::new();
+        let mut batch_ids_text = Vec::<String>::new();
+        match pk_kind {
+            BackfillPkKind::Integer => {
+                batch_ids_int.reserve(batch_rows.len());
+                for row in &batch_rows {
+                    if let Some(pk) = row.get_i64(0) {
+                        batch_ids_int.push(pk);
+                    }
+                }
+                if batch_ids_int.is_empty() {
+                    bail!(
+                        "Chunked backfill could not extract integer PK values for '{}.{}'",
+                        spec.table,
+                        spec.pk_column
+                    );
+                }
+            }
+            BackfillPkKind::TextComparable => {
+                batch_ids_text.reserve(batch_rows.len());
+                for row in &batch_rows {
+                    if let Some(pk) = row.get_string(0) {
+                        batch_ids_text.push(pk);
+                    }
+                }
+                if batch_ids_text.is_empty() {
+                    bail!(
+                        "Chunked backfill could not extract text/uuid PK values for '{}.{}'",
+                        spec.table,
+                        spec.pk_column
+                    );
+                }
+            }
+        }
+
+        let next_pk_int = batch_ids_int.last().copied().unwrap_or(last_pk_int);
+        let next_pk_text = batch_ids_text.last().cloned().or(last_pk_text.clone());
+
+        let mut update_cmd =
+            Qail::set(spec.table.as_str()).set_value(spec.set_column.as_str(), set_expr.clone());
+        update_cmd = match pk_kind {
+            BackfillPkKind::Integer => update_cmd.in_vals(spec.pk_column.as_str(), batch_ids_int),
+            BackfillPkKind::TextComparable => {
+                update_cmd.in_vals(spec.pk_column.as_str(), batch_ids_text)
+            }
+        };
+        if let Some(where_null_col) = &spec.where_null_column {
+            update_cmd = update_cmd.is_null(where_null_col.as_str());
+        }
+        update_cmd = update_cmd.returning([spec.pk_column.as_str()]);
+
+        pg.begin()
+            .await

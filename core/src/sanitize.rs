@@ -685,3 +685,118 @@ pub fn validate_ast(cmd: &Qail) -> Result<(), SanitizeError> {
             validate_ast(rq)?;
         }
         if let Some(search) = &cte.search {
+            for col in &search.by {
+                check_ident("cte.search.by", col)?;
+            }
+            check_ident("cte.search.set", &search.set_column)?;
+        }
+        if let Some(cycle) = &cte.cycle {
+            for col in &cycle.columns {
+                check_ident("cte.cycle.column", col)?;
+            }
+            check_ident("cte.cycle.set", &cycle.set_column)?;
+            check_ident("cte.cycle.using", &cycle.using_column)?;
+        }
+    }
+
+    // ── Row lock OF names ────────────────────────────────────────────
+    for name in &cmd.lock_of {
+        check_ident("lock_of", name)?;
+    }
+
+    // ── DISTINCT ON ──────────────────────────────────────────────────
+    for expr in &cmd.distinct_on {
+        check_expr("distinct_on", expr)?;
+    }
+
+    // ── RETURNING ────────────────────────────────────────────────────
+    if let Some(ref cols) = cmd.returning {
+        for col in cols {
+            check_expr("returning", col)?;
+        }
+    }
+    if let Some(aliases) = &cmd.returning_aliases {
+        for alias in [&aliases.before, &aliases.after].into_iter().flatten() {
+            check_ident("returning_aliases", alias)?;
+        }
+    }
+
+    // ── ON CONFLICT ──────────────────────────────────────────────────
+    for condition in &cmd.conflict_update_scope {
+        check_expr("conflict_update_scope.left", &condition.left)?;
+        check_value("conflict_update_scope.value", &condition.value)?;
+    }
+    if let Some(ref oc) = cmd.on_conflict {
+        for col in &oc.columns {
+            check_ident("on_conflict.column", col)?;
+        }
+        if let Some(ref constraint) = oc.constraint {
+            check_ident("on_conflict.constraint", constraint)?;
+        }
+        if let ConflictAction::DoUpdate { assignments } = &oc.action {
+            for (col, expr) in assignments {
+                check_ident("on_conflict.assignment.column", col)?;
+                check_expr("on_conflict.assignment.expr", expr)?;
+            }
+        }
+        for cond in &oc.where_conditions {
+            check_expr("on_conflict.where.left", &cond.left)?;
+            check_value("on_conflict.where.value", &cond.value)?;
+        }
+    }
+
+    // ── MERGE ────────────────────────────────────────────────────────
+    if let Some(ref merge) = cmd.merge {
+        if let Some(alias) = &merge.target_alias {
+            check_ident("merge.target_alias", alias)?;
+        }
+        match &merge.source {
+            MergeSource::Table { name, alias, .. } => {
+                if let Some(alias) = alias {
+                    check_ident("merge.source.table", name)?;
+                    check_ident("merge.source.alias", alias)?;
+                } else {
+                    check_table_ref("merge.source.table", name)?;
+                }
+            }
+            MergeSource::Query { query, alias } => {
+                validate_ast(query)?;
+                if let Some(alias) = alias {
+                    check_ident("merge.source.alias", alias)?;
+                }
+            }
+        }
+        for cond in &merge.on {
+            check_expr("merge.on.left", &cond.left)?;
+            check_value("merge.on.value", &cond.value)?;
+        }
+        for clause in &merge.clauses {
+            for cond in &clause.condition {
+                check_expr("merge.clause.condition.left", &cond.left)?;
+                check_value("merge.clause.condition.value", &cond.value)?;
+            }
+            match &clause.action {
+                MergeAction::Update { assignments } => {
+                    for (col, expr) in assignments {
+                        check_ident("merge.update.column", col)?;
+                        check_expr("merge.update.expr", expr)?;
+                    }
+                }
+                MergeAction::Insert {
+                    columns, values, ..
+                } => {
+                    for col in columns {
+                        check_ident("merge.insert.column", col)?;
+                    }
+                    for expr in values {
+                        check_expr("merge.insert.expr", expr)?;
+                    }
+                }
+                MergeAction::Delete | MergeAction::DoNothing => {}
+            }
+        }
+    }
+
+    // ── FROM / USING tables ──────────────────────────────────────────
+    for t in &cmd.from_tables {
+        check_table_ref("from_tables", t)?;
