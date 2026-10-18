@@ -3140,3 +3140,395 @@ pub fn schema_to_commands(schema: &Schema) -> Vec<crate::ast::Qail> {
                 if col.nullable {
                     constraints.push(Constraint::Nullable);
                 }
+                if col.unique {
+                    constraints.push(Constraint::Unique);
+                }
+                if let Some(def) = &col.default {
+                    constraints.push(Constraint::Default(def.clone()));
+                }
+                // NOT VALID is ignored inside CREATE TABLE, so those foreign
+                // keys and stateful checks are added by ALTER TABLE below.
+                if let Some(ref fk) = col.foreign_key
+                    && !fk.options.not_valid
+                {
+                    constraints.push(Constraint::References(foreign_key_to_sql(fk)));
+                }
+                for check in col.checks().filter(|check| !check.has_state()) {
+                    let check_sql = check_expr_to_sql(&check.expr);
+                    if let Some(name) = &check.name {
+                        constraints.push(Constraint::Check(vec![format!(
+                            "CONSTRAINT {} CHECK ({})",
+                            name, check_sql
+                        )]));
+                    } else {
+                        constraints.push(Constraint::Check(vec![check_sql]));
+                    }
+                }
+                if let Some(generated) = &col.generated {
+                    constraints.push(generated_column_constraint(
+                        generated,
+                        &col.identity_options,
+                    ));
+                }
+                if let Some(collation) = &col.collation {
+                    constraints.push(Constraint::Collate(collation.clone()));
+                }
+
+                Expr::Def {
+                    name: col.name.clone(),
+                    data_type: col.data_type.to_pg_type(),
+                    constraints,
+                }
+            })
+            .collect();
+
+        cmds.push(Qail {
+            action: Action::Make,
+            table: table.name.clone(),
+            columns,
+            table_constraints: table
+                .temporal_keys
+                .iter()
+                .map(TemporalKey::to_table_constraint)
+                .collect(),
+            ..Default::default()
+        });
+
+        if table.enable_rls {
+            cmds.push(Qail {
+                action: Action::AlterEnableRls,
+                table: table.name.clone(),
+                ..Default::default()
+            });
+        }
+        if table.force_rls {
+            cmds.push(Qail {
+                action: Action::AlterForceRls,
+                table: table.name.clone(),
+                ..Default::default()
+            });
+        }
+    }
+
+    // Add indexes using IndexDef like diff.rs
+    for idx in &schema.indexes {
+        cmds.push(Qail {
+            action: Action::Index,
+            table: String::new(),
+            index_def: Some(Box::new(IndexDef {
+                name: idx.name.clone(),
+                table: idx.table.clone(),
+                columns: if !idx.expressions.is_empty() {
+                    idx.expressions.clone()
+                } else {
+                    idx.columns.clone()
+                },
+                unique: idx.unique,
+                index_type: Some(index_method_str(&idx.method).to_string()),
+                include: idx.include.clone(),
+                concurrently: idx.concurrently,
+                where_clause: idx.where_clause.as_ref().map(check_expr_to_sql),
+                nulls_not_distinct: idx.nulls_not_distinct,
+                storage_params: idx.storage_params.clone(),
+            })),
+            ..Default::default()
+        });
+    }
+
+    let mut fk_table_names: Vec<&String> = schema
+        .tables
+        .iter()
+        .filter(|(_, table)| !table.multi_column_fks.is_empty())
+        .map(|(name, _)| name)
+        .collect();
+    fk_table_names.sort();
+    for table_name in fk_table_names {
+        let table = &schema.tables[table_name];
+        for fk in &table.multi_column_fks {
+            cmds.push(multi_column_fk_to_alter_command(&table.name, fk));
+        }
+    }
+
+    let mut table_names: Vec<&String> = schema.tables.keys().collect();
+    table_names.sort();
+    for table_name in table_names {
+        let table = &schema.tables[table_name];
+        let constraints = table_alter_constraints(table);
+        if !constraints.is_empty() {
+            cmds.push(crate::ast::Qail {
+                action: crate::ast::Action::Alter,
+                table: table.name.clone(),
+                table_constraints: constraints,
+                ..Default::default()
+            });
+        }
+    }
+
+    cmds
+}
+
+/// Constraints that must be added after CREATE TABLE: NOT VALID foreign keys,
+/// CHECKs carrying NOT VALID / NOT ENFORCED, and EXCLUDE constraints.
+pub(crate) fn table_alter_constraints(table: &Table) -> Vec<crate::ast::TableConstraint> {
+    let mut out = Vec::new();
+    for col in &table.columns {
+        if let Some(fk) = &col.foreign_key
+            && fk.options.not_valid
+        {
+            out.push(crate::ast::TableConstraint::ForeignKey {
+                name: None,
+                columns: vec![col.name.clone()],
+                ref_table: fk.table.clone(),
+                ref_columns: vec![fk.column.clone()],
+                // A column-level reference has no PERIOD part.
+                period: false,
+                on_delete: (fk.on_delete != FkAction::NoAction)
+                    .then(|| fk_action_to_sql(&fk.on_delete).to_string()),
+                on_update: (fk.on_update != FkAction::NoAction)
+                    .then(|| fk_action_to_sql(&fk.on_update).to_string()),
+                deferrable: deferrable_to_sql(&fk.deferrable).map(str::to_string),
+                options: fk.options.clone(),
+            });
+        }
+        for check in col.checks().filter(|check| check.has_state()) {
+            out.push(crate::ast::TableConstraint::Check {
+                name: check.name.clone(),
+                expr: check_expr_to_sql(&check.expr),
+                not_valid: check.not_valid,
+                not_enforced: check.not_enforced,
+            });
+        }
+    }
+    for exclusion in &table.exclusions {
+        out.push(crate::ast::TableConstraint::Exclude {
+            name: exclusion.name.clone(),
+            definition: exclusion.definition.clone(),
+        });
+    }
+    out
+}
+
+/// AST generation constraint for a column. Plain identity keeps the
+/// `Stored("identity")` spelling so commands without options render unchanged.
+pub(crate) fn generated_column_constraint(
+    generated: &Generated,
+    identity_options: &crate::ast::IdentityOptions,
+) -> crate::ast::Constraint {
+    use crate::ast::{ColumnGeneration, Constraint};
+    match generated {
+        Generated::AlwaysStored(expr) => {
+            Constraint::Generated(ColumnGeneration::Stored(expr.clone()))
+        }
+        Generated::AlwaysVirtual(expr) => {
+            Constraint::Generated(ColumnGeneration::Virtual(expr.clone()))
+        }
+        Generated::AlwaysIdentity | Generated::ByDefaultIdentity
+            if !identity_options.is_empty() =>
+        {
+            Constraint::Generated(ColumnGeneration::Identity {
+                by_default: matches!(generated, Generated::ByDefaultIdentity),
+                options: identity_options.clone(),
+            })
+        }
+        Generated::AlwaysIdentity => {
+            Constraint::Generated(ColumnGeneration::Stored("identity".to_string()))
+        }
+        Generated::ByDefaultIdentity => {
+            Constraint::Generated(ColumnGeneration::Stored("identity_by_default".to_string()))
+        }
+    }
+}
+
+pub(super) fn multi_column_fk_to_table_constraint(
+    fk: &MultiColumnForeignKey,
+) -> crate::ast::TableConstraint {
+    crate::ast::TableConstraint::ForeignKey {
+        name: fk.name.clone(),
+        columns: fk.columns.clone(),
+        ref_table: fk.ref_table.clone(),
+        ref_columns: fk.ref_columns.clone(),
+        period: fk.period,
+        on_delete: (fk.on_delete != FkAction::NoAction)
+            .then(|| fk_action_to_sql(&fk.on_delete).to_string()),
+        on_update: (fk.on_update != FkAction::NoAction)
+            .then(|| fk_action_to_sql(&fk.on_update).to_string()),
+        deferrable: deferrable_to_sql(&fk.deferrable).map(str::to_string),
+        options: fk.options.clone(),
+    }
+}
+
+pub(super) fn multi_column_fk_to_alter_command(
+    table_name: &str,
+    fk: &MultiColumnForeignKey,
+) -> crate::ast::Qail {
+    crate::ast::Qail {
+        action: crate::ast::Action::Alter,
+        table: table_name.to_string(),
+        table_constraints: vec![multi_column_fk_to_table_constraint(fk)],
+        ..Default::default()
+    }
+}
+
+fn fk_action_to_sql(action: &FkAction) -> &'static str {
+    match action {
+        FkAction::NoAction => "NO ACTION",
+        FkAction::Cascade => "CASCADE",
+        FkAction::SetNull => "SET NULL",
+        FkAction::SetDefault => "SET DEFAULT",
+        FkAction::Restrict => "RESTRICT",
+    }
+}
+
+fn deferrable_to_sql(deferrable: &Deferrable) -> Option<&'static str> {
+    match deferrable {
+        Deferrable::NotDeferrable => None,
+        Deferrable::Deferrable => Some("DEFERRABLE"),
+        Deferrable::InitiallyDeferred => Some("DEFERRABLE INITIALLY DEFERRED"),
+        Deferrable::InitiallyImmediate => Some("DEFERRABLE INITIALLY IMMEDIATE"),
+    }
+}
+
+/// Inline `REFERENCES` target. NOT VALID is not rendered: PostgreSQL ignores it
+/// inside CREATE TABLE, so callers add such keys with ALTER TABLE instead.
+pub(crate) fn foreign_key_to_sql(fk: &ForeignKey) -> String {
+    let mut target = format!("{}({})", fk.table, fk.column);
+    if fk.options.match_full {
+        target.push_str(" MATCH FULL");
+    }
+    if fk.on_delete != FkAction::NoAction {
+        target.push_str(" ON DELETE ");
+        target.push_str(fk_action_to_sql(&fk.on_delete));
+        if !fk.options.on_delete_columns.is_empty() {
+            target.push_str(&format!(" ({})", fk.options.on_delete_columns.join(", ")));
+        }
+    }
+    if fk.on_update != FkAction::NoAction {
+        target.push_str(" ON UPDATE ");
+        target.push_str(fk_action_to_sql(&fk.on_update));
+    }
+    if let Some(def) = deferrable_to_sql(&fk.deferrable) {
+        target.push(' ');
+        target.push_str(def);
+    }
+    if fk.options.not_enforced {
+        target.push_str(" NOT ENFORCED");
+    }
+    target
+}
+
+pub(crate) fn check_expr_to_sql(expr: &CheckExpr) -> String {
+    match expr {
+        CheckExpr::GreaterThan { column, value } => format!("{column} > {value}"),
+        CheckExpr::GreaterOrEqual { column, value } => format!("{column} >= {value}"),
+        CheckExpr::LessThan { column, value } => format!("{column} < {value}"),
+        CheckExpr::LessOrEqual { column, value } => format!("{column} <= {value}"),
+        CheckExpr::Between { column, low, high } => format!("{column} BETWEEN {low} AND {high}"),
+        CheckExpr::In { column, values } => {
+            if values.len() == 1 && looks_like_raw_check_expr(&values[0]) {
+                return values[0].clone();
+            }
+            let quoted = values
+                .iter()
+                .map(|v| format!("'{}'", v.replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{column} IN ({quoted})")
+        }
+        CheckExpr::InIntegers { column, values } => format!(
+            "{column} IN ({})",
+            values
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        CheckExpr::CompareColumns {
+            left_column,
+            op,
+            right_column,
+        } => format!("{left_column} {} {right_column}", op.as_sql_str()),
+        CheckExpr::TextCompare { column, op, value } => {
+            format!(
+                "{column} {} {}",
+                op.as_sql_str(),
+                format_sql_text_literal(value)
+            )
+        }
+        CheckExpr::CompareColumnToCoalesce {
+            left_column,
+            op,
+            coalesce_column,
+            fallback,
+            fallback_cast,
+        } => format!(
+            "{left_column} {} COALESCE({coalesce_column}, {})",
+            op.as_sql_str(),
+            format_sql_text_literal_with_cast(fallback, fallback_cast)
+        ),
+        CheckExpr::LowerTrimEquals { column } => format!("{column} = lower(btrim({column}))"),
+        CheckExpr::Regex { column, pattern } => {
+            format!("{column} ~ {}", format_sql_text_literal(pattern))
+        }
+        CheckExpr::MaxLength { column, max } => format!("char_length({column}) <= {max}"),
+        CheckExpr::MinLength { column, min } => format!("char_length({column}) >= {min}"),
+        CheckExpr::NotNull { column } => format!("{column} IS NOT NULL"),
+        CheckExpr::And(left, right) => {
+            format!(
+                "({}) AND ({})",
+                check_expr_to_sql(left),
+                check_expr_to_sql(right)
+            )
+        }
+        CheckExpr::Or(left, right) => {
+            format!(
+                "({}) OR ({})",
+                check_expr_to_sql(left),
+                check_expr_to_sql(right)
+            )
+        }
+        CheckExpr::Not(inner) => format!("NOT ({})", check_expr_to_sql(inner)),
+        CheckExpr::Sql(sql) => sql.clone(),
+    }
+}
+
+fn looks_like_raw_check_expr(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | '=' | '!' | '(' | ')' | ':'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_schema_builder() {
+        let mut schema = Schema::new();
+
+        let users = Table::new("users")
+            .column(Column::new("id", ColumnType::Serial).primary_key())
+            .column(Column::new("name", ColumnType::Text).not_null())
+            .column(Column::new("email", ColumnType::Text).unique());
+
+        schema.add_table(users);
+        schema.add_index(Index::new("idx_users_email", "users", vec!["email".into()]).unique());
+
+        let output = to_qail_string(&schema);
+        assert!(output.contains("table users"));
+        assert!(output.contains("id SERIAL primary_key"));
+        assert!(output.contains("unique index idx_users_email"));
+    }
+
+    #[test]
+    fn test_to_qail_string_preserves_vector_index_methods() {
+        let mut schema = Schema::new();
+        schema.add_index(
+            Index::new(
+                "idx_docs_embedding_hnsw",
+                "documents",
+                vec!["embedding vector_l2_ops".into()],
+            )
+            .using(IndexMethod::Hnsw),
+        );
+        schema.add_index(
+            Index::new(
+                "idx_docs_embedding_ivfflat",

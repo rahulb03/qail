@@ -614,3 +614,126 @@ mod offline {
         let cmd = bench_cmd();
         let sql = encoded_sql(&cmd);
         let hash = sql_bytes_hash(sql.as_bytes());
+        // Fill the cache to its 100-entry capacity; LRU touch cost scales with it.
+        for i in 0..99u64 {
+            let name = format!("qail_fill_{i}");
+            conn.stmt_cache.put(i, name.clone());
+            conn.prepared_statements.insert(name, format!("SELECT {i}"));
+        }
+        conn.stmt_cache.put(hash, ast_name(hash));
+        conn.prepared_statements.insert(ast_name(hash), sql.clone());
+        println!("SQL {} bytes: {sql}", sql.len());
+
+        let mut runs: [Vec<f64>; 4] = Default::default();
+        for _ in 0..ROUNDS {
+            // 0: encode + hash + unverified lookup
+            let start = std::time::Instant::now();
+            for _ in 0..ITERS {
+                AstEncoder::encode_cacheable_cmd_sql_to(
+                    &cmd,
+                    &mut conn.sql_buf,
+                    &mut conn.params_buf,
+                )
+                .unwrap();
+                let h = sql_bytes_hash(&conn.sql_buf);
+                let miss = !conn.stmt_cache.contains(&h);
+                std::hint::black_box((miss, conn.stmt_cache.get_unverified(&h)));
+            }
+            runs[0].push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+
+            // 1: encode + hash + verified lookup
+            let start = std::time::Instant::now();
+            for _ in 0..ITERS {
+                AstEncoder::encode_cacheable_cmd_sql_to(
+                    &cmd,
+                    &mut conn.sql_buf,
+                    &mut conn.params_buf,
+                )
+                .unwrap();
+                let h = sql_bytes_hash(&conn.sql_buf);
+                let slot =
+                    conn.resolve_cached_statement_for_sql_buf(h, ast_name, RecordedName::Reparse);
+                assert!(matches!(slot, StatementSlot::Reuse(_)));
+                std::hint::black_box(slot);
+            }
+            runs[1].push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+
+            // 2/3: lookup only, SQL already encoded
+            let start = std::time::Instant::now();
+            for _ in 0..ITERS {
+                let h = sql_bytes_hash(&conn.sql_buf);
+                let miss = !conn.stmt_cache.contains(&h);
+                std::hint::black_box((miss, conn.stmt_cache.get_unverified(&h)));
+            }
+            runs[2].push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+
+            let start = std::time::Instant::now();
+            for _ in 0..ITERS {
+                let h = sql_bytes_hash(&conn.sql_buf);
+                std::hint::black_box(conn.resolve_cached_statement_for_sql_buf(
+                    h,
+                    ast_name,
+                    RecordedName::Reparse,
+                ));
+            }
+            runs[3].push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+        }
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+        let [a, b, c, d] = &mut runs;
+        let (a, b, c, d) = (median(a), median(b), median(c), median(d));
+        println!(
+            "encode+hash+lookup: unverified {a:.1} ns, verified {b:.1} ns ({:+.1}%)",
+            (b - a) / a * 100.0
+        );
+        println!(
+            "hash+lookup only:   unverified {c:.1} ns, verified {d:.1} ns ({:+.1}%)",
+            (d - c) / c * 100.0
+        );
+    }
+
+    /// Client-side cost of a `fetch_all_cached` hit: AST encode, cache lookup,
+    /// Bind/Execute/Sync write, reply decode. No network.
+    #[tokio::test]
+    #[ignore = "timing; run in release"]
+    async fn stmt_identity_bench_fetch_all_cached_hit() {
+        const ROUNDS: usize = 7;
+        const ITERS: usize = 100_000;
+        let (mut driver, peer) = peer_driver();
+        let cmd = bench_cmd();
+
+        push_miss_reply(&mut driver);
+        driver.fetch_all_cached(&cmd).await.expect("miss");
+        written_frames(&peer);
+
+        let mut per_op = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let start = std::time::Instant::now();
+            for i in 0..ITERS {
+                push_hit_reply(&mut driver);
+                let rows = driver.fetch_all_cached(&cmd).await.expect("hit");
+                std::hint::black_box(rows);
+                if i % 64 == 0 {
+                    written_frames(&peer);
+                }
+            }
+            per_op.push(start.elapsed().as_nanos() as f64 / ITERS as f64);
+            written_frames(&peer);
+        }
+        per_op.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "fetch_all_cached hit (mock peer): median {:.1} ns/op, min {:.1}, max {:.1} over {ROUNDS}x{ITERS}",
+            per_op[ROUNDS / 2],
+            per_op[0],
+            per_op[ROUNDS - 1]
+        );
+    }
+}
+
+// ── Live: PostgreSQL via QAIL_TEST_DB_URL ──────────────────────────────
+
+#[tokio::test]
+#[ignore = "Requires QAIL_TEST_DB_URL"]
+async fn stmt_identity_live_driver_fetch_all_cached_forged_collision() -> PgResult<()> {

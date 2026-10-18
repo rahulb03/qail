@@ -691,3 +691,142 @@ fn operator_exists_rejects_mutating_subquery_parameterized() {
 #[test]
 fn condition_left_subquery_rejects_mutating_query() {
     let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        cages: vec![filter_cage(vec![Condition {
+            left: Expr::Subquery {
+                query: Box::new(Qail::del("sessions")),
+                alias: None,
+            },
+            op: Operator::Eq,
+            value: Value::Int(1),
+            is_array_unnest: false,
+        }])],
+        ..Default::default()
+    };
+
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("(/* ERROR: subquery must be read-only SELECT, got DEL */) = 1"),
+        "mutating condition-left subquery must fail closed: {}",
+        sql
+    );
+    assert!(
+        !sql.contains("DELETE FROM"),
+        "mutating condition-left subquery SQL leaked: {}",
+        sql
+    );
+}
+
+#[test]
+fn operator_not_exists_rejects_non_subquery_value_parameterized() {
+    let cmd = select_where(
+        "users",
+        "id",
+        Operator::NotExists,
+        Value::NamedParam("unsafe_subquery".into()),
+    );
+
+    let result = cmd.to_sql_parameterized();
+
+    assert!(
+        result
+            .sql
+            .contains("FALSE /* ERROR: EXISTS condition requires subquery value */"),
+        "invalid NOT EXISTS must fail closed: {}",
+        result.sql
+    );
+    assert!(
+        result.params.is_empty() && result.named_params.is_empty(),
+        "invalid NOT EXISTS must not bind a fake subquery"
+    );
+}
+
+#[test]
+fn operator_in_with_injection_values() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        cages: vec![filter_cage(vec![Condition {
+            left: Expr::Named("role".to_string()),
+            op: Operator::In,
+            value: Value::Array(vec![
+                Value::String("admin".into()),
+                Value::String("user'; DROP TABLE users; --".into()),
+            ]),
+            is_array_unnest: false,
+        }])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("user''; DROP TABLE users; --"),
+        "IN value injection not escaped: {}",
+        sql
+    );
+}
+
+#[test]
+fn operator_in_rejects_scalar_value() {
+    let cmd = select_where(
+        "users",
+        "role",
+        Operator::In,
+        Value::String("admin".to_string()),
+    );
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains(
+            "FALSE /* ERROR: IN condition requires a non-empty array, subquery, or array parameter */"
+        ),
+        "scalar IN must fail closed: {}",
+        sql
+    );
+}
+
+#[test]
+fn select_cast_rejects_unsafe_target_type() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        columns: vec![Expr::Cast {
+            expr: Box::new(Expr::Named("name".to_string())),
+            target_type: "text; DROP TABLE users; --".to_string(),
+            alias: None,
+        }],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("/* ERROR: Invalid cast target type */"),
+        "unsafe cast target must fail closed: {}",
+        sql
+    );
+    assert!(
+        !sql.contains("DROP TABLE"),
+        "unsafe cast target leaked into SQL: {}",
+        sql
+    );
+}
+
+#[test]
+fn select_collate_and_field_access_quote_identifier_fragments() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        columns: vec![
+            Expr::Collate {
+                expr: Box::new(Expr::Named("name".to_string())),
+                collation: "C\"; DROP TABLE users; --".to_string(),
+                alias: Some("sorted".to_string()),
+            },
+            Expr::FieldAccess {
+                expr: Box::new(Expr::Named("profile".to_string())),
+                field: "field; DROP TABLE users; --".to_string(),
+                alias: Some("field_value".to_string()),
+            },
+        ],
+        ..Default::default()

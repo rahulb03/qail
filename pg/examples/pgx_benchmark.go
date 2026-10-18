@@ -800,3 +800,118 @@ func runUnpreparedPipelineModeBenchmark(
 	}
 
 	return makeBenchmarkResult(aggregate, total), nil
+}
+
+func runPreparedPipelineBenchmark(calls []preparedCall, templates map[string]string, orderedNames []string) (float64, error) {
+	result, err := runPreparedPipelineModeBenchmark(calls, templates, orderedNames, resultModePointRows, 5, nil)
+	if err != nil {
+		return 0, err
+	}
+	return result.qps, nil
+}
+
+func runSinglePreparedOnce(conn *pgconn.PgConn, stmtName string, params [][][]byte, mode resultMode) (batchStats, error) {
+	ctx := context.Background()
+	stats := batchStats{}
+
+	for _, paramSet := range params {
+		rr := conn.ExecPrepared(ctx, stmtName, paramSet, nil, nil)
+		readerStats, err := consumeResultReader(rr, mode)
+		if err != nil {
+			return batchStats{}, err
+		}
+		stats.add(readerStats)
+	}
+
+	return stats, nil
+}
+
+func runSingleUnpreparedOnce(conn *pgconn.PgConn, sql string, params [][][]byte, mode resultMode) (batchStats, error) {
+	ctx := context.Background()
+	stats := batchStats{}
+
+	for _, paramSet := range params {
+		rr := conn.ExecParams(ctx, sql, paramSet, nil, nil, nil)
+		readerStats, err := consumeResultReader(rr, mode)
+		if err != nil {
+			return batchStats{}, err
+		}
+		stats.add(readerStats)
+	}
+
+	return stats, nil
+}
+
+func runSingleMode(spec modeWorkload, stmtMode statementMode) (benchmarkResult, error) {
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, benchmarkConnString())
+	if err != nil {
+		return benchmarkResult{}, err
+	}
+	defer conn.Close(ctx)
+	if spec.requiresBenchPayload {
+		if err := ensureBenchPayload(ctx, conn); err != nil {
+			return benchmarkResult{}, err
+		}
+	}
+	if spec.requiresBenchManyParams {
+		if err := ensureBenchManyParams(ctx, conn); err != nil {
+			return benchmarkResult{}, err
+		}
+	}
+
+	pgConn := conn.PgConn()
+	params := buildModeParamBatch(spec)
+	if stmtMode == statementModePrepared {
+		if _, err := pgConn.Prepare(ctx, "single_stmt", spec.sql, nil); err != nil {
+			return benchmarkResult{}, err
+		}
+	}
+
+	var warmup batchStats
+	switch stmtMode {
+	case statementModePrepared:
+		warmup, err = runSinglePreparedOnce(pgConn, "single_stmt", params, spec.mode)
+	case statementModeUnprepared:
+		warmup, err = runSingleUnpreparedOnce(pgConn, spec.sql, params, spec.mode)
+	}
+	if err != nil {
+		return benchmarkResult{}, err
+	}
+	if warmup.completed != len(params) {
+		return benchmarkResult{}, fmt.Errorf("warmup completed %d queries, expected %d", warmup.completed, len(params))
+	}
+
+	total := time.Duration(0)
+	aggregate := batchStats{}
+	for i := 0; i < spec.iterations; i++ {
+		start := time.Now()
+		var stats batchStats
+		switch stmtMode {
+		case statementModePrepared:
+			stats, err = runSinglePreparedOnce(pgConn, "single_stmt", params, spec.mode)
+		case statementModeUnprepared:
+			stats, err = runSingleUnpreparedOnce(pgConn, spec.sql, params, spec.mode)
+		}
+		if err != nil {
+			return benchmarkResult{}, err
+		}
+		total += time.Since(start)
+		if stats.completed != len(params) {
+			return benchmarkResult{}, fmt.Errorf("run completed %d queries, expected %d", stats.completed, len(params))
+		}
+		aggregate.add(stats)
+	}
+
+	return makeBenchmarkResult(aggregate, total), nil
+}
+
+func runPipelineMode(spec modeWorkload, stmtMode statementMode) (benchmarkResult, error) {
+	var setup func(context.Context, *pgx.Conn) error
+	if spec.requiresBenchPayload || spec.requiresBenchManyParams {
+		setup = func(ctx context.Context, conn *pgx.Conn) error {
+			if spec.requiresBenchPayload {
+				if err := ensureBenchPayload(ctx, conn); err != nil {
+					return err
+				}
+			}

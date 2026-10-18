@@ -1563,3 +1563,177 @@ impl PgConnection {
                                 }
                             }
 
+                            if msg_bytes.remaining() != 0 {
+                                return self.protocol_desync("DataRow has trailing bytes".into());
+                            }
+
+                            return Ok((msg_type, Some(columns)));
+                        }
+                        return self.protocol_desync("DataRow payload too short".into());
+                    }
+
+                    let msg_bytes = self.buffer.split_to(msg_len + 1);
+                    if let Some(msg_type) = self.decode_fast_message_type(msg_bytes)? {
+                        return Ok((msg_type, None));
+                    }
+                    continue;
+                }
+            }
+
+            let n = self.read_with_timeout().await?;
+            if n == 0 {
+                return self.connection_desync("Connection closed".to_string());
+            }
+        }
+    }
+
+    /// ULTRA-FAST receive for 2-column DataRow (id, name pattern).
+    /// Uses fixed-size array instead of Vec allocation.
+    /// Returns: (msg_type, Option<(col0, col1)>)
+    #[inline(always)]
+    pub(crate) async fn recv_data_ultra(
+        &mut self,
+    ) -> PgResult<(u8, Option<(bytes::Bytes, bytes::Bytes)>)> {
+        use bytes::Buf;
+
+        loop {
+            if self.buffer.len() >= 5 {
+                let msg_len = u32::from_be_bytes([
+                    self.buffer[1],
+                    self.buffer[2],
+                    self.buffer[3],
+                    self.buffer[4],
+                ]) as usize;
+
+                if msg_len < 4 {
+                    return self.protocol_desync(format!(
+                        "Invalid message length: {} (minimum 4)",
+                        msg_len
+                    ));
+                }
+
+                if msg_len > MAX_MESSAGE_SIZE {
+                    return self.protocol_desync(format!(
+                        "Message too large: {} bytes (max {})",
+                        msg_len, MAX_MESSAGE_SIZE
+                    ));
+                }
+
+                if self.buffer.len() > msg_len {
+                    let msg_type = self.buffer[0];
+
+                    if msg_type == b'D' {
+                        let mut msg_bytes = self.buffer.split_to(msg_len + 1);
+                        msg_bytes.advance(5); // Skip type + length
+
+                        // Bounds checks to prevent panic on truncated DataRow
+                        if msg_bytes.remaining() < 2 {
+                            return self.protocol_desync(
+                                "DataRow ultra: too short for column count".into(),
+                            );
+                        }
+
+                        // Read column count (expect 2)
+                        let col_count = msg_bytes.get_i16();
+                        if col_count != 2 {
+                            return self.protocol_desync(format!(
+                                "DataRow ultra expects exactly 2 columns, got {}",
+                                col_count
+                            ));
+                        }
+
+                        if msg_bytes.remaining() < 4 {
+                            return self.protocol_desync(
+                                "DataRow ultra: truncated before col0 length".into(),
+                            );
+                        }
+                        let len0 = msg_bytes.get_i32();
+                        let col0 = if len0 > 0 {
+                            let len0 = len0 as usize;
+                            if msg_bytes.remaining() < len0 {
+                                return self.protocol_desync(
+                                    "DataRow ultra: col0 data exceeds payload".into(),
+                                );
+                            }
+                            msg_bytes.split_to(len0).freeze()
+                        } else if len0 == 0 {
+                            bytes::Bytes::new()
+                        } else if len0 == -1 {
+                            return self.protocol_desync(
+                                "DataRow ultra does not support NULL columns".into(),
+                            );
+                        } else {
+                            return self.protocol_desync(format!(
+                                "DataRow ultra: invalid col0 length {}",
+                                len0
+                            ));
+                        };
+
+                        if msg_bytes.remaining() < 4 {
+                            return self.protocol_desync(
+                                "DataRow ultra: truncated before col1 length".into(),
+                            );
+                        }
+                        let len1 = msg_bytes.get_i32();
+                        let col1 = if len1 > 0 {
+                            let len1 = len1 as usize;
+                            if msg_bytes.remaining() < len1 {
+                                return self.protocol_desync(
+                                    "DataRow ultra: col1 data exceeds payload".into(),
+                                );
+                            }
+                            msg_bytes.split_to(len1).freeze()
+                        } else if len1 == 0 {
+                            bytes::Bytes::new()
+                        } else if len1 == -1 {
+                            return self.protocol_desync(
+                                "DataRow ultra does not support NULL columns".into(),
+                            );
+                        } else {
+                            return self.protocol_desync(format!(
+                                "DataRow ultra: invalid col1 length {}",
+                                len1
+                            ));
+                        };
+
+                        if msg_bytes.remaining() != 0 {
+                            return self.protocol_desync(
+                                "DataRow ultra: trailing bytes after expected columns".into(),
+                            );
+                        }
+
+                        return Ok((msg_type, Some((col0, col1))));
+                    }
+
+                    let msg_bytes = self.buffer.split_to(msg_len + 1);
+                    if let Some(msg_type) = self.decode_fast_message_type(msg_bytes)? {
+                        return Ok((msg_type, None));
+                    }
+                    continue;
+                }
+            }
+
+            let n = self.read_with_timeout().await?;
+            if n == 0 {
+                return self.connection_desync("Connection closed".to_string());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn test_conn() -> PgConnection {
+        use crate::driver::connection::StatementCache;
+        use crate::driver::stream::PgStream;
+        use std::collections::{HashMap, VecDeque};
+        use std::num::NonZeroUsize;
+        use tokio::net::UnixStream;
+
+        let (unix_stream, _peer) = UnixStream::pair().expect("unix stream pair");
+        PgConnection {
+            stream: PgStream::Unix(unix_stream),
+            buffer: BytesMut::with_capacity(1024),
