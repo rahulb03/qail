@@ -602,3 +602,124 @@ fn semantic_quickfix_actions(
                         }
                     }
                     continue;
+                }
+                let Some(edit) = with_rls_edit_for_diagnostic(content, diagnostic) else {
+                    continue;
+                };
+
+                let mut changes = HashMap::new();
+                changes.insert(uri.clone(), vec![edit]);
+
+                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                    title: "Add .with_rls(&ctx)?".to_string(),
+                    kind: Some(CodeActionKind::QUICKFIX),
+                    diagnostics: Some(vec![diagnostic.clone()]),
+                    edit: Some(WorkspaceEdit {
+                        changes: Some(changes),
+                        ..Default::default()
+                    }),
+                    is_preferred: Some(true),
+                    ..Default::default()
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    actions
+}
+
+/// Apply indentation to generated code
+fn apply_indentation(code: &str, target_indent: usize) -> String {
+    let min_indent = code
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+
+    code.lines()
+        .map(|line| {
+            if line.trim().is_empty() {
+                String::new()
+            } else {
+                let line_indent = line.len() - line.trim_start().len();
+                let relative = line_indent.saturating_sub(min_indent);
+                format!(
+                    "{}{}",
+                    " ".repeat(target_indent + relative),
+                    line.trim_start()
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Transform QAIL code with proper return types
+fn transform_qail_code(
+    mut code: String,
+    binds: &[String],
+    return_type: Option<&str>,
+    driver_method: &str,
+) -> String {
+    // Replace param placeholders with actual bind values (for SELECT/WHERE)
+    for (i, bind) in binds.iter().enumerate() {
+        let placeholder = format!("param_{} /* replace with actual value */", i + 1);
+        code = code.replace(&placeholder, bind);
+    }
+
+    // For INSERT statements: replace {col}_value placeholders with bind values
+    // Extract column names from .set_value("col_name", col_name_value) patterns using simple string parsing
+    let columns: Vec<String> = code
+        .match_indices(".set_value(\"")
+        .filter_map(|(idx, _)| {
+            let rest = &code[idx + 12..]; // Skip `.set_value("`
+            rest.find('"').map(|end| rest[..end].to_string())
+        })
+        .collect();
+
+    // Replace each {col}_value placeholder with corresponding bind value
+    for (i, col) in columns.iter().enumerate() {
+        if let Some(bind) = binds.get(i) {
+            let placeholder = format!("{}_value", col);
+            code = code.replace(&placeholder, bind);
+        }
+    }
+
+    // Replace return type
+    if let Some(rt) = return_type
+        && let Some(start) = code.find("Vec<")
+        && let Some(end) = code[start..].find('>')
+    {
+        let before = &code[..start + 4];
+        let after = &code[start + end..];
+        code = format!("{}{}{}", before, rt, after);
+    }
+
+    // Replace driver method
+    code = code.replace("driver.query_as", &format!("driver.{}", driver_method));
+
+    // Adjust for execute (no return type)
+    if driver_method == "execute"
+        && let Some(let_start) = code.find("let rows:")
+        && let Some(eq_pos) = code[let_start..].find(" = ")
+    {
+        let before = &code[..let_start];
+        let after = &code[let_start + eq_pos + 3..];
+        code = format!("{}{}", before, after);
+    }
+
+    // Adjust for query_optional (Option<T>)
+    if driver_method == "query_optional" {
+        code = code.replace("Vec<", "Option<");
+        code = code.replace("let rows:", "let row:");
+    }
+
+    // Adjust for query_one (T)
+    if driver_method == "query_one"
+        && let Some(vec_start) = code.find("Vec<")
+        && let Some(end) = code[vec_start..].find('>')
+    {
+        let type_name = &code[vec_start + 4..vec_start + end];
+        code = code.replace(&format!("Vec<{}>", type_name), type_name);

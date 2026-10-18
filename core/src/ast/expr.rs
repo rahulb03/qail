@@ -1064,3 +1064,136 @@ impl IdentityOptions {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+
+    /// Render as a parenthesized PostgreSQL sequence option list, or an empty
+    /// string when no option is set.
+    pub fn to_sql(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(v) = self.start {
+            parts.push(format!("START WITH {v}"));
+        }
+        if let Some(v) = self.increment {
+            parts.push(format!("INCREMENT BY {v}"));
+        }
+        if let Some(v) = self.min_value {
+            parts.push(format!("MINVALUE {v}"));
+        }
+        if let Some(v) = self.max_value {
+            parts.push(format!("MAXVALUE {v}"));
+        }
+        if let Some(v) = self.cache {
+            parts.push(format!("CACHE {v}"));
+        }
+        if self.cycle {
+            parts.push("CYCLE".to_string());
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("({})", parts.join(" "))
+        }
+    }
+}
+
+/// Window frame definition for window functions
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum WindowFrame {
+    /// ROWS BETWEEN start AND end
+    Rows {
+        /// Frame start bound.
+        start: FrameBound,
+        /// Frame end bound.
+        end: FrameBound,
+        /// Frame exclusion.
+        #[serde(default, skip_serializing_if = "FrameExclusion::is_no_others")]
+        exclude: FrameExclusion,
+    },
+    /// RANGE BETWEEN start AND end
+    Range {
+        /// Frame start bound.
+        start: FrameBound,
+        /// Frame end bound.
+        end: FrameBound,
+        /// Frame exclusion.
+        #[serde(default, skip_serializing_if = "FrameExclusion::is_no_others")]
+        exclude: FrameExclusion,
+    },
+    /// GROUPS BETWEEN start AND end (offsets count peer groups; needs ORDER BY)
+    Groups {
+        /// Frame start bound.
+        start: FrameBound,
+        /// Frame end bound.
+        end: FrameBound,
+        /// Frame exclusion.
+        #[serde(default, skip_serializing_if = "FrameExclusion::is_no_others")]
+        exclude: FrameExclusion,
+    },
+}
+
+impl WindowFrame {
+    /// Mode keyword, bounds and exclusion of this frame.
+    pub fn parts(&self) -> (&'static str, &FrameBound, &FrameBound, FrameExclusion) {
+        match self {
+            WindowFrame::Rows {
+                start,
+                end,
+                exclude,
+            } => ("ROWS", start, end, *exclude),
+            WindowFrame::Range {
+                start,
+                end,
+                exclude,
+            } => ("RANGE", start, end, *exclude),
+            WindowFrame::Groups {
+                start,
+                end,
+                exclude,
+            } => ("GROUPS", start, end, *exclude),
+        }
+    }
+
+    /// SQL text `MODE BETWEEN start AND end [EXCLUDE ...]`, or the reason
+    /// PostgreSQL would reject the frame.
+    ///
+    /// PostgreSQL restricts offsets: ROWS and GROUPS take a non-negative
+    /// integer, RANGE takes a non-negative value of the ORDER BY column's
+    /// type (an interval for date/time columns).
+    pub fn to_sql(&self) -> Result<String, &'static str> {
+        let (mode, start, end, exclude) = self.parts();
+        for bound in [start, end] {
+            match bound {
+                FrameBound::Preceding(n) | FrameBound::Following(n) if *n < 0 => {
+                    return Err("frame offset must not be negative");
+                }
+                FrameBound::IntervalPreceding { amount, .. }
+                | FrameBound::IntervalFollowing { amount, .. } => {
+                    if mode != "RANGE" {
+                        return Err("interval frame offsets require RANGE");
+                    }
+                    if *amount < 0 {
+                        return Err("frame offset must not be negative");
+                    }
+                }
+                _ => {}
+            }
+        }
+        if matches!(start, FrameBound::UnboundedFollowing) {
+            return Err("frame start cannot be UNBOUNDED FOLLOWING");
+        }
+        if matches!(end, FrameBound::UnboundedPreceding) {
+            return Err("frame end cannot be UNBOUNDED PRECEDING");
+        }
+        let mut sql = format!("{mode} BETWEEN {} AND {}", start.to_sql(), end.to_sql());
+        if let Some(exclusion) = exclude.sql_suffix() {
+            sql.push(' ');
+            sql.push_str(exclusion);
+        }
+        Ok(sql)
+    }
+}
+
+/// Window frame boundary
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FrameBound {
+    /// UNBOUNDED PRECEDING.
+    UnboundedPreceding,

@@ -686,3 +686,117 @@ func runPipelineOnceUnprepared(p *pgconn.Pipeline, sql string, params [][][]byte
 }
 
 func makeBenchmarkResult(stats batchStats, elapsed time.Duration) benchmarkResult {
+	seconds := elapsed.Seconds()
+	result := benchmarkResult{
+		qps:      float64(stats.completed) / seconds,
+		checksum: stats.checksum,
+	}
+	if stats.rows > 0 {
+		result.hasRows = true
+		result.rowsPerSec = float64(stats.rows) / seconds
+	}
+	if stats.bytes > 0 {
+		result.hasMiB = true
+		result.mibPerSec = (float64(stats.bytes) / (1024.0 * 1024.0)) / seconds
+	}
+	return result
+}
+
+func runPreparedPipelineModeBenchmark(
+	calls []preparedCall,
+	templates map[string]string,
+	orderedNames []string,
+	mode resultMode,
+	iterations int,
+	setup func(context.Context, *pgx.Conn) error,
+) (benchmarkResult, error) {
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, benchmarkConnString())
+	if err != nil {
+		return benchmarkResult{}, err
+	}
+	defer conn.Close(ctx)
+	if setup != nil {
+		if err := setup(ctx, conn); err != nil {
+			return benchmarkResult{}, err
+		}
+	}
+
+	p := conn.PgConn().StartPipeline(ctx)
+	defer p.Close()
+
+	if err := prepareTemplates(p, templates, orderedNames); err != nil {
+		return benchmarkResult{}, err
+	}
+
+	warmup, err := runPipelineOnce(p, calls, mode)
+	if err != nil {
+		return benchmarkResult{}, err
+	}
+	if warmup.completed != len(calls) {
+		return benchmarkResult{}, fmt.Errorf("warmup completed %d queries, expected %d", warmup.completed, len(calls))
+	}
+
+	total := time.Duration(0)
+	aggregate := batchStats{}
+	for i := 0; i < iterations; i++ {
+		start := time.Now()
+		stats, err := runPipelineOnce(p, calls, mode)
+		if err != nil {
+			return benchmarkResult{}, err
+		}
+		total += time.Since(start)
+		if stats.completed != len(calls) {
+			return benchmarkResult{}, fmt.Errorf("run completed %d queries, expected %d", stats.completed, len(calls))
+		}
+		aggregate.add(stats)
+	}
+
+	return makeBenchmarkResult(aggregate, total), nil
+}
+
+func runUnpreparedPipelineModeBenchmark(
+	spec modeWorkload,
+	iterations int,
+	setup func(context.Context, *pgx.Conn) error,
+) (benchmarkResult, error) {
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, benchmarkConnString())
+	if err != nil {
+		return benchmarkResult{}, err
+	}
+	defer conn.Close(ctx)
+	if setup != nil {
+		if err := setup(ctx, conn); err != nil {
+			return benchmarkResult{}, err
+		}
+	}
+
+	p := conn.PgConn().StartPipeline(ctx)
+	defer p.Close()
+
+	params := buildModeParamBatch(spec)
+	warmup, err := runPipelineOnceUnprepared(p, spec.sql, params, spec.mode)
+	if err != nil {
+		return benchmarkResult{}, err
+	}
+	if warmup.completed != len(params) {
+		return benchmarkResult{}, fmt.Errorf("warmup completed %d queries, expected %d", warmup.completed, len(params))
+	}
+
+	total := time.Duration(0)
+	aggregate := batchStats{}
+	for i := 0; i < iterations; i++ {
+		start := time.Now()
+		stats, err := runPipelineOnceUnprepared(p, spec.sql, params, spec.mode)
+		if err != nil {
+			return benchmarkResult{}, err
+		}
+		total += time.Since(start)
+		if stats.completed != len(params) {
+			return benchmarkResult{}, fmt.Errorf("run completed %d queries, expected %d", stats.completed, len(params))
+		}
+		aggregate.add(stats)
+	}
+
+	return makeBenchmarkResult(aggregate, total), nil

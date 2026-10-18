@@ -1058,3 +1058,179 @@ impl PgConnection {
                         unexpected_backend_message("simple-query read", &other),
                     );
                 }
+            }
+        }
+    }
+
+    /// Sequential query using a precomputed statement name and SQL.
+    /// Checks the connection's SQL record before writing. Missing or mismatched
+    /// handles fail locally; call `prepare()` again after eviction or reset.
+    /// Skips per-call AST generation and statement-name hashing.
+    /// # Example
+    /// ```ignore
+    /// let stmt = conn.prepare("SELECT * FROM users WHERE id = $1").await?;
+    /// for id in 1..10000 {
+    ///     let rows = conn.query_prepared_single(&stmt, &[Some(id.to_string().into_bytes())]).await?;
+    /// }
+    /// ```
+    #[inline]
+    pub async fn query_prepared_single(
+        &mut self,
+        stmt: &super::PreparedStatement,
+        params: &[Option<Vec<u8>>],
+    ) -> PgResult<Vec<Vec<Option<Vec<u8>>>>> {
+        self.query_prepared_single_with_result_format(stmt, params, PgEncoder::FORMAT_TEXT)
+            .await
+    }
+
+    /// ZERO-HASH sequential prepared execution that drains rows without
+    /// materializing them.
+    ///
+    /// Useful for throughput-focused paths where only protocol completion
+    /// matters and result payload is intentionally ignored.
+    #[inline]
+    pub async fn query_prepared_single_count(
+        &mut self,
+        stmt: &super::PreparedStatement,
+        params: &[Option<Vec<u8>>],
+    ) -> PgResult<()> {
+        validate_prepared_single_handle(self, stmt)?;
+        self.write_buf.clear();
+        PgEncoder::encode_bind_to(&mut self.write_buf, &stmt.name, params)
+            .map_err(|e| PgError::Encode(e.to_string()))?;
+        PgEncoder::encode_execute_to(&mut self.write_buf);
+        PgEncoder::encode_sync_to(&mut self.write_buf);
+
+        self.flush_write_buf().await?;
+
+        let mut error: Option<PgError> = None;
+        let mut flow = ExtendedFlowTracker::new(ExtendedFlowConfig::parse_bind_execute(false));
+
+        loop {
+            match self.recv_msg_type_fast().await {
+                Ok(msg_type) => {
+                    if let Err(err) = flow.validate_msg_type(
+                        msg_type,
+                        "prepared single count execute",
+                        error.is_some(),
+                    ) {
+                        return return_with_desync(self, err);
+                    }
+                    match msg_type {
+                        b'2' | b'T' | b'D' | b'C' | b'n' => {}
+                        b'Z' => {
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok(());
+                        }
+                        msg_type if is_ignorable_session_msg_type(msg_type) => {}
+                        other => {
+                            return return_with_desync(
+                                self,
+                                unexpected_backend_msg_type("prepared single count execute", other),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// ZERO-HASH sequential query with explicit result-column format.
+    #[inline]
+    pub async fn query_prepared_single_with_result_format(
+        &mut self,
+        stmt: &super::PreparedStatement,
+        params: &[Option<Vec<u8>>],
+        result_format: i16,
+    ) -> PgResult<Vec<Vec<Option<Vec<u8>>>>> {
+        validate_prepared_single_handle(self, stmt)?;
+        let needed = prepared_bind_execute_sync_wire_len(&stmt.name, params, result_format)?;
+        let mut buf = BytesMut::with_capacity(needed);
+
+        PgEncoder::encode_bind_to_with_result_format(&mut buf, &stmt.name, params, result_format)
+            .map_err(|e| PgError::Encode(e.to_string()))?;
+        PgEncoder::encode_execute_to(&mut buf);
+        PgEncoder::encode_sync_to(&mut buf);
+
+        self.send_bytes(&buf).await?;
+
+        let mut rows = Vec::new();
+
+        let mut error: Option<PgError> = None;
+        let mut flow = ExtendedFlowTracker::new(ExtendedFlowConfig::parse_bind_execute(false));
+
+        loop {
+            let msg = self.recv().await?;
+            if let Err(err) = flow.validate(&msg, "prepared single execute", error.is_some()) {
+                return return_with_desync(self, err);
+            }
+            match msg {
+                BackendMessage::BindComplete => {}
+                BackendMessage::RowDescription(_) => {}
+                BackendMessage::DataRow(data) => {
+                    if error.is_none() {
+                        rows.push(data);
+                    }
+                }
+                BackendMessage::CommandComplete(_) => {}
+                BackendMessage::NoData => {}
+                BackendMessage::ReadyForQuery(_) => {
+                    if let Some(err) = error {
+                        return Err(err);
+                    }
+                    return Ok(rows);
+                }
+                BackendMessage::ErrorResponse(err) => {
+                    capture_query_server_error(self, &mut error, PgError::QueryServer(err.into()));
+                }
+                msg if is_ignorable_session_message(&msg) => {}
+                other => {
+                    return return_with_desync(
+                        self,
+                        unexpected_backend_message("prepared single execute", &other),
+                    );
+                }
+            }
+        }
+    }
+
+    /// ZERO-HASH sequential query with explicit result-column format using
+    /// reusable connection buffers (avoids per-call `BytesMut` allocation).
+    #[inline]
+    pub async fn query_prepared_single_reuse_with_result_format(
+        &mut self,
+        stmt: &super::PreparedStatement,
+        params: &[Option<Vec<u8>>],
+        result_format: i16,
+    ) -> PgResult<Vec<Vec<Option<Vec<u8>>>>> {
+        reserve_prepared_single_write_buf(self, stmt, params, result_format)?;
+
+        PgEncoder::encode_bind_to_with_result_format(
+            &mut self.write_buf,
+            &stmt.name,
+            params,
+            result_format,
+        )
+        .map_err(|e| PgError::Encode(e.to_string()))?;
+        PgEncoder::encode_execute_to(&mut self.write_buf);
+        PgEncoder::encode_sync_to(&mut self.write_buf);
+
+        self.flush_write_buf().await?;
+
+        let mut rows = Vec::with_capacity(32);
+        let mut error: Option<PgError> = None;
+        let mut flow = ExtendedFlowTracker::new(ExtendedFlowConfig::parse_bind_execute(false));
+
+        loop {
+            let msg = self.recv().await?;
+            if let Err(err) = flow.validate(&msg, "prepared single reuse execute", error.is_some())
+            {

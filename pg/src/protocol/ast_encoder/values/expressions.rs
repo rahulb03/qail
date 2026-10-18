@@ -983,3 +983,126 @@ pub fn encode_ref_expr(
         Expr::Star => buf.extend_from_slice(b"*"),
         Expr::Aliased { name, .. } => push_identifier_ref(buf, name, true),
         _ => {
+            super::super::dml::validate_expr_ref("expression", expr)?;
+            encode_column_expr_inner(expr, buf, params)?;
+        }
+    }
+    Ok(())
+}
+
+/// Encode an expression while sharing the caller's parameter buffer.
+pub fn encode_expr_with_params(
+    expr: &Expr,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    super::super::dml::validate_expr_ref("expression", expr)?;
+    encode_column_expr_inner(expr, buf, Some(params))
+}
+
+/// Encode JOIN ON value - AST-native, no allocations for column references.
+///
+/// Only `Value::Column` emits an identifier; a `Value::String` binds as a
+/// parameter even when it contains a dot (`'red.blue'`, `'$.a'`).
+pub fn encode_join_value(
+    value: &Value,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    match value {
+        Value::Column(col) => push_identifier_ref(buf, col, false),
+        Value::Null => buf.extend_from_slice(b"NULL"),
+        Value::Bool(b) => buf.extend_from_slice(if *b { b"TRUE" } else { b"FALSE" }),
+        Value::Int(n) => {
+            if (0..100).contains(n) {
+                buf.extend_from_slice(NUMERIC_VALUES[*n as usize]);
+            } else {
+                buf.extend_from_slice(n.to_string().as_bytes());
+            }
+        }
+        _ => encode_value(value, buf, params)?,
+    }
+    Ok(())
+}
+
+/// Encode WHERE conditions with parameter extraction.
+pub fn encode_conditions(
+    conditions: &[Condition],
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    for (i, cond) in conditions.iter().enumerate() {
+        if i > 0 {
+            buf.extend_from_slice(b" AND ");
+        }
+
+        encode_condition(cond, buf, OperandMode::Bind(params))?;
+    }
+    Ok(())
+}
+
+/// Encode a value — extract to a bind parameter or inline as a literal.
+///
+/// Returns `Err` if the value contains invalid data (e.g., NULL byte in string).
+///
+/// # Arguments
+///
+/// * `value` — AST value to encode.
+/// * `buf` — Output buffer to append the SQL fragment to.
+/// * `params` — Accumulator for parameterized bind values.
+pub fn encode_value(
+    value: &Value,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    use crate::protocol::EncodeError;
+
+    match value {
+        Value::Null => {
+            params.push(None);
+            write_param_placeholder(buf, params.len());
+        }
+        Value::String(s) => {
+            // Reject literal NULL bytes - they corrupt PostgreSQL connection state
+            if s.as_bytes().contains(&0) {
+                return Err(EncodeError::NullByte);
+            }
+            params.push(Some(s.as_bytes().to_vec()));
+            write_param_placeholder(buf, params.len());
+        }
+        Value::Int(n) => {
+            params.push(Some(i64_to_bytes(*n)));
+            write_param_placeholder(buf, params.len());
+        }
+        Value::Float(f) => {
+            reject_non_finite_f64("float parameter", *f)?;
+            params.push(Some(f.to_string().into_bytes()));
+            write_param_placeholder(buf, params.len());
+        }
+        Value::Bool(b) => {
+            params.push(Some(if *b { b"t".to_vec() } else { b"f".to_vec() }));
+            write_param_placeholder(buf, params.len());
+        }
+        Value::Param(n) => {
+            return Err(EncodeError::InvalidAst(format!(
+                "unresolved positional parameter ${n} cannot be encoded without a bind value"
+            )));
+        }
+        Value::NamedParam(name) => {
+            return Err(EncodeError::InvalidAst(format!(
+                "unresolved named parameter :{name} cannot be encoded by the PostgreSQL AST encoder"
+            )));
+        }
+        Value::Uuid(uuid) => {
+            let bytes = uuid.as_bytes();
+            let mut uuid_buf = Vec::with_capacity(36);
+            for (i, byte) in bytes.iter().enumerate() {
+                if i == 4 || i == 6 || i == 8 || i == 10 {
+                    uuid_buf.push(b'-');
+                }
+                let hi = byte >> 4;
+                let lo = byte & 0x0f;
+                uuid_buf.push(if hi < 10 { b'0' + hi } else { b'a' + hi - 10 });
+                uuid_buf.push(if lo < 10 { b'0' + lo } else { b'a' + lo - 10 });
+            }
+            params.push(Some(uuid_buf));
