@@ -712,3 +712,122 @@ pub(crate) struct TriggerCatalog {
 
 impl TriggerCatalog {
     pub fn fires_on_truncate(&self) -> bool {
+        self.tgtype & TRIGGER_TYPE_TRUNCATE != 0
+    }
+}
+
+/// `(timing, action statement)` of a trigger whose one event is TRUNCATE,
+/// read from its catalog row, or why it cannot be written. PostgreSQL fires
+/// TRUNCATE triggers only per statement and gives them no transition tables.
+pub(crate) fn truncate_only_trigger(
+    catalog: &TriggerCatalog,
+) -> std::result::Result<(String, String), String> {
+    let timing = if catalog.tgtype & TRIGGER_TYPE_INSTEAD != 0 {
+        "INSTEAD OF"
+    } else if catalog.tgtype & TRIGGER_TYPE_BEFORE != 0 {
+        "BEFORE"
+    } else {
+        "AFTER"
+    };
+    let definition = catalog.definition.as_str();
+    let execute = definition
+        .find(" EXECUTE FUNCTION ")
+        .or_else(|| definition.find(" EXECUTE PROCEDURE "))
+        .ok_or_else(|| "its definition has no EXECUTE clause".to_string())?;
+    if definition[..execute].contains(" WHEN (") {
+        return Err("TRUNCATE trigger with a WHEN condition is not represented".to_string());
+    }
+    Ok((
+        timing.to_string(),
+        definition[execute + 1..].trim().to_string(),
+    ))
+}
+
+/// Non-internal triggers in `namespace_oid`, keyed by `(trigger, table)`.
+pub(crate) async fn fetch_trigger_catalog(
+    driver: &mut PgDriver,
+    namespace_oid: &str,
+) -> Result<HashMap<(String, String), TriggerCatalog>> {
+    let cmd = Qail::get("pg_catalog.pg_trigger")
+        .table_alias("tg")
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class c",
+            "c.oid",
+            "tg.tgrelid",
+        )
+        .columns_expr([
+            named("tg.tgname"),
+            named("c.relname"),
+            named("tg.tgconstraint"),
+            named("tg.tgtype"),
+            catalog_call("pg_get_triggerdef", &["tg.oid"]),
+        ])
+        .filter("c.relnamespace", Operator::Eq, namespace_oid.to_string())
+        .filter("tg.tgisinternal", Operator::Eq, false);
+    let rows = driver
+        .fetch_all(&cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query trigger catalog: {}", e))?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (name, table) = (row.text(0), row.text(1));
+        let tgtype = row.text(3).parse::<u16>().map_err(|e| {
+            anyhow!(
+                "Trigger {name} on {table}: unexpected tgtype {:?}: {e}",
+                row.text(3)
+            )
+        })?;
+        out.insert(
+            (name, table),
+            TriggerCatalog {
+                constraint: row.text(2) != "0",
+                tgtype,
+                definition: row.text(4),
+            },
+        );
+    }
+    Ok(out)
+}
+
+// ── Indexes ─────────────────────────────────────────────────────────────
+
+/// Index storage parameters (`reloptions`) keyed by index name.
+pub(crate) async fn fetch_index_storage_params(
+    driver: &mut PgDriver,
+    namespace_oid: &str,
+) -> Result<HashMap<String, Vec<String>>> {
+    let cmd = Qail::get("pg_catalog.pg_class")
+        .columns(["relname", "reloptions"])
+        .filter("relkind", Operator::In, text_list(&["i", "I"]))
+        .filter("relnamespace", Operator::Eq, namespace_oid.to_string());
+    let rows = driver
+        .fetch_all(&cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query index storage parameters: {}", e))?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let params = row
+            .get_string(1)
+            .map(|raw| parse_text_array(&raw))
+            .unwrap_or_default();
+        if !params.is_empty() {
+            out.insert(row.text(0), params);
+        }
+    }
+    Ok(out)
+}
+
+// ── Pull scope (one namespace) ──────────────────────────────────────────
+
+/// Foreign keys from the pulled namespace to tables in another namespace,
+/// as `table.constraint -> schema.table`.
+pub(crate) async fn foreign_keys_leaving_namespace(
+    driver: &mut PgDriver,
+    namespace_oid: &str,
+) -> Result<Vec<String>> {
+    let cmd = Qail::get("pg_catalog.pg_constraint")
+        .table_alias("con")
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class src",

@@ -916,3 +916,118 @@ impl AccessPolicy {
                     table.to_string(),
                     Some(operation),
                     AccessErrorKind::ColumnDenied {
+                        column: normalize_column_name(column),
+                    },
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_returning_columns(&self, table: &str, columns: &[Expr]) -> Result<(), AccessError> {
+        let read_rule = self
+            .table_policy(table)
+            .map(|policy| &policy.read_columns)
+            .unwrap_or(&ColumnRule::Any);
+        let returning_rule = self
+            .table_policy(table)
+            .map(|policy| &policy.returning_columns)
+            .unwrap_or(&ColumnRule::Any);
+        check_projection_rule(
+            table,
+            AccessOperation::Read,
+            read_rule,
+            columns,
+            "returning projection",
+        )?;
+        check_projection_rule(
+            table,
+            AccessOperation::Read,
+            returning_rule,
+            columns,
+            "returning projection",
+        )
+    }
+
+    fn table_policy(&self, table: &str) -> Option<&TableAccessPolicy> {
+        self.tables.get(table).or_else(|| self.tables.get("*"))
+    }
+
+    fn check_embedded_queries(&self, ctx: &AccessContext, cmd: &Qail) -> Result<(), AccessError> {
+        for expr in &cmd.columns {
+            self.check_expr(ctx, expr)?;
+        }
+        if let Some(returning) = &cmd.returning {
+            for expr in returning {
+                self.check_expr(ctx, expr)?;
+            }
+        }
+        for cage in &cmd.cages {
+            for condition in &cage.conditions {
+                self.check_condition(ctx, condition)?;
+            }
+        }
+        for condition in &cmd.having {
+            self.check_condition(ctx, condition)?;
+        }
+        for join in &cmd.joins {
+            if let Some(conditions) = &join.on {
+                for condition in conditions {
+                    self.check_condition(ctx, condition)?;
+                }
+            }
+        }
+        if let Some(on_conflict) = &cmd.on_conflict
+            && let ConflictAction::DoUpdate { assignments } = &on_conflict.action
+        {
+            for (_, expr) in assignments {
+                self.check_expr(ctx, expr)?;
+            }
+        }
+        if let Some(merge) = &cmd.merge {
+            for condition in &merge.on {
+                self.check_condition(ctx, condition)?;
+            }
+            for clause in &merge.clauses {
+                for condition in &clause.condition {
+                    self.check_condition(ctx, condition)?;
+                }
+                match &clause.action {
+                    MergeAction::Update { assignments } => {
+                        for (_, expr) in assignments {
+                            self.check_expr(ctx, expr)?;
+                        }
+                    }
+                    MergeAction::Insert { values, .. } => {
+                        for expr in values {
+                            self.check_expr(ctx, expr)?;
+                        }
+                    }
+                    MergeAction::Delete | MergeAction::DoNothing => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_condition(
+        &self,
+        ctx: &AccessContext,
+        condition: &Condition,
+    ) -> Result<(), AccessError> {
+        self.check_expr(ctx, &condition.left)?;
+        self.check_value(ctx, &condition.value)
+    }
+
+    fn check_expr(&self, ctx: &AccessContext, expr: &Expr) -> Result<(), AccessError> {
+        match expr {
+            Expr::Cast { expr, .. }
+            | Expr::Mod { col: expr, .. }
+            | Expr::FieldAccess { expr, .. }
+            | Expr::Collate { expr, .. }
+            | Expr::FunctionArg { value: expr, .. } => self.check_expr(ctx, expr),
+            Expr::Subscript { expr, index, .. } => {
+                self.check_expr(ctx, expr)?;
+                self.check_expr(ctx, index)
+            }
+            Expr::ArraySlice {

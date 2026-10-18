@@ -684,3 +684,117 @@ pub(super) async fn run_chunked_backfill(
 
         pg.begin()
             .await
+            .context("Failed to begin backfill chunk transaction")?;
+
+        let updated_rows = pg
+            .fetch_all(&update_cmd)
+            .await
+            .map_err(|e| anyhow!("Chunked backfill update failed: {}", e));
+        let updated_rows = match updated_rows {
+            Ok(rows) => rows,
+            Err(err) => {
+                let _ = pg.rollback().await;
+                return Err(err);
+            }
+        };
+        let updated = updated_rows.len() as i64;
+        if updated <= 0 {
+            if let Err(err) = update_backfill_checkpoint(
+                pg,
+                migration_version,
+                pk_kind,
+                rows_updated,
+                next_pk_int,
+                next_pk_text.clone(),
+            )
+            .await
+            {
+                let _ = pg.rollback().await;
+                return Err(err);
+            }
+
+            pg.commit()
+                .await
+                .context("Failed to commit backfill checkpoint-only chunk transaction")?;
+
+            last_pk_int = next_pk_int;
+            last_pk_text = next_pk_text;
+            chunks += 1;
+            continue;
+        }
+
+        if let Err(err) = maybe_failpoint("backfill.after_update_before_checkpoint") {
+            let _ = pg.rollback().await;
+            return Err(err);
+        }
+
+        let next_rows_updated = rows_updated.saturating_add(updated);
+
+        if let Err(err) = update_backfill_checkpoint(
+            pg,
+            migration_version,
+            pk_kind,
+            next_rows_updated,
+            next_pk_int,
+            next_pk_text.clone(),
+        )
+        .await
+        {
+            let _ = pg.rollback().await;
+            return Err(err);
+        }
+
+        pg.commit()
+            .await
+            .context("Failed to commit backfill chunk transaction")?;
+
+        last_pk_int = next_pk_int;
+        last_pk_text = next_pk_text;
+        rows_updated = next_rows_updated;
+        chunks += 1;
+    }
+
+    let mut finish_cmd = Qail::set("_qail_backfill_checkpoints")
+        .set_value("finished_at", qail_core::ast::builders::now())
+        .set_value("updated_at", qail_core::ast::builders::now())
+        .set_value("rows_processed", rows_updated)
+        .where_eq("migration_version", migration_version);
+    finish_cmd = match pk_kind {
+        BackfillPkKind::Integer => finish_cmd
+            .set_value("last_pk", last_pk_int)
+            .set_value("last_pk_text", Option::<String>::None),
+        BackfillPkKind::TextComparable => finish_cmd
+            .set_value("last_pk", 0i64)
+            .set_value("last_pk_text", last_pk_text),
+    };
+    pg.execute(&finish_cmd)
+        .await
+        .context("Failed to finalize backfill checkpoint")?;
+
+    Ok(BackfillRun {
+        resumed,
+        rows_updated,
+        chunks,
+    })
+}
+
+fn build_set_expr(spec: &BackfillSpec) -> Expr {
+    let src = Expr::Named(spec.source_column.clone());
+    match spec.transform {
+        BackfillTransform::Identity => src,
+        BackfillTransform::Lower => apply_transform_op(src, BackfillTransformOp::Lower),
+        BackfillTransform::Upper => apply_transform_op(src, BackfillTransformOp::Upper),
+        BackfillTransform::Trim => apply_transform_op(src, BackfillTransformOp::Trim),
+        BackfillTransform::Initcap => apply_transform_op(src, BackfillTransformOp::Initcap),
+        BackfillTransform::Pipeline(ref ops) => ops.iter().copied().fold(src, apply_transform_op),
+    }
+}
+
+fn apply_transform_op(expr: Expr, op: BackfillTransformOp) -> Expr {
+    let func = match op {
+        BackfillTransformOp::Lower => "LOWER",
+        BackfillTransformOp::Upper => "UPPER",
+        BackfillTransformOp::Trim => "TRIM",
+        BackfillTransformOp::Initcap => "INITCAP",
+    };
+    Expr::FunctionCall {
