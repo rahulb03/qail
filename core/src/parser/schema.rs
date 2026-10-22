@@ -1596,3 +1596,180 @@ mod tests {
     #[test]
     fn test_malformed_type_params_return_parse_error_without_panic() {
         let input = "table invoices ( amount decimal(";
+
+        let result = std::panic::catch_unwind(|| Schema::parse(input));
+
+        assert!(result.is_ok());
+        assert!(result.unwrap().is_err());
+    }
+
+    #[test]
+    fn test_check_constraint() {
+        let input = r#"
+            table employees (
+                id uuid primary_key,
+                age i32 check(age >= 18),
+                salary decimal check(salary > 0)
+            )
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        let employees = &schema.tables[0];
+
+        let age = employees.find_column("age").expect("age not found");
+        assert_eq!(age.check, Some("age >= 18".to_string()));
+
+        let salary = employees.find_column("salary").expect("salary not found");
+        assert_eq!(salary.check, Some("salary > 0".to_string()));
+    }
+
+    #[test]
+    fn test_default_expression_with_spaces() {
+        let input = r#"
+            table messages (
+                id uuid primary_key,
+                title text default 'new user' not null,
+                expires_at timestamp default (now() + interval '1 day')
+            )
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        let messages = &schema.tables[0];
+
+        let title = messages.find_column("title").expect("title not found");
+        assert_eq!(title.default_value, Some("'new user'".to_string()));
+        assert!(!title.nullable);
+
+        let expires_at = messages
+            .find_column("expires_at")
+            .expect("expires_at not found");
+        assert_eq!(
+            expires_at.default_value,
+            Some("(now() + interval '1 day')".to_string())
+        );
+    }
+
+    #[test]
+    fn test_constraints_handle_quoted_commas_and_parens() {
+        let input = r#"
+            table messages (
+                id uuid primary_key,
+                title text default 'hello, world' not null,
+                tag text check(tag in ('a,b', 'c)')),
+                note text default 'paren ) and comma, still literal'
+            )
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        let messages = &schema.tables[0];
+        assert_eq!(messages.columns.len(), 4);
+
+        let title = messages.find_column("title").expect("title not found");
+        assert_eq!(title.default_value, Some("'hello, world'".to_string()));
+        assert!(!title.nullable);
+
+        let tag = messages.find_column("tag").expect("tag not found");
+        assert_eq!(tag.check, Some("tag in ('a,b', 'c)')".to_string()));
+
+        let note = messages.find_column("note").expect("note not found");
+        assert_eq!(
+            note.default_value,
+            Some("'paren ) and comma, still literal'".to_string())
+        );
+    }
+
+    #[test]
+    fn test_constraint_keywords_inside_literals_do_not_become_constraints() {
+        let input = r#"
+            table messages (
+                plain text default 'unique not null primary key references users(id) check(x)',
+                fn_default text default unique_label(),
+                guarded text check(note = 'unique not null primary key')
+            )
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        let messages = &schema.tables[0];
+
+        let plain = messages.find_column("plain").expect("plain not found");
+        assert_eq!(
+            plain.default_value.as_deref(),
+            Some("'unique not null primary key references users(id) check(x)'")
+        );
+        assert!(!plain.unique);
+        assert!(plain.nullable);
+        assert!(!plain.primary_key);
+        assert!(plain.references.is_none());
+        assert!(plain.check.is_none());
+
+        let fn_default = messages
+            .find_column("fn_default")
+            .expect("fn_default not found");
+        assert_eq!(fn_default.default_value.as_deref(), Some("unique_label()"));
+        assert!(!fn_default.unique);
+
+        let guarded = messages.find_column("guarded").expect("guarded not found");
+        assert_eq!(
+            guarded.check.as_deref(),
+            Some("note = 'unique not null primary key'")
+        );
+        assert!(!guarded.unique);
+        assert!(guarded.nullable);
+        assert!(!guarded.primary_key);
+    }
+
+    #[test]
+    fn test_rejects_malformed_column_constraints() {
+        for input in [
+            "table bad (name text default)",
+            "table bad (user_id uuid references)",
+            "table bad (age int check())",
+            "table bad (age int check(age > 0)",
+            "table bad (name text unique unique)",
+            "table bad (id uuid primary_key primary key)",
+            "table bad (user_id uuid references users(id) references accounts(id))",
+        ] {
+            Schema::parse(input).expect_err("malformed column constraint must fail");
+        }
+    }
+
+    #[test]
+    fn test_index_columns_handle_nested_expression_commas() {
+        let input = r#"
+            table docs (
+                id uuid primary_key,
+                title text,
+                slug text
+            )
+
+            index idx_docs_search on docs (regexp_replace(title, ')', '', 'g'), lower(slug)) unique
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        assert_eq!(schema.indexes.len(), 1);
+        let index = &schema.indexes[0];
+        assert_eq!(index.name, "idx_docs_search");
+        assert_eq!(
+            index.columns,
+            vec![
+                "regexp_replace(title, ')', '', 'g')".to_string(),
+                "lower(slug)".to_string()
+            ]
+        );
+        assert!(index.unique);
+        assert_eq!(
+            index.to_sql(),
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_docs_search ON docs (regexp_replace(title, ')', '', 'g'), lower(slug))"
+        );
+    }
+
+    #[test]
+    fn test_index_rejects_empty_columns() {
+        for input in [
+            "index idx_docs_search on docs ()",
+            "index idx_docs_search on docs (title,)",
+            "index idx_docs_search on docs (,title)",
+            "index idx_docs_search on docs (title,,slug)",
+        ] {
+            let err = Schema::parse(input).expect_err("empty index columns should fail");
+            assert!(

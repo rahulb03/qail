@@ -3532,3 +3532,396 @@ mod tests {
         schema.add_index(
             Index::new(
                 "idx_docs_embedding_ivfflat",
+                "documents",
+                vec!["embedding vector_cosine_ops".into()],
+            )
+            .using(IndexMethod::IvfFlat),
+        );
+
+        let output = to_qail_string(&schema);
+
+        assert!(output.contains(
+            "index idx_docs_embedding_hnsw on documents using hnsw (embedding vector_l2_ops)"
+        ));
+        assert!(output.contains(
+            "index idx_docs_embedding_ivfflat on documents using ivfflat (embedding vector_cosine_ops)"
+        ));
+    }
+
+    #[test]
+    fn test_to_qail_string_preserves_covering_concurrent_index_options() {
+        let mut schema = Schema::new();
+        schema.add_index(
+            Index::new("idx_users_email_cover", "users", vec!["email".into()])
+                .unique()
+                .include(vec!["name".into(), "created_at".into()])
+                .concurrently()
+                .partial(CheckExpr::Sql("deleted_at IS NULL".to_string())),
+        );
+
+        let output = to_qail_string(&schema);
+
+        assert!(output.contains(
+            "unique index concurrently idx_users_email_cover on users (email) include (name, created_at) where deleted_at IS NULL"
+        ));
+    }
+
+    #[test]
+    fn test_migration_hints() {
+        let mut schema = Schema::new();
+        schema.add_hint(MigrationHint::Rename {
+            from: "users.username".into(),
+            to: "users.name".into(),
+        });
+
+        let output = to_qail_string(&schema);
+        assert!(output.contains("rename users.username -> users.name"));
+    }
+
+    #[test]
+    fn test_to_qail_string_includes_function_volatility() {
+        let mut schema = Schema::new();
+        let func = SchemaFunctionDef::new(
+            "is_super_admin",
+            "boolean",
+            "BEGIN RETURN true; END;".to_string(),
+        )
+        .language("plpgsql")
+        .volatility("stable");
+        schema.add_function(func);
+
+        let output = to_qail_string(&schema);
+        assert!(
+            output.contains("function is_super_admin() returns boolean language plpgsql stable $$")
+        );
+    }
+
+    #[test]
+    fn test_invalid_primary_key_type_strict() {
+        let err = Column::new("data", ColumnType::Jsonb)
+            .try_primary_key()
+            .expect_err("JSONB should be rejected by strict PK policy");
+        assert!(err.contains("cannot be a primary key"));
+    }
+
+    #[test]
+    fn test_invalid_primary_key_type_fail_soft() {
+        let col = Column::new("data", ColumnType::Jsonb).primary_key();
+        assert!(col.primary_key);
+        assert!(!col.nullable);
+    }
+
+    #[test]
+    fn test_invalid_unique_type_strict() {
+        let err = Column::new("data", ColumnType::Jsonb)
+            .try_unique()
+            .expect_err("JSONB should be rejected by strict UNIQUE policy");
+        assert!(err.contains("cannot have UNIQUE"));
+    }
+
+    #[test]
+    fn test_invalid_unique_type_fail_soft() {
+        let col = Column::new("data", ColumnType::Jsonb).unique();
+        assert!(col.unique);
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_primary_key_type() {
+        let mut schema = Schema::new();
+        schema.add_table(
+            Table::new("events").column(Column::new("data", ColumnType::Jsonb).primary_key()),
+        );
+
+        let errors = schema
+            .validate()
+            .expect_err("invalid primary-key type should fail validation");
+        assert!(
+            errors.iter().any(|err| {
+                err.contains("events.data")
+                    && err.contains("JSONB")
+                    && err.contains("cannot be a primary key")
+            }),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_unique_type() {
+        let mut schema = Schema::new();
+        schema.add_table(
+            Table::new("events").column(Column::new("data", ColumnType::Jsonb).unique()),
+        );
+
+        let errors = schema
+            .validate()
+            .expect_err("invalid unique type should fail validation");
+        assert!(
+            errors.iter().any(|err| {
+                err.contains("events.data")
+                    && err.contains("JSONB")
+                    && err.contains("cannot have UNIQUE")
+            }),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_foreign_key_valid() {
+        let mut schema = Schema::new();
+
+        schema.add_table(
+            Table::new("users").column(Column::new("id", ColumnType::Uuid).primary_key()),
+        );
+
+        schema.add_table(
+            Table::new("posts")
+                .column(Column::new("id", ColumnType::Uuid).primary_key())
+                .column(
+                    Column::new("user_id", ColumnType::Uuid)
+                        .references("users", "id")
+                        .on_delete(FkAction::Cascade),
+                ),
+        );
+
+        // Should pass validation
+        assert!(schema.validate().is_ok());
+    }
+
+    #[test]
+    fn test_foreign_key_invalid_table() {
+        let mut schema = Schema::new();
+
+        schema.add_table(
+            Table::new("posts")
+                .column(Column::new("id", ColumnType::Uuid).primary_key())
+                .column(Column::new("user_id", ColumnType::Uuid).references("nonexistent", "id")),
+        );
+
+        // Should fail validation
+        let result = schema.validate();
+        assert!(result.is_err());
+        assert!(result.unwrap_err()[0].contains("non-existent table"));
+    }
+
+    #[test]
+    fn test_foreign_key_invalid_column() {
+        let mut schema = Schema::new();
+
+        schema.add_table(
+            Table::new("users").column(Column::new("id", ColumnType::Uuid).primary_key()),
+        );
+
+        schema.add_table(
+            Table::new("posts")
+                .column(Column::new("id", ColumnType::Uuid).primary_key())
+                .column(
+                    Column::new("user_id", ColumnType::Uuid).references("users", "wrong_column"),
+                ),
+        );
+
+        // Should fail validation
+        let result = schema.validate();
+        assert!(result.is_err());
+        assert!(result.unwrap_err()[0].contains("non-existent column"));
+    }
+
+    #[test]
+    fn test_foreign_key_requires_unique_target() {
+        let mut schema = Schema::new();
+        schema.add_table(Table::new("users").column(Column::new("email", ColumnType::Text)));
+        schema.add_table(
+            Table::new("posts")
+                .column(Column::new("id", ColumnType::Uuid).primary_key())
+                .column(Column::new("author_email", ColumnType::Text).references("users", "email")),
+        );
+
+        let errors = schema
+            .validate()
+            .expect_err("FK targets must be unique or primary-key backed");
+        assert!(
+            errors.iter().any(|err| err.contains("posts.author_email")
+                && err.contains("without a UNIQUE or PRIMARY KEY constraint")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_multi_column_foreign_key_invalid_table_and_columns() {
+        let mut schema = Schema::new();
+        schema.add_table(
+            Table::new("trips")
+                .column(Column::new("route_id", ColumnType::Text))
+                .foreign_key(MultiColumnForeignKey::new(
+                    vec!["route_id".to_string(), "schedule_id".to_string()],
+                    "schedules",
+                    vec!["route_id".to_string(), "schedule_id".to_string()],
+                )),
+        );
+
+        let errors = schema
+            .validate()
+            .expect_err("invalid composite FK should fail validation");
+        assert!(
+            errors
+                .iter()
+                .any(|err| err.contains("non-existent source column 'trips.schedule_id'")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|err| err.contains("non-existent table 'schedules'")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_multi_column_foreign_key_invalid_target_column_and_arity() {
+        let mut schema = Schema::new();
+        schema.add_table(Table::new("schedules").column(Column::new("route_id", ColumnType::Text)));
+        schema.add_table(
+            Table::new("trips")
+                .column(Column::new("route_id", ColumnType::Text))
+                .foreign_key(MultiColumnForeignKey::new(
+                    vec!["route_id".to_string()],
+                    "schedules",
+                    vec!["route_id".to_string(), "schedule_id".to_string()],
+                )),
+        );
+
+        let errors = schema
+            .validate()
+            .expect_err("invalid composite FK should fail validation");
+        assert!(
+            errors.iter().any(|err| err.contains("column count 1")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|err| err.contains("non-existent column 'schedules.schedule_id'")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_multi_column_foreign_key_requires_unique_target() {
+        let mut schema = Schema::new();
+        schema.add_table(
+            Table::new("schedules")
+                .column(Column::new("route_id", ColumnType::Text))
+                .column(Column::new("schedule_id", ColumnType::Text)),
+        );
+        schema.add_table(
+            Table::new("trips")
+                .column(Column::new("route_id", ColumnType::Text))
+                .column(Column::new("schedule_id", ColumnType::Text))
+                .foreign_key(MultiColumnForeignKey::new(
+                    vec!["route_id".to_string(), "schedule_id".to_string()],
+                    "schedules",
+                    vec!["route_id".to_string(), "schedule_id".to_string()],
+                )),
+        );
+
+        let errors = schema
+            .validate()
+            .expect_err("composite FK targets must have a matching unique key");
+        assert!(
+            errors.iter().any(|err| {
+                err.contains("Multi-column FK error")
+                    && err.contains("schedules(route_id, schedule_id)")
+                    && err.contains("matching UNIQUE or PRIMARY KEY")
+            }),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_multi_column_foreign_key_valid_with_unique_index() {
+        let mut schema = Schema::new();
+        schema.add_table(
+            Table::new("schedules")
+                .column(Column::new("route_id", ColumnType::Text))
+                .column(Column::new("schedule_id", ColumnType::Text)),
+        );
+        schema.add_index(
+            Index::new(
+                "schedules_route_schedule_key",
+                "schedules",
+                vec!["route_id".to_string(), "schedule_id".to_string()],
+            )
+            .unique(),
+        );
+        schema.add_table(
+            Table::new("trips")
+                .column(Column::new("route_id", ColumnType::Text))
+                .column(Column::new("schedule_id", ColumnType::Text))
+                .foreign_key(MultiColumnForeignKey::new(
+                    vec!["route_id".to_string(), "schedule_id".to_string()],
+                    "schedules",
+                    vec!["route_id".to_string(), "schedule_id".to_string()],
+                )),
+        );
+
+        assert!(schema.validate().is_ok());
+    }
+
+    #[test]
+    fn test_validate_rejects_duplicate_columns() {
+        let mut schema = Schema::new();
+        schema.add_table(
+            Table::new("users")
+                .column(Column::new("email", ColumnType::Text))
+                .column(Column::new("email", ColumnType::Text)),
+        );
+
+        let errors = schema
+            .validate()
+            .expect_err("duplicate columns should fail validation");
+        assert!(
+            errors
+                .iter()
+                .any(|err| err.contains("duplicate column 'email'")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_duplicate_index_names() {
+        let mut schema = Schema::new();
+        schema.add_table(Table::new("users").column(Column::new("email", ColumnType::Text)));
+        schema.add_index(Index::new(
+            "idx_users_email",
+            "users",
+            vec!["email".to_string()],
+        ));
+        schema.add_index(Index::new(
+            "idx_users_email",
+            "users",
+            vec!["email".to_string()],
+        ));
+
+        let errors = schema
+            .validate()
+            .expect_err("duplicate indexes should fail validation");
+        assert!(
+            errors
+                .iter()
+                .any(|err| err.contains("duplicate index name 'idx_users_email'")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_check_on_missing_column() {
+        let mut schema = Schema::new();
+        schema.add_table(Table::new("orders").column(
+            Column::new("status", ColumnType::Text).check(CheckExpr::In {
+                column: "missing_status".to_string(),
+                values: vec!["paid".to_string(), "pending".to_string()],
+            }),
+        ));
+
+        let errors = schema
+            .validate()
+            .expect_err("CHECK references should fail validation");

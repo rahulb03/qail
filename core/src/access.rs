@@ -1031,3 +1031,118 @@ impl AccessPolicy {
                 self.check_expr(ctx, index)
             }
             Expr::ArraySlice {
+                expr, lower, upper, ..
+            } => {
+                self.check_expr(ctx, expr)?;
+                for bound in [lower, upper].into_iter().flatten() {
+                    self.check_expr(ctx, bound)?;
+                }
+                Ok(())
+            }
+            Expr::FunctionCall { args, .. } => {
+                for arg in args {
+                    self.check_expr(ctx, arg)?;
+                }
+                Ok(())
+            }
+            Expr::SpecialFunction { args, .. } => {
+                for (_, arg) in args {
+                    self.check_expr(ctx, arg)?;
+                }
+                Ok(())
+            }
+            Expr::Binary { left, right, .. } => {
+                self.check_expr(ctx, left)?;
+                self.check_expr(ctx, right)
+            }
+            Expr::Literal(value) => self.check_value(ctx, value),
+            Expr::ArrayConstructor { elements, .. } | Expr::RowConstructor { elements, .. } => {
+                for element in elements {
+                    self.check_expr(ctx, element)?;
+                }
+                Ok(())
+            }
+            Expr::Case {
+                when_clauses,
+                else_value,
+                ..
+            } => {
+                for (condition, value) in when_clauses {
+                    self.check_condition(ctx, condition)?;
+                    self.check_expr(ctx, value)?;
+                }
+                if let Some(value) = else_value {
+                    self.check_expr(ctx, value)?;
+                }
+                Ok(())
+            }
+            Expr::Window {
+                params,
+                filter,
+                order,
+                ..
+            } => {
+                for param in params {
+                    self.check_expr(ctx, param)?;
+                }
+                for condition in filter.iter().flatten() {
+                    self.check_condition(ctx, condition)?;
+                }
+                for cage in order {
+                    for condition in &cage.conditions {
+                        self.check_condition(ctx, condition)?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Aggregate {
+                filter,
+                args,
+                order_by,
+                within_group,
+                ..
+            } => {
+                for arg in args {
+                    self.check_expr(ctx, arg)?;
+                }
+                if let Some(conditions) = filter {
+                    for condition in conditions {
+                        self.check_condition(ctx, condition)?;
+                    }
+                }
+                for cage in order_by.iter().chain(within_group) {
+                    for condition in &cage.conditions {
+                        self.check_condition(ctx, condition)?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Subquery { query, .. } | Expr::Exists { query, .. } => {
+                self.check_command_inner(ctx, query)
+            }
+            Expr::Star
+            | Expr::Named(_)
+            | Expr::Aliased { .. }
+            | Expr::Def { .. }
+            | Expr::JsonAccess { .. }
+            | Expr::Default => Ok(()),
+        }
+    }
+
+    fn check_value(&self, ctx: &AccessContext, value: &Value) -> Result<(), AccessError> {
+        match value {
+            Value::Subquery(query) => self.check_command_inner(ctx, query),
+            Value::Expr(expr) => self.check_expr(ctx, expr),
+            Value::Array(values) => {
+                for value in values {
+                    self.check_value(ctx, value)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

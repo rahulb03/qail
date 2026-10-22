@@ -723,3 +723,124 @@ fn transform_qail_code(
     {
         let type_name = &code[vec_start + 4..vec_start + end];
         code = code.replace(&format!("Vec<{}>", type_name), type_name);
+        code = code.replace("let rows:", "let row:");
+    } else if driver_method == "query_one" {
+        code = code.replace("let rows:", "let row:");
+    }
+
+    code
+}
+
+fn sql_migration_actions(uri: &Url, content: &str, selection: &Range) -> Vec<CodeActionOrCommand> {
+    let mut actions = Vec::new();
+    let query_calls = detect_query_calls(content);
+    let lines: Vec<&str> = content.lines().collect();
+
+    for query in &query_calls {
+        if !selection_overlaps_query(selection, query) {
+            continue;
+        }
+
+        if query.sql_type == SqlType::Unknown {
+            continue;
+        }
+
+        let suggested_qail =
+            sql_to_qail(&query.sql).unwrap_or_else(|_| "// Could not parse SQL".to_string());
+        let driver_method = get_driver_method(query.fetch_method, query.sql_type);
+
+        let qail_code = transform_qail_code(
+            suggested_qail,
+            &query.binds,
+            query.return_type.as_deref(),
+            driver_method,
+        );
+
+        let range = query_edit_range(content, &lines, query);
+        let target_indent = lines
+            .get(range.start.line as usize)
+            .map(|l| l.len() - l.trim_start().len())
+            .unwrap_or(0);
+        let indented_code = apply_indentation(&qail_code, target_indent);
+
+        let mut changes = HashMap::new();
+        changes.insert(
+            uri.clone(),
+            vec![TextEdit {
+                range,
+                new_text: indented_code,
+            }],
+        );
+
+        actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+            title: format!("🚀 Migrate {} to QAIL", query.sql_type.as_str()),
+            kind: Some(CodeActionKind::REFACTOR),
+            edit: Some(WorkspaceEdit {
+                changes: Some(changes),
+                ..Default::default()
+            }),
+            is_preferred: Some(true),
+            ..Default::default()
+        }));
+    }
+
+    actions
+}
+
+impl QailLanguageServer {
+    /// Handle code action request
+    pub async fn handle_code_action(
+        &self,
+        params: CodeActionParams,
+    ) -> Result<Option<Vec<CodeActionOrCommand>>> {
+        let mut actions = Vec::new();
+        let uri = params.text_document.uri.clone();
+
+        let docs = self
+            .documents
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(doc) = docs.get(uri.as_str()) else {
+            return Ok(Some(actions));
+        };
+        let content = &doc.text;
+
+        actions.extend(semantic_quickfix_actions(
+            &uri,
+            content,
+            &params.context.diagnostics,
+        ));
+
+        if uri.as_str().ends_with(".rs") {
+            actions.extend(sql_migration_actions(&uri, content, &params.range));
+        }
+
+        Ok(Some(actions))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply_edit(content: &str, edit: &TextEdit) -> String {
+        let index = Utf16Index::new(content);
+        let (start, end) = range_to_offsets(&index, &edit.range).expect("valid range");
+        format!("{}{}{}", &content[..start], edit.new_text, &content[end..])
+    }
+
+    #[test]
+    fn driver_method_uses_semantic_fields() {
+        assert_eq!(
+            get_driver_method(FetchMethod::FetchOptional, SqlType::Select),
+            "query_optional"
+        );
+        assert_eq!(
+            get_driver_method(FetchMethod::Unknown, SqlType::Update),
+            "execute"
+        );
+    }
+
+    #[test]
+    fn query_range_extends_through_optional_suffix() {
+        let lines = vec!["let rows = query(\"SELECT 1\").fetch_all(&pool).await?;"];
