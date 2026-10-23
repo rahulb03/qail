@@ -1197,3 +1197,136 @@ impl WindowFrame {
 pub enum FrameBound {
     /// UNBOUNDED PRECEDING.
     UnboundedPreceding,
+    /// n PRECEDING.
+    Preceding(i32),
+    /// CURRENT ROW.
+    CurrentRow,
+    /// n FOLLOWING.
+    Following(i32),
+    /// UNBOUNDED FOLLOWING.
+    UnboundedFollowing,
+    /// `INTERVAL 'amount unit' PRECEDING` (RANGE frames over date/time columns).
+    IntervalPreceding {
+        /// Non-negative interval amount.
+        amount: i64,
+        /// Interval unit.
+        unit: crate::ast::values::IntervalUnit,
+    },
+    /// `INTERVAL 'amount unit' FOLLOWING` (RANGE frames over date/time columns).
+    IntervalFollowing {
+        /// Non-negative interval amount.
+        amount: i64,
+        /// Interval unit.
+        unit: crate::ast::values::IntervalUnit,
+    },
+}
+
+impl FrameBound {
+    /// SQL text of this bound.
+    pub fn to_sql(&self) -> String {
+        match self {
+            FrameBound::UnboundedPreceding => "UNBOUNDED PRECEDING".to_string(),
+            FrameBound::Preceding(n) => format!("{n} PRECEDING"),
+            FrameBound::CurrentRow => "CURRENT ROW".to_string(),
+            FrameBound::Following(n) => format!("{n} FOLLOWING"),
+            FrameBound::UnboundedFollowing => "UNBOUNDED FOLLOWING".to_string(),
+            FrameBound::IntervalPreceding { amount, unit } => {
+                format!("INTERVAL '{amount} {unit}' PRECEDING")
+            }
+            FrameBound::IntervalFollowing { amount, unit } => {
+                format!("INTERVAL '{amount} {unit}' FOLLOWING")
+            }
+        }
+    }
+}
+
+/// Window frame exclusion (`EXCLUDE ...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum FrameExclusion {
+    /// `EXCLUDE NO OTHERS`, the default; rendered as nothing.
+    #[default]
+    NoOthers,
+    /// `EXCLUDE CURRENT ROW`.
+    CurrentRow,
+    /// `EXCLUDE GROUP`: the current row and its ORDER BY peers.
+    Group,
+    /// `EXCLUDE TIES`: the current row's peers, keeping the row itself.
+    Ties,
+}
+
+impl FrameExclusion {
+    /// Serde helper: the default exclusion is omitted from payloads.
+    pub fn is_no_others(&self) -> bool {
+        matches!(self, FrameExclusion::NoOthers)
+    }
+
+    /// `EXCLUDE ...` text, or `None` for the default.
+    pub fn sql_suffix(self) -> Option<&'static str> {
+        match self {
+            FrameExclusion::NoOthers => None,
+            FrameExclusion::CurrentRow => Some("EXCLUDE CURRENT ROW"),
+            FrameExclusion::Group => Some("EXCLUDE GROUP"),
+            FrameExclusion::Ties => Some("EXCLUDE TIES"),
+        }
+    }
+}
+
+impl std::fmt::Display for Constraint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Constraint::PrimaryKey => write!(f, "pk"),
+            Constraint::Unique => write!(f, "uniq"),
+            Constraint::Nullable => write!(f, "?"),
+            Constraint::Default(val) => write!(f, "={}", val),
+            Constraint::Check(vals) => write!(f, "check({})", vals.join(",")),
+            Constraint::Comment(text) => write!(f, "comment(\"{}\")", text),
+            Constraint::References(target) => write!(f, "ref({})", target),
+            Constraint::Generated(generation) => match generation {
+                ColumnGeneration::Stored(expr) => write!(f, "gen({})", expr),
+                ColumnGeneration::Virtual(expr) => write!(f, "vgen({})", expr),
+                ColumnGeneration::Identity {
+                    by_default,
+                    options,
+                } => write!(
+                    f,
+                    "identity({}{})",
+                    if *by_default { "by_default" } else { "always" },
+                    if options.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", options.to_sql())
+                    }
+                ),
+            },
+            Constraint::Collate(name) => write!(f, "collate({})", name),
+        }
+    }
+}
+
+/// Index definition for CREATE INDEX
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct IndexDef {
+    /// Index name
+    pub name: String,
+    /// Target table
+    pub table: String,
+    /// Columns to index (ordered)
+    pub columns: Vec<String>,
+    /// Whether the index is unique.
+    pub unique: bool,
+    /// Index type (e.g., "keyword", "integer", "float", "geo", "text")
+    pub index_type: Option<String>,
+    /// INCLUDE columns for covering indexes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    /// Whether to create the index concurrently.
+    #[serde(default)]
+    pub concurrently: bool,
+    /// Optional partial-index predicate (`WHERE ...` body without the keyword).
+    pub where_clause: Option<String>,
+    /// `NULLS NOT DISTINCT` (PostgreSQL 15+): NULL keys collide in a unique index.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nulls_not_distinct: bool,
+    /// Storage parameters rendered as `WITH (name = 'value', ...)`, each `name=value`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub storage_params: Vec<String>,
