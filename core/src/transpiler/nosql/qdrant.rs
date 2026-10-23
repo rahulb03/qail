@@ -718,3 +718,124 @@ fn value_to_json(v: &Value) -> Result<String, String> {
             Ok(format!("[{}]", elems?.join(", ")))
         }
         Value::Vector(values) => {
+            let elems: Result<Vec<String>, String> = values
+                .iter()
+                .map(|value| {
+                    if value.is_finite() {
+                        Ok(value.to_string())
+                    } else {
+                        Err("non-finite vector values cannot be encoded as Qdrant JSON".to_string())
+                    }
+                })
+                .collect();
+            Ok(format!("[{}]", elems?.join(", ")))
+        }
+        Value::Json(json) => {
+            let value = serde_json::from_str::<serde_json::Value>(json)
+                .map_err(|err| format!("invalid JSON value for Qdrant payload: {err}"))?;
+            validate_json_payload_value(&value)?;
+            Ok(value.to_string())
+        }
+        other => Err(format!("unsupported Qdrant JSON value: {other}")),
+    }
+}
+
+fn numeric_filter_value(v: &Value) -> Result<String, String> {
+    match v {
+        Value::Int(n) => Ok(n.to_string()),
+        Value::Float(n) if n.is_finite() => Ok(n.to_string()),
+        Value::Float(_) => Err("Qdrant range filter values must be finite numbers".to_string()),
+        other => Err(format!(
+            "Qdrant range filter values must be numeric, got {other}"
+        )),
+    }
+}
+
+fn vector_to_json(v: &Value) -> Result<String, String> {
+    let elems: Result<Vec<String>, String> = match v {
+        Value::Vector(values) => return vector_values_to_json(values),
+        Value::Array(values) => values
+            .iter()
+            .map(|value| match value {
+                Value::Int(n) => Ok(n.to_string()),
+                Value::Float(n) if n.is_finite() => Ok(n.to_string()),
+                Value::Float(_) => Err("Qdrant vector values must be finite numbers".to_string()),
+                other => Err(format!("Qdrant vector values must be numeric, got {other}")),
+            })
+            .collect(),
+        other => return Err(format!("Qdrant vector must be an array, got {other}")),
+    };
+
+    let elems = elems?;
+    if elems.is_empty() {
+        return Err("Qdrant vector cannot be empty".to_string());
+    }
+    Ok(format!("[{}]", elems.join(", ")))
+}
+
+fn vector_values_to_json(values: &[f32]) -> Result<String, String> {
+    let elems: Result<Vec<String>, String> = values
+        .iter()
+        .map(|value| {
+            if value.is_finite() {
+                Ok(value.to_string())
+            } else {
+                Err("Qdrant vector values must be finite numbers".to_string())
+            }
+        })
+        .collect();
+
+    let elems = elems?;
+    if elems.is_empty() {
+        return Err("Qdrant vector cannot be empty".to_string());
+    }
+    Ok(format!("[{}]", elems.join(", ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToQdrant;
+    use crate::ast::{Expr, Qail};
+
+    #[test]
+    fn search_projection_requests_table_qualified_vector() {
+        let body = Qail::get("embeddings")
+            .vector(vec![0.1, 0.2])
+            .columns(["embeddings.vector"])
+            .to_qdrant_search();
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+        assert_eq!(json["with_vector"], true);
+        assert_eq!(json["with_payload"], false);
+    }
+
+    #[test]
+    fn search_projection_strips_table_qualified_payload_field() {
+        let body = Qail::get("embeddings")
+            .vector(vec![0.1, 0.2])
+            .columns(["embeddings.title"])
+            .to_qdrant_search();
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+        assert_eq!(
+            json["with_payload"]["include"],
+            serde_json::json!(["title"])
+        );
+        assert!(json.get("with_vector").is_none());
+    }
+
+    #[test]
+    fn search_projection_preserves_quoted_dotted_payload_field() {
+        let mut cmd = Qail::get("embeddings").vector(vec![0.1, 0.2]);
+        cmd.columns = vec![Expr::Named("\"embeddings.vector\"".to_string())];
+
+        let body = cmd.to_qdrant_search();
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+        assert_eq!(
+            json["with_payload"]["include"],
+            serde_json::json!(["embeddings.vector"])
+        );
+        assert!(json.get("with_vector").is_none());
+    }
+}

@@ -1718,3 +1718,160 @@ fn test_should_retry_gss_connect_error_non_transient_auth() {
         "Kerberos V5 authentication requested but no GSS token provider is configured".to_string(),
     );
     assert!(!should_retry_gss_connect_error(&config, 0, &err));
+}
+
+#[test]
+fn test_should_retry_gss_connect_error_respects_retry_limit() {
+    let config = PoolConfig::new("localhost", 5432, "user", "db")
+        .auth_settings(AuthSettings::gssapi_only())
+        .gss_connect_retries(1);
+    let err = PgError::Connection("temporary network is unreachable".to_string());
+    assert!(should_retry_gss_connect_error(&config, 0, &err));
+    assert!(!should_retry_gss_connect_error(&config, 1, &err));
+}
+
+#[test]
+fn test_gss_retry_delay_has_bounded_jitter() {
+    let delay = gss_retry_delay(Duration::from_millis(100), 2);
+    assert!(delay >= Duration::from_millis(400));
+    assert!(delay <= Duration::from_millis(480));
+}
+
+#[test]
+fn test_gss_circuit_opens_and_resets_on_success() {
+    let config = PoolConfig::new("circuit.test", 5432, "user", "db_circuit")
+        .auth_settings(AuthSettings::gssapi_only())
+        .gss_circuit_breaker_threshold(2)
+        .gss_circuit_breaker_window(Duration::from_secs(30))
+        .gss_circuit_breaker_cooldown(Duration::from_secs(5));
+
+    gss_circuit_record_success(&config);
+    assert!(gss_circuit_remaining_open(&config).is_none());
+
+    gss_circuit_record_failure(&config);
+    assert!(gss_circuit_remaining_open(&config).is_none());
+
+    gss_circuit_record_failure(&config);
+    assert!(gss_circuit_remaining_open(&config).is_some());
+
+    gss_circuit_record_success(&config);
+    assert!(gss_circuit_remaining_open(&config).is_none());
+}
+
+fn unique_pool_host(prefix: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}.{}", prefix, id)
+}
+
+#[test]
+fn test_decrement_active_count_saturating() {
+    let counter = AtomicUsize::new(0);
+    decrement_active_count_saturating(&counter);
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+    counter.store(2, Ordering::Relaxed);
+    decrement_active_count_saturating(&counter);
+    assert_eq!(counter.load(Ordering::Relaxed), 1);
+    decrement_active_count_saturating(&counter);
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
+    decrement_active_count_saturating(&counter);
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn test_maintenance_backfill_deficit_respects_capacity() {
+    assert_eq!(maintenance_backfill_deficit(10, 5, 5, 0), 0);
+    assert_eq!(maintenance_backfill_deficit(10, 5, 3, 0), 2);
+    assert_eq!(maintenance_backfill_deficit(10, 5, 0, 8), 2);
+    assert_eq!(maintenance_backfill_deficit(1, 1, 0, 1), 0);
+    assert_eq!(maintenance_backfill_deficit(4, 10, 0, 0), 4);
+}
+
+#[test]
+fn test_pool_churn_circuit_opens_after_threshold() {
+    let host = unique_pool_host("pool-churn");
+    let config = PoolConfig::new(&host, 5432, "user", "db");
+
+    assert!(pool_churn_remaining_open(&config).is_none());
+    for _ in 0..POOL_CHURN_THRESHOLD {
+        pool_churn_record_destroy(&config, "unit_test_churn");
+    }
+    assert!(pool_churn_remaining_open(&config).is_some());
+
+    // Cleanup isolated registry state for this test key.
+    if let Ok(mut registry) = pool_churn_registry().lock() {
+        registry.remove(&pool_churn_key(&config));
+    }
+}
+
+#[test]
+fn test_pool_closed_error_display() {
+    let err = PgError::PoolClosed;
+    assert_eq!(err.to_string(), "Connection pool is closed");
+}
+
+#[test]
+fn test_pool_exhausted_error_display() {
+    let err = PgError::PoolExhausted { max: 20 };
+    let msg = err.to_string();
+    assert!(msg.contains("exhausted"));
+    assert!(msg.contains("20"));
+}
+
+#[test]
+fn test_io_error_source_chaining() {
+    use std::error::Error;
+    let io_err = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "peer reset");
+    let pg_err = PgError::Io(io_err);
+    // source() should return the inner io::Error
+    let source = pg_err.source().expect("Io variant should have source");
+    assert!(source.to_string().contains("peer reset"));
+}
+
+#[test]
+fn test_non_io_errors_have_no_source() {
+    use std::error::Error;
+    assert!(PgError::Connection("test".into()).source().is_none());
+    assert!(PgError::Query("test".into()).source().is_none());
+    assert!(PgError::Timeout("test".into()).source().is_none());
+    assert!(PgError::PoolClosed.source().is_none());
+    assert!(PgError::NoRows.source().is_none());
+}
+
+#[test]
+fn test_io_error_from_conversion() {
+    let io_err = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken");
+    let pg_err: PgError = io_err.into();
+    assert!(matches!(pg_err, PgError::Io(_)));
+    assert!(pg_err.to_string().contains("broken"));
+}
+
+#[test]
+fn test_error_variants_are_distinct() {
+    // Ensure we can match on each variant for programmatic error handling
+    let errors: Vec<PgError> = vec![
+        PgError::Connection("conn".into()),
+        PgError::Protocol("proto".into()),
+        PgError::Auth("auth".into()),
+        PgError::Query("query".into()),
+        PgError::QueryServer(crate::driver::PgServerError {
+            severity: "ERROR".to_string(),
+            code: "23505".to_string(),
+            message: "duplicate key value violates unique constraint".to_string(),
+            detail: None,
+            hint: None,
+        }),
+        PgError::NoRows,
+        PgError::Io(std::io::Error::other("io")),
+        PgError::Encode("enc".into()),
+        PgError::Timeout("timeout".into()),
+        PgError::PoolExhausted { max: 10 },
+        PgError::PoolClosed,
+    ];
+    // All variants produce non-empty display strings
+    for err in &errors {
+        assert!(!err.to_string().is_empty());
+    }
+    assert_eq!(errors.len(), 11);
+}

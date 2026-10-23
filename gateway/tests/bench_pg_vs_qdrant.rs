@@ -244,3 +244,127 @@ async fn bench_pg_vs_qdrant() {
                 PointId::Uuid(s) => s.clone(),
             })
             .collect();
+
+        // Step B: PG fetch
+        let id_list = ids.join(",");
+        let _rows = pg
+            .simple_query(&format!(
+                "SELECT id, title, origin, destination, price_idr FROM {} WHERE id IN ({})",
+                TABLE, id_list
+            ))
+            .await
+            .unwrap();
+
+        let elapsed = t.elapsed();
+        if i >= WARMUP {
+            hybrid_times.push(elapsed);
+        }
+    }
+    let hy_stats = compute_stats(&mut hybrid_times);
+
+    // ── Benchmark 4: PG-only equivalent of hybrid (LIKE search) ────
+    println!("▸ Benchmark 4: PG full-text-ish search (ILIKE, LIMIT 5)...");
+    let search_terms = [
+        "Bali", "Lombok", "Java", "Surabaya", "Makassar", "ferry", "Jakarta",
+    ];
+    let mut pg_search_times = Vec::with_capacity(ITERATIONS);
+    for i in 0..WARMUP + ITERATIONS {
+        let term = search_terms[i % search_terms.len()];
+        let t = Instant::now();
+        let rows = pg.simple_query(&format!(
+            "SELECT id, title, origin, destination, price_idr FROM {} WHERE title ILIKE '%{}%' LIMIT 5",
+            TABLE, term
+        )).await.unwrap();
+        let _ = rows;
+        let elapsed = t.elapsed();
+        if i >= WARMUP {
+            pg_search_times.push(elapsed);
+        }
+    }
+    let pgs_stats = compute_stats(&mut pg_search_times);
+
+    // ── Results ─────────────────────────────────────────────────────
+    println!("\n╔══════════════════════════════════════════════════════════════════════════╗");
+    println!(
+        "║  RESULTS  ({} iterations, {} warmup)                                  ║",
+        ITERATIONS, WARMUP
+    );
+    println!("╠══════════════════════════════════════════════════════════════════════════╣");
+    println!("║  Path                      │  avg       │  p50       │  p95       │  p99        ║");
+    println!("╠════════════════════════════╪════════════╪════════════╪════════════╪═════════════╣");
+    println!(
+        "║  PG SELECT (indexed)       │ {:>7.0} µs │ {:>7.0} µs │ {:>7.0} µs │ {:>7.0} µs  ║",
+        us(pg_stats.avg),
+        us(pg_stats.p50),
+        us(pg_stats.p95),
+        us(pg_stats.p99)
+    );
+    println!(
+        "║  PG ILIKE search           │ {:>7.0} µs │ {:>7.0} µs │ {:>7.0} µs │ {:>7.0} µs  ║",
+        us(pgs_stats.avg),
+        us(pgs_stats.p50),
+        us(pgs_stats.p95),
+        us(pgs_stats.p99)
+    );
+    println!(
+        "║  Qdrant vector search      │ {:>7.0} µs │ {:>7.0} µs │ {:>7.0} µs │ {:>7.0} µs  ║",
+        us(qd_stats.avg),
+        us(qd_stats.p50),
+        us(qd_stats.p95),
+        us(qd_stats.p99)
+    );
+    println!(
+        "║  Hybrid (Qdrant→PG)        │ {:>7.0} µs │ {:>7.0} µs │ {:>7.0} µs │ {:>7.0} µs  ║",
+        us(hy_stats.avg),
+        us(hy_stats.p50),
+        us(hy_stats.p95),
+        us(hy_stats.p99)
+    );
+    println!("╠══════════════════════════════════════════════════════════════════════════╣");
+    println!("║  Min/Max:                                                              ║");
+    println!(
+        "║    PG SELECT   : {:>7.0} µs — {:>7.0} µs                                ║",
+        us(pg_stats.min),
+        us(pg_stats.max)
+    );
+    println!(
+        "║    PG ILIKE    : {:>7.0} µs — {:>7.0} µs                                ║",
+        us(pgs_stats.min),
+        us(pgs_stats.max)
+    );
+    println!(
+        "║    Qdrant      : {:>7.0} µs — {:>7.0} µs                                ║",
+        us(qd_stats.min),
+        us(qd_stats.max)
+    );
+    println!(
+        "║    Hybrid      : {:>7.0} µs — {:>7.0} µs                                ║",
+        us(hy_stats.min),
+        us(hy_stats.max)
+    );
+    println!("╚══════════════════════════════════════════════════════════════════════════╝");
+
+    // Speed ratios
+    let qd_vs_pg = us(qd_stats.avg) / us(pg_stats.avg);
+    let hy_vs_pg = us(hy_stats.avg) / us(pg_stats.avg);
+    let hy_vs_pgs = us(hy_stats.avg) / us(pgs_stats.avg);
+    println!("\n  Qdrant / PG SELECT ratio: {:.2}x", qd_vs_pg);
+    println!("  Hybrid / PG SELECT ratio: {:.2}x", hy_vs_pg);
+    println!("  Hybrid / PG ILIKE ratio:  {:.2}x", hy_vs_pgs);
+
+    if qd_vs_pg < 1.0 {
+        println!("\n  🚀 Qdrant vector search is FASTER than PG indexed SELECT!");
+    } else {
+        println!(
+            "\n  📊 PG indexed SELECT is {:.1}x faster than Qdrant (expected — PG is local, indexed)",
+            qd_vs_pg
+        );
+    }
+
+    // ── Cleanup ─────────────────────────────────────────────────────
+    pg.execute_simple(&format!("DROP TABLE IF EXISTS {}", TABLE))
+        .await
+        .ok();
+    qd.delete_collection(COLLECTION).await.ok();
+    println!("\n  ✓ Cleanup done\n");
+}
