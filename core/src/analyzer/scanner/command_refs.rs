@@ -486,3 +486,125 @@ fn collect_value_subquery_references(
 }
 
 fn is_cte_alias(table: &str, cte_aliases: &[String]) -> bool {
+    let (table, _) = split_table_reference(table);
+    cte_aliases.iter().any(|alias| ident_eq(alias, table))
+}
+
+fn collect_reference_columns_for_scope(cmd: &crate::Qail, scope: ColumnScope<'_>) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+
+    collect_exprs_columns(&cmd.columns, scope, &mut cols, &mut seen);
+    for cage in &cmd.cages {
+        collect_cage_columns(cage, scope, &mut cols, &mut seen);
+    }
+    for join in &cmd.joins {
+        if let Some(conditions) = &join.on {
+            collect_conditions_columns(conditions, scope, &mut cols, &mut seen);
+        }
+    }
+    collect_conditions_columns(&cmd.having, scope, &mut cols, &mut seen);
+    collect_exprs_columns(&cmd.distinct_on, scope, &mut cols, &mut seen);
+    if let Some(returning) = &cmd.returning {
+        collect_exprs_columns(returning, scope, &mut cols, &mut seen);
+    }
+    if let Some(on_conflict) = &cmd.on_conflict {
+        for column in &on_conflict.columns {
+            push_column_ref(column, scope, &mut cols, &mut seen);
+        }
+        if let ConflictAction::DoUpdate { assignments } = &on_conflict.action {
+            for (column, expr) in assignments {
+                push_column_ref(column, scope, &mut cols, &mut seen);
+                collect_expr_columns(expr, scope, &mut cols, &mut seen);
+            }
+        }
+    }
+    if let Some(merge) = &cmd.merge {
+        collect_conditions_columns(&merge.on, scope, &mut cols, &mut seen);
+        for clause in &merge.clauses {
+            collect_conditions_columns(&clause.condition, scope, &mut cols, &mut seen);
+            match &clause.action {
+                MergeAction::Update { assignments } => {
+                    for (column, expr) in assignments {
+                        push_column_ref(column, scope, &mut cols, &mut seen);
+                        collect_expr_columns(expr, scope, &mut cols, &mut seen);
+                    }
+                }
+                MergeAction::Insert {
+                    columns, values, ..
+                } => {
+                    for column in columns {
+                        push_column_ref(column, scope, &mut cols, &mut seen);
+                    }
+                    collect_exprs_columns(values, scope, &mut cols, &mut seen);
+                }
+                MergeAction::Delete | MergeAction::DoNothing => {}
+            }
+        }
+    }
+
+    cols
+}
+
+fn collect_exprs_columns(
+    exprs: &[Expr],
+    scope: ColumnScope<'_>,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    for expr in exprs {
+        collect_expr_columns(expr, scope, cols, seen);
+    }
+}
+
+fn collect_cage_columns(
+    cage: &Cage,
+    scope: ColumnScope<'_>,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    collect_conditions_columns(&cage.conditions, scope, cols, seen);
+}
+
+fn collect_conditions_columns(
+    conditions: &[Condition],
+    scope: ColumnScope<'_>,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    for condition in conditions {
+        collect_condition_columns(condition, scope, cols, seen);
+    }
+}
+
+fn collect_condition_columns(
+    condition: &Condition,
+    scope: ColumnScope<'_>,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    collect_expr_columns(&condition.left, scope, cols, seen);
+    collect_value_columns(&condition.value, scope, cols, seen);
+}
+
+fn collect_expr_columns(
+    expr: &Expr,
+    scope: ColumnScope<'_>,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    match expr {
+        Expr::Star => push_column_ref("*", scope, cols, seen),
+        Expr::Named(name) | Expr::Aliased { name, .. } => push_column_ref(name, scope, cols, seen),
+        Expr::Aggregate {
+            col,
+            filter,
+            args,
+            order_by,
+            within_group,
+            ..
+        } => {
+            if is_column_like_aggregate_arg(col) {
+                push_column_ref(col, scope, cols, seen);
+            }
+            collect_exprs_columns(args, scope, cols, seen);

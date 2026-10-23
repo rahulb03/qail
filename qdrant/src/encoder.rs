@@ -1700,3 +1700,246 @@ const CREATE_COLLECTION_NAME: u8 = 0x0A;
 const CREATE_VECTORS_CONFIG: u8 = 0x52;
 /// Field 8: on_disk_payload (bool) -> (8 << 3) | 0 = 0x40
 const CREATE_ON_DISK: u8 = 0x40;
+
+// ============================================================================
+// DeleteCollection Field Tags
+// ============================================================================
+
+/// Field 1: collection_name (string) -> 0x0A
+const DELETE_COLLECTION_NAME: u8 = 0x0A;
+
+/// Encode CreateCollection request to protobuf wire format.
+pub fn encode_create_collection_proto(
+    buf: &mut BytesMut,
+    collection_name: &str,
+    vector_size: u64,
+    distance: crate::Distance,
+    on_disk: bool,
+) -> QdrantResult<()> {
+    ensure_collection_name(collection_name)?;
+    if vector_size == 0 {
+        return Err(encode_error(
+            "Qdrant collection vector_size must be greater than zero",
+        ));
+    }
+
+    buf.clear();
+
+    // Field 1: collection_name
+    buf.put_u8(CREATE_COLLECTION_NAME);
+    encode_varint(buf, collection_name.len());
+    buf.extend_from_slice(collection_name.as_bytes());
+
+    // Field 2: vectors_config (VectorsConfig -> VectorParams)
+    let mut params_buf = BytesMut::with_capacity(32);
+
+    // VectorParams.size (field 1, uint64)
+    params_buf.put_u8(0x08);
+    encode_varint_u64(&mut params_buf, vector_size);
+
+    // VectorParams.distance (field 2, enum)
+    params_buf.put_u8(0x10);
+    let distance_val = match distance {
+        crate::Distance::Cosine => 1,
+        crate::Distance::Euclidean => 2,
+        crate::Distance::Dot => 3,
+    };
+    encode_varint(&mut params_buf, distance_val);
+
+    // VectorParams.on_disk (field 5, bool)
+    if on_disk {
+        params_buf.put_u8(0x28);
+        params_buf.put_u8(0x01);
+    }
+
+    // VectorsConfig.params (field 1) wraps VectorParams
+    let mut config_buf = BytesMut::with_capacity(params_buf.len() + 4);
+    config_buf.put_u8(0x0A);
+    encode_varint(&mut config_buf, params_buf.len());
+    config_buf.extend_from_slice(&params_buf);
+
+    // Write to main buffer
+    buf.put_u8(CREATE_VECTORS_CONFIG);
+    encode_varint(buf, config_buf.len());
+    buf.extend_from_slice(&config_buf);
+
+    if on_disk {
+        buf.put_u8(CREATE_ON_DISK);
+        buf.put_u8(0x01);
+    }
+    Ok(())
+}
+
+/// Encode DeleteCollection request.
+pub fn encode_delete_collection_proto(
+    buf: &mut BytesMut,
+    collection_name: &str,
+) -> QdrantResult<()> {
+    ensure_collection_name(collection_name)?;
+    buf.clear();
+    buf.put_u8(DELETE_COLLECTION_NAME);
+    encode_varint(buf, collection_name.len());
+    buf.extend_from_slice(collection_name.as_bytes());
+    Ok(())
+}
+
+// ============================================================================
+// DeletePoints Encoder (supports both numeric and UUID IDs)
+// ============================================================================
+
+/// Encode a DeletePoints request with support for both numeric and UUID point IDs.
+///
+/// ```text
+/// message DeletePoints {
+///   string collection_name = 1;
+///   bool wait = 2;
+///   PointsSelector points = 4;
+/// }
+/// ```
+pub fn encode_delete_points_mixed_proto(
+    buf: &mut BytesMut,
+    collection_name: &str,
+    point_ids: &[crate::PointId],
+) -> QdrantResult<()> {
+    ensure_collection_name(collection_name)?;
+    ensure_point_ids(point_ids, "delete")?;
+
+    buf.clear();
+
+    // Field 1: collection_name
+    buf.put_u8(0x0A);
+    encode_varint(buf, collection_name.len());
+    buf.put_slice(collection_name.as_bytes());
+
+    // Field 2: wait = true
+    buf.put_u8(0x10);
+    buf.put_u8(1);
+
+    // Field 4: points (PointsSelector -> PointsIdsList)
+    let selector_buf = encode_points_selector(point_ids);
+    buf.put_u8(0x22);
+    encode_varint(buf, selector_buf.len());
+    buf.extend_from_slice(&selector_buf);
+    Ok(())
+}
+
+/// Legacy: Encode a DeletePoints request (numeric IDs only).
+pub fn encode_delete_points_proto(
+    buf: &mut BytesMut,
+    collection_name: &str,
+    point_ids: &[u64],
+) -> QdrantResult<()> {
+    let ids: Vec<crate::PointId> = point_ids
+        .iter()
+        .map(|&id| crate::PointId::Num(id))
+        .collect();
+    encode_delete_points_mixed_proto(buf, collection_name, &ids)
+}
+
+/// Encode PointsSelector containing a PointsIdsList.
+fn encode_points_selector(ids: &[crate::PointId]) -> BytesMut {
+    // Build PointsIdsList (field 1: repeated PointId)
+    let mut ids_list = BytesMut::with_capacity(ids.len() * 40);
+    for id in ids {
+        let id_buf = encode_point_id_message(id);
+        ids_list.put_u8(0x0A); // PointId message (field 1, LEN)
+        encode_varint(&mut ids_list, id_buf.len());
+        ids_list.extend_from_slice(&id_buf);
+    }
+
+    // PointsSelector.points (field 1 = PointsIdsList)
+    let mut selector = BytesMut::with_capacity(ids_list.len() + 8);
+    selector.put_u8(0x0A); // field 1, LEN
+    encode_varint(&mut selector, ids_list.len());
+    selector.extend_from_slice(&ids_list);
+
+    selector
+}
+
+// ============================================================================
+// ListCollections Encoder
+// ============================================================================
+
+/// Encode a ListCollections request (empty message).
+pub fn encode_list_collections_proto(buf: &mut BytesMut) {
+    buf.clear();
+    // ListCollectionsRequest is an empty message
+}
+
+/// Encode a GetCollectionInfo request.
+///
+/// ```text
+/// message GetCollectionInfoRequest {
+///   string collection_name = 1;
+/// }
+/// ```
+pub fn encode_collection_info_proto(buf: &mut BytesMut, collection_name: &str) -> QdrantResult<()> {
+    ensure_collection_name(collection_name)?;
+    buf.clear();
+    buf.put_u8(0x0A);
+    encode_varint(buf, collection_name.len());
+    buf.extend_from_slice(collection_name.as_bytes());
+    Ok(())
+}
+
+// ============================================================================
+// Utility
+// ============================================================================
+
+/// Calculate the byte length of a varint.
+#[inline]
+pub fn varint_len(value: u64) -> usize {
+    if value == 0 {
+        1
+    } else {
+        let bits = 64 - value.leading_zeros() as usize;
+        bits.div_ceil(7)
+    }
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_encode_error<T: std::fmt::Debug>(result: QdrantResult<T>, expected: &str) {
+        match result {
+            Err(QdrantError::Encode(message)) => {
+                assert!(
+                    message.contains(expected),
+                    "expected error containing {expected:?}, got {message:?}"
+                );
+            }
+            other => panic!("expected encode error containing {expected:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_varint_encoding() {
+        let mut buf = BytesMut::new();
+
+        // Single byte
+        encode_varint(&mut buf, 1);
+        assert_eq!(&buf[..], &[0x01]);
+
+        buf.clear();
+        encode_varint(&mut buf, 127);
+        assert_eq!(&buf[..], &[0x7F]);
+
+        // Two bytes
+        buf.clear();
+        encode_varint(&mut buf, 128);
+        assert_eq!(&buf[..], &[0x80, 0x01]);
+
+        buf.clear();
+        encode_varint(&mut buf, 300);
+        assert_eq!(&buf[..], &[0xAC, 0x02]);
+    }
+
+    #[test]
+    fn test_qdrant_filter_wire_tags_match_current_proto() {
+        assert_eq!(FILTER_SHOULD, 0x0A);
+        assert_eq!(FILTER_MUST, 0x12);

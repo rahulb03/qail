@@ -800,3 +800,137 @@ fn payload_value_to_json(value: &PayloadValue) -> Result<JsonValue, String> {
             "Qdrant payload contains non-finite float value: {f}"
         )),
         PayloadValue::Bool(b) => Ok(json!(b)),
+        PayloadValue::List(arr) => {
+            let values: Result<Vec<JsonValue>, String> =
+                arr.iter().map(payload_value_to_json).collect();
+            Ok(JsonValue::Array(values?))
+        }
+        PayloadValue::Object(obj) => Ok(JsonValue::Object(payload_to_json_map(obj)?)),
+        PayloadValue::Null => Ok(JsonValue::Null),
+    }
+}
+
+fn payload_to_json_map(
+    payload: &crate::point::Payload,
+) -> Result<serde_json::Map<String, JsonValue>, String> {
+    payload
+        .iter()
+        .map(|(k, v)| {
+            ensure_payload_key(k)?;
+            Ok((k.clone(), payload_value_to_json(v)?))
+        })
+        .collect()
+}
+
+fn json_to_payload_value_checked(value: &JsonValue, path: &str) -> QdrantResult<PayloadValue> {
+    match value {
+        JsonValue::Null => Ok(PayloadValue::Null),
+        JsonValue::Bool(b) => Ok(PayloadValue::Bool(*b)),
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(PayloadValue::Integer(i))
+            } else if let Some(u) = n.as_u64() {
+                let i = i64::try_from(u).map_err(|_| {
+                    crate::error::QdrantError::Decode(format!(
+                        "Payload integer out of range at {path}"
+                    ))
+                })?;
+                Ok(PayloadValue::Integer(i))
+            } else {
+                let f = n
+                    .as_f64()
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| {
+                        crate::error::QdrantError::Decode(format!(
+                            "Invalid payload number at {path}"
+                        ))
+                    })?;
+                Ok(PayloadValue::Float(f))
+            }
+        }
+        JsonValue::String(s) => Ok(PayloadValue::String(s.clone())),
+        JsonValue::Array(arr) => {
+            let mut items = Vec::with_capacity(arr.len());
+            for (idx, value) in arr.iter().enumerate() {
+                items.push(json_to_payload_value_checked(
+                    value,
+                    &format!("{path}[{idx}]"),
+                )?);
+            }
+            Ok(PayloadValue::List(items))
+        }
+        JsonValue::Object(obj) => {
+            let mut map = std::collections::HashMap::with_capacity(obj.len());
+            for (key, value) in obj {
+                ensure_payload_key(key).map_err(crate::error::QdrantError::Decode)?;
+                map.insert(
+                    key.clone(),
+                    json_to_payload_value_checked(value, &format!("{path}.{key}"))?,
+                );
+            }
+            Ok(PayloadValue::Object(map))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_encode_search_request() {
+        let vector = vec![0.1, 0.2, 0.3];
+        let json_bytes = encode_search_request(&vector, 10, None, None, false);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+
+        // Check structure exists
+        assert!(json["vector"].is_array());
+        assert_eq!(json["limit"], 10);
+        assert_eq!(json["with_payload"], true);
+
+        // Check vector length
+        assert_eq!(json["vector"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn test_encode_upsert_request() {
+        let point = Point::new("test-id", vec![0.5, 0.5]);
+        let json_bytes = encode_upsert_request(&[point]);
+        let json_str = String::from_utf8(json_bytes).unwrap();
+
+        assert!(json_str.contains("\"points\""));
+        assert!(json_str.contains("\"test-id\""));
+        assert!(json_str.contains("[0.5,0.5]"));
+    }
+
+    #[test]
+    fn encode_search_request_rejects_non_finite_vector_json() {
+        let json_bytes = encode_search_request(&[0.1, f32::NAN], 10, None, None, false);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap()
+                .contains("non-finite vector value")
+        );
+    }
+
+    #[test]
+    fn encode_search_request_rejects_empty_vector_and_zero_limit_json() {
+        let json_bytes = encode_search_request(&[], 10, None, None, false);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap()
+                .contains("must not be empty")
+        );
+
+        let json_bytes = encode_search_request(&[0.1], 0, None, None, false);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+        assert!(json["error"].as_str().unwrap().contains("limit"));
+    }
+
+    #[test]
+    fn encode_search_request_rejects_non_finite_threshold_json() {
