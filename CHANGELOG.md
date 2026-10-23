@@ -952,3 +952,123 @@ Detailed changelog: [QAIL.rs v1.3.0: Native Vertical Policy and the Audit Pass B
 
 - **Core:** Codegen emits `RequiresRls` / `DirectBuild` markers for compile-time tenant safety
 - **Core:** `rls_proof_demo` and `spark_safety_demo` — comprehensive compile-time safety showcases
+- **Core:** RLS Proof Witness — compile-time tenant enforcement patterns
+
+## [0.18.5] - 2025-10-14
+
+
+### Added
+
+- **Core:** `policy_parser` module (`qail_core::migrate::policy_parser`) — reusable SQL→AST parser for RLS policy expressions
+  - `parse_policy_expr()` — converts raw `pg_policies.qual`/`with_check` SQL into typed `Expr` AST
+  - `strip_outer_parens()`, `find_top_level_op()` — paren-aware SQL utilities for downstream use
+  - Handles `current_setting()::type` tenant checks, `OR`/`AND` combinators, session bool checks
+  - Falls back to `Expr::Raw(String)` for non-standard patterns
+  - 4 unit tests covering tenant check, OR combinator, raw fallback, paren stripping
+- **CLI:** Fully AST-native introspection — **zero `fetch_raw` calls** in `introspection.rs`
+  - Functions: `Qail::get("information_schema.routines")` + `Qail::get("information_schema.parameters")` + `Qail::get("pg_catalog.pg_proc")`
+  - RLS Policies: `Qail::get("pg_policies")` with `qual`/`with_check` column extraction
+  - Triggers: `Qail::get("information_schema.triggers")` (unchanged)
+
+### Fixed
+
+- **PG:** `battle_qail_row` example now requires `chrono` and `uuid` features — no longer breaks `cargo test` without feature flags
+- **CLI:** Removed ~166 lines of duplicate policy parsing code from `introspection.rs` (moved to core)
+
+## [0.15.9] - 2025-09-29
+
+### Added
+
+- **Core:** CREATE/DROP EXTENSION support — `extension "uuid-ossp" schema public version "1.1"`
+- **Core:** COMMENT ON TABLE/COLUMN — `comment on users.email "Primary contact"`
+- **Core:** CREATE/ALTER/DROP SEQUENCE — `sequence order_seq { start 1000 increment 1 cache 10 cycle }`
+- **Core:** CREATE TYPE ... AS ENUM / ALTER TYPE ADD VALUE / DROP TYPE — `enum status { active, inactive }`
+- **Core:** Expression indexes — `index idx on users ((lower(email)))`
+- **Core:** Multi-column foreign keys — `foreign_key (a, b) references t(x, y)`
+- **Core:** CREATE/DROP VIEW + MATERIALIZED VIEW — `view name $$ SELECT ... $$`
+- **Core:** CREATE/DROP FUNCTION (PL/pgSQL with `$$` body)
+- **Core:** CREATE/DROP TRIGGER — `trigger trg on users before update execute func`
+- **Core:** GRANT/REVOKE — `grant select, insert on users to app_role`
+- **Core:** `ViewDef`, `SchemaFunctionDef`, `SchemaTriggerDef`, `Grant`, `GrantAction`, `Privilege` schema model types
+- **Core:** `to_qail_string` serializer for views, functions, triggers, and grants
+- **CLI:** Subdirectory migration discovery — supports `deltas/YYYYMMDDHHMMSS_name/up.qail` layout
+- **CLI:** `.sql` file rejection with warning — enforces type-safe `.qail` barrier
+- **CLI:** Configurable `deltas/` directory — reads `migrations_dir` from `qail.toml`, defaults to `deltas/`, falls back to `migrations/`
+- **CLI:** `resolve_deltas_dir()` — centralized directory resolution for all migration commands
+
+### Fixed
+
+- **CLI:** Missing `multi_column_fks` field in shadow introspection
+- **CLI:** Missing `expressions` field in shadow index introspection
+
+## [0.15.7] - 2025-09-23
+
+### Added
+
+- **Core:** `TypedQail<T>` — table-typed query wrapper for compile-time relationship safety
+  - `Qail::typed(table)` creates a typed builder carrying the source table type
+  - `join_related(target)` with `RelatedTo<T>` trait bound — compiler rejects invalid joins
+  - `typed_column()`, `typed_columns()` for batch typed column selection
+  - `typed_eq()`, `typed_filter()` for type-safe filtering
+  - Delegation: `with_cap()`, `with_rls()`, `limit()`, `offset()`, `order_by()`
+- **Roadmap:** Section 1 (First-Class Relations) — all 4 phases marked complete
+- **PG:** `PgDriver::query_ast()` — like `execute()` but returns `QueryResult` with column names + row data (for SELECT/GET)
+- **PG:** `QueryResult` struct — decoded column headers from `RowDescription` + text rows from `DataRow`
+- **CLI:** `qail exec` now displays SELECT results as formatted tables with column headers, separators, NULL (`∅`), and row count
+- **Core:** `table[filter]` shorthand — `get users[active = true]` desugars to `get users where active = true`
+  - Handles nested brackets, quoted strings, and existing WHERE clauses
+- **CLI:** `qail migrate status` now displays rich tabular output with version, name, applied_at, and checksum
+- **CLI:** `qail migrate reset <schema> <url>` — one-command drop-all + clear history + re-apply target schema
+- **CLI:** `qail exec --json` — pipe-friendly JSON output for SELECT queries, suppresses all decorative output
+- **CLI:** `qail diff --live --url <db>` — schema drift detection, introspects live DB and compares against `.qail` file
+- **Core:** `cnt` / `count` action — `cnt users[active = true]` → `SELECT COUNT(*) FROM users WHERE active = true`
+- **CLI:** `qail init` now supports `--url` and `--deployment` flags for non-interactive/CI mode
+- **CLI:** Comprehensive `--help` text added to all `exec` and `migrate` subcommands with examples
+
+### Fixed
+
+- **Core:** `RENAME COLUMN` panic — `Action::Mod` was unsupported in AST encoder, added `encode_rename_column`
+- **Core:** Duplicate `AlterDrop` — drop hint + auto-detected column drop both emitted the same ALTER DROP
+- **Core:** FK ordering on `DROP TABLE` — `diff_schemas` now sorts dropped tables in reverse FK order (children before parents)
+
+## [0.15.6] - 2025-09-22
+
+### Added
+
+- **Core:** `RlsContext` in `qail_core::rls` — shared multi-tenant context for all drivers (pg, qdrant, redis)
+  - `RlsContext::operator()`, `::agent()`, `::operator_and_agent()`, `::super_admin()` constructors
+  - `has_operator()`, `has_agent()`, `bypasses_rls()` query methods
+  - `Display` impl for logging/debugging
+- **PG:** Driver-level RLS support for multi-tenant SaaS:
+  - `PgDriver::set_rls_context(ctx)` — sets PostgreSQL session variables via `set_config()`
+  - `PgDriver::clear_rls_context()` — resets to safe defaults
+  - `PgDriver::rls_context()` — getter for current context
+  - `PgPool::acquire_with_rls(ctx)` — acquire connection with pre-configured tenant isolation
+- **PG:** `rls` module with PostgreSQL-specific SQL generation (`context_to_sql`, `reset_sql`)
+- **PG:** Pool-level RLS auto-clear on Drop — `PooledConnection` now resets tenant context via `reset_sql()` before returning dirty connections to pool (prevents cross-tenant data leakage)
+- **Core:** AST-native RLS Policy Definition API (`qail_core::migrate::policy`):
+  - `RlsPolicy` builder with `for_all()`, `for_select()`, `restrictive()`, `to_role()`, `using(Expr)`, `with_check(Expr)`
+  - `tenant_check()`, `session_bool_check()`, `or()`, `and()` — typed AST combinators (no raw SQL)
+  - `PolicyTarget`, `PolicyPermissiveness` enums
+- **Core:** `AlterOp::ForceRowLevelSecurity(bool)` + `AlterTable::force_rls()` / `no_force_rls()` builders
+- **Core:** Policy transpiler (`qail_core::transpiler::policy`):
+  - `create_policy_sql()` — `RlsPolicy` → `CREATE POLICY ... USING (...) WITH CHECK (...)`
+  - `drop_policy_sql()` — `DROP POLICY IF EXISTS ... ON ...`
+  - `alter_table_sql()` — full `AlterOp` → SQL transpiler (ENABLE/DISABLE/FORCE RLS, ADD/DROP COLUMN, etc.)
+  - `rls_setup_sql()` — convenience: ENABLE + FORCE + CREATE POLICY in one call
+  - `check_expr_to_sql()` — `CheckExpr` AST → SQL
+- **Core:** AST-level Tenant Injection API (`qail_core::rls::tenant`):
+  - `TenantRegistry` — tracks which tables require tenant-scope injection
+  - `register_tenant_table()`, `register_tenant_tables()`, `lookup_tenant_column()`, `load_tenant_tables()`
+  - Auto-detection via `from_build_schema()`: tables with `operator_id` column are auto-registered
+- **Core:** `Qail::with_rls(ctx)` — one-call AST-level tenant isolation:
+  - `GET/SET/DEL` → injects `WHERE operator_id = $value` filter
+  - `ADD/Upsert` → auto-sets `operator_id` in INSERT payload
+  - Super admins and unregistered tables bypass injection
+
+## [0.14.21] - 2024-12-21
+
+### Fixed
+
+- **PG:** `parse_database_url()` now URL-decodes user and password:
+  - Before: `%2B` and `%3D` were sent literally to PostgreSQL

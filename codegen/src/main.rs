@@ -975,3 +975,125 @@ pub struct Demo {
                 );
             }
         }
+    }
+}
+
+// ============================================================================
+// Zig code generation
+// ============================================================================
+
+/// Generate Zig source for a simple enum (all unit variants).
+fn gen_zig_enum(e: &RustEnum) -> String {
+    let mut out = String::new();
+    if !e.doc.is_empty() {
+        for line in e.doc.lines() {
+            let _ = writeln!(
+                out,
+                "///{}",
+                if line.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", line)
+                }
+            );
+        }
+    }
+    let _ = writeln!(out, "pub const {} = enum {{", e.name);
+    for v in &e.variants {
+        if !v.doc.is_empty() {
+            for line in v.doc.lines() {
+                let _ = writeln!(
+                    out,
+                    "    ///{}",
+                    if line.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", line)
+                    }
+                );
+            }
+        }
+        let zig_name = to_snake_case(&v.name);
+        // Zig keywords need @"" quoting
+        let zig_name = match zig_name.as_str() {
+            "and" | "or" | "union" | "mod" | "error" => format!("@\"{}\"", zig_name),
+            _ => zig_name,
+        };
+        let _ = writeln!(out, "    {},", zig_name);
+    }
+    let _ = writeln!(out, "}};");
+    out
+}
+
+/// Generate Zig source for a tagged union (enum with data variants).
+fn gen_zig_tagged_union(e: &RustEnum) -> String {
+    let mut out = String::new();
+    if !e.doc.is_empty() {
+        for line in e.doc.lines() {
+            let _ = writeln!(
+                out,
+                "///{}",
+                if line.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", line)
+                }
+            );
+        }
+    }
+    let _ = writeln!(out, "pub const {} = union(enum) {{", e.name);
+    for v in &e.variants {
+        if !v.doc.is_empty() {
+            for line in v.doc.lines() {
+                let _ = writeln!(
+                    out,
+                    "    ///{}",
+                    if line.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", line)
+                    }
+                );
+            }
+        }
+        let zig_name = to_snake_case(&v.name);
+        if v.fields.is_empty() {
+            let _ = writeln!(out, "    {},", zig_name);
+        } else if v.fields.len() == 1 && v.fields[0].name.starts_with('f') {
+            // Unnamed tuple variant with single field
+            let zig_ty = map_type(&v.fields[0].ty);
+            let _ = writeln!(out, "    {}: {},", zig_name, zig_ty);
+        } else {
+            // Named fields → inline struct
+            let _ = writeln!(out, "    {}: struct {{", zig_name);
+            for field in &v.fields {
+                let zig_ty = map_type(&field.ty);
+                let _ = writeln!(out, "        {}: {},", field.name, zig_ty);
+            }
+            let _ = writeln!(out, "    }},");
+        }
+    }
+    let _ = writeln!(out, "}};");
+    out
+}
+
+/// Generate Zig source for a struct.
+fn gen_zig_struct(s: &RustStruct, name_override: Option<&str>) -> String {
+    let mut out = String::new();
+    let name = name_override.unwrap_or(&s.name);
+    if !s.doc.is_empty() {
+        for line in s.doc.lines() {
+            let _ = writeln!(
+                out,
+                "///{}",
+                if line.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", line)
+                }
+            );
+        }
+    }
+    let _ = writeln!(out, "pub const {} = struct {{", name);
+    for field in &s.fields {
+        if !field.doc.is_empty() {

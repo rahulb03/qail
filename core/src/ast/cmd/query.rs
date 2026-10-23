@@ -664,3 +664,114 @@ impl Qail {
     ///     .on_conflict_update(&["id"], &[("name", Expr::Named("EXCLUDED.name".into()))])
     /// ```
     pub fn on_conflict_update<S>(mut self, conflict_cols: &[S], updates: &[(S, Expr)]) -> Self
+    where
+        S: AsRef<str>,
+    {
+        use super::{ConflictAction, OnConflict};
+
+        let where_conditions = self
+            .on_conflict
+            .take()
+            .map_or_else(Vec::new, |conflict| conflict.where_conditions);
+        self.on_conflict = Some(OnConflict {
+            columns: conflict_cols
+                .iter()
+                .map(|c| c.as_ref().to_string())
+                .collect(),
+            constraint: None,
+            action: ConflictAction::DoUpdate {
+                assignments: updates
+                    .iter()
+                    .map(|(col, expr)| (col.as_ref().to_string(), expr.clone()))
+                    .collect(),
+            },
+            where_conditions,
+        });
+        self.restore_conflict_update_scope();
+        self
+    }
+
+    /// Add ON CONFLICT DO NOTHING clause (ignore duplicates).
+    /// Retains update predicates for a subsequent `on_conflict_update()` call;
+    /// they are not emitted while the action is DO NOTHING.
+    ///
+    /// # Example
+    /// ```ignore
+    /// Qail::add("users")
+    ///     .set_value("id", 1)
+    ///     .on_conflict_nothing(&["id"])
+    /// ```
+    pub fn on_conflict_nothing<S>(mut self, conflict_cols: &[S]) -> Self
+    where
+        S: AsRef<str>,
+    {
+        use super::{ConflictAction, OnConflict};
+
+        let where_conditions = self
+            .on_conflict
+            .take()
+            .map_or_else(Vec::new, |conflict| conflict.where_conditions);
+        self.on_conflict = Some(OnConflict {
+            columns: conflict_cols
+                .iter()
+                .map(|c| c.as_ref().to_string())
+                .collect(),
+            constraint: None,
+            action: ConflictAction::DoNothing,
+            where_conditions,
+        });
+        self
+    }
+
+    /// Add `ON CONFLICT ON CONSTRAINT <name> DO UPDATE SET ...`.
+    ///
+    /// Targets a named unique or exclusion constraint instead of inferring a
+    /// unique index from columns. Retains existing update predicates and the
+    /// scope applied by `with_rls()`, as `on_conflict_update()` does.
+    pub fn on_conflict_constraint_update<S>(
+        mut self,
+        constraint: impl Into<String>,
+        updates: &[(S, Expr)],
+    ) -> Self
+    where
+        S: AsRef<str>,
+    {
+        use super::{ConflictAction, OnConflict};
+
+        let where_conditions = self
+            .on_conflict
+            .take()
+            .map_or_else(Vec::new, |conflict| conflict.where_conditions);
+        self.on_conflict = Some(OnConflict {
+            columns: Vec::new(),
+            constraint: Some(constraint.into()),
+            action: ConflictAction::DoUpdate {
+                assignments: updates
+                    .iter()
+                    .map(|(col, expr)| (col.as_ref().to_string(), expr.clone()))
+                    .collect(),
+            },
+            where_conditions,
+        });
+        self.restore_conflict_update_scope();
+        self
+    }
+
+    /// Add `ON CONFLICT ON CONSTRAINT <name> DO NOTHING`.
+    /// Retains update predicates for a subsequent conflict update call.
+    pub fn on_conflict_constraint_nothing(mut self, constraint: impl Into<String>) -> Self {
+        use super::{ConflictAction, OnConflict};
+
+        let where_conditions = self
+            .on_conflict
+            .take()
+            .map_or_else(Vec::new, |conflict| conflict.where_conditions);
+        self.on_conflict = Some(OnConflict {
+            columns: Vec::new(),
+            constraint: Some(constraint.into()),
+            action: ConflictAction::DoNothing,
+            where_conditions,
+        });
+        self
+    }
+}

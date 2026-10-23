@@ -445,3 +445,115 @@ pub async fn backup_table(driver: &mut PgDriver, table: &str) -> Result<PathBuf>
         if !row.columns.is_empty() {
             content.push_str(&backup_row_tsv(&row, row.columns.len()));
             content.push('\n');
+        }
+    }
+
+    std::fs::write(&path, content)?;
+
+    Ok(path)
+}
+
+/// Backup specific columns from a table
+pub async fn backup_columns(
+    driver: &mut PgDriver,
+    table: &str,
+    columns: &[String],
+) -> Result<PathBuf> {
+    let snapshot_dir = ensure_snapshot_dir()?;
+    let timestamp = crate::time::timestamp_filename();
+    let table_name = snapshot_filename_component(table);
+    let col_names = snapshot_filename_component(&columns.join("_"));
+    let filename = format!("{}_{}_{}.csv", timestamp, table_name, col_names);
+    let path = snapshot_dir.join(&filename);
+
+    // Assuming 'id' is common primary key - this is a simplification
+    let mut cols: Vec<&str> = vec!["id"];
+    cols.extend(columns.iter().map(|s| s.as_str()));
+
+    let cols_len = cols.len();
+    let cmd = Qail::get(table).columns(cols);
+
+    let rows = driver
+        .fetch_all(&cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to export columns from {}: {}", table, e))?;
+
+    // Write to file as TSV
+    let mut content = String::new();
+    for row in rows {
+        if cols_len > 0 {
+            content.push_str(&backup_row_tsv(&row, cols_len));
+            content.push('\n');
+        }
+    }
+
+    std::fs::write(&path, content)?;
+
+    Ok(path)
+}
+
+/// Create snapshots for all destructive operations
+pub async fn create_snapshots(
+    driver: &mut PgDriver,
+    impacts: &[MigrationImpact],
+) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+
+    println!();
+    println!("{}", "📦 Creating snapshots...".cyan().bold());
+
+    for impact in impacts {
+        if !impact.is_destructive {
+            continue;
+        }
+
+        let snapshot_columns = columns_requiring_snapshot(impact);
+        let path = if impact.operation == "DROP TABLE" {
+            backup_table(driver, &impact.table).await?
+        } else if !snapshot_columns.is_empty() {
+            backup_columns(driver, &impact.table, snapshot_columns).await?
+        } else {
+            return Err(anyhow!(
+                "No snapshot strategy for destructive operation '{}' on '{}'",
+                impact.operation,
+                impact.table
+            ));
+        };
+
+        println!(
+            "  {} {} → {}",
+            "✓".green(),
+            snapshot_label(impact, snapshot_columns).cyan(),
+            path.display().to_string().dimmed()
+        );
+
+        paths.push(path);
+    }
+
+    println!("  {}", "Done".green().bold());
+    println!();
+
+    Ok(paths)
+}
+
+// =============================================================================
+// Phase 2: Database-Stored Snapshots with JSONB
+// =============================================================================
+
+/// Schema for data snapshots table (QAIL format)
+pub const DATA_SNAPSHOTS_SCHEMA: &str = r#"
+table _qail_data_snapshots (
+    id serial primary_key,
+    migration_version varchar(255) not null,
+    table_name varchar(255) not null,
+    column_name varchar(255),
+    row_id text not null,
+    value_json jsonb not null,
+    snapshot_type varchar(50) not null,
+    created_at timestamptz default NOW()
+)
+"#;
+
+/// Generate data snapshots table DDL
+pub fn data_snapshots_ddl() -> String {
+    use qail_core::parser::schema::Schema;

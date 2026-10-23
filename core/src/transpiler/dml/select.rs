@@ -937,3 +937,120 @@ fn render_named_expression(
         || name.eq_ignore_ascii_case("NULL")
         || name.eq_ignore_ascii_case("TRUE")
         || name.eq_ignore_ascii_case("FALSE")
+    {
+        name.to_string()
+    } else {
+        render_named_reference(name, generator, cmd)
+    }
+}
+
+fn render_named_reference(
+    name: &str,
+    generator: &dyn crate::transpiler::SqlGenerator,
+    cmd: &Qail,
+) -> String {
+    resolve_known_col_syntax(name, cmd, generator)
+        .unwrap_or_else(|| generator.quote_identifier(name))
+}
+
+fn render_value_for_expression(
+    value: &Value,
+    generator: &dyn crate::transpiler::SqlGenerator,
+    cmd: &Qail,
+) -> String {
+    match value {
+        Value::Column(column) => render_named_reference(column, generator, cmd),
+        Value::Expr(expr) => render_expr_for_orderby(expr, generator, cmd),
+        Value::Subquery(query) => format!("({})", read_only_subquery_sql(query)),
+        Value::Function(function) => render_raw_function_value(function),
+        Value::NamedParam(name) => render_named_param(name),
+        Value::Array(values) => {
+            let values = values
+                .iter()
+                .map(|value| render_value_for_expression(value, generator, cmd))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({values})")
+        }
+        _ => value.to_string(),
+    }
+}
+
+/// `(subquery) AS alias (cols)` or `func(args) [WITH ORDINALITY] AS alias (cols)`.
+fn render_from_source(cmd: &Qail, source: &FromSource, generator: &dyn SqlGenerator) -> String {
+    if let Some(error) = from_source_error(cmd, source) {
+        return format!("/* ERROR: {error} */");
+    }
+    let mut sql = match source {
+        FromSource::Subquery { query, .. } => format!("({})", read_only_subquery_sql(query)),
+        FromSource::Function {
+            name,
+            args,
+            with_ordinality,
+            ..
+        } => {
+            let Some(function) = render_function_name(name) else {
+                return "/* ERROR: Invalid FROM function name */".to_string();
+            };
+            let args = args
+                .iter()
+                .map(|arg| render_expr_for_orderby(arg, generator, cmd))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ordinality = if *with_ordinality {
+                " WITH ORDINALITY"
+            } else {
+                ""
+            };
+            format!("{function}({args}){ordinality}")
+        }
+    };
+    sql.push_str(" AS ");
+    sql.push_str(&generator.quote_identifier(source.alias()));
+    let columns = source.column_alias_list();
+    if !columns.is_empty() {
+        let columns = columns
+            .iter()
+            .map(|column| generator.quote_identifier(column))
+            .collect::<Vec<_>>()
+            .join(", ");
+        sql.push_str(&format!(" ({columns})"));
+    }
+    sql
+}
+
+/// Shape errors shared by preview and native output for a typed FROM item.
+pub fn from_source_error(cmd: &Qail, source: &FromSource) -> Option<String> {
+    if !matches!(
+        cmd.action,
+        Action::Get
+            | Action::With
+            | Action::Cnt
+            | Action::Export
+            | Action::Explain
+            | Action::ExplainAnalyze
+    ) {
+        return Some(format!(
+            "typed FROM source is supported only for SELECT, got {}",
+            cmd.action
+        ));
+    }
+    if cmd.table != source.alias() {
+        return Some(format!(
+            "typed FROM source alias `{}` must equal the command table `{}`",
+            source.alias(),
+            cmd.table
+        ));
+    }
+    if cmd.only_table {
+        return Some("ONLY applies to tables, not a typed FROM source".to_string());
+    }
+    let sampled = cmd.sample.is_some()
+        || cmd
+            .cages
+            .iter()
+            .any(|cage| matches!(cage.kind, CageKind::Sample(_)));
+    if sampled {
+        return Some("TABLESAMPLE applies to tables, not a typed FROM source".to_string());
+    }
+    None
