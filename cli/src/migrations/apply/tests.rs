@@ -1086,3 +1086,139 @@ function sum_one(v int) returns int language plpgsql $$ BEGIN RETURN v + 1; END;
             .expect("spec parse should work")
             .expect("spec should exist");
         assert_eq!(spec.source_column, "name");
+        assert!(matches!(
+            spec.transform,
+            BackfillTransform::Pipeline(ref ops)
+                if ops
+                    == &vec![BackfillTransformOp::Lower, BackfillTransformOp::Trim]
+        ));
+    }
+
+    #[test]
+    fn test_parse_backfill_spec_initcap_transform() {
+        let content = r#"
+-- @backfill.table: users
+-- @backfill.pk: id
+-- @backfill.set: display_name = initcap(name)
+"#;
+        let spec = parse_backfill_spec(content, 5000)
+            .expect("spec parse should work")
+            .expect("spec should exist");
+        assert_eq!(spec.set_column, "display_name");
+        assert_eq!(spec.source_column, "name");
+        assert!(matches!(spec.transform, BackfillTransform::Initcap));
+    }
+
+    #[test]
+    fn test_parse_backfill_spec_none_when_absent() {
+        let content = "table users (id serial primary_key)";
+        let spec = parse_backfill_spec(content, 5000).expect("parse should succeed");
+        assert!(spec.is_none());
+    }
+
+    #[test]
+    fn test_backfill_directive_rejects_sql_body() {
+        let content = r#"
+-- @backfill.table: users
+-- @backfill.pk: id
+-- @backfill.set: name_ci = lower(name)
+
+ALTER TABLE users ADD COLUMN name_ci text;
+"#;
+        let result = parse_backfill_spec(content, 5000);
+        assert!(
+            result.is_err(),
+            "Should reject files mixing directives and SQL body"
+        );
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("non-directive body"),
+            "Error should mention non-directive body, got: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn test_backfill_directive_allows_comments_only() {
+        let content = r#"
+-- Backfill name_ci for existing users
+-- @backfill.table: users
+-- @backfill.pk: id
+-- @backfill.set: name_ci = lower(name)
+-- @backfill.chunk_size: 1000
+"#;
+        let spec = parse_backfill_spec(content, 5000)
+            .expect("should parse ok")
+            .expect("should have a spec");
+        assert_eq!(spec.table, "users");
+        assert_eq!(spec.chunk_size, 1000);
+    }
+
+    #[test]
+    fn test_normalize_group_key_underscore_variants() {
+        assert_eq!(normalize_group_key("001_users_expand"), "001_users");
+        assert_eq!(normalize_group_key("001_users_backfill"), "001_users");
+        assert_eq!(normalize_group_key("001_users_contract"), "001_users");
+    }
+
+    #[test]
+    fn test_normalize_group_key_hyphen_variants() {
+        assert_eq!(normalize_group_key("001_users-expand"), "001_users");
+        assert_eq!(normalize_group_key("001_users-backfill"), "001_users");
+        assert_eq!(normalize_group_key("001_users-contract"), "001_users");
+    }
+
+    #[test]
+    fn test_normalize_group_key_dot_variants() {
+        assert_eq!(normalize_group_key("001_users.expand"), "001_users");
+        assert_eq!(normalize_group_key("001_users.backfill"), "001_users");
+        assert_eq!(normalize_group_key("001_users.contract"), "001_users");
+    }
+
+    #[test]
+    fn test_normalize_group_key_no_phase_suffix() {
+        assert_eq!(normalize_group_key("001_add_users"), "001_add_users");
+        assert_eq!(normalize_group_key("002_orders"), "002_orders");
+    }
+
+    #[test]
+    fn test_split_schema_table_qualified() {
+        let (schema, table) = split_schema_table("analytics.events");
+        assert_eq!(schema, "analytics");
+        assert_eq!(table, "events");
+    }
+
+    #[test]
+    fn test_split_schema_table_unqualified() {
+        let (schema, table) = split_schema_table("users");
+        assert_eq!(schema, "public");
+        assert_eq!(table, "users");
+    }
+
+    #[test]
+    fn test_backfill_directive_allows_hash_comments() {
+        let content = r#"
+# This is a hash-style comment
+-- @backfill.table: users
+-- @backfill.pk: id
+-- @backfill.set: email_lower = lower(email)
+# Another hash comment
+"#;
+        let spec = parse_backfill_spec(content, 5000)
+            .expect("should parse ok with # comments")
+            .expect("should have a spec");
+        assert_eq!(spec.table, "users");
+        assert_eq!(spec.set_column, "email_lower");
+        assert_eq!(spec.source_column, "email");
+        assert!(matches!(spec.transform, BackfillTransform::Lower));
+    }
+
+    #[test]
+    fn test_discover_migrations_down_runs_newest_first() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "qail_apply_discovery_down_{}_{}",
+            std::process::id(),

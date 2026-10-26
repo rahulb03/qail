@@ -1283,3 +1283,120 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mode = mode
+        .ok_or_else(|| "missing mode argument: single | pipeline | pool10 | latency".to_string())?;
+    let cfg = BenchDbConfig::from_env()?;
+    let spec = WorkloadSpec::new(workload);
+    let params = build_param_batch(spec);
+
+    match mode {
+        Mode::Single => {
+            let result = run_single_mode(&cfg, spec, statement_mode, &params).await?;
+            if plain {
+                println!("{:.3}", result.qps);
+            } else {
+                print!(
+                    "qail {}/{}/{}: {:.0} q/s",
+                    mode.name(),
+                    statement_mode.name(),
+                    spec.name,
+                    result.qps
+                );
+                if let Some(rows_per_sec) = result.rows_per_sec {
+                    print!(" | {:.0} rows/s", rows_per_sec);
+                }
+                if let Some(mib_per_sec) = result.mib_per_sec {
+                    print!(" | {:.2} MiB/s", mib_per_sec);
+                }
+                if spec.result_mode != ResultMode::CompleteOnly {
+                    print!(" | checksum=0x{:x}", result.checksum);
+                }
+                println!();
+            }
+        }
+        Mode::Pipeline => {
+            let result = run_pipeline_mode(&cfg, spec, statement_mode, &params).await?;
+            if plain {
+                println!("{:.3}", result.qps);
+            } else {
+                print!(
+                    "qail {}/{}/{}: {:.0} q/s",
+                    mode.name(),
+                    statement_mode.name(),
+                    spec.name,
+                    result.qps
+                );
+                if let Some(rows_per_sec) = result.rows_per_sec {
+                    print!(" | {:.0} rows/s", rows_per_sec);
+                }
+                if let Some(mib_per_sec) = result.mib_per_sec {
+                    print!(" | {:.2} MiB/s", mib_per_sec);
+                }
+                if spec.result_mode != ResultMode::CompleteOnly {
+                    print!(" | checksum=0x{:x}", result.checksum);
+                }
+                println!();
+            }
+        }
+        Mode::Pool10 => {
+            if !params.len().is_multiple_of(POOL_SIZE) {
+                return Err(format!(
+                    "workload '{}' produced {} params, not divisible by pool size {}",
+                    spec.name,
+                    params.len(),
+                    POOL_SIZE
+                )
+                .into());
+            }
+            let per_worker = params.len() / POOL_SIZE;
+            let worker_params = params
+                .chunks(per_worker)
+                .map(|chunk| chunk.to_vec())
+                .collect();
+            let result = run_pool10_mode(&cfg, spec, statement_mode, worker_params).await?;
+            if plain {
+                println!("{:.3}", result.qps);
+            } else {
+                print!(
+                    "qail {}/{}/{}: {:.0} q/s",
+                    mode.name(),
+                    statement_mode.name(),
+                    spec.name,
+                    result.qps
+                );
+                if let Some(rows_per_sec) = result.rows_per_sec {
+                    print!(" | {:.0} rows/s", rows_per_sec);
+                }
+                if let Some(mib_per_sec) = result.mib_per_sec {
+                    print!(" | {:.2} MiB/s", mib_per_sec);
+                }
+                if spec.result_mode != ResultMode::CompleteOnly {
+                    print!(" | checksum=0x{:x}", result.checksum);
+                }
+                println!();
+            }
+        }
+        Mode::Latency => {
+            ensure_workload_ready(&cfg, spec).await?;
+            let result = run_latency_mode(&cfg, spec, statement_mode, &params).await?;
+            if plain {
+                println!(
+                    "{:.6},{:.6},{:.6},{:.6}",
+                    result.p50_ms, result.p95_ms, result.p99_ms, result.avg_ms
+                );
+            } else {
+                println!(
+                    "qail {}/{}/{}: p50={:.3} ms | p95={:.3} ms | p99={:.3} ms | avg={:.3} ms",
+                    mode.name(),
+                    statement_mode.name(),
+                    spec.name,
+                    result.p50_ms,
+                    result.p95_ms,
+                    result.p99_ms,
+                    result.avg_ms
+                );
+            }
+        }
+    }
+
+    Ok(())
+}

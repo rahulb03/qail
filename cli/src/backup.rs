@@ -557,3 +557,114 @@ table _qail_data_snapshots (
 /// Generate data snapshots table DDL
 pub fn data_snapshots_ddl() -> String {
     use qail_core::parser::schema::Schema;
+
+    let Ok(schema) = Schema::parse(DATA_SNAPSHOTS_SCHEMA) else {
+        return String::new();
+    };
+
+    schema
+        .tables
+        .first()
+        .map(|table| table.to_ddl())
+        .unwrap_or_default()
+}
+
+/// Ensure data snapshots table exists
+pub async fn ensure_snapshots_table(driver: &mut PgDriver) -> Result<()> {
+    let exists_cmd = Qail::get("information_schema.tables")
+        .column_expr(crate::util::qail_exists_projection())
+        .where_eq("table_schema", "public")
+        .where_eq("table_name", "_qail_data_snapshots")
+        .limit(1);
+    let exists = driver
+        .fetch_all(&exists_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to check data snapshots table: {}", e))?;
+
+    if exists.is_empty() {
+        let cmd = Qail {
+            action: Action::Make,
+            table: "_qail_data_snapshots".to_string(),
+            columns: vec![
+                Expr::Def {
+                    name: "id".to_string(),
+                    data_type: "serial".to_string(),
+                    constraints: vec![Constraint::PrimaryKey],
+                },
+                Expr::Def {
+                    name: "migration_version".to_string(),
+                    data_type: "varchar".to_string(),
+                    constraints: vec![],
+                },
+                Expr::Def {
+                    name: "table_name".to_string(),
+                    data_type: "varchar".to_string(),
+                    constraints: vec![],
+                },
+                Expr::Def {
+                    name: "column_name".to_string(),
+                    data_type: "varchar".to_string(),
+                    constraints: vec![Constraint::Nullable],
+                },
+                Expr::Def {
+                    name: "row_id".to_string(),
+                    data_type: "text".to_string(),
+                    constraints: vec![],
+                },
+                Expr::Def {
+                    name: "value_json".to_string(),
+                    data_type: "jsonb".to_string(),
+                    constraints: vec![],
+                },
+                Expr::Def {
+                    name: "snapshot_type".to_string(),
+                    data_type: "varchar".to_string(),
+                    constraints: vec![],
+                },
+                Expr::Def {
+                    name: "created_at".to_string(),
+                    data_type: "timestamptz".to_string(),
+                    constraints: vec![
+                        Constraint::Nullable,
+                        Constraint::Default("now()".to_string()),
+                    ],
+                },
+            ],
+            ..Default::default()
+        };
+        driver
+            .execute(&cmd)
+            .await
+            .map_err(|e| anyhow!("Failed to create data snapshots table: {}", e))?;
+    }
+
+    Ok(())
+}
+
+/// Snapshot type for different backup scenarios
+#[derive(Debug, Clone, Copy)]
+pub enum SnapshotType {
+    DropTable,
+    DropColumn,
+    AlterColumn,
+}
+
+impl std::fmt::Display for SnapshotType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SnapshotType::DropTable => write!(f, "DROP_TABLE"),
+            SnapshotType::DropColumn => write!(f, "DROP_COLUMN"),
+            SnapshotType::AlterColumn => write!(f, "ALTER_COLUMN"),
+        }
+    }
+}
+
+/// Create database-stored snapshot for a dropped column (Phase 2)
+pub async fn snapshot_column_to_db(
+    driver: &mut PgDriver,
+    migration_version: &str,
+    table: &str,
+    column: &str,
+) -> Result<u64> {
+    snapshot_column_to_db_as(
+        driver,
