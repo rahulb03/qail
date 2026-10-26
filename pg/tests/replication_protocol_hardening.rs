@@ -788,3 +788,116 @@ async fn create_slot_rejected_while_stream_active_without_sending_query() {
     conn.start_logical_replication("slot_a", "0/16B6C50", &[])
         .await
         .unwrap();
+
+    let err = conn
+        .create_logical_replication_slot("slot_b", "pgoutput", true, false)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot run while replication stream is active"),
+        "unexpected error: {}",
+        err
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn drop_slot_rejected_while_stream_active_without_sending_query() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, _payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+        sock.write_all(&copy_both_response_text_zero_cols())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        assert_no_frontend_frame(&mut sock).await;
+    });
+
+    let mut conn = connect_replication_mode(port).await;
+    conn.start_logical_replication("slot_a", "0/16B6C50", &[])
+        .await
+        .unwrap();
+
+    let err = conn
+        .drop_replication_slot("slot_b", false)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot run while replication stream is active"),
+        "unexpected error: {}",
+        err
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn xlogdata_wal_end_regression_is_rejected_and_clears_stream_state() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, _payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+        sock.write_all(&copy_both_response_text_zero_cols())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        // First frame establishes wal_end=200.
+        sock.write_all(&copy_data_xlog(100, 200, 1, b"a"))
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        // Second frame regresses wal_end to 150.
+        sock.write_all(&copy_data_xlog(120, 150, 2, b"b"))
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn = connect_replication_mode(port).await;
+    conn.start_logical_replication("slot_a", "0/16B6C50", &[])
+        .await
+        .unwrap();
+
+    let first = conn.recv_replication_message().await.unwrap();
+    match first {
+        qail_pg::ReplicationStreamMessage::XLogData(x) => {
+            assert_eq!(x.wal_end, 200);
+        }
+        _ => panic!("expected first XLogData"),
+    }
+
+    let err = conn.recv_replication_message().await.unwrap_err();
+    assert!(
+        err.to_string().contains("wal_end regressed"),
+        "unexpected error: {}",
+        err
+    );
+
+    // State must be cleared after regression.
+    let err2 = conn
+        .send_standby_status_update(0, 0, 0, false)
+        .await
+        .unwrap_err();
+    assert!(
+        err2.to_string().contains("stream is not active"),

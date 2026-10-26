@@ -582,3 +582,120 @@ SELECT total FROM orders WHERE status = 'paid';
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(tmp_name);
+
+        let source = r#"
+            const sql = `
+                WITH active_users AS (
+                    SELECT id, email FROM users WHERE status = $1
+                )
+                SELECT id FROM active_users
+            `;
+        "#;
+
+        std::fs::write(&path, source).expect("write temp text file");
+        let refs = scanner.scan(&path);
+        let _ = std::fs::remove_file(&path);
+
+        let raw_sql_refs = refs
+            .iter()
+            .filter(|r| r.query_type == QueryType::RawSql)
+            .collect::<Vec<_>>();
+
+        assert_eq!(raw_sql_refs.len(), 1, "{raw_sql_refs:?}");
+        assert_eq!(raw_sql_refs[0].table, "users");
+        assert_eq!(raw_sql_refs[0].columns, vec!["id", "email", "status"]);
+    }
+
+    #[test]
+    fn test_non_rust_scan_ignores_comment_markers() {
+        let scanner = CodebaseScanner::new();
+        let tmp_name = format!(
+            "qail_scanner_text_comments_{}_{}.ts",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(tmp_name);
+
+        let source = r#"
+            // "SELECT id, email FROM users"
+            -- "DELETE FROM users"
+            /*
+            const q = "get block_users fields id";
+            const s = "DELETE FROM block_users";
+            */
+            const msg = "ok";
+            # "DELETE FROM users"
+        "#;
+
+        std::fs::write(&path, source).expect("write temp text file");
+        let refs = scanner.scan(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert!(refs.is_empty(), "{refs:?}");
+    }
+
+    #[test]
+    fn test_non_rust_scan_preserves_js_private_field_queries() {
+        let scanner = CodebaseScanner::new();
+        let tmp_name = format!(
+            "qail_scanner_text_private_fields_{}_{}.ts",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(tmp_name);
+
+        let source = r#"
+            class Store {
+                #qail = "get users fields id";
+                #sql = "SELECT id FROM users";
+            }
+        "#;
+
+        std::fs::write(&path, source).expect("write temp text file");
+        let refs = scanner.scan(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(refs.len(), 2, "{refs:?}");
+        assert!(refs.iter().any(|r| r.query_type == QueryType::Qail));
+        assert!(refs.iter().any(|r| r.query_type == QueryType::RawSql));
+    }
+
+    #[test]
+    fn test_non_rust_scan_preserves_js_decrement_operator_queries() {
+        let scanner = CodebaseScanner::new();
+        let tmp_name = format!(
+            "qail_scanner_text_decrement_{}_{}.ts",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(tmp_name);
+
+        let source = r#"
+            let counter = 1;
+            counter--; const q = "get users fields id";
+        "#;
+
+        std::fs::write(&path, source).expect("write temp text file");
+        let refs = scanner.scan(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(refs[0].query_type, QueryType::Qail);
+        assert_eq!(refs[0].table, "users");
+        assert_eq!(refs[0].columns, vec!["id"]);
+    }
+
+    #[test]
