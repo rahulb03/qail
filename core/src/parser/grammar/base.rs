@@ -440,3 +440,114 @@ pub fn parse_txn_command(input: &str) -> IResult<&str, Qail> {
             view_security_invoker: false,
             view_security_barrier: false,
             view_check_option: None,
+        },
+    ))
+}
+
+/// Parse procedural/session commands that don't match the regular `action table ...` flow.
+///
+/// Supported forms:
+/// - `call procedure_name(args...)`
+/// - `do $$ ... $$ [language <lang>]`
+/// - `session set <key> = <value>`
+/// - `session show <key>`
+/// - `session reset <key>`
+pub fn parse_procedural_command(input: &str) -> IResult<&str, Qail> {
+    alt((parse_call_command, parse_do_command, parse_session_command)).parse(input)
+}
+
+fn parse_call_command(input: &str) -> IResult<&str, Qail> {
+    let (input, _) = tag_no_case("call").parse(input)?;
+    let (input, _) = multispace1(input)?;
+
+    let procedure = input.trim().trim_end_matches(';').trim();
+    if procedure.is_empty() {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Eof,
+        )));
+    }
+    if !is_safe_call_target(procedure) {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Tag,
+        )));
+    }
+
+    Ok((
+        "",
+        Qail {
+            action: Action::Call,
+            table: procedure.to_string(),
+            ..Default::default()
+        },
+    ))
+}
+
+fn is_safe_call_target(procedure: &str) -> bool {
+    let procedure = procedure.trim();
+    if procedure.is_empty()
+        || procedure.contains('\0')
+        || procedure.contains(';')
+        || procedure.contains("--")
+        || procedure.contains("/*")
+        || procedure.contains("*/")
+    {
+        return false;
+    }
+
+    match procedure.split_once('(') {
+        Some((name, args)) if args.ends_with(')') && !args[..args.len() - 1].contains('(') => {
+            is_valid_qualified_ident(name.trim())
+        }
+        None => is_valid_qualified_ident(procedure),
+        _ => false,
+    }
+}
+
+fn is_valid_qualified_ident(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('.').all(|part| {
+            let mut chars = part.chars();
+            matches!(chars.next(), Some(ch) if ch.is_ascii_alphabetic() || ch == '_')
+                && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        })
+}
+
+fn parse_do_command(input: &str) -> IResult<&str, Qail> {
+    let (input, _) = tag_no_case("do").parse(input)?;
+    let (input, _) = multispace1(input)?;
+
+    let rest = input.trim().trim_end_matches(';').trim();
+    if rest.is_empty() {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Eof,
+        )));
+    }
+
+    // Preferred syntax: do $$...$$ [language <lang>]
+    let (body, language) = if let Some(after_open) = rest.strip_prefix("$$") {
+        if let Some(close_idx) = after_open.find("$$") {
+            let body = after_open[..close_idx].to_string();
+            let trailing = after_open[close_idx + 2..].trim();
+            let lang = if trailing.to_ascii_lowercase().starts_with("language ") {
+                trailing[9..].trim().to_string()
+            } else {
+                "plpgsql".to_string()
+            };
+            (body, lang)
+        } else {
+            (rest.to_string(), "plpgsql".to_string())
+        }
+    } else {
+        (rest.to_string(), "plpgsql".to_string())
+    };
+
+    Ok((
+        "",
+        Qail {
+            action: Action::Do,
+            table: language,
+            payload: Some(body),
+            ..Default::default()

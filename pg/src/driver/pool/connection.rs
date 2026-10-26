@@ -453,3 +453,117 @@ impl Drop for PooledConnection {
         // Best-effort strategy:
         // 1) If connection is already desynced, destroy immediately.
         // 2) Else, queue bounded async rollback+return cleanup.
+        // 3) If cleanup queue/runtime unavailable, destroy.
+        //
+        // This preserves security (fail-closed) while reducing churn under
+        // accidental early-returns in handler code.
+        tracing::warn!(
+            host = %self.pool.config.host,
+            port = self.pool.config.port,
+            user = %self.pool.config.user,
+            db = %self.pool.config.database,
+            rls_dirty = self.rls_dirty,
+            "pool_connection_leaked: dropped without release()"
+        );
+        if conn.is_io_desynced() {
+            tracing::warn!(
+                host = %self.pool.config.host,
+                port = self.pool.config.port,
+                user = %self.pool.config.user,
+                db = %self.pool.config.database,
+                "pool_connection_leaked_desynced: destroying immediately"
+            );
+            drop(conn);
+            self.slot = None;
+            pool_churn_record_destroy(&self.pool.config, "dropped_without_release_desynced");
+            return;
+        }
+
+        let mut inflight = self.pool.leaked_cleanup_inflight.load(Ordering::Relaxed);
+        let max_inflight = self.pool.config.leaked_cleanup_queue;
+        loop {
+            if inflight >= max_inflight {
+                tracing::warn!(
+                    host = %self.pool.config.host,
+                    port = self.pool.config.port,
+                    user = %self.pool.config.user,
+                    db = %self.pool.config.database,
+                    max_inflight,
+                    "pool_connection_leaked_cleanup_queue_full: destroying connection"
+                );
+                drop(conn);
+                self.slot = None;
+                pool_churn_record_destroy(
+                    &self.pool.config,
+                    "dropped_without_release_cleanup_queue_full",
+                );
+                return;
+            }
+
+            match self.pool.leaked_cleanup_inflight.compare_exchange_weak(
+                inflight,
+                inflight + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => inflight = actual,
+            }
+        }
+
+        let pool = std::sync::Arc::clone(&self.pool);
+        let created_at = self.created_at;
+        // The cleanup task owns the slot, so a task the runtime drops
+        // mid-cleanup still gives it back.
+        let slot = self.slot.take();
+        let reset_timeout = pool.config.connect_timeout;
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    let cleanup_ok = reset_with_timeout(
+                        &mut conn,
+                        crate::driver::rls::pool_release_rollback_sql(),
+                        reset_timeout,
+                        "pool leaked cleanup ROLLBACK",
+                    )
+                    .await
+                    .is_ok();
+
+                    if cleanup_ok && !conn.is_io_desynced() {
+                        pool.return_connection(conn, created_at).await;
+                    } else {
+                        tracing::warn!(
+                            host = %pool.config.host,
+                            port = pool.config.port,
+                            user = %pool.config.user,
+                            db = %pool.config.database,
+                            timeout_ms = reset_timeout.as_millis() as u64,
+                            "pool_connection_leaked_cleanup_failed: destroying connection"
+                        );
+                        drop(conn);
+                        pool_churn_record_destroy(
+                            &pool.config,
+                            "dropped_without_release_cleanup_failed",
+                        );
+                    }
+                    drop(slot);
+
+                    pool.leaked_cleanup_inflight.fetch_sub(1, Ordering::AcqRel);
+                });
+            }
+            Err(_) => {
+                pool.leaked_cleanup_inflight.fetch_sub(1, Ordering::AcqRel);
+                tracing::warn!(
+                    host = %pool.config.host,
+                    port = pool.config.port,
+                    user = %pool.config.user,
+                    db = %pool.config.database,
+                    "pool_connection_leaked_no_runtime: destroying connection"
+                );
+                drop(conn);
+                drop(slot);
+                pool_churn_record_destroy(&pool.config, "dropped_without_release_no_runtime");
+            }
+        }
+    }
+}
