@@ -351,3 +351,121 @@ impl ToSql for Qail {
             }
             // Function and Trigger operations
             operators::Action::CreateFunction => {
+                if let Some(func) = &self.function_def {
+                    let Some(args) = function_args_to_sql(&func.args) else {
+                        return "/* ERROR: Invalid function arguments */".to_string();
+                    };
+                    if !is_safe_sql_type_fragment(&func.returns) {
+                        return "/* ERROR: Invalid function return type */".to_string();
+                    }
+                    let lang = func.language.as_deref().unwrap_or("plpgsql");
+                    let volatility = if let Some(volatility) = func.volatility.as_deref() {
+                        if volatility.trim().is_empty() {
+                            String::new()
+                        } else if let Some(volatility) = volatility_to_sql(volatility) {
+                            format!(" {volatility}")
+                        } else {
+                            return "/* ERROR: Invalid function volatility */".to_string();
+                        }
+                    } else {
+                        String::new()
+                    };
+                    let Ok(options) = ddl::function_options_sql(&func.options) else {
+                        return "/* ERROR: Invalid function options */".to_string();
+                    };
+                    let body = dollar_quote_block(&func.body);
+                    format!(
+                        "CREATE OR REPLACE FUNCTION {}({}) RETURNS {} LANGUAGE {}{}{} AS {}",
+                        escape_identifier(&func.name),
+                        args,
+                        func.returns.trim(),
+                        escape_identifier(lang),
+                        volatility,
+                        options,
+                        body
+                    )
+                } else {
+                    "-- CreateFunction requires function_def".to_string()
+                }
+            }
+            operators::Action::DropFunction => {
+                if let Some(signature) = &self.payload {
+                    format!(
+                        "DROP FUNCTION IF EXISTS {}",
+                        function_signature_to_sql(signature)
+                    )
+                } else {
+                    format!(
+                        "DROP FUNCTION IF EXISTS {}()",
+                        escape_identifier(&self.table)
+                    )
+                }
+            }
+            operators::Action::CreateTrigger => {
+                if let Some(trig) = &self.trigger_def {
+                    let timing = match trig.timing {
+                        crate::ast::TriggerTiming::Before => "BEFORE",
+                        crate::ast::TriggerTiming::After => "AFTER",
+                        crate::ast::TriggerTiming::InsteadOf => "INSTEAD OF",
+                    };
+                    let events: Vec<String> = trig
+                        .events
+                        .iter()
+                        .map(|e| match e {
+                            crate::ast::TriggerEvent::Insert => "INSERT".to_string(),
+                            crate::ast::TriggerEvent::Update if !trig.update_columns.is_empty() => {
+                                format!(
+                                    "UPDATE OF {}",
+                                    trig.update_columns
+                                        .iter()
+                                        .map(|column| escape_identifier(column))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )
+                            }
+                            crate::ast::TriggerEvent::Update => "UPDATE".to_string(),
+                            crate::ast::TriggerEvent::Delete => "DELETE".to_string(),
+                            crate::ast::TriggerEvent::Truncate => "TRUNCATE".to_string(),
+                        })
+                        .collect();
+                    let for_each = if trig.for_each_row {
+                        "FOR EACH ROW"
+                    } else {
+                        "FOR EACH STATEMENT"
+                    };
+                    let Ok(referencing) = ddl::trigger_referencing_sql(
+                        trig.old_table.as_deref(),
+                        trig.new_table.as_deref(),
+                    ) else {
+                        return "/* ERROR: Invalid trigger transition tables */".to_string();
+                    };
+                    let Ok(when) = ddl::trigger_when_sql(trig.condition.as_deref()) else {
+                        return "/* ERROR: Invalid trigger WHEN condition */".to_string();
+                    };
+                    format!(
+                        "CREATE TRIGGER {} {} {} ON {}{} {}{} EXECUTE FUNCTION {}()",
+                        escape_identifier(&trig.name),
+                        timing,
+                        events.join(" OR "),
+                        escape_identifier(&trig.table),
+                        referencing,
+                        for_each,
+                        when,
+                        escape_identifier(&trig.execute_function)
+                    )
+                } else {
+                    "-- CreateTrigger requires trigger_def".to_string()
+                }
+            }
+            operators::Action::DropTrigger => {
+                if let Some((table, trigger)) = self.table.rsplit_once('.') {
+                    format!(
+                        "DROP TRIGGER IF EXISTS {} ON {}",
+                        escape_identifier(trigger),
+                        escape_identifier(table)
+                    )
+                } else {
+                    format!("DROP TRIGGER IF EXISTS {}", escape_identifier(&self.table))
+                }
+            }
+            // Phase 7: Extensions, Comments, Sequences
