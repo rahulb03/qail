@@ -426,3 +426,111 @@ mod tests {
 
     #[test]
     fn reject_primary_key_update_allows_other_fields() {
+        let mut obj = Map::new();
+        obj.insert("status".to_string(), json!("paid"));
+
+        assert!(reject_primary_key_update(&obj, "id").is_ok());
+    }
+
+    #[test]
+    fn build_branch_update_overlay_row_injects_pk_and_tenant() {
+        let mut obj = Map::new();
+        obj.insert("name".to_string(), json!("new-name"));
+
+        let row =
+            build_branch_update_overlay_row(None, obj, "id", "42", "tenant_id", Some("tenant-a"))
+                .unwrap();
+        assert_eq!(row.get("id"), Some(&json!("42")));
+        assert_eq!(row.get("tenant_id"), Some(&json!("tenant-a")));
+        assert_eq!(row.get("name"), Some(&json!("new-name")));
+    }
+
+    #[test]
+    fn build_branch_update_overlay_row_merges_base_row_for_first_update() {
+        let mut obj = Map::new();
+        obj.insert("status".to_string(), json!("paid"));
+
+        let row = build_branch_update_overlay_row(
+            Some(json!({
+                "id": "order-1",
+                "tenant_id": "tenant-a",
+                "status": "draft",
+                "total": 42
+            })),
+            obj,
+            "id",
+            "order-1",
+            "tenant_id",
+            Some("tenant-a"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            row,
+            json!({
+                "id": "order-1",
+                "tenant_id": "tenant-a",
+                "status": "paid",
+                "total": 42
+            })
+        );
+    }
+
+    #[test]
+    fn build_branch_update_overlay_row_keeps_overlay_pk_aligned_with_path() {
+        let mut obj = Map::new();
+        obj.insert("id".to_string(), json!("payload-id"));
+        obj.insert("tenant_id".to_string(), json!("payload-tenant"));
+
+        let row = build_branch_update_overlay_row(
+            Some(json!({"id": "base-id", "tenant_id": "base-tenant"})),
+            obj,
+            "id",
+            "path-id",
+            "tenant_id",
+            Some("auth-tenant"),
+        )
+        .unwrap();
+
+        assert_eq!(row.get("id"), Some(&json!("path-id")));
+        assert_eq!(row.get("tenant_id"), Some(&json!("auth-tenant")));
+    }
+
+    #[test]
+    fn build_branch_update_overlay_row_preserves_payload_tenant_without_scope() {
+        let mut obj = Map::new();
+        obj.insert("tenant_id".to_string(), json!("payload-tenant"));
+        obj.insert("status".to_string(), json!("paid"));
+
+        let row = build_branch_update_overlay_row(
+            Some(json!({"id": "base-id", "tenant_id": "base-tenant"})),
+            obj,
+            "id",
+            "path-id",
+            "tenant_id",
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(row.get("id"), Some(&json!("path-id")));
+        assert_eq!(row.get("tenant_id"), Some(&json!("payload-tenant")));
+    }
+
+    #[test]
+    fn build_branch_update_overlay_row_rejects_non_object_base_row() {
+        let mut obj = Map::new();
+        obj.insert("status".to_string(), json!("paid"));
+
+        let err = build_branch_update_overlay_row(
+            Some(json!(["not", "an", "object"])),
+            obj,
+            "id",
+            "path-id",
+            "tenant_id",
+            Some("tenant-a"),
+        )
+        .unwrap_err();
+
+        assert_eq!(err.code, "INTERNAL_ERROR");
+    }
+}

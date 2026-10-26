@@ -696,3 +696,119 @@ mod tests {
             "-- qail: strict-manifest\nuser.qail\nauth.qail\nbilling.qail\n",
         )
         .expect("write order");
+
+        let resolved = resolve_schema_source(root.join("schema")).expect("resolved");
+        assert_eq!(resolved.files.len(), 3);
+        assert_eq!(
+            resolved.files[0].file_name().and_then(|n| n.to_str()),
+            Some("user.qail")
+        );
+        assert_eq!(
+            resolved.files[1].file_name().and_then(|n| n.to_str()),
+            Some("auth.qail")
+        );
+        assert_eq!(
+            resolved.files[2].file_name().and_then(|n| n.to_str()),
+            Some("billing.qail")
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn order_file_missing_module_errors() {
+        let root = tmp_dir("order_missing");
+        let schema_dir = root.join("schema");
+        fs::create_dir_all(&schema_dir).expect("mkdir schema");
+        fs::write(
+            schema_dir.join("user.qail"),
+            "table users {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write user");
+        fs::write(schema_dir.join(MODULE_ORDER_FILE), "missing.qail\n").expect("write order");
+
+        let err = resolve_schema_source(root.join("schema")).expect_err("should error");
+        assert!(err.contains("cannot be resolved") || err.contains("not a loadable"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn order_file_rejects_path_escape() {
+        let root = tmp_dir("order_escape");
+        let schema_dir = root.join("schema");
+        fs::create_dir_all(&schema_dir).expect("mkdir schema");
+        fs::write(
+            schema_dir.join("user.qail"),
+            "table users {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write user");
+
+        let outside = root.join("outside.qail");
+        fs::write(&outside, "table outside { id uuid primary_key }\n").expect("write outside");
+        fs::write(schema_dir.join(MODULE_ORDER_FILE), "../outside.qail\n").expect("write order");
+
+        let err = resolve_schema_source(root.join("schema")).expect_err("should error");
+        assert!(err.contains("escapes schema root"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn watch_paths_include_order_file() {
+        let root = tmp_dir("order_watch");
+        let schema_dir = root.join("schema");
+        fs::create_dir_all(&schema_dir).expect("mkdir schema");
+        fs::write(
+            schema_dir.join("user.qail"),
+            "table users {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write user");
+        fs::write(schema_dir.join(MODULE_ORDER_FILE), "user.qail\n").expect("write order");
+
+        let resolved = resolve_schema_source(root.join("schema")).expect("resolved");
+        let watch_paths = resolved.watch_paths();
+        assert!(watch_paths.iter().any(|p| p.ends_with(MODULE_ORDER_FILE)));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn strict_manifest_default_from_env() {
+        let _env = strict_env_guard();
+        let root = tmp_dir("strict_env");
+        fs::create_dir_all(&root).expect("mkdir");
+        // SAFETY: test mutates process env, keep scoped and restore after test.
+        unsafe { std::env::set_var(STRICT_ENV_VAR, "true") };
+        assert!(strict_manifest_default_enabled(&root).expect("strict manifest default"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn strict_manifest_default_from_ancestor_qail_toml() {
+        let _env = strict_env_guard();
+        let root = tmp_dir("strict_cfg");
+        let schema_dir = root.join("schema");
+        fs::create_dir_all(&schema_dir).expect("mkdir schema");
+        fs::write(
+            root.join("qail.toml"),
+            "[project]\nname = \"strict-cfg\"\nschema_strict_manifest = true\n",
+        )
+        .expect("write config");
+        fs::write(
+            schema_dir.join("users.qail"),
+            "table users {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write users");
+        fs::write(
+            schema_dir.join("billing.qail"),
+            "table invoices {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write billing");
+        fs::write(schema_dir.join(MODULE_ORDER_FILE), "users.qail\n").expect("write order");
+
+        let err = resolve_schema_source(root.join("schema")).expect_err("should error");
+        assert!(err.contains("strict manifest enabled"));
+        assert!(err.contains("billing.qail"));
+
+        let _ = fs::remove_dir_all(root);

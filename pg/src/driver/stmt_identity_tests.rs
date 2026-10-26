@@ -737,3 +737,127 @@ mod offline {
 #[tokio::test]
 #[ignore = "Requires QAIL_TEST_DB_URL"]
 async fn stmt_identity_live_driver_fetch_all_cached_forged_collision() -> PgResult<()> {
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    let table = temp_table(&mut driver.connection).await?;
+    let (owner, victim) = (owner_cmd(&table), victim_cmd(&table));
+
+    assert_eq!(
+        text_cells(&driver.fetch_all_cached(&owner).await?),
+        owner_rows()
+    );
+    let name = forge_cache_collision(&mut driver.connection, &owner, &victim);
+    println!("forged key {:016x} -> {name}", cmd_hash(&victim));
+
+    let rows = text_cells(&driver.fetch_all_cached(&victim).await?);
+    println!("victim via fetch_all_cached: {rows:?}");
+    assert_eq!(rows, victim_rows());
+    assert_eq!(
+        text_cells(&driver.fetch_all_cached(&owner).await?),
+        owner_rows()
+    );
+    assert_eq!(
+        text_cells(&driver.fetch_all_cached(&victim).await?),
+        victim_rows()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires QAIL_TEST_DB_URL"]
+async fn stmt_identity_live_driver_fetch_all_cached_server_name_taken() -> PgResult<()> {
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    let table = temp_table(&mut driver.connection).await?;
+    let (owner, victim) = (owner_cmd(&table), victim_cmd(&table));
+
+    // The server holds the victim's hash-derived name with owner SQL; the
+    // local cache does not know (cleared after a replan error, or a collision).
+    let name = ast_stmt_name(cmd_hash(&victim));
+    parse_on_server(&mut driver.connection, &name, &encoded_sql(&owner)).await;
+
+    let rows = text_cells(&driver.fetch_all_cached(&victim).await?);
+    println!("victim with {name} taken on server: {rows:?}");
+    assert_eq!(rows, victim_rows());
+    assert_eq!(
+        text_cells(&driver.fetch_all_cached(&victim).await?),
+        victim_rows()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires QAIL_TEST_DB_URL"]
+async fn stmt_identity_live_query_cached_forged_collision() -> PgResult<()> {
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    let table = temp_table(&mut driver.connection).await?;
+    let owner_sql = encoded_sql(&owner_cmd(&table));
+    let victim_sql = encoded_sql(&victim_cmd(&table));
+    let params = [Some(b"2".to_vec())];
+
+    // Recorded collision: the victim's name is known locally, for owner SQL.
+    let name = raw_stmt_name(&victim_sql);
+    parse_on_server(&mut driver.connection, &name, &owner_sql).await;
+    driver
+        .connection
+        .prepared_statements
+        .insert(name.clone(), owner_sql.clone());
+    let rows = raw_cells(&driver.connection.query_cached(&victim_sql, &params).await?);
+    println!("query_cached victim, recorded collision: {rows:?}");
+    assert_eq!(rows, victim_rows());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires QAIL_TEST_DB_URL"]
+async fn stmt_identity_live_query_cached_server_name_taken() -> PgResult<()> {
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    let table = temp_table(&mut driver.connection).await?;
+    let owner_sql = encoded_sql(&owner_cmd(&table));
+    let victim_sql = encoded_sql(&victim_cmd(&table));
+    let params = [Some(b"2".to_vec())];
+
+    // Unrecorded: only the server holds the name.
+    let name = raw_stmt_name(&victim_sql);
+    parse_on_server(&mut driver.connection, &name, &owner_sql).await;
+    let rows = raw_cells(&driver.connection.query_cached(&victim_sql, &params).await?);
+    println!("query_cached victim, server-only name: {rows:?}");
+    assert_eq!(rows, victim_rows());
+    assert_eq!(
+        raw_cells(&driver.connection.query_cached(&victim_sql, &params).await?),
+        victim_rows()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires QAIL_TEST_DB_URL"]
+async fn stmt_identity_live_prepare_and_handles_forged_collision() -> PgResult<()> {
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    let table = temp_table(&mut driver.connection).await?;
+    let owner_sql = encoded_sql(&owner_cmd(&table));
+    let victim_sql = encoded_sql(&victim_cmd(&table));
+    let params = vec![Some(b"2".to_vec())];
+
+    let name = raw_stmt_name(&victim_sql);
+    parse_on_server(&mut driver.connection, &name, &owner_sql).await;
+    driver
+        .connection
+        .prepared_statements
+        .insert(name.clone(), owner_sql.clone());
+
+    let stmt = driver.connection.prepare(&victim_sql).await?;
+    println!("prepare(victim) with {name} taken -> {}", stmt.name());
+    let rows = raw_cells(
+        &driver
+            .connection
+            .query_prepared_single(&stmt, &params)
+            .await?,
+    );
+    assert_eq!(rows, victim_rows());
+
+    // A handle built from SQL text must not run the statement recorded for
+    // other SQL under the same name.
+    let by_text = PreparedStatement::from_sql(&victim_sql);
+    let outcome = driver
+        .connection
+        .pipeline_execute_prepared_rows(&by_text, std::slice::from_ref(&params))
+        .await;

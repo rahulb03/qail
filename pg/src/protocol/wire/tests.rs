@@ -675,3 +675,116 @@ fn decode_command_complete_missing_null_returns_error() {
             .unwrap_err()
             .contains("missing null")
     );
+}
+
+#[test]
+fn decode_command_complete_empty_tag_returns_error() {
+    let buf = wire_msg(b'C', b"\0");
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("tag is empty")
+    );
+}
+
+#[test]
+fn decode_command_complete_interior_null_returns_error() {
+    let buf = wire_msg(b'C', b"INSERT\0junk\0");
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("interior null")
+    );
+}
+
+#[test]
+fn decode_command_complete_invalid_utf8_returns_error() {
+    let buf = wire_msg(b'C', &[0xff, 0]);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("CommandComplete tag is not valid UTF-8")
+    );
+}
+
+// ========== Simple type tests ==========
+
+#[test]
+fn decode_parse_complete() {
+    let buf = wire_msg(b'1', &[]);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    assert!(matches!(msg, BackendMessage::ParseComplete));
+}
+
+#[test]
+fn decode_parse_complete_with_payload_returns_error() {
+    let buf = wire_msg(b'1', &[0xAA]);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("ParseComplete")
+    );
+}
+
+#[test]
+fn decode_bind_complete() {
+    let buf = wire_msg(b'2', &[]);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    assert!(matches!(msg, BackendMessage::BindComplete));
+}
+
+#[test]
+fn decode_bind_complete_with_payload_returns_error() {
+    let buf = wire_msg(b'2', &[0xAA]);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("BindComplete")
+    );
+}
+
+#[test]
+fn decode_close_complete() {
+    let buf = wire_msg(b'3', &[]);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    assert!(matches!(msg, BackendMessage::CloseComplete));
+}
+
+#[test]
+fn decode_close_complete_with_payload_returns_error() {
+    let buf = wire_msg(b'3', &[0xAA]);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("CloseComplete")
+    );
+}
+
+#[test]
+fn decode_no_data() {
+    let buf = wire_msg(b'n', &[]);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    assert!(matches!(msg, BackendMessage::NoData));
+}
+
+#[test]
+fn decode_no_data_with_payload_returns_error() {
+    let buf = wire_msg(b'n', &[0xAA]);
+    assert!(BackendMessage::decode(&buf).unwrap_err().contains("NoData"));
+}
+
+#[test]
+fn decode_portal_suspended() {
+    let buf = wire_msg(b's', &[]);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    assert!(matches!(msg, BackendMessage::PortalSuspended));
+}
+
+#[test]
+fn decode_portal_suspended_with_payload_returns_error() {
+    let buf = wire_msg(b's', &[0xAA]);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("PortalSuspended")
+    );

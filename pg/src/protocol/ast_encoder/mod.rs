@@ -2562,3 +2562,370 @@ mod tests {
             .when_not_matched_insert(
                 &["id", "name"],
                 &[
+                    Expr::Named("s.id".to_string()),
+                    Expr::Named("s.name".to_string()),
+                ],
+            );
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert!(params.is_empty());
+        assert_eq!(
+            sql,
+            "MERGE INTO users AS u USING staging_users AS s ON u.id = s.id \
+             WHEN MATCHED THEN UPDATE SET name = s.name \
+             WHEN NOT MATCHED BY TARGET THEN INSERT (id, name) VALUES (s.id, s.name)"
+        );
+    }
+
+    #[test]
+    fn test_encode_merge_with_cte_sql() {
+        use qail_core::ast::{Expr, Operator};
+
+        let source = Qail::get("staging_users").columns(["id", "name"]);
+        let cmd = Qail::merge_into("users")
+            .with("incoming", source)
+            .using_table_as("incoming", "s")
+            .merge_on_column("users.id", Operator::Eq, "s.id")
+            .when_matched_update(&[("name", Expr::Named("s.name".to_string()))]);
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert!(params.is_empty());
+        assert_eq!(
+            sql,
+            "WITH incoming(id, name) AS (SELECT id, name FROM staging_users) \
+             MERGE INTO users USING incoming AS s ON users.id = s.id \
+             WHEN MATCHED THEN UPDATE SET name = s.name"
+        );
+    }
+
+    #[test]
+    fn test_encode_merge_rejects_invalid_action_shape() {
+        use qail_core::ast::{Expr, MergeAction, MergeClause, MergeMatchKind, Operator};
+
+        let mut cmd = Qail::merge_into("users")
+            .using_table("staging_users")
+            .merge_on_column("users.id", Operator::Eq, "staging_users.id");
+        cmd.merge
+            .as_mut()
+            .expect("merge spec")
+            .clauses
+            .push(MergeClause {
+                match_kind: MergeMatchKind::Matched,
+                condition: vec![],
+                action: MergeAction::Insert {
+                    columns: vec!["id".to_string()],
+                    values: vec![Expr::Named("staging_users.id".to_string())],
+                    overriding: None,
+                    default_values: false,
+                },
+            });
+
+        let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("invalid merge should fail");
+        assert!(
+            err.to_string().contains("WHEN MATCHED cannot INSERT"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_merge_rejects_duplicate_and_qualified_write_targets() {
+        use qail_core::ast::{Expr, Operator};
+
+        let valid_expr = || Expr::Named("s.name".to_string());
+        let cases = [
+            (
+                Qail::merge_into("users")
+                    .using_table_as("staging_users", "s")
+                    .merge_on_column("users.id", Operator::Eq, "s.id")
+                    .when_matched_update(&[("name", valid_expr()), ("name", valid_expr())]),
+                "assigned more than once",
+            ),
+            (
+                Qail::merge_into("users")
+                    .using_table_as("staging_users", "s")
+                    .merge_on_column("users.id", Operator::Eq, "s.id")
+                    .when_matched_update(&[("Name", valid_expr()), ("name", valid_expr())]),
+                "assigned more than once",
+            ),
+            (
+                Qail::merge_into("users")
+                    .using_table_as("staging_users", "s")
+                    .merge_on_column("users.id", Operator::Eq, "s.id")
+                    .when_matched_update(&[("users.name", valid_expr())]),
+                "unsafe identifier",
+            ),
+            (
+                Qail::merge_into("users")
+                    .using_table_as("staging_users", "s")
+                    .merge_on_column("users.id", Operator::Eq, "s.id")
+                    .when_not_matched_insert(
+                        &["id", "id"],
+                        &[
+                            Expr::Named("s.id".to_string()),
+                            Expr::Named("s.other_id".to_string()),
+                        ],
+                    ),
+                "assigned more than once",
+            ),
+            (
+                Qail::merge_into("users")
+                    .using_table_as("staging_users", "s")
+                    .merge_on_column("users.id", Operator::Eq, "s.id")
+                    .when_not_matched_insert(&["users.id"], &[Expr::Named("s.id".to_string())]),
+                "unsafe identifier",
+            ),
+        ];
+
+        for (cmd, expected) in cases {
+            let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("invalid merge should fail");
+            assert!(
+                err.to_string().contains(expected),
+                "expected {expected:?}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_encode_merge_rejects_mutating_source_query() {
+        use qail_core::ast::{Expr, Operator};
+
+        let source = Qail::del("staging_users");
+        let cmd = Qail::merge_into("users")
+            .using_query_as(source, "s")
+            .merge_on_column("users.id", Operator::Eq, "s.id")
+            .when_matched_update(&[("name", Expr::Named("s.name".to_string()))]);
+
+        let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("mutating source must fail");
+        assert!(
+            err.to_string()
+                .contains("MERGE source query must be read-only SELECT"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_merge_rejects_mutating_source_cte() {
+        use qail_core::ast::{Expr, Operator};
+
+        let source = Qail::get("incoming").with("incoming", Qail::add("staging_users"));
+        let cmd = Qail::merge_into("users")
+            .using_query_as(source, "s")
+            .merge_on_column("users.id", Operator::Eq, "s.id")
+            .when_matched_update(&[("name", Expr::Named("s.name".to_string()))]);
+
+        let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("mutating CTE source must fail");
+        assert!(
+            err.to_string()
+                .contains("MERGE source query must be read-only SELECT"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_merge_complex_expressions_and_params() {
+        use qail_core::ast::{BinaryOp, Condition, Expr, Operator, Value};
+
+        let cmd = Qail::merge_into("users")
+            .target_alias("u")
+            .using_table_as("staging_users", "s")
+            .merge_on_condition(Condition {
+                left: Expr::Cast {
+                    expr: Box::new(Expr::JsonAccess {
+                        column: "u.profile".to_string(),
+                        path_segments: vec![("external_id".into(), true)],
+                        alias: None,
+                    }),
+                    target_type: "integer".to_string(),
+                    alias: None,
+                },
+                op: Operator::Eq,
+                value: Value::Column("s.external_id".to_string()),
+                is_array_unnest: false,
+            })
+            .when_matched_update_if(
+                vec![
+                    Condition {
+                        left: Expr::JsonAccess {
+                            column: "s.profile".to_string(),
+                            path_segments: vec![("tier".into(), true)],
+                            alias: None,
+                        },
+                        op: Operator::Eq,
+                        value: Value::String("gold".to_string()),
+                        is_array_unnest: false,
+                    },
+                    Condition {
+                        left: Expr::Named("s.score".to_string()),
+                        op: Operator::Gt,
+                        value: Value::Expr(Box::new(Expr::Binary {
+                            left: Box::new(Expr::Named("u.score".to_string())),
+                            op: BinaryOp::Add,
+                            right: Box::new(Expr::Literal(Value::Int(5))),
+                            alias: None,
+                        })),
+                        is_array_unnest: false,
+                    },
+                ],
+                &[
+                    (
+                        "name",
+                        Expr::FunctionCall {
+                            name: "coalesce".to_string(),
+                            args: vec![
+                                Expr::Named("s.name".to_string()),
+                                Expr::Named("u.name".to_string()),
+                            ],
+                            alias: None,
+                        },
+                    ),
+                    (
+                        "score",
+                        Expr::Binary {
+                            left: Box::new(Expr::Named("s.score".to_string())),
+                            op: BinaryOp::Add,
+                            right: Box::new(Expr::Literal(Value::Int(1))),
+                            alias: None,
+                        },
+                    ),
+                    (
+                        "tier",
+                        Expr::JsonAccess {
+                            column: "s.profile".to_string(),
+                            path_segments: vec![("tier".into(), true)],
+                            alias: None,
+                        },
+                    ),
+                    (
+                        "status",
+                        Expr::Case {
+                            when_clauses: vec![(
+                                Condition {
+                                    left: Expr::Cast {
+                                        expr: Box::new(Expr::JsonAccess {
+                                            column: "s.profile".to_string(),
+                                            path_segments: vec![("active".into(), true)],
+                                            alias: None,
+                                        }),
+                                        target_type: "integer".to_string(),
+                                        alias: None,
+                                    },
+                                    op: Operator::Gt,
+                                    value: Value::Int(0),
+                                    is_array_unnest: false,
+                                },
+                                Box::new(Expr::Literal(Value::String("active".to_string()))),
+                            )],
+                            else_value: Some(Box::new(Expr::Literal(Value::String(
+                                "archived".to_string(),
+                            )))),
+                            alias: None,
+                        },
+                    ),
+                ],
+            )
+            .when_not_matched_insert_if(
+                vec![Condition {
+                    left: Expr::Cast {
+                        expr: Box::new(Expr::Named("s.external_id".to_string())),
+                        target_type: "integer".to_string(),
+                        alias: None,
+                    },
+                    op: Operator::Gt,
+                    value: Value::Int(0),
+                    is_array_unnest: false,
+                }],
+                &["id", "name", "score", "tier", "status"],
+                &[
+                    Expr::Cast {
+                        expr: Box::new(Expr::Named("s.external_id".to_string())),
+                        target_type: "integer".to_string(),
+                        alias: None,
+                    },
+                    Expr::FunctionCall {
+                        name: "coalesce".to_string(),
+                        args: vec![
+                            Expr::Named("s.name".to_string()),
+                            Expr::Literal(Value::String("unknown".to_string())),
+                        ],
+                        alias: None,
+                    },
+                    Expr::Binary {
+                        left: Box::new(Expr::Named("s.score".to_string())),
+                        op: BinaryOp::Add,
+                        right: Box::new(Expr::Literal(Value::Int(1))),
+                        alias: None,
+                    },
+                    Expr::JsonAccess {
+                        column: "s.profile".to_string(),
+                        path_segments: vec![("tier".into(), true)],
+                        alias: None,
+                    },
+                    Expr::Literal(Value::String("new".to_string())),
+                ],
+            );
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert_eq!(
+            sql,
+            "MERGE INTO users AS u USING staging_users AS s ON (u.profile->>'external_id')::integer = s.external_id \
+             WHEN MATCHED AND (s.profile->>'tier') = $1 AND s.score > (u.score + 5) \
+             THEN UPDATE SET name = COALESCE(s.name, u.name), score = (s.score + 1), tier = (s.profile->>'tier'), status = CASE WHEN (s.profile->>'active')::integer > 0 THEN 'active' ELSE 'archived' END \
+             WHEN NOT MATCHED BY TARGET AND s.external_id::integer > $2 \
+             THEN INSERT (id, name, score, tier, status) VALUES (s.external_id::integer, COALESCE(s.name, 'unknown'), (s.score + 1), (s.profile->>'tier'), 'new')"
+        );
+        assert_eq!(params, vec![Some(b"gold".to_vec()), Some(b"0".to_vec())]);
+    }
+
+    #[test]
+    fn test_encode_merge_action_subqueries_share_outer_params() {
+        use qail_core::ast::{Expr, Operator};
+
+        let matched_lookup =
+            Qail::get("profiles")
+                .columns(["display_name"])
+                .filter("tier", Operator::Eq, "gold");
+        let insert_lookup =
+            Qail::get("profiles")
+                .columns(["display_name"])
+                .filter("tier", Operator::Eq, "new");
+
+        let cmd = Qail::merge_into("users")
+            .target_alias("u")
+            .using_table_as("staging_users", "s")
+            .merge_on_column("u.id", Operator::Eq, "s.id")
+            .when_matched_update(&[(
+                "name",
+                Expr::Subquery {
+                    query: Box::new(matched_lookup),
+                    alias: None,
+                },
+            )])
+            .when_not_matched_insert(
+                &["id", "name"],
+                &[
+                    Expr::Named("s.id".to_string()),
+                    Expr::Subquery {
+                        query: Box::new(insert_lookup),
+                        alias: None,
+                    },
+                ],
+            );
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+
+        assert!(
+            sql.contains("name = (SELECT display_name FROM profiles WHERE tier = $1)"),
+            "MERGE update subquery must share the outer parameter context: {sql}"
+        );
+        assert!(
+            sql.contains("VALUES (s.id, (SELECT display_name FROM profiles WHERE tier = $2))"),
+            "MERGE insert subquery must keep parameter numbering continuous: {sql}"
+        );
+        assert_eq!(params, vec![Some(b"gold".to_vec()), Some(b"new".to_vec())]);
+    }
+
+    #[test]
+    fn test_encode_merge_sql_json_condition_is_boolean_predicate() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let cmd = Qail::merge_into("users")
