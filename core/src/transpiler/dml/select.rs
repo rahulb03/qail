@@ -1054,3 +1054,121 @@ pub fn from_source_error(cmd: &Qail, source: &FromSource) -> Option<String> {
         return Some("TABLESAMPLE applies to tables, not a typed FROM source".to_string());
     }
     None
+}
+
+fn render_function_name(name: &str) -> Option<String> {
+    if name.is_empty()
+        || name.contains('\0')
+        || name.split('.').any(str::is_empty)
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+    {
+        None
+    } else {
+        Some(name.to_uppercase())
+    }
+}
+
+fn render_sql_keyword(keyword: &str) -> Option<String> {
+    if keyword.is_empty()
+        || keyword.contains('\0')
+        || !keyword
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'_')
+    {
+        None
+    } else {
+        Some(keyword.to_uppercase())
+    }
+}
+
+fn render_named_param(name: &str) -> String {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return "/* ERROR: Invalid parameter name */".to_string();
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return "/* ERROR: Invalid parameter name */".to_string();
+    }
+    format!(":{}", name)
+}
+
+fn render_raw_function_value(value: &str) -> String {
+    if value.len() > 1024
+        || value.contains('\0')
+        || value.contains(';')
+        || value.contains("--")
+        || value.contains("/*")
+        || value.contains("*/")
+    {
+        "/* ERROR: Invalid function expression */".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+fn checked_sql_type_fragment(fragment: &str) -> Option<String> {
+    let fragment = fragment.trim();
+    if fragment.is_empty()
+        || fragment.contains('\0')
+        || fragment.contains(';')
+        || fragment.contains('\'')
+        || fragment.contains('"')
+        || fragment.contains("--")
+        || fragment.contains("/*")
+        || fragment.contains("*/")
+        || !fragment.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'.' | b' ' | b'(' | b')' | b',' | b'[' | b']' | b'%' | b'+' | b'-'
+                )
+        })
+    {
+        None
+    } else {
+        Some(fragment.to_string())
+    }
+}
+
+fn render_qualified_identifier(value: &str, generator: &dyn SqlGenerator) -> String {
+    if value.is_empty() || value.as_bytes().contains(&0) || value.split('.').any(str::is_empty) {
+        "/* ERROR: Invalid identifier */".to_string()
+    } else {
+        generator.quote_identifier(value)
+    }
+}
+
+fn render_json_access(
+    column: &str,
+    path_segments: &[(JsonPathSegment, bool)],
+    generator: &dyn SqlGenerator,
+) -> String {
+    let mut result = generator.quote_identifier(column);
+    for (segment, as_text) in path_segments {
+        let op = if *as_text { "->>" } else { "->" };
+        result.push_str(&format!("{}{}", op, segment));
+    }
+    result
+}
+
+/// ` FILTER (WHERE ...)` for an aggregate call, or "" when there is none.
+pub(super) fn aggregate_filter_sql(
+    filter: &Option<Vec<Condition>>,
+    generator: &dyn SqlGenerator,
+    cmd: &Qail,
+) -> String {
+    match filter {
+        Some(conditions) if !conditions.is_empty() => {
+            let filter_parts: Vec<String> = conditions
+                .iter()
+                .map(|c| c.to_sql(generator, Some(cmd)))
+                .collect();
+            format!(" FILTER (WHERE {})", filter_parts.join(" AND "))
+        }
+        _ => String::new(),
+    }
+}
