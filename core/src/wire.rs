@@ -261,3 +261,135 @@ impl AstLimitState {
             .ok_or_else(|| "AST node counter overflow".to_string())?;
         if self.nodes > MAX_AST_NODES {
             return Err(format!(
+                "AST node limit exceeded while walking {kind}: {} > {}",
+                self.nodes, MAX_AST_NODES
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn ensure_depth(depth: usize, kind: &str) -> Result<(), String> {
+    if depth > MAX_AST_DEPTH {
+        return Err(format!(
+            "AST depth limit exceeded while walking {kind}: {depth} > {MAX_AST_DEPTH}"
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_len(kind: &str, len: usize, max: usize) -> Result<(), String> {
+    if len > max {
+        return Err(format!("{kind} exceeds limit: {len} > {max}"));
+    }
+    Ok(())
+}
+
+fn ensure_str(kind: &str, value: &str) -> Result<(), String> {
+    ensure_len(kind, value.len(), MAX_AST_STRING_LEN)
+}
+
+fn validate_binary_ast_limits(cmd: &Qail) -> Result<AstLimitState, String> {
+    let mut state = AstLimitState::default();
+    validate_qail_limits(cmd, 0, &mut state)?;
+    Ok(state)
+}
+
+fn validate_qail_limits(cmd: &Qail, depth: usize, state: &mut AstLimitState) -> Result<(), String> {
+    state.applied_scope |= !cmd.conflict_update_scope.is_empty();
+    use crate::ast::GroupByMode;
+
+    ensure_depth(depth, "Qail")?;
+    state.bump("Qail")?;
+
+    ensure_str("qail.table", &cmd.table)?;
+    if let Some(source) = &cmd.from_source {
+        ensure_str("qail.from_source.alias", source.alias())?;
+        let columns = source.column_alias_list();
+        ensure_len(
+            "qail.from_source.column_aliases",
+            columns.len(),
+            MAX_AST_COLLECTION_LEN,
+        )?;
+        for column in columns {
+            ensure_str("qail.from_source.column_alias", column)?;
+        }
+        match source {
+            crate::ast::FromSource::Subquery { query, .. } => {
+                validate_qail_limits(query, depth + 1, state)?;
+            }
+            crate::ast::FromSource::Function { name, args, .. } => {
+                ensure_str("qail.from_source.function", name)?;
+                ensure_len("qail.from_source.args", args.len(), MAX_AST_COLLECTION_LEN)?;
+                for arg in args {
+                    validate_expr_limits(arg, depth + 1, state)?;
+                }
+            }
+        }
+    }
+    ensure_len("qail.columns", cmd.columns.len(), MAX_AST_COLLECTION_LEN)?;
+    for expr in &cmd.columns {
+        validate_expr_limits(expr, depth + 1, state)?;
+    }
+
+    ensure_len("qail.joins", cmd.joins.len(), MAX_AST_COLLECTION_LEN)?;
+    for join in &cmd.joins {
+        validate_join_limits(join, depth + 1, state)?;
+    }
+
+    ensure_len("qail.cages", cmd.cages.len(), MAX_AST_COLLECTION_LEN)?;
+    for cage in &cmd.cages {
+        validate_cage_limits(cage, depth + 1, state)?;
+    }
+
+    if let Some(index_def) = &cmd.index_def {
+        validate_index_def_limits(index_def)?;
+    }
+
+    ensure_len(
+        "qail.table_constraints",
+        cmd.table_constraints.len(),
+        MAX_AST_COLLECTION_LEN,
+    )?;
+    for constraint in &cmd.table_constraints {
+        match constraint {
+            crate::ast::TableConstraint::Unique(cols)
+            | crate::ast::TableConstraint::PrimaryKey(cols) => {
+                ensure_len(
+                    "qail.table_constraint.columns",
+                    cols.len(),
+                    MAX_AST_COLLECTION_LEN,
+                )?;
+                for col in cols {
+                    ensure_str("qail.table_constraint.column", col)?;
+                }
+            }
+            crate::ast::TableConstraint::TemporalKey {
+                name,
+                columns,
+                period,
+                ..
+            } => {
+                if let Some(name) = name {
+                    ensure_str("qail.table_constraint.name", name)?;
+                }
+                ensure_len(
+                    "qail.table_constraint.columns",
+                    columns.len(),
+                    MAX_AST_COLLECTION_LEN,
+                )?;
+                for col in columns {
+                    ensure_str("qail.table_constraint.column", col)?;
+                }
+                ensure_str("qail.table_constraint.period", period)?;
+            }
+            crate::ast::TableConstraint::ForeignKey {
+                name,
+                columns,
+                ref_table,
+                ref_columns,
+                period: _,
+                on_delete,
+                on_update,
+                deferrable,
+                options,

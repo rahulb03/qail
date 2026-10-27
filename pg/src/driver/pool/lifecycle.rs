@@ -484,3 +484,124 @@ impl PgPool {
             "pool acquire_with_rls setup",
         )
         .await
+        {
+            // Attempt recovery ROLLBACK to salvage the connection rather than
+            // letting Drop destroy it (which wastes a TCP connection).
+            if let Ok(pg_conn) = conn.get_mut() {
+                let _ = pg_conn.execute_simple("ROLLBACK").await;
+            }
+            conn.release().await;
+            return Err(e);
+        }
+
+        // Mark dirty so Drop resets context before pool return
+        conn.rls_dirty = true;
+
+        Ok(conn)
+    }
+
+    /// Scoped connection helper that guarantees `release()` after closure execution.
+    ///
+    /// Prefer this over manual `acquire_with_rls()` in normal request handlers.
+    pub async fn with_rls<T, F>(&self, ctx: qail_core::rls::RlsContext, f: F) -> PgResult<T>
+    where
+        F: for<'a> FnOnce(&'a mut PooledConnection) -> ScopedPoolFuture<'a, T>,
+    {
+        let mut conn = self.acquire_with_rls(ctx).await?;
+        let out = f(&mut conn).await;
+        match out {
+            Ok(value) => {
+                conn.release_checked().await?;
+                Ok(value)
+            }
+            Err(err) => {
+                let _ = conn.rollback_and_release().await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Scoped helper for system-level operations (`RlsContext::empty()`).
+    pub async fn with_system<T, F>(&self, f: F) -> PgResult<T>
+    where
+        F: for<'a> FnOnce(&'a mut PooledConnection) -> ScopedPoolFuture<'a, T>,
+    {
+        self.with_rls(qail_core::rls::RlsContext::empty(), f).await
+    }
+
+    /// Scoped helper for global/platform row access (`tenant_id IS NULL`).
+    pub async fn with_global<T, F>(&self, f: F) -> PgResult<T>
+    where
+        F: for<'a> FnOnce(&'a mut PooledConnection) -> ScopedPoolFuture<'a, T>,
+    {
+        self.with_rls(qail_core::rls::RlsContext::global(), f).await
+    }
+
+    /// Scoped helper for single-tenant access.
+    pub async fn with_tenant<T, F>(&self, tenant_id: &str, f: F) -> PgResult<T>
+    where
+        F: for<'a> FnOnce(&'a mut PooledConnection) -> ScopedPoolFuture<'a, T>,
+    {
+        self.with_rls(qail_core::rls::RlsContext::tenant(tenant_id), f)
+            .await
+    }
+
+    /// Acquire a connection with RLS context AND statement timeout.
+    ///
+    /// Like `acquire_with_rls()`, but also sets `statement_timeout` to prevent
+    /// runaway queries from holding pool connections indefinitely.
+    pub async fn acquire_with_rls_timeout(
+        &self,
+        ctx: qail_core::rls::RlsContext,
+        timeout_ms: u32,
+    ) -> PgResult<PooledConnection> {
+        // SAFETY: RLS context + timeout set immediately below via context_to_sql_with_timeout().
+        let mut conn = self.acquire_raw().await?;
+
+        // Set RLS context + statement_timeout atomically
+        let sql = crate::driver::rls::context_to_sql_with_timeout(&ctx, timeout_ms);
+        let pg_conn = conn.get_mut()?;
+        if let Err(e) = execute_simple_with_timeout(
+            pg_conn,
+            &sql,
+            self.inner.config.connect_timeout,
+            "pool acquire_with_rls_timeout setup",
+        )
+        .await
+        {
+            if let Ok(pg_conn) = conn.get_mut() {
+                let _ = pg_conn.execute_simple("ROLLBACK").await;
+            }
+            conn.release().await;
+            return Err(e);
+        }
+
+        // Mark dirty so Drop resets context + timeout before pool return
+        conn.rls_dirty = true;
+
+        Ok(conn)
+    }
+
+    /// Scoped connection helper that guarantees `release()` after closure execution.
+    pub async fn with_rls_timeout<T, F>(
+        &self,
+        ctx: qail_core::rls::RlsContext,
+        timeout_ms: u32,
+        f: F,
+    ) -> PgResult<T>
+    where
+        F: for<'a> FnOnce(&'a mut PooledConnection) -> ScopedPoolFuture<'a, T>,
+    {
+        let mut conn = self.acquire_with_rls_timeout(ctx, timeout_ms).await?;
+        let out = f(&mut conn).await;
+        match out {
+            Ok(value) => {
+                conn.release_checked().await?;
+                Ok(value)
+            }
+            Err(err) => {
+                let _ = conn.rollback_and_release().await;
+                Err(err)
+            }
+        }
+    }

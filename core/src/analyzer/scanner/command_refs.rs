@@ -608,3 +608,125 @@ fn collect_expr_columns(
                 push_column_ref(col, scope, cols, seen);
             }
             collect_exprs_columns(args, scope, cols, seen);
+            if let Some(conditions) = filter {
+                collect_conditions_columns(conditions, scope, cols, seen);
+            }
+            for cage in order_by.iter().chain(within_group) {
+                collect_cage_columns(cage, scope, cols, seen);
+            }
+        }
+        Expr::JsonAccess { column, .. } => push_column_ref(column, scope, cols, seen),
+        Expr::Cast { expr, .. }
+        | Expr::Mod { col: expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::FunctionArg { value: expr, .. } => collect_expr_columns(expr, scope, cols, seen),
+        Expr::Subscript { expr, index, .. } => {
+            collect_expr_columns(expr, scope, cols, seen);
+            collect_expr_columns(index, scope, cols, seen);
+        }
+        Expr::ArraySlice {
+            expr, lower, upper, ..
+        } => {
+            collect_expr_columns(expr, scope, cols, seen);
+            for bound in [lower, upper].into_iter().flatten() {
+                collect_expr_columns(bound, scope, cols, seen);
+            }
+        }
+        Expr::FunctionCall { args, .. } | Expr::ArrayConstructor { elements: args, .. } => {
+            collect_exprs_columns(args, scope, cols, seen);
+        }
+        Expr::SpecialFunction { args, .. } => {
+            for (_, arg) in args {
+                collect_expr_columns(arg, scope, cols, seen);
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_expr_columns(left, scope, cols, seen);
+            collect_expr_columns(right, scope, cols, seen);
+        }
+        Expr::Literal(value) => collect_value_columns(value, scope, cols, seen),
+        Expr::RowConstructor { elements, .. } => collect_exprs_columns(elements, scope, cols, seen),
+        Expr::Case {
+            when_clauses,
+            else_value,
+            ..
+        } => {
+            for (condition, value) in when_clauses {
+                collect_condition_columns(condition, scope, cols, seen);
+                collect_expr_columns(value, scope, cols, seen);
+            }
+            if let Some(value) = else_value {
+                collect_expr_columns(value, scope, cols, seen);
+            }
+        }
+        Expr::Window {
+            params,
+            filter,
+            partition,
+            order,
+            ..
+        } => {
+            collect_exprs_columns(params, scope, cols, seen);
+            if let Some(conditions) = filter {
+                collect_conditions_columns(conditions, scope, cols, seen);
+            }
+            for column in partition {
+                push_column_ref(column, scope, cols, seen);
+            }
+            for cage in order {
+                collect_cage_columns(cage, scope, cols, seen);
+            }
+        }
+        Expr::Def { .. } | Expr::Subquery { .. } | Expr::Exists { .. } | Expr::Default => {}
+    }
+}
+
+fn collect_value_columns(
+    value: &Value,
+    scope: ColumnScope<'_>,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    match value {
+        Value::Column(column) => push_column_ref(column, scope, cols, seen),
+        Value::Expr(expr) => collect_expr_columns(expr, scope, cols, seen),
+        Value::Array(values) => {
+            for value in values {
+                collect_value_columns(value, scope, cols, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_column_ref(
+    name: &str,
+    scope: ColumnScope<'_>,
+    cols: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+
+    let (qualifier, column) = split_column_ref(name);
+    if qualifier
+        .map(|qualifier| scope.matches_qualifier(qualifier))
+        .unwrap_or(scope.include_unqualified)
+    {
+        push_plain_column_ref(column, cols, seen);
+    }
+}
+
+fn push_plain_column_ref(name: &str, cols: &mut Vec<String>, seen: &mut HashSet<String>) {
+    let name = name.trim();
+    if !name.is_empty() && seen.insert(name.to_string()) {
+        cols.push(name.to_string());
+    }
+}
+
+fn split_column_ref(name: &str) -> (Option<&str>, &str) {
+    name.rsplit_once('.')
+        .map(|(qualifier, column)| {

@@ -1060,3 +1060,121 @@ mod tests {
         assert_eq!(bind_len, 16);
 
         let bind_content = &bytes[bind_start + 5..bind_start + 1 + bind_len as usize];
+        assert_eq!(&bind_content[2..6], &[0, 1, 0, 1]);
+        assert_eq!(&bind_content[6..8], &[0, 0]);
+        assert_eq!(&bind_content[8..12], &[0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn test_encode_extended_query_rejects_invalid_format_codes() {
+        let err = PgEncoder::encode_extended_query_with_result_format("SELECT 1", &[], 2)
+            .expect_err("invalid result format must fail");
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("format code 2")),
+            "{err}"
+        );
+
+        let err = PgEncoder::encode_extended_query_with_formats(
+            "SELECT 1",
+            &[],
+            PgEncoder::FORMAT_TEXT,
+            -1,
+        )
+        .expect_err("invalid result format must fail");
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("format code -1")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_copy_fail() {
+        let bytes = PgEncoder::try_encode_copy_fail("bad data").unwrap();
+        assert_eq!(bytes[0], b'f');
+        let len = i32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        assert_eq!(len as usize, 4 + "bad data".len() + 1);
+        assert_eq!(&bytes[5..13], b"bad data");
+        assert_eq!(bytes[13], 0);
+    }
+
+    #[test]
+    fn test_encode_close_statement() {
+        let bytes = PgEncoder::try_encode_close(false, "my_stmt").unwrap();
+        assert_eq!(bytes[0], b'C');
+        assert_eq!(bytes[5], b'S'); // Statement type
+        assert_eq!(&bytes[6..13], b"my_stmt");
+        assert_eq!(bytes[13], 0);
+    }
+
+    #[test]
+    fn test_encode_close_portal() {
+        let bytes = PgEncoder::try_encode_close(true, "").unwrap();
+        assert_eq!(bytes[0], b'C');
+        assert_eq!(bytes[5], b'P'); // Portal type
+        assert_eq!(bytes[6], 0); // Empty name null terminator
+    }
+
+    #[test]
+    fn test_encode_parse_too_many_param_types_returns_error() {
+        let param_types = vec![0u32; (i16::MAX as usize) + 1];
+        let err =
+            PgEncoder::try_encode_parse("s", "SELECT 1", &param_types).expect_err("must reject");
+        assert_eq!(err, EncodeError::TooManyParameters(param_types.len()));
+    }
+
+    #[test]
+    fn test_encode_parse_to_with_nul_rejected() {
+        let mut buf = BytesMut::new();
+        let err =
+            PgEncoder::try_encode_parse_to(&mut buf, "s", "SELECT 1\0", &[]).expect_err("reject");
+        assert_eq!(err, EncodeError::NullByte);
+    }
+
+    #[test]
+    fn test_encode_bind_to_binary_result_format() {
+        let mut buf = BytesMut::new();
+        PgEncoder::encode_bind_to_with_result_format(&mut buf, "", &[], PgEncoder::FORMAT_BINARY)
+            .unwrap();
+
+        assert_eq!(&buf[11..15], &[0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn test_encode_bind_to_binary_param_and_result_format() {
+        let mut buf = BytesMut::new();
+        PgEncoder::encode_bind_to_with_formats(
+            &mut buf,
+            "",
+            &[],
+            PgEncoder::FORMAT_BINARY,
+            PgEncoder::FORMAT_BINARY,
+        )
+        .unwrap();
+
+        assert_eq!(&buf[7..11], &[0, 1, 0, 1]);
+        assert_eq!(&buf[11..13], &[0, 0]);
+        assert_eq!(&buf[13..17], &[0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn test_encode_bind_to_rejects_invalid_format_codes() {
+        let mut buf = BytesMut::new();
+        let err = PgEncoder::encode_bind_to_with_result_format(&mut buf, "", &[], 2)
+            .expect_err("invalid result format must fail");
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("format code 2")),
+            "{err}"
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_bind_execute_sync_wire_len_matches_encoded_bytes() {
+        let params = vec![Some(b"abc".to_vec()), None, Some(b"defghi".to_vec())];
+        let mut buf = BytesMut::new();
+        PgEncoder::encode_bind_to_with_result_format(
+            &mut buf,
+            "stmt",
+            &params,
+            PgEncoder::FORMAT_TEXT,
+        )
