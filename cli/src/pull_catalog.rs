@@ -950,3 +950,122 @@ pub(crate) async fn schemas_outside_pull(
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_type_restores_identity_information_schema_normalizes() {
+        let cases = [
+            (ColumnType::Jsonb, "json", "JSON"),
+            (ColumnType::Float, "real", "REAL"),
+            (ColumnType::Varchar(Some(3)), "character(3)", "CHARACTER(3)"),
+            (
+                ColumnType::Timestamp,
+                "timestamp(3) without time zone",
+                "TIMESTAMP(3)",
+            ),
+            (
+                ColumnType::Timestamptz,
+                "timestamp(0) with time zone",
+                "TIMESTAMPTZ(0)",
+            ),
+            (ColumnType::Time, "time(2) without time zone", "TIME(2)"),
+            (
+                ColumnType::Range("TIMETZ".to_string()),
+                "time with time zone",
+                "TIMETZ",
+            ),
+            (ColumnType::Range("BIT".to_string()), "bit(8)", "BIT(8)"),
+            (
+                ColumnType::Range("VARBIT".to_string()),
+                "bit varying(16)",
+                "VARBIT(16)",
+            ),
+            (
+                ColumnType::Array(Box::new(ColumnType::Varchar(None))),
+                "character varying(20)[]",
+                "VARCHAR(20)[]",
+            ),
+            (
+                ColumnType::Interval,
+                "interval day to second(3)",
+                "INTERVAL DAY TO SECOND(3)",
+            ),
+        ];
+        for (mapped, formatted, expected) in cases {
+            let (resolved, exact) = exact_column_type(mapped, formatted);
+            assert!(exact, "{formatted} should resolve exactly");
+            assert_eq!(resolved.to_pg_type(), expected, "{formatted}");
+        }
+    }
+
+    #[test]
+    fn exact_type_keeps_identical_mappings() {
+        let cases = [
+            (ColumnType::Jsonb, "jsonb"),
+            (ColumnType::Float, "double precision"),
+            (ColumnType::Varchar(Some(20)), "character varying(20)"),
+            (ColumnType::Serial, "integer"),
+            (ColumnType::Decimal(Some((10, 2))), "numeric(10,2)"),
+            (ColumnType::Timestamptz, "timestamp with time zone"),
+            (ColumnType::Range("SMALLINT".to_string()), "smallint"),
+            (
+                ColumnType::Enum {
+                    name: "Mood".to_string(),
+                    values: vec![],
+                },
+                "\"Mood\"",
+            ),
+        ];
+        for (mapped, formatted) in cases {
+            let (resolved, exact) = exact_column_type(mapped.clone(), formatted);
+            assert!(exact, "{formatted}");
+            assert_eq!(resolved, mapped, "{formatted}");
+        }
+    }
+
+    #[test]
+    fn exact_type_reports_unrepresentable_types() {
+        let (resolved, exact) = exact_column_type(ColumnType::Text, "email_address");
+        assert!(!exact, "a domain over text must not pass as text");
+        assert_eq!(resolved, ColumnType::Text);
+        let (_, exact) = exact_column_type(ColumnType::Range("VECTOR".to_string()), "vector(1536)");
+        assert!(!exact);
+    }
+
+    #[test]
+    fn sequence_defaults_are_omitted_and_settings_kept() {
+        let seq = SequenceCatalog {
+            name: "t_id_seq".to_string(),
+            type_name: "integer",
+            start: 1,
+            increment: 1,
+            min_value: 1,
+            max_value: i32::MAX as i64,
+            cache: 1,
+            cycle: false,
+            owner: Some(("t".to_string(), "id".to_string())),
+            foreign_owner: None,
+            identity: false,
+        };
+        assert!(seq.non_default_options().is_empty());
+        assert!(seq.is_plain_serial_for("integer"));
+        assert!(!seq.is_plain_serial_for("bigint"));
+
+        let custom = SequenceCatalog {
+            start: 100,
+            increment: 5,
+            min_value: 50,
+            max_value: 100_000,
+            cache: 10,
+            cycle: true,
+            ..seq.clone()
+        };
+        let opts = custom.non_default_options();
+        assert_eq!(opts.start, Some(100));
+        assert_eq!(opts.increment, Some(5));
+        assert_eq!(opts.min_value, Some(50));
+        assert_eq!(opts.max_value, Some(100_000));
+        assert_eq!(opts.cache, Some(10));
+        assert!(opts.cycle);
+        assert!(!custom.is_plain_serial_for("integer"));

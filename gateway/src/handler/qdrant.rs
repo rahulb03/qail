@@ -2610,3 +2610,329 @@ mod tests {
                     Condition {
                         left: Expr::Named("\"id\"".to_string()),
                         op: Operator::Eq,
+                        value: Value::Int(7),
+                        is_array_unnest: false,
+                    },
+                    Condition {
+                        left: Expr::Named("\"vector\"".to_string()),
+                        op: Operator::Eq,
+                        value: Value::Vector(vec![0.1, 0.2]),
+                        is_array_unnest: false,
+                    },
+                    Condition {
+                        left: Expr::Named("\"DisplayName\"".to_string()),
+                        op: Operator::Eq,
+                        value: Value::String("visible".to_string()),
+                        is_array_unnest: false,
+                    },
+                ],
+                logical_op: LogicalOp::And,
+            }],
+            ..Default::default()
+        };
+
+        let point = extract_upsert_point(&cmd).unwrap();
+
+        assert_eq!(point.id, qail_qdrant::PointId::Num(7));
+        assert_eq!(point.vector, vec![0.1, 0.2]);
+        assert!(!point.payload.contains_key("\"id\""));
+        assert!(!point.payload.contains_key("\"vector\""));
+        assert_eq!(
+            point.payload.get("DisplayName"),
+            Some(&qail_qdrant::PayloadValue::String("visible".to_string()))
+        );
+    }
+
+    #[test]
+    fn extract_upsert_point_treats_case_variant_reserved_fields_as_control_fields() {
+        let cmd = Qail {
+            action: Action::Upsert,
+            table: "embeddings".to_string(),
+            cages: vec![Cage {
+                kind: CageKind::Payload,
+                conditions: vec![
+                    Condition {
+                        left: Expr::Named("ID".to_string()),
+                        op: Operator::Eq,
+                        value: Value::Int(7),
+                        is_array_unnest: false,
+                    },
+                    Condition {
+                        left: Expr::Named("VECTOR".to_string()),
+                        op: Operator::Eq,
+                        value: Value::Vector(vec![0.1, 0.2]),
+                        is_array_unnest: false,
+                    },
+                    Condition {
+                        left: Expr::Named("_QAIL_ORIGINAL_POINT_ID".to_string()),
+                        op: Operator::Eq,
+                        value: Value::String("spoof".to_string()),
+                        is_array_unnest: false,
+                    },
+                ],
+                logical_op: LogicalOp::And,
+            }],
+            ..Default::default()
+        };
+
+        let point = extract_upsert_point(&cmd).unwrap();
+
+        assert_eq!(point.id, qail_qdrant::PointId::Num(7));
+        assert_eq!(point.vector, vec![0.1, 0.2]);
+        assert!(!point.payload.contains_key("ID"));
+        assert!(!point.payload.contains_key("VECTOR"));
+        assert!(!point.payload.contains_key("_QAIL_ORIGINAL_POINT_ID"));
+    }
+
+    #[test]
+    fn extract_upsert_point_rejects_empty_payload_field_names() {
+        let cmd = Qail {
+            action: Action::Upsert,
+            table: "embeddings".to_string(),
+            vector: Some(vec![0.1, 0.2]),
+            cages: vec![Cage {
+                kind: CageKind::Payload,
+                conditions: vec![
+                    value_cond("id", Value::Int(7)),
+                    Condition {
+                        left: Expr::Named("\"\"".to_string()),
+                        op: Operator::Eq,
+                        value: Value::String("bad".to_string()),
+                        is_array_unnest: false,
+                    },
+                ],
+                logical_op: LogicalOp::And,
+            }],
+            ..Default::default()
+        };
+
+        let err = extract_upsert_point(&cmd).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "INVALID_QDRANT_PAYLOAD");
+    }
+
+    #[test]
+    fn extract_upsert_point_rejects_non_equality_payload_conditions() {
+        let cmd = Qail {
+            action: Action::Upsert,
+            table: "embeddings".to_string(),
+            vector: Some(vec![0.1, 0.2]),
+            cages: vec![Cage {
+                kind: CageKind::Payload,
+                conditions: vec![
+                    value_cond("id", Value::Int(7)),
+                    Condition {
+                        left: Expr::Named("region".to_string()),
+                        op: Operator::Gt,
+                        value: Value::String("west".to_string()),
+                        is_array_unnest: false,
+                    },
+                ],
+                logical_op: LogicalOp::And,
+            }],
+            ..Default::default()
+        };
+
+        let err = extract_upsert_point(&cmd).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "INVALID_QDRANT_PAYLOAD");
+    }
+
+    #[test]
+    fn extract_upsert_point_rejects_duplicate_payload_fields() {
+        let cmd = Qail {
+            action: Action::Upsert,
+            table: "embeddings".to_string(),
+            vector: Some(vec![0.1, 0.2]),
+            cages: vec![Cage {
+                kind: CageKind::Payload,
+                conditions: vec![
+                    value_cond("id", Value::Int(7)),
+                    value_cond("region", Value::String("west".to_string())),
+                    value_cond("region", Value::String("east".to_string())),
+                ],
+                logical_op: LogicalOp::And,
+            }],
+            ..Default::default()
+        };
+
+        let err = extract_upsert_point(&cmd).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "INVALID_QDRANT_PAYLOAD");
+    }
+
+    #[test]
+    fn extract_upsert_point_rejects_duplicate_payload_special_fields() {
+        // Idempotent duplicates collapse (rc.2 payload de-dup) — a repeated
+        // identical `id` is one entry and the upsert succeeds; conflicting
+        // ids remain ambiguous (next test).
+        let duplicate_id = Qail::upsert("embeddings")
+            .set_value("id", 7)
+            .set_value("id", 7)
+            .set_value("vector", Value::Vector(vec![0.1, 0.2]));
+        let point = extract_upsert_point(&duplicate_id).expect("deduped id");
+        assert_eq!(point.id, qail_qdrant::PointId::Num(7));
+
+        let duplicate_vector = Qail::upsert("embeddings")
+            .vector(vec![0.1, 0.2])
+            .set_value("id", 7)
+            .set_value("vector", Value::Vector(vec![0.1, 0.2]));
+        let err = extract_upsert_point(&duplicate_vector).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "AMBIGUOUS_VECTOR");
+    }
+
+    #[test]
+    fn extract_upsert_point_preserves_json_payload_objects() {
+        let cmd = Qail::upsert("embeddings")
+            .set_value("id", 7)
+            .set_value("vector", Value::Vector(vec![0.1, 0.2]))
+            .set_value(
+                "metadata",
+                Value::Json(r#"{"source":"web","score":3,"flags":["hot",true]}"#.to_string()),
+            );
+
+        let point = extract_upsert_point(&cmd).unwrap();
+        let metadata = point.payload.get("metadata").expect("metadata payload");
+        let qail_qdrant::PayloadValue::Object(metadata) = metadata else {
+            panic!("metadata should remain a nested Qdrant object: {metadata:?}");
+        };
+
+        assert_eq!(
+            metadata.get("source"),
+            Some(&qail_qdrant::PayloadValue::String("web".to_string()))
+        );
+        assert_eq!(
+            metadata.get("score"),
+            Some(&qail_qdrant::PayloadValue::Integer(3))
+        );
+        assert!(matches!(
+            metadata.get("flags"),
+            Some(qail_qdrant::PayloadValue::List(items))
+                if items
+                    == &vec![
+                        qail_qdrant::PayloadValue::String("hot".to_string()),
+                        qail_qdrant::PayloadValue::Bool(true),
+                    ]
+        ));
+    }
+
+    #[test]
+    fn qdrant_json_payload_filter_matches_nested_object() {
+        use std::collections::HashMap;
+
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "source".to_string(),
+            qail_qdrant::PayloadValue::String("web".to_string()),
+        );
+        metadata.insert("score".to_string(), qail_qdrant::PayloadValue::Integer(3));
+
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "metadata".to_string(),
+            qail_qdrant::PayloadValue::Object(metadata),
+        );
+        let cages = vec![Cage {
+            kind: CageKind::Filter,
+            conditions: vec![value_cond(
+                "metadata",
+                Value::Json(r#"{"source":"web","score":3}"#.to_string()),
+            )],
+            logical_op: LogicalOp::And,
+        }];
+
+        enforce_qdrant_upsert_payload_filters(&payload, &cages, "embeddings", "outgoing").unwrap();
+    }
+
+    #[test]
+    fn qdrant_payload_filter_matches_nested_payload_path() {
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert(
+            "source".to_string(),
+            qail_qdrant::PayloadValue::String("web".to_string()),
+        );
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "metadata".to_string(),
+            qail_qdrant::PayloadValue::Object(metadata),
+        );
+        payload.insert(
+            "source".to_string(),
+            qail_qdrant::PayloadValue::String("mobile".to_string()),
+        );
+        let cages = vec![Cage {
+            kind: CageKind::Filter,
+            conditions: vec![cond("metadata.source", "web")],
+            logical_op: LogicalOp::And,
+        }];
+
+        enforce_qdrant_upsert_payload_filters(&payload, &cages, "embeddings", "outgoing").unwrap();
+    }
+
+    #[test]
+    fn qdrant_payload_filter_does_not_fall_back_to_last_path_segment() {
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert(
+            "source".to_string(),
+            qail_qdrant::PayloadValue::String("mobile".to_string()),
+        );
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "metadata".to_string(),
+            qail_qdrant::PayloadValue::Object(metadata),
+        );
+        payload.insert(
+            "source".to_string(),
+            qail_qdrant::PayloadValue::String("web".to_string()),
+        );
+        let cages = vec![Cage {
+            kind: CageKind::Filter,
+            conditions: vec![cond("metadata.source", "web")],
+            logical_op: LogicalOp::And,
+        }];
+
+        let err = enforce_qdrant_upsert_payload_filters(&payload, &cages, "embeddings", "outgoing")
+            .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn qdrant_payload_filter_dotted_path_ignores_literal_top_level_key() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "metadata.source".to_string(),
+            qail_qdrant::PayloadValue::String("web".to_string()),
+        );
+        let cages = vec![Cage {
+            kind: CageKind::Filter,
+            conditions: vec![cond("metadata.source", "web")],
+            logical_op: LogicalOp::And,
+        }];
+
+        let err = enforce_qdrant_upsert_payload_filters(&payload, &cages, "embeddings", "outgoing")
+            .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn qdrant_payload_filter_preserves_quoted_dotted_top_level_key() {
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert(
+            "source".to_string(),
+            qail_qdrant::PayloadValue::String("wrong".to_string()),
+        );
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "metadata".to_string(),
+            qail_qdrant::PayloadValue::Object(metadata),
+        );
+        payload.insert(
+            "metadata.source".to_string(),
+            qail_qdrant::PayloadValue::String("web".to_string()),
+        );

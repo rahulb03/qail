@@ -1233,3 +1233,127 @@ async fn run_pool10_mode(
                             &prepared.params_batch,
                             spec.result_mode,
                         )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                        if stats.completed != prepared.params_batch.len() {
+                            return Err(format!(
+                                "run completed {} queries, expected {}",
+                                stats.completed,
+                                prepared.params_batch.len()
+                            ));
+                        }
+                        measured.add(stats);
+                    }
+                    Ok::<(), String>(())
+                }
+                .await;
+
+                if let Err(err) = measured_result {
+                    local_err = Some(err);
+                }
+            }
+
+            end_barrier.wait().await;
+
+            if let Some(pooled) = pooled {
+                pooled.release().await;
+            }
+
+            match local_err {
+                Some(err) => Err(err),
+                None => Ok::<BatchStats, String>(measured),
+            }
+        });
+    }
+
+    start_barrier.wait().await;
+    let start = Instant::now();
+    end_barrier.wait().await;
+    let elapsed = start.elapsed();
+
+    let mut aggregate = BatchStats::default();
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Ok(stats)) => aggregate.add(stats),
+            Ok(Err(e)) => return Err(e.into()),
+            Err(e) => return Err(e.to_string().into()),
+        }
+    }
+
+    Ok(make_benchmark_result(aggregate, elapsed))
+}
+
+async fn run_latency_mode(
+    cfg: &BenchDbConfig,
+    spec: WorkloadSpec,
+    cmds: &[Qail],
+) -> Result<LatencyResult, Box<dyn std::error::Error>> {
+    ensure_workload_ready(cfg, spec).await?;
+    let mut conn = connect_bench_connection(cfg).await?;
+    let prepared = encode_prepared_batch(cmds)?;
+    let stmt = conn.prepare(&prepared.sql).await?;
+
+    let warmup_count = spec.latency_samples.min(20);
+    for params in prepared.params_batch.iter().cycle().take(warmup_count) {
+        let stats = run_single_iteration(
+            &mut conn,
+            &stmt,
+            std::slice::from_ref(params),
+            spec.result_mode,
+        )
+        .await?;
+        if stats.completed != 1 {
+            return Err(format!(
+                "latency warmup completed {} queries, expected 1",
+                stats.completed
+            )
+            .into());
+        }
+    }
+
+    let mut samples = Vec::with_capacity(spec.latency_samples);
+    let mut total = Duration::ZERO;
+    for params in prepared
+        .params_batch
+        .iter()
+        .cycle()
+        .take(spec.latency_samples)
+    {
+        let start = Instant::now();
+        let stats = run_single_iteration(
+            &mut conn,
+            &stmt,
+            std::slice::from_ref(params),
+            spec.result_mode,
+        )
+        .await?;
+        let elapsed = start.elapsed();
+        if stats.completed != 1 {
+            return Err(format!(
+                "latency sample completed {} queries, expected 1",
+                stats.completed
+            )
+            .into());
+        }
+        total += elapsed;
+        samples.push(elapsed);
+    }
+
+    samples.sort_unstable();
+    let len = samples.len();
+    let p50 = samples[len / 2];
+    let p95 = samples[((len as f64 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(len - 1)];
+    let p99 = samples[((len as f64 * 0.99).ceil() as usize)
+        .saturating_sub(1)
+        .min(len - 1)];
+
+    Ok(LatencyResult {
+        avg_ms: total.as_secs_f64() * 1000.0 / len as f64,
+        p50_ms: p50.as_secs_f64() * 1000.0,
+        p95_ms: p95.as_secs_f64() * 1000.0,
+        p99_ms: p99.as_secs_f64() * 1000.0,
+    })
+}
+

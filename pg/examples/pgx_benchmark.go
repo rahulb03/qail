@@ -915,3 +915,118 @@ func runPipelineMode(spec modeWorkload, stmtMode statementMode) (benchmarkResult
 					return err
 				}
 			}
+			if spec.requiresBenchManyParams {
+				if err := ensureBenchManyParams(ctx, conn); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	switch stmtMode {
+	case statementModePrepared:
+		calls, templates, ordered, _ := buildModeCalls(spec)
+		return runPreparedPipelineModeBenchmark(calls, templates, ordered, spec.mode, spec.iterations, setup)
+	case statementModeUnprepared:
+		return runUnpreparedPipelineModeBenchmark(spec, spec.iterations, setup)
+	default:
+		return benchmarkResult{}, fmt.Errorf("unsupported statement mode %v", stmtMode)
+	}
+}
+
+func runPool10Mode(spec modeWorkload, stmtMode statementMode) (benchmarkResult, error) {
+	ctx := context.Background()
+	cfg, err := pgxpool.ParseConfig(benchmarkConnString())
+	if err != nil {
+		return benchmarkResult{}, err
+	}
+	cfg.MaxConns = poolSize
+	cfg.MinConns = poolSize
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return benchmarkResult{}, err
+	}
+	defer pool.Close()
+	if spec.requiresBenchPayload {
+		conn, err := pgx.Connect(ctx, benchmarkConnString())
+		if err != nil {
+			return benchmarkResult{}, err
+		}
+		if err := ensureBenchPayload(ctx, conn); err != nil {
+			conn.Close(ctx)
+			return benchmarkResult{}, err
+		}
+		conn.Close(ctx)
+	}
+	if spec.requiresBenchManyParams {
+		conn, err := pgx.Connect(ctx, benchmarkConnString())
+		if err != nil {
+			return benchmarkResult{}, err
+		}
+		if err := ensureBenchManyParams(ctx, conn); err != nil {
+			conn.Close(ctx)
+			return benchmarkResult{}, err
+		}
+		conn.Close(ctx)
+	}
+
+	params := buildModeParamBatch(spec)
+	if len(params)%poolSize != 0 {
+		return benchmarkResult{}, fmt.Errorf("workload %q produced %d params, not divisible by pool size %d", spec.name, len(params), poolSize)
+	}
+
+	perWorker := len(params) / poolSize
+	workerParams := make([][][][]byte, poolSize)
+	for w := 0; w < poolSize; w++ {
+		startIdx := w * perWorker
+		workerParams[w] = params[startIdx : startIdx+perWorker]
+	}
+
+	startSignal := make(chan struct{})
+	readyCh := make(chan struct{}, poolSize)
+	statsCh := make(chan batchStats, poolSize)
+	errCh := make(chan error, poolSize)
+
+	var wg sync.WaitGroup
+	for w := 0; w < poolSize; w++ {
+		params := workerParams[w]
+		wg.Add(1)
+		go func(idx int, vals [][][]byte) {
+			defer wg.Done()
+
+			poolConn, err := pool.Acquire(ctx)
+			if err != nil {
+				readyCh <- struct{}{}
+				errCh <- err
+				return
+			}
+			defer poolConn.Release()
+
+			pgConn := poolConn.Conn().PgConn()
+			stmtName := fmt.Sprintf("pool_stmt_%d", idx)
+			if stmtMode == statementModePrepared {
+				if _, err := pgConn.Prepare(ctx, stmtName, spec.sql, nil); err != nil {
+					readyCh <- struct{}{}
+					errCh <- err
+					return
+				}
+			}
+
+			var warmup batchStats
+			switch stmtMode {
+			case statementModePrepared:
+				warmup, err = runSinglePreparedOnce(pgConn, stmtName, vals, spec.mode)
+			case statementModeUnprepared:
+				warmup, err = runSingleUnpreparedOnce(pgConn, spec.sql, vals, spec.mode)
+			}
+			if err != nil {
+				readyCh <- struct{}{}
+				errCh <- err
+				return
+			}
+			if warmup.completed != len(vals) {
+				readyCh <- struct{}{}
+				errCh <- fmt.Errorf("worker %d warmup completed %d queries, expected %d", idx, warmup.completed, len(vals))
+				return
+			}
