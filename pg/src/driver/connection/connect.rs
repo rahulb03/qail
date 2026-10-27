@@ -1078,3 +1078,123 @@ impl PgConnection {
             database: database.to_string(),
             protocol_version: protocol_version_from_minor(protocol_minor),
             startup_params,
+        })
+        .await?;
+
+        conn.handle_startup(user, password, auth_settings, gss_token_provider)
+            .await?;
+
+        Ok(conn)
+    }
+
+    /// Connect to PostgreSQL server via Unix domain socket.
+    #[cfg(unix)]
+    pub async fn connect_unix(
+        socket_path: &str,
+        user: &str,
+        database: &str,
+        password: Option<&str>,
+    ) -> PgResult<Self> {
+        let default_minor = Self::default_protocol_minor();
+        let first =
+            Self::connect_unix_with_protocol(socket_path, user, database, password, default_minor)
+                .await;
+        if let Err(err) = &first
+            && default_minor > 0
+            && is_explicit_protocol_version_rejection(err)
+        {
+            let downgrade_minor = (PROTOCOL_VERSION_3_0 & 0xFFFF) as u16;
+            return Self::connect_unix_with_protocol(
+                socket_path,
+                user,
+                database,
+                password,
+                downgrade_minor,
+            )
+            .await;
+        }
+        first
+    }
+
+    #[cfg(unix)]
+    async fn connect_unix_with_protocol(
+        socket_path: &str,
+        user: &str,
+        database: &str,
+        password: Option<&str>,
+        protocol_minor: u16,
+    ) -> PgResult<Self> {
+        use tokio::net::UnixStream;
+
+        let unix_stream = UnixStream::connect(socket_path).await?;
+
+        let mut conn = Self {
+            stream: PgStream::Unix(unix_stream),
+            buffer: BytesMut::with_capacity(BUFFER_CAPACITY),
+            write_buf: BytesMut::with_capacity(BUFFER_CAPACITY),
+            sql_buf: BytesMut::with_capacity(512),
+            params_buf: Vec::with_capacity(16),
+            prepared_statements: HashMap::new(),
+            stmt_cache: StatementCache::new(STMT_CACHE_CAPACITY),
+            column_info_cache: HashMap::new(),
+            process_id: 0,
+            cancel_key_bytes: Vec::new(),
+            requested_protocol_minor: protocol_minor,
+            negotiated_protocol_minor: protocol_minor,
+            notifications: VecDeque::new(),
+            replication_stream_active: false,
+            replication_mode_enabled: false,
+            last_replication_wal_end: None,
+            io_desynced: false,
+            pending_statement_closes: Vec::new(),
+            draining_statement_closes: false,
+        };
+
+        conn.send(FrontendMessage::Startup {
+            user: user.to_string(),
+            database: database.to_string(),
+            protocol_version: protocol_version_from_minor(protocol_minor),
+            startup_params: Vec::new(),
+        })
+        .await?;
+
+        conn.handle_startup(user, password, AuthSettings::default(), None)
+            .await?;
+
+        Ok(conn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_explicit_protocol_version_rejection, protocol_version_from_minor, socket_addr};
+    use crate::driver::PgError;
+
+    #[test]
+    fn protocol_version_from_minor_encodes_major_3() {
+        assert_eq!(protocol_version_from_minor(2), 196610);
+        assert_eq!(protocol_version_from_minor(0), 196608);
+    }
+
+    #[test]
+    fn socket_addr_brackets_ipv6_hosts() {
+        assert_eq!(socket_addr("127.0.0.1", 5432), "127.0.0.1:5432");
+        assert_eq!(socket_addr("::1", 5432), "[::1]:5432");
+        assert_eq!(socket_addr("[::1]", 5432), "[::1]:5432");
+    }
+
+    #[test]
+    fn explicit_protocol_rejection_detection_is_case_insensitive() {
+        let err = PgError::Connection("Unsupported frontend protocol 3.2".to_string());
+        assert!(is_explicit_protocol_version_rejection(&err));
+
+        let err = PgError::Protocol("server: Protocol VERSION not supported".to_string());
+        assert!(is_explicit_protocol_version_rejection(&err));
+    }
+
+    #[test]
+    fn explicit_protocol_rejection_does_not_match_unrelated_errors() {
+        let err = PgError::Connection("connection reset by peer".to_string());
+        assert!(!is_explicit_protocol_version_rejection(&err));
+    }
+}

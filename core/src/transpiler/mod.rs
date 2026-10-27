@@ -469,3 +469,121 @@ impl ToSql for Qail {
                 }
             }
             // Phase 7: Extensions, Comments, Sequences
+            Action::CreateExtension => ddl::build_create_extension(self, dialect),
+            Action::DropExtension => ddl::build_drop_extension(self, dialect),
+            Action::CommentOn => ddl::build_comment_on(self, dialect),
+            Action::CreateSequence => ddl::build_create_sequence(self, dialect),
+            Action::DropSequence => ddl::build_drop_sequence(self, dialect),
+            Action::AlterSequence => ddl::build_alter_sequence(self, dialect),
+            Action::CreateEnum => ddl::build_create_enum(self, dialect),
+            Action::DropEnum => ddl::build_drop_enum(self, dialect),
+            Action::AlterEnumAddValue => ddl::build_alter_enum_add_value(self, dialect),
+            // ALTER TABLE property operations (from diff engine)
+            Action::AlterSetNotNull => {
+                let [Expr::Named(col)] = self.columns.as_slice() else {
+                    return "/* ERROR: ALTER SET NOT NULL requires exactly one named column */"
+                        .to_string();
+                };
+                if col.trim().is_empty() {
+                    return "/* ERROR: ALTER SET NOT NULL column cannot be empty */".to_string();
+                }
+                format!(
+                    "ALTER TABLE {} ALTER COLUMN {} SET NOT NULL",
+                    escape_identifier(&self.table),
+                    escape_identifier(col)
+                )
+            }
+            Action::AlterDropNotNull => {
+                let [Expr::Named(col)] = self.columns.as_slice() else {
+                    return "/* ERROR: ALTER DROP NOT NULL requires exactly one named column */"
+                        .to_string();
+                };
+                if col.trim().is_empty() {
+                    return "/* ERROR: ALTER DROP NOT NULL column cannot be empty */".to_string();
+                }
+                format!(
+                    "ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL",
+                    escape_identifier(&self.table),
+                    escape_identifier(col)
+                )
+            }
+            Action::AlterSetDefault => {
+                let [Expr::Named(col)] = self.columns.as_slice() else {
+                    return "/* ERROR: ALTER SET DEFAULT requires exactly one named column */"
+                        .to_string();
+                };
+                if col.trim().is_empty() {
+                    return "/* ERROR: ALTER SET DEFAULT column cannot be empty */".to_string();
+                }
+                let Some(default_expr) = self.payload.as_deref() else {
+                    return "/* ERROR: ALTER SET DEFAULT requires a default expression */"
+                        .to_string();
+                };
+                if default_expr.trim().is_empty()
+                    || default_expr.contains('\0')
+                    || contains_unquoted_statement_delimiter(default_expr)
+                {
+                    return "/* ERROR: Invalid default expression */".to_string();
+                }
+                format!(
+                    "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {}",
+                    escape_identifier(&self.table),
+                    escape_identifier(col),
+                    default_expr.trim()
+                )
+            }
+            Action::AlterDropDefault => {
+                let [Expr::Named(col)] = self.columns.as_slice() else {
+                    return "/* ERROR: ALTER DROP DEFAULT requires exactly one named column */"
+                        .to_string();
+                };
+                if col.trim().is_empty() {
+                    return "/* ERROR: ALTER DROP DEFAULT column cannot be empty */".to_string();
+                }
+                format!(
+                    "ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT",
+                    escape_identifier(&self.table),
+                    escape_identifier(col)
+                )
+            }
+            Action::AlterEnableRls => {
+                format!(
+                    "ALTER TABLE {} ENABLE ROW LEVEL SECURITY",
+                    escape_identifier(&self.table)
+                )
+            }
+            Action::AlterDisableRls => {
+                format!(
+                    "ALTER TABLE {} DISABLE ROW LEVEL SECURITY",
+                    escape_identifier(&self.table)
+                )
+            }
+            Action::AlterForceRls => {
+                format!(
+                    "ALTER TABLE {} FORCE ROW LEVEL SECURITY",
+                    escape_identifier(&self.table)
+                )
+            }
+            Action::AlterNoForceRls => {
+                format!(
+                    "ALTER TABLE {} NO FORCE ROW LEVEL SECURITY",
+                    escape_identifier(&self.table)
+                )
+            }
+            // Session & procedural commands
+            Action::Call => {
+                format!("CALL {}", call_target_to_sql(&self.table))
+            }
+            Action::Do => {
+                let body = self.payload.as_deref().unwrap_or("");
+                let lang = if self.table.is_empty() {
+                    "plpgsql"
+                } else {
+                    &self.table
+                };
+                format!(
+                    "DO {} LANGUAGE {}",
+                    dollar_quote_block(body),
+                    escape_identifier(lang)
+                )
+            }
