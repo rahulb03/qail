@@ -1110,3 +1110,126 @@ async fn run_pipeline_mode(
     let stmt = conn.prepare(&prepared.sql).await?;
 
     let warmup =
+        run_pipeline_iteration(&mut conn, &stmt, &prepared.params_batch, spec.result_mode).await?;
+    if warmup.completed != prepared.params_batch.len() {
+        return Err(format!(
+            "warmup completed {} queries, expected {}",
+            warmup.completed,
+            prepared.params_batch.len()
+        )
+        .into());
+    }
+
+    let mut total = Duration::ZERO;
+    let mut aggregate = BatchStats::default();
+    for _ in 0..spec.iterations {
+        let start = Instant::now();
+        let stats =
+            run_pipeline_iteration(&mut conn, &stmt, &prepared.params_batch, spec.result_mode)
+                .await?;
+        total += start.elapsed();
+        if stats.completed != prepared.params_batch.len() {
+            return Err(format!(
+                "run completed {} queries, expected {}",
+                stats.completed,
+                prepared.params_batch.len()
+            )
+            .into());
+        }
+        aggregate.add(stats);
+    }
+
+    Ok(make_benchmark_result(aggregate, total))
+}
+
+async fn run_pool10_mode(
+    cfg: &BenchDbConfig,
+    spec: WorkloadSpec,
+    worker_cmds: Vec<Vec<Qail>>,
+) -> Result<BenchmarkResult, Box<dyn std::error::Error>> {
+    ensure_workload_ready(cfg, spec).await?;
+    let pool = connect_bench_pool(cfg).await?;
+
+    let start_barrier = Arc::new(Barrier::new(POOL_SIZE + 1));
+    let end_barrier = Arc::new(Barrier::new(POOL_SIZE + 1));
+    let mut tasks = JoinSet::new();
+
+    for cmds in worker_cmds {
+        let pool = pool.clone();
+        let start_barrier = Arc::clone(&start_barrier);
+        let end_barrier = Arc::clone(&end_barrier);
+
+        tasks.spawn(async move {
+            let mut local_err: Option<String> = None;
+            let mut measured = BatchStats::default();
+            let prepared = match encode_prepared_batch(&cmds) {
+                Ok(prepared) => Some(prepared),
+                Err(err) => {
+                    local_err = Some(err.to_string());
+                    None
+                }
+            };
+            let mut pooled = match pool.acquire_system().await {
+                Ok(pooled) => Some(pooled),
+                Err(e) => {
+                    local_err = Some(e.to_string());
+                    None
+                }
+            };
+            let mut stmt: Option<qail_pg::driver::PreparedStatement> = None;
+
+            if let Some(pooled) = pooled.as_mut() {
+                let warmup_result = async {
+                    let prepared = prepared
+                        .as_ref()
+                        .ok_or_else(|| "missing prepared batch".to_string())?;
+                    let conn = pooled.get_mut().map_err(|e| e.to_string())?;
+                    let prepared_stmt = conn
+                        .prepare(&prepared.sql)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let warmup = run_single_iteration(
+                        conn,
+                        &prepared_stmt,
+                        &prepared.params_batch,
+                        spec.result_mode,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    if warmup.completed != prepared.params_batch.len() {
+                        return Err(format!(
+                            "warmup completed {} queries, expected {}",
+                            warmup.completed,
+                            prepared.params_batch.len()
+                        ));
+                    }
+                    stmt = Some(prepared_stmt);
+                    Ok::<(), String>(())
+                }
+                .await;
+
+                if let Err(err) = warmup_result {
+                    local_err = Some(err);
+                }
+            }
+
+            start_barrier.wait().await;
+
+            if local_err.is_none()
+                && let Some(pooled) = pooled.as_mut()
+            {
+                let measured_result = async {
+                    let prepared = prepared
+                        .as_ref()
+                        .ok_or_else(|| "missing prepared batch".to_string())?;
+                    let conn = pooled.get_mut().map_err(|e| e.to_string())?;
+                    let stmt = stmt
+                        .as_ref()
+                        .ok_or_else(|| "missing prepared statement".to_string())?;
+                    for _ in 0..spec.iterations {
+                        let stats = run_single_iteration(
+                            conn,
+                            stmt,
+                            &prepared.params_batch,
+                            spec.result_mode,
+                        )

@@ -831,3 +831,122 @@ pub(crate) async fn foreign_keys_leaving_namespace(
         .join(
             JoinKind::Inner,
             "pg_catalog.pg_class src",
+            "src.oid",
+            "con.conrelid",
+        )
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class ref",
+            "ref.oid",
+            "con.confrelid",
+        )
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_namespace rn",
+            "rn.oid",
+            "ref.relnamespace",
+        )
+        .columns(["src.relname", "con.conname", "rn.nspname", "ref.relname"])
+        .filter("con.contype", Operator::Eq, "f")
+        .filter("con.connamespace", Operator::Eq, namespace_oid.to_string())
+        .filter("ref.relnamespace", Operator::Ne, namespace_oid.to_string());
+    let rows = driver
+        .fetch_all(&cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query cross-schema foreign keys: {}", e))?;
+    let mut out: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            format!(
+                "{}.{} -> {}.{}",
+                row.text(0),
+                row.text(1),
+                row.text(2),
+                row.text(3)
+            )
+        })
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
+/// Non-system schemas other than the pulled one that hold user objects
+/// (relations, types, functions; extension members excluded), with counts.
+pub(crate) async fn schemas_outside_pull(
+    driver: &mut PgDriver,
+    namespace_oid: &str,
+) -> Result<Vec<String>> {
+    let ns_cmd = Qail::get("pg_catalog.pg_namespace").columns(["oid", "nspname"]);
+    let ns_rows = driver
+        .fetch_all(&ns_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query namespaces: {}", e))?;
+    let candidates: BTreeMap<String, String> = ns_rows
+        .iter()
+        .map(|row| (row.text(0), row.text(1)))
+        .filter(|(oid, name)| oid != namespace_oid && !is_system_schema(name))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let oids = Value::Array(
+        candidates
+            .keys()
+            .map(|oid| Value::String(oid.clone()))
+            .collect(),
+    );
+    let members = extension_members(driver).await?;
+
+    let mut counts: BTreeMap<String, [usize; 3]> = BTreeMap::new();
+    let queries = [
+        (
+            Qail::get("pg_catalog.pg_class")
+                .columns(["relnamespace", "oid"])
+                .filter(
+                    "relkind",
+                    Operator::In,
+                    text_list(&["r", "p", "v", "m", "S", "f"]),
+                )
+                .filter("relnamespace", Operator::In, oids.clone()),
+            PG_CLASS_RELID,
+        ),
+        (
+            Qail::get("pg_catalog.pg_type")
+                .columns(["typnamespace", "oid"])
+                .filter("typtype", Operator::In, text_list(&["e", "d", "r", "m"]))
+                .filter("typnamespace", Operator::In, oids.clone()),
+            PG_TYPE_RELID,
+        ),
+        (
+            Qail::get("pg_catalog.pg_proc")
+                .columns(["pronamespace", "oid"])
+                .filter("pronamespace", Operator::In, oids),
+            PG_PROC_RELID,
+        ),
+    ];
+    for (slot, (cmd, classid)) in queries.into_iter().enumerate() {
+        let rows = driver
+            .fetch_all(&cmd)
+            .await
+            .map_err(|e| anyhow!("Failed to count objects outside the pulled schema: {}", e))?;
+        let extension_objects = members.get(classid);
+        for row in rows {
+            if extension_objects.is_some_and(|set| set.contains(&row.text(1))) {
+                continue;
+            }
+            if let Some(name) = candidates.get(&row.text(0)) {
+                counts.entry(name.clone()).or_default()[slot] += 1;
+            }
+        }
+    }
+    Ok(counts
+        .into_iter()
+        .map(|(schema, [relations, types, functions])| {
+            format!(
+                "schema '{schema}' ({relations} relation(s), {types} type(s), {functions} function(s)) is not pulled: pull reads the public schema only"
+            )
+        })
+        .collect())
+}
+
+#[cfg(test)]

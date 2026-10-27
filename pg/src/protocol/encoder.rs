@@ -942,3 +942,121 @@ mod tests {
     #[test]
     fn test_encode_bind_binary_result_format() {
         let bytes =
+            PgEncoder::encode_bind_with_result_format("", "", &[], PgEncoder::FORMAT_BINARY)
+                .unwrap();
+
+        // B + len + portal + statement + param formats + param count + result formats
+        // Result format section for binary should be: count=1, format=1.
+        assert_eq!(&bytes[11..15], &[0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn test_encode_bind_binary_param_and_result_format() {
+        let bytes = PgEncoder::encode_bind_with_formats(
+            "",
+            "",
+            &[],
+            PgEncoder::FORMAT_BINARY,
+            PgEncoder::FORMAT_BINARY,
+        )
+        .unwrap();
+
+        // portal, statement, param formats(count+code), param count, result formats(count+code)
+        assert_eq!(&bytes[7..11], &[0, 1, 0, 1]);
+        assert_eq!(&bytes[11..13], &[0, 0]);
+        assert_eq!(&bytes[13..17], &[0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn test_encode_bind_rejects_invalid_format_codes() {
+        let err = PgEncoder::encode_bind_with_result_format("", "", &[], 2)
+            .expect_err("invalid result format must fail");
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("format code 2")),
+            "{err}"
+        );
+
+        let err = PgEncoder::encode_bind_with_formats("", "", &[], -1, PgEncoder::FORMAT_TEXT)
+            .expect_err("invalid parameter format must fail");
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("format code -1")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_execute() {
+        let bytes = PgEncoder::try_encode_execute("", 0).unwrap();
+
+        // Message type 'E'
+        assert_eq!(bytes[0], b'E');
+
+        // Length: 4 + 1 (null) + 4 (max_rows) = 9
+        let len = i32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        assert_eq!(len, 9);
+    }
+
+    #[test]
+    fn test_encode_execute_negative_max_rows_returns_error() {
+        let err = PgEncoder::try_encode_execute("", -1).expect_err("must reject negative max_rows");
+        assert_eq!(err, EncodeError::InvalidMaxRows(-1));
+    }
+
+    #[test]
+    fn test_encode_extended_query() {
+        let params = vec![Some(b"hello".to_vec())];
+        let bytes = PgEncoder::encode_extended_query("SELECT $1", &params).unwrap();
+
+        // Should contain all 4 message types: P, B, E, S
+        assert!(bytes.windows(1).any(|w| w == b"P"));
+        assert!(bytes.windows(1).any(|w| w == b"B"));
+        assert!(bytes.windows(1).any(|w| w == b"E"));
+        assert!(bytes.windows(1).any(|w| w == b"S"));
+    }
+
+    #[test]
+    fn test_encode_extended_query_binary_result_format() {
+        let bytes = PgEncoder::encode_extended_query_with_result_format(
+            "SELECT 1",
+            &[],
+            PgEncoder::FORMAT_BINARY,
+        )
+        .unwrap();
+
+        let parse_len = i32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
+        let bind_start = 1 + parse_len;
+        assert_eq!(bytes[bind_start], b'B');
+
+        let bind_len = i32::from_be_bytes([
+            bytes[bind_start + 1],
+            bytes[bind_start + 2],
+            bytes[bind_start + 3],
+            bytes[bind_start + 4],
+        ]);
+        assert_eq!(bind_len, 14);
+
+        let bind_content = &bytes[bind_start + 5..bind_start + 1 + bind_len as usize];
+        assert_eq!(&bind_content[6..10], &[0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn test_encode_extended_query_binary_param_and_result_format() {
+        let bytes = PgEncoder::encode_extended_query_with_formats(
+            "SELECT 1",
+            &[],
+            PgEncoder::FORMAT_BINARY,
+            PgEncoder::FORMAT_BINARY,
+        )
+        .unwrap();
+
+        let parse_len = i32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
+        let bind_start = 1 + parse_len;
+        let bind_len = i32::from_be_bytes([
+            bytes[bind_start + 1],
+            bytes[bind_start + 2],
+            bytes[bind_start + 3],
+            bytes[bind_start + 4],
+        ]);
+        assert_eq!(bind_len, 16);
+
+        let bind_content = &bytes[bind_start + 5..bind_start + 1 + bind_len as usize];

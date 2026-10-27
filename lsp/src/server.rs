@@ -1050,3 +1050,120 @@ fn split_validation_message(message: &str) -> Option<(usize, &str)> {
 
     None
 }
+
+fn extract_line_from_validation_message(message: &str) -> Option<usize> {
+    split_validation_message(message).map(|(line, _)| line)
+}
+
+fn strip_file_line_prefix(message: &str) -> String {
+    split_validation_message(message)
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_else(|| message.to_string())
+}
+
+fn diagnostic_from_parse_error(
+    start_line: usize,
+    start_col: usize,
+    end_line: usize,
+    end_col: usize,
+    message: String,
+) -> Diagnostic {
+    Diagnostic {
+        range: Range {
+            start: Position {
+                line: start_line as u32,
+                character: start_col as u32,
+            },
+            end: Position {
+                line: end_line as u32,
+                character: end_col as u32,
+            },
+        },
+        severity: Some(DiagnosticSeverity::ERROR),
+        source: Some("qail".to_string()),
+        message,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+fn extract_rust_query_at_line(content: &str, line: usize) -> Option<EmbeddedQuery> {
+    detect_query_calls(content)
+        .into_iter()
+        .find(|query| is_line_in_query_call(query, line))
+        .map(|query| query_call_to_embedded(content, query))
+}
+
+fn extract_rust_query_at_position(content: &str, position: Position) -> Option<EmbeddedQuery> {
+    detect_query_calls(content)
+        .into_iter()
+        .map(|query| query_call_to_embedded(content, query))
+        .find(|query| embedded_query_contains_position(query, position))
+}
+
+fn query_call_to_embedded(content: &str, query: QueryCall) -> EmbeddedQuery {
+    let kind = if looks_like_qail_query(&query.sql) {
+        EmbeddedQueryKind::Qail
+    } else {
+        EmbeddedQueryKind::Sql
+    };
+    let utf16 = Utf16Index::new(content);
+    let start_col = utf16
+        .byte_col_to_utf16(query.start_line.saturating_sub(1), query.start_column)
+        .unwrap_or(query.start_column);
+    let end_col = utf16
+        .byte_col_to_utf16(query.end_line.saturating_sub(1), query.end_column)
+        .unwrap_or(query.end_column);
+
+    EmbeddedQuery {
+        kind,
+        text: query.sql,
+        start_line: query.start_line.saturating_sub(1),
+        start_column: start_col,
+        end_line: query.end_line.saturating_sub(1),
+        end_column: end_col,
+    }
+}
+
+#[cfg(test)]
+fn is_line_in_query_call(query: &QueryCall, line: usize) -> bool {
+    let start = query.start_line.saturating_sub(1);
+    let end = query.end_line.saturating_sub(1);
+    (start..=end).contains(&line)
+}
+
+#[cfg(test)]
+fn extract_text_query_at_line(content: &str, line: usize) -> Option<EmbeddedQuery> {
+    for literal in extract_text_literals(content) {
+        if !is_line_in_literal(&literal, line) {
+            continue;
+        }
+
+        let Some((kind, query_text, start_line, start_col, end_line, end_col)) =
+            literal_query_span(content, &literal)
+        else {
+            continue;
+        };
+
+        return Some(EmbeddedQuery {
+            kind,
+            text: query_text.to_string(),
+            start_line: start_line.saturating_sub(1),
+            start_column: start_col.saturating_sub(1),
+            end_line: end_line.saturating_sub(1),
+            end_column: end_col.saturating_sub(1),
+        });
+    }
+
+    if let Some((kind, query_text, start_line, start_col, end_line, end_col)) =
+        full_document_query_span(content)
+    {
+        let start = start_line.saturating_sub(1);
+        let end = end_line.saturating_sub(1);
+        if (start..=end).contains(&line) {
+            return Some(EmbeddedQuery {
+                kind,
+                text: query_text.to_string(),
+                start_line: start,
+                start_column: start_col.saturating_sub(1),
+                end_line: end,
