@@ -934,3 +934,237 @@ mod tests {
         let mut driver = PgDriver::connect_url(&url)
             .await
             .expect("connect QAIL_TEST_DB_URL");
+        let suffix = format!(
+            "{}_{}",
+            std::process::id(),
+            crate::time::timestamp_version()
+        );
+        let parent = format!("temporal_parent_{suffix}");
+        let child = format!("temporal_child_{suffix}");
+        driver
+            .execute_simple("CREATE EXTENSION IF NOT EXISTS btree_gist")
+            .await
+            .expect("btree_gist");
+        driver
+            .execute_simple(&format!(
+                "CREATE TABLE {parent} (room_id INT NOT NULL, during TSTZRANGE NOT NULL, \
+                 CONSTRAINT {parent}_pkey PRIMARY KEY (room_id, during WITHOUT OVERLAPS)); \
+                 CREATE TABLE {child} (room_id INT NOT NULL, crew_id INT NOT NULL, during TSTZRANGE NOT NULL, \
+                 CONSTRAINT {child}_crew_key UNIQUE (crew_id, during WITHOUT OVERLAPS), \
+                 CONSTRAINT {child}_fk FOREIGN KEY (room_id, PERIOD during) \
+                 REFERENCES {parent} (room_id, PERIOD during))"
+            ))
+            .await
+            .expect("create temporal tables");
+
+        let introspected = introspect_schema(&mut driver).await;
+        driver
+            .execute_simple(&format!("DROP TABLE {child}, {parent}"))
+            .await
+            .expect("drop temporal tables");
+        let mut live = introspected.expect("introspect live schema");
+        live.tables
+            .retain(|name, _| name == &parent || name == &child);
+        live.indexes
+            .retain(|index| index.table == parent || index.table == child);
+
+        let parent_table = &live.tables[&parent];
+        assert!(
+            parent_table
+                .columns
+                .iter()
+                .all(|column| !column.primary_key),
+            "WITHOUT OVERLAPS key leaked into column primary_key flags"
+        );
+        assert_eq!(
+            parent_table.temporal_keys,
+            vec![qail_core::migrate::TemporalKey {
+                name: Some(format!("{parent}_pkey")),
+                primary: true,
+                columns: vec!["room_id".to_string()],
+                period: "during".to_string(),
+            }]
+        );
+        assert!(
+            live.indexes.is_empty(),
+            "temporal UNIQUE leaked as a unique index: {:?}",
+            live.indexes
+        );
+        let child_table = &live.tables[&child];
+        assert_eq!(child_table.temporal_keys.len(), 1);
+        assert!(!child_table.temporal_keys[0].primary);
+        assert_eq!(child_table.multi_column_fks.len(), 1);
+        assert!(child_table.multi_column_fks[0].period, "PERIOD dropped");
+
+        let expected = qail_core::migrate::parse_qail(&format!(
+            "table {parent} {{\n  room_id INT not_null\n  during TSTZRANGE not_null\n  \
+             primary_key (room_id, during without_overlaps) constraint {parent}_pkey\n}}\n\
+             table {child} {{\n  room_id INT not_null\n  crew_id INT not_null\n  during TSTZRANGE not_null\n  \
+             unique (crew_id, during without_overlaps) constraint {child}_crew_key\n  \
+             foreign_key (room_id, period during) references {parent}(room_id, period during) constraint {child}_fk\n}}\n"
+        ))
+        .expect("parse expected schema");
+        let drift = qail_core::migrate::diff_schemas_checked(&live, &expected)
+            .expect("live temporal schema diffs against its own text");
+        assert!(drift.is_empty(), "false drift: {drift:?}");
+    }
+}
+
+fn shadow_receipt_lookup_cmd() -> Qail {
+    Qail::get("_qail_shadow_state")
+        .columns(["diff_cmds", "diff_checksum"])
+        .filter("status", qail_core::ast::Operator::Eq, "verified")
+        .limit(5)
+}
+
+fn shadow_receipt_row_matches_expected(row: &qail_pg::PgRow, expected_checksum: &str) -> bool {
+    let Some(diff_json) = row.get_string(0).filter(|value| !value.trim().is_empty()) else {
+        return false;
+    };
+    let Ok(diff_cmds) = qail_core::wire::decode_cmds_text(&diff_json) else {
+        return false;
+    };
+    if diff_cmds_checksum(&diff_cmds) != expected_checksum {
+        return false;
+    }
+
+    match row.get_string(1).filter(|value| !value.trim().is_empty()) {
+        Some(stored_checksum) => stored_checksum == expected_checksum,
+        None => true,
+    }
+}
+
+/// Verify an active shadow receipt by SQL checksum.
+pub async fn has_verified_shadow_receipt_with_driver(
+    driver: &mut PgDriver,
+    expected_checksum: &str,
+) -> Result<bool> {
+    ensure_shadow_state_table(driver).await?;
+
+    let cmd = shadow_receipt_lookup_cmd();
+    let rows = driver
+        .fetch_all(&cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query shadow receipts: {}", e))?;
+
+    for row in rows {
+        if shadow_receipt_row_matches_expected(&row, expected_checksum) {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Schema Introspection (Zero-Dep)
+// ─────────────────────────────────────────────────────────────────────────────
+
+use qail_core::migrate::{CheckConstraint, CheckExpr, Column, ColumnType, Index, Schema, Table};
+
+/// Introspect the live database schema from information_schema.
+/// Returns a Schema struct that represents the current state of the database.
+/// This is used for drift detection - comparing live schema vs file schema.
+pub async fn introspect_schema(driver: &mut PgDriver) -> Result<Schema> {
+    use qail_core::ast::Operator;
+
+    let mut schema = Schema::default();
+
+    let public_ns_cmd = Qail::get("pg_catalog.pg_namespace")
+        .columns(["oid"])
+        .filter("nspname", Operator::Eq, "public");
+    let public_ns_rows = driver
+        .fetch_all(&public_ns_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query public namespace OID: {}", e))?;
+    let public_namespace_oid = public_ns_rows
+        .first()
+        .map(|row| required_shadow_metadata_string(row, 0, "public namespace oid"))
+        .transpose()?
+        .ok_or_else(|| anyhow!("Public schema not found in pg_namespace"))?;
+
+    let version_num = server_version_num(driver).await?;
+    let nulls_not_distinct_indexes =
+        fetch_nulls_not_distinct_indexes(driver, &public_namespace_oid, version_num).await?;
+    // Same type identity, generation kind, collation, and sequence reading as
+    // `qail pull`, so live comparisons see what the file can express.
+    let column_catalog =
+        crate::pull_catalog::fetch_column_catalog(driver, &public_namespace_oid).await?;
+    let sequence_catalog =
+        crate::pull_catalog::fetch_sequence_catalog(driver, &public_namespace_oid).await?;
+    let mut plain_serial_sequences = std::collections::HashMap::new();
+    let mut identity_options = std::collections::HashMap::new();
+    for seq in &sequence_catalog {
+        let Some((table, column)) = &seq.owner else {
+            continue;
+        };
+        if seq.identity {
+            identity_options.insert((table.clone(), column.clone()), seq.non_default_options());
+        } else if column_catalog
+            .get(&(table.clone(), column.clone()))
+            .is_some_and(|c| seq.is_plain_serial_for(&c.formatted_type))
+        {
+            plain_serial_sequences.insert(seq.name.clone(), (table.clone(), column.clone()));
+        }
+    }
+
+    // 1. Query all tables
+    let tables_cmd = Qail::get("information_schema.tables")
+        .column("table_name")
+        .filter("table_schema", Operator::Eq, "public")
+        .filter("table_type", Operator::Eq, "BASE TABLE");
+
+    let table_rows = driver
+        .fetch_all(&tables_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query tables: {}", e))?;
+
+    let table_names: Vec<String> = table_rows
+        .iter()
+        .filter_map(|r| r.get_string(0))
+        .filter(|t| !t.starts_with("_qail")) // Skip internal tables
+        .collect();
+    let table_name_set: std::collections::HashSet<String> = table_names.iter().cloned().collect();
+
+    let attnum_cmd = Qail::get("pg_catalog.pg_attribute")
+        .table_alias("a")
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class c",
+            "c.oid",
+            "a.attrelid",
+        )
+        .columns(["c.relname", "a.attnum", "a.attname"])
+        .filter(
+            "c.relnamespace",
+            qail_core::ast::Operator::Eq,
+            public_namespace_oid.clone(),
+        )
+        .filter("a.attnum", qail_core::ast::Operator::Gt, 0)
+        .filter("a.attisdropped", qail_core::ast::Operator::Eq, false);
+    let attnum_rows = driver
+        .fetch_all(&attnum_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query attribute ordinals: {}", e))?;
+    let mut attnum_columns = std::collections::HashMap::<(String, i32), String>::new();
+    for row in attnum_rows {
+        let table = required_shadow_metadata_string(&row, 0, "attrel table")?;
+        let attnum = required_shadow_metadata_i32(&row, 1, "attnum")?;
+        let column = required_shadow_metadata_string(&row, 2, "attname")?;
+        attnum_columns.insert((table, attnum), column);
+    }
+
+    // Same catalog read as pull: WITHOUT OVERLAPS keys are table-level
+    // temporal keys, not column primary_key/unique flags or unique indexes.
+    let mut temporal = introspect_temporal_constraints(
+        driver,
+        &public_namespace_oid,
+        &table_name_set,
+        &attnum_columns,
+    )
+    .await?;
+
+    let (single_unique_columns, unique_constraint_indexes, _unique_constraint_names) =
+        introspect_unique_constraints(driver, &temporal.key_names, &nulls_not_distinct_indexes)
+            .await?;
+    let primary_key_columns = introspect_primary_key_columns(driver, &temporal.key_names).await?;

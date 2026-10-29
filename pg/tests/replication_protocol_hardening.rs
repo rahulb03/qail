@@ -901,3 +901,116 @@ async fn xlogdata_wal_end_regression_is_rejected_and_clears_stream_state() {
         .unwrap_err();
     assert!(
         err2.to_string().contains("stream is not active"),
+        "unexpected post-regression error: {}",
+        err2
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn keepalive_wal_end_regression_below_last_xlog_is_rejected() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, _payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+        sock.write_all(&copy_both_response_text_zero_cols())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        // Establish last seen XLogData wal_end = 200.
+        sock.write_all(&copy_data_xlog(100, 200, 1, b"a"))
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        // Keepalive regresses below that point.
+        sock.write_all(&copy_data_keepalive(150, 2, false))
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn = connect_replication_mode(port).await;
+    conn.start_logical_replication("slot_a", "0/16B6C50", &[])
+        .await
+        .unwrap();
+
+    let first = conn.recv_replication_message().await.unwrap();
+    match first {
+        qail_pg::ReplicationStreamMessage::XLogData(x) => {
+            assert_eq!(x.wal_end, 200);
+        }
+        _ => panic!("expected first XLogData"),
+    }
+
+    let err = conn.recv_replication_message().await.unwrap_err();
+    assert!(
+        err.to_string().contains("keepalive wal_end regressed"),
+        "unexpected error: {}",
+        err
+    );
+
+    let err2 = conn
+        .send_standby_status_update(0, 0, 0, false)
+        .await
+        .unwrap_err();
+    assert!(
+        err2.to_string().contains("stream is not active"),
+        "unexpected post-regression error: {}",
+        err2
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn keepalive_wal_end_regression_after_keepalive_progress_is_rejected() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, _payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+        sock.write_all(&copy_both_response_text_zero_cols())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        // Establish watermark at wal_end = 200.
+        sock.write_all(&copy_data_xlog(100, 200, 1, b"a"))
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        // Progress watermark via keepalive to 250.
+        sock.write_all(&copy_data_keepalive(250, 2, false))
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        // Regress keepalive wal_end below prior keepalive.
+        sock.write_all(&copy_data_keepalive(240, 3, false))
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn = connect_replication_mode(port).await;
+    conn.start_logical_replication("slot_a", "0/16B6C50", &[])
+        .await
+        .unwrap();
+

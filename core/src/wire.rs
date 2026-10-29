@@ -393,3 +393,135 @@ fn validate_qail_limits(cmd: &Qail, depth: usize, state: &mut AstLimitState) -> 
                 on_update,
                 deferrable,
                 options,
+            } => {
+                if let Some(name) = name {
+                    ensure_str("qail.table_constraint.name", name)?;
+                }
+                ensure_len(
+                    "qail.table_constraint.on_delete_columns",
+                    options.on_delete_columns.len(),
+                    MAX_AST_COLLECTION_LEN,
+                )?;
+                for col in &options.on_delete_columns {
+                    ensure_str("qail.table_constraint.on_delete_column", col)?;
+                }
+                ensure_len(
+                    "qail.table_constraint.columns",
+                    columns.len(),
+                    MAX_AST_COLLECTION_LEN,
+                )?;
+                for col in columns {
+                    ensure_str("qail.table_constraint.column", col)?;
+                }
+                ensure_str("qail.table_constraint.ref_table", ref_table)?;
+                ensure_len(
+                    "qail.table_constraint.ref_columns",
+                    ref_columns.len(),
+                    MAX_AST_COLLECTION_LEN,
+                )?;
+                for col in ref_columns {
+                    ensure_str("qail.table_constraint.ref_column", col)?;
+                }
+                if let Some(action) = on_delete {
+                    ensure_str("qail.table_constraint.on_delete", action)?;
+                }
+                if let Some(action) = on_update {
+                    ensure_str("qail.table_constraint.on_update", action)?;
+                }
+                if let Some(clause) = deferrable {
+                    ensure_str("qail.table_constraint.deferrable", clause)?;
+                }
+            }
+            crate::ast::TableConstraint::Check { name, expr, .. } => {
+                if let Some(name) = name {
+                    ensure_str("qail.table_constraint.name", name)?;
+                }
+                ensure_str("qail.table_constraint.check", expr)?;
+            }
+            crate::ast::TableConstraint::Exclude { name, definition } => {
+                ensure_str("qail.table_constraint.name", name)?;
+                ensure_str("qail.table_constraint.exclude", definition)?;
+            }
+        }
+    }
+
+    ensure_len("qail.set_ops", cmd.set_ops.len(), MAX_AST_COLLECTION_LEN)?;
+    for (_, rhs) in &cmd.set_ops {
+        validate_qail_limits(rhs, depth + 1, state)?;
+    }
+
+    ensure_len("qail.having", cmd.having.len(), MAX_AST_COLLECTION_LEN)?;
+    for cond in &cmd.having {
+        validate_condition_limits(cond, depth + 1, state)?;
+    }
+
+    if let GroupByMode::GroupingSets(groups) = &cmd.group_by_mode {
+        ensure_len("qail.grouping_sets", groups.len(), MAX_AST_COLLECTION_LEN)?;
+        for group in groups {
+            ensure_len("qail.grouping_set", group.len(), MAX_AST_COLLECTION_LEN)?;
+            for col in group {
+                ensure_str("qail.grouping_set.column", col)?;
+            }
+        }
+    }
+
+    ensure_len("qail.ctes", cmd.ctes.len(), MAX_AST_COLLECTION_LEN)?;
+    for cte in &cmd.ctes {
+        ensure_str("qail.cte.name", &cte.name)?;
+        ensure_len(
+            "qail.cte.columns",
+            cte.columns.len(),
+            MAX_AST_COLLECTION_LEN,
+        )?;
+        for col in &cte.columns {
+            ensure_str("qail.cte.column", col)?;
+        }
+        validate_qail_limits(&cte.base_query, depth + 1, state)?;
+        if let Some(recursive) = &cte.recursive_query {
+            validate_qail_limits(recursive, depth + 1, state)?;
+        }
+        if let Some(source_table) = &cte.source_table {
+            ensure_str("qail.cte.source_table", source_table)?;
+        }
+        if let Some(search) = &cte.search {
+            ensure_len(
+                "qail.cte.search.by",
+                search.by.len(),
+                MAX_AST_COLLECTION_LEN,
+            )?;
+            for col in &search.by {
+                ensure_str("qail.cte.search.by", col)?;
+            }
+            ensure_str("qail.cte.search.set", &search.set_column)?;
+        }
+        if let Some(cycle) = &cte.cycle {
+            ensure_len(
+                "qail.cte.cycle.columns",
+                cycle.columns.len(),
+                MAX_AST_COLLECTION_LEN,
+            )?;
+            for col in &cycle.columns {
+                ensure_str("qail.cte.cycle.column", col)?;
+            }
+            ensure_str("qail.cte.cycle.set", &cycle.set_column)?;
+            ensure_str("qail.cte.cycle.using", &cycle.using_column)?;
+        }
+    }
+
+    ensure_len(
+        "qail.distinct_on",
+        cmd.distinct_on.len(),
+        MAX_AST_COLLECTION_LEN,
+    )?;
+    for expr in &cmd.distinct_on {
+        validate_expr_limits(expr, depth + 1, state)?;
+    }
+
+    if let Some(returning) = &cmd.returning {
+        ensure_len("qail.returning", returning.len(), MAX_AST_COLLECTION_LEN)?;
+        for expr in returning {
+            validate_expr_limits(expr, depth + 1, state)?;
+        }
+    }
+    if let Some(aliases) = &cmd.returning_aliases {
+        for alias in [&aliases.before, &aliases.after].into_iter().flatten() {
