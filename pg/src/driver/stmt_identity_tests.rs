@@ -861,3 +861,126 @@ async fn stmt_identity_live_prepare_and_handles_forged_collision() -> PgResult<(
         .connection
         .pipeline_execute_prepared_rows(&by_text, std::slice::from_ref(&params))
         .await;
+    println!("pipeline_execute_prepared_rows(from_sql(victim)): {outcome:?}");
+    match outcome {
+        Ok(batches) => {
+            for batch in &batches {
+                assert_eq!(raw_cells(batch), victim_rows());
+            }
+        }
+        Err(err) => assert!(err.to_string().contains("Statement not prepared")),
+    }
+    // The handle prepare() returned passes the same check.
+    let batches = driver
+        .connection
+        .pipeline_execute_prepared_rows(&stmt, std::slice::from_ref(&params))
+        .await?;
+    assert_eq!(raw_cells(&batches[0]), victim_rows());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires QAIL_TEST_DB_URL"]
+async fn prepared_handle_identity_live_rejects_reused_name_without_writes() -> PgResult<()> {
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    let table = temp_table(&mut driver.connection).await?;
+    let sql = format!("SELECT id, label, id, label FROM {table} WHERE id = $1");
+    let stmt = driver.connection.prepare(&sql).await?;
+    let replacement =
+        format!("UPDATE {table} SET label = 'wrong' WHERE id = $1 RETURNING id, label, id, label");
+    driver
+        .connection
+        .execute_simple(&format!("DEALLOCATE {}", stmt.name()))
+        .await?;
+    driver.connection.prepared_statements.remove(stmt.name());
+    parse_on_server(&mut driver.connection, stmt.name(), &replacement).await;
+
+    let mut accepted = Vec::new();
+    for recorded in [false, true] {
+        for path in HANDLE_PATHS {
+            if recorded {
+                driver
+                    .connection
+                    .prepared_statements
+                    .insert(stmt.name.clone(), replacement.clone());
+            } else {
+                driver.connection.prepared_statements.remove(stmt.name());
+            }
+            let mut callbacks = 0;
+            let result = execute_handle_path(
+                &mut driver.connection,
+                &stmt,
+                &[Some(b"2".to_vec())],
+                path,
+                &mut callbacks,
+            )
+            .await;
+            println!(
+                "{path:?}, recorded={recorded}: rejected={}",
+                result.is_err()
+            );
+            if result.is_ok() {
+                accepted.push(format!("{path:?}, recorded={recorded}"));
+            } else {
+                assert!(
+                    matches!(result, Err(super::PgError::Query(ref message)) if message.contains("Statement not prepared")),
+                    "{result:?}"
+                );
+                assert_eq!(callbacks, 0);
+            }
+        }
+    }
+    let rows = driver
+        .simple_query(&format!("SELECT label FROM {table} WHERE id = 2"))
+        .await?;
+    println!(
+        "fixture after reused-name attempts: {:?}",
+        text_cells(&rows)
+    );
+    assert!(
+        accepted.is_empty(),
+        "unverified handles executed: {accepted:?}"
+    );
+    assert_eq!(text_cells(&rows), owner_rows());
+    let active = driver.connection.prepare(&sql).await?;
+    assert_ne!(active.name(), stmt.name());
+    for path in HANDLE_PATHS {
+        let mut callbacks = 0;
+        execute_handle_path(
+            &mut driver.connection,
+            &active,
+            &[Some(b"2".to_vec())],
+            path,
+            &mut callbacks,
+        )
+        .await?;
+        if matches!(
+            path,
+            HandlePath::VisitRows
+                | HandlePath::VisitBytes
+                | HandlePath::VisitFirst
+                | HandlePath::VisitFour
+        ) {
+            assert_eq!(callbacks, 1);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires QAIL_TEST_DB_URL"]
+async fn prepared_handle_identity_live_ast_recovers_disambiguated_name() -> PgResult<()> {
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    let table = temp_table(&mut driver.connection).await?;
+    let cmd = Qail::get(&table).columns(["label", "label"]).eq("id", 2);
+    let sql = encoded_sql(&cmd);
+    let root = raw_stmt_name(&sql);
+    let occupied = encoded_sql(&owner_cmd(&table));
+    parse_on_server(&mut driver.connection, &root, &occupied).await;
+    driver
+        .connection
+        .prepared_statements
+        .insert(root.clone(), occupied.clone());
+    let prepared = driver.prepare_ast_query(&cmd).await?;
+    assert_eq!(prepared.statement_name(), format!("{root}_1"));
+    let expected = vec![vec!["second".to_string(), "second".to_string()]];

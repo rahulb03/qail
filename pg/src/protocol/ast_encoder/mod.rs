@@ -2929,3 +2929,369 @@ mod tests {
         use qail_core::ast::{Condition, Expr, Operator, Value};
 
         let cmd = Qail::merge_into("users")
+            .using_table_as("staging_users", "s")
+            .merge_on_column("users.id", Operator::Eq, "s.id")
+            .when_matched_update_if(
+                vec![Condition {
+                    left: Expr::Named("users.profile".to_string()),
+                    op: Operator::JsonValue,
+                    value: Value::String("$.status".to_string()),
+                    is_array_unnest: false,
+                }],
+                &[("profile", Expr::Named("s.profile".to_string()))],
+            );
+
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert_eq!(
+            sql,
+            "MERGE INTO users USING staging_users AS s ON users.id = s.id \
+             WHEN MATCHED AND JSON_VALUE(users.profile, $1) IS NOT NULL \
+             THEN UPDATE SET profile = s.profile"
+        );
+        assert_eq!(params, vec![Some(b"$.status".to_vec())]);
+    }
+
+    #[test]
+    fn test_encode_batch_ddl_make() {
+        use qail_core::ast::{Constraint, Expr};
+
+        let cmd = Qail {
+            action: qail_core::ast::Action::Make,
+            table: "test_table".to_string(),
+            columns: vec![
+                Expr::Def {
+                    name: "id".to_string(),
+                    data_type: "serial".to_string(),
+                    constraints: vec![Constraint::PrimaryKey],
+                },
+                Expr::Def {
+                    name: "name".to_string(),
+                    data_type: "text".to_string(),
+                    constraints: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let result = AstEncoder::encode_batch(&[cmd]);
+        assert!(
+            result.is_ok(),
+            "Make (DDL) should be supported in batch: {:?}",
+            result.err()
+        );
+
+        let buf = result.unwrap();
+        let wire_str = String::from_utf8_lossy(&buf);
+        assert!(
+            wire_str.contains("CREATE TABLE"),
+            "Batch Make should produce CREATE TABLE: {}",
+            wire_str
+        );
+    }
+
+    #[test]
+    fn test_encode_batch_ddl_drop() {
+        let cmd = Qail {
+            action: qail_core::ast::Action::Drop,
+            table: "test_table".to_string(),
+            ..Default::default()
+        };
+
+        let result = AstEncoder::encode_batch(&[cmd]);
+        assert!(
+            result.is_ok(),
+            "Drop (DDL) should be supported in batch: {:?}",
+            result.err()
+        );
+
+        let buf = result.unwrap();
+        let wire_str = String::from_utf8_lossy(&buf);
+        assert!(
+            wire_str.contains("DROP TABLE"),
+            "Batch Drop should produce DROP TABLE: {}",
+            wire_str
+        );
+    }
+
+    #[test]
+    fn test_encode_create_database() {
+        let cmd = Qail::create_database("shadow_db");
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert_eq!(sql, "CREATE DATABASE shadow_db");
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_drop_database() {
+        let cmd = Qail::drop_database("shadow_db");
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert_eq!(sql, "DROP DATABASE IF EXISTS shadow_db");
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_create_database_quotes_hyphenated_name() {
+        let cmd = Qail::create_database("qail-engine-db_shadow");
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert_eq!(sql, "CREATE DATABASE \"qail-engine-db_shadow\"");
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_drop_database_quotes_hyphenated_name() {
+        let cmd = Qail::drop_database("qail-engine-db_shadow");
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert_eq!(sql, "DROP DATABASE IF EXISTS \"qail-engine-db_shadow\"");
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_database_rejects_nul_name() {
+        let cmd = Qail::create_database("shadow\0db");
+
+        let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("NUL database name must fail");
+
+        assert_eq!(err, EncodeError::NullByte);
+    }
+
+    #[test]
+    fn test_encode_ddl_quotes_structured_identifiers() {
+        use qail_core::ast::{Constraint, Expr, IndexDef};
+
+        let make = Qail {
+            action: Action::Make,
+            table: "orders; DROP TABLE users; --".to_string(),
+            columns: vec![Expr::Def {
+                name: "status; DROP".to_string(),
+                data_type: "str".to_string(),
+                constraints: vec![Constraint::Check(vec![
+                    "draft".to_string(),
+                    "O'Brien".to_string(),
+                ])],
+            }],
+            ..Default::default()
+        };
+        let (make_sql, params) = AstEncoder::encode_cmd_sql(&make).unwrap();
+        assert!(params.is_empty());
+        assert_eq!(
+            make_sql,
+            "CREATE TABLE \"orders; DROP TABLE users; --\" (\"status; DROP\" TEXT NOT NULL CHECK (\"status; DROP\" IN ('draft', 'O''Brien')))"
+        );
+
+        let drop = Qail {
+            action: Action::Drop,
+            table: "orders; DROP TABLE users; --".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&drop).unwrap().0,
+            "DROP TABLE IF EXISTS \"orders; DROP TABLE users; --\""
+        );
+
+        let index = Qail {
+            action: Action::Index,
+            index_def: Some(Box::new(IndexDef {
+                name: "idx; DROP INDEX x; --".to_string(),
+                table: "orders; DROP TABLE users; --".to_string(),
+                columns: vec!["tenant_id; DROP".to_string()],
+                unique: false,
+                index_type: None,
+                include: vec![],
+                concurrently: false,
+                where_clause: None,
+                nulls_not_distinct: false,
+                storage_params: vec![],
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&index).unwrap().0,
+            "CREATE INDEX \"idx; DROP INDEX x; --\" ON \"orders; DROP TABLE users; --\" (\"tenant_id; DROP\")"
+        );
+
+        let enable_rls = Qail {
+            action: Action::AlterEnableRls,
+            table: "orders; DROP TABLE users; --".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&enable_rls).unwrap().0,
+            "ALTER TABLE \"orders; DROP TABLE users; --\" ENABLE ROW LEVEL SECURITY"
+        );
+    }
+
+    #[test]
+    fn test_encode_create_extension() {
+        use qail_core::ast::Expr;
+
+        let cmd = Qail {
+            action: Action::CreateExtension,
+            table: "uuid-ossp".to_string(),
+            columns: vec![
+                Expr::Named("SCHEMA public".to_string()),
+                Expr::Named("VERSION '1.1'".to_string()),
+            ],
+            ..Default::default()
+        };
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert_eq!(
+            sql,
+            "CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\" SCHEMA public VERSION '1.1'"
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_ddl_options_reject_invalid_fragments() {
+        use qail_core::ast::Expr;
+
+        let extension = Qail {
+            action: Action::CreateExtension,
+            table: "uuid-ossp\0".to_string(),
+            columns: vec![
+                Expr::Named("SCHEMA public; DROP TABLE users; --".to_string()),
+                Expr::Named("VERSION '1.1; DROP SCHEMA public; --'".to_string()),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&extension).unwrap().0,
+            "CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\" SCHEMA \"public; DROP TABLE users; --\" VERSION '1.1; DROP SCHEMA public; --'"
+        );
+
+        let invalid_extension = Qail {
+            action: Action::CreateExtension,
+            table: "uuid-ossp".to_string(),
+            columns: vec![
+                Expr::Named("SCHEMA public".to_string()),
+                Expr::Named("CASCADE; DROP TABLE users".to_string()),
+            ],
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&invalid_extension)
+            .expect_err("invalid extension option must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("invalid extension option")),
+            "unexpected error: {err}"
+        );
+
+        let sequence = Qail {
+            action: Action::CreateSequence,
+            table: "order_seq".to_string(),
+            columns: vec![
+                Expr::Named("start 1000".to_string()),
+                Expr::Named("increment by -1".to_string()),
+                Expr::Named("owned_by public.orders.id".to_string()),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&sequence).unwrap().0,
+            "CREATE SEQUENCE order_seq START WITH 1000 INCREMENT BY -1 OWNED BY public.orders.id"
+        );
+
+        let invalid_sequence = Qail {
+            action: Action::CreateSequence,
+            table: "order_seq".to_string(),
+            columns: vec![
+                Expr::Named("start 1000".to_string()),
+                Expr::Named("cache 10; DROP TABLE users".to_string()),
+            ],
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&invalid_sequence)
+            .expect_err("invalid sequence option must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("invalid sequence option")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_index_fragments_validate_method_and_predicate() {
+        use qail_core::ast::IndexDef;
+
+        let valid = Qail {
+            action: Action::Index,
+            index_def: Some(Box::new(IndexDef {
+                name: "idx_lower_email".to_string(),
+                table: "users".to_string(),
+                columns: vec!["lower(email)".to_string()],
+                unique: false,
+                index_type: Some("btree".to_string()),
+                include: vec![],
+                concurrently: false,
+                where_clause: Some("active = true".to_string()),
+                nulls_not_distinct: false,
+                storage_params: vec![],
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&valid).unwrap().0,
+            "CREATE INDEX idx_lower_email ON users USING btree (lower(email)) WHERE active = true"
+        );
+
+        let hnsw = Qail {
+            action: Action::Index,
+            index_def: Some(Box::new(IndexDef {
+                name: "idx_docs_embedding".to_string(),
+                table: "documents".to_string(),
+                columns: vec!["embedding vector_l2_ops".to_string()],
+                unique: false,
+                index_type: Some("hnsw".to_string()),
+                include: vec![],
+                concurrently: false,
+                where_clause: None,
+                nulls_not_distinct: false,
+                storage_params: vec![],
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&hnsw).unwrap().0,
+            "CREATE INDEX idx_docs_embedding ON documents USING hnsw (embedding vector_l2_ops)"
+        );
+
+        let ivfflat = Qail {
+            action: Action::Index,
+            index_def: Some(Box::new(IndexDef {
+                name: "idx_docs_embedding_cosine".to_string(),
+                table: "documents".to_string(),
+                columns: vec!["embedding vector_cosine_ops".to_string()],
+                unique: false,
+                index_type: Some("ivf-flat".to_string()),
+                include: vec![],
+                concurrently: false,
+                where_clause: None,
+                nulls_not_distinct: false,
+                storage_params: vec![],
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&ivfflat).unwrap().0,
+            "CREATE INDEX idx_docs_embedding_cosine ON documents USING ivfflat (embedding vector_cosine_ops)"
+        );
+
+        let quoted_column = Qail {
+            action: Action::Index,
+            index_def: Some(Box::new(IndexDef {
+                name: "idx_bad".to_string(),
+                table: "users".to_string(),
+                columns: vec!["lower(email); DROP TABLE users; --".to_string()],
+                unique: false,
+                index_type: None,
+                include: vec![],
+                concurrently: false,
+                where_clause: None,
+                nulls_not_distinct: false,
+                storage_params: vec![],
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&quoted_column).unwrap().0,
+            "CREATE INDEX idx_bad ON users (\"lower(email); DROP TABLE users; --\")"
+        );
+
