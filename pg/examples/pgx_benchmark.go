@@ -1030,3 +1030,117 @@ func runPool10Mode(spec modeWorkload, stmtMode statementMode) (benchmarkResult, 
 				errCh <- fmt.Errorf("worker %d warmup completed %d queries, expected %d", idx, warmup.completed, len(vals))
 				return
 			}
+
+			readyCh <- struct{}{}
+			<-startSignal
+
+			measured := batchStats{}
+			for i := 0; i < spec.iterations; i++ {
+				var stats batchStats
+				switch stmtMode {
+				case statementModePrepared:
+					stats, err = runSinglePreparedOnce(pgConn, stmtName, vals, spec.mode)
+				case statementModeUnprepared:
+					stats, err = runSingleUnpreparedOnce(pgConn, spec.sql, vals, spec.mode)
+				}
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if stats.completed != len(vals) {
+					errCh <- fmt.Errorf("worker %d run completed %d queries, expected %d", idx, stats.completed, len(vals))
+					return
+				}
+				measured.add(stats)
+			}
+
+			statsCh <- measured
+		}(w, params)
+	}
+
+	for i := 0; i < poolSize; i++ {
+		<-readyCh
+	}
+
+	start := time.Now()
+	close(startSignal)
+	wg.Wait()
+	elapsed := time.Since(start)
+
+	select {
+	case err := <-errCh:
+		return benchmarkResult{}, err
+	default:
+	}
+
+	close(statsCh)
+	aggregate := batchStats{}
+	for stats := range statsCh {
+		aggregate.add(stats)
+	}
+
+	return makeBenchmarkResult(aggregate, elapsed), nil
+}
+
+func runLatencyMode(spec modeWorkload, stmtMode statementMode) (latencyResult, error) {
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, benchmarkConnString())
+	if err != nil {
+		return latencyResult{}, err
+	}
+	defer conn.Close(ctx)
+	if spec.requiresBenchPayload {
+		if err := ensureBenchPayload(ctx, conn); err != nil {
+			return latencyResult{}, err
+		}
+	}
+	if spec.requiresBenchManyParams {
+		if err := ensureBenchManyParams(ctx, conn); err != nil {
+			return latencyResult{}, err
+		}
+	}
+
+	pgConn := conn.PgConn()
+	params := buildModeParamBatch(spec)
+	if stmtMode == statementModePrepared {
+		if _, err := pgConn.Prepare(ctx, "latency_stmt", spec.sql, nil); err != nil {
+			return latencyResult{}, err
+		}
+	}
+
+	warmupCount := spec.latencySamples
+	if warmupCount > 20 {
+		warmupCount = 20
+	}
+	for i := 0; i < warmupCount; i++ {
+		paramSet := params[i%len(params)]
+		switch stmtMode {
+		case statementModePrepared:
+			_, err = runSinglePreparedOnce(pgConn, "latency_stmt", [][][]byte{paramSet}, spec.mode)
+		case statementModeUnprepared:
+			_, err = runSingleUnpreparedOnce(pgConn, spec.sql, [][][]byte{paramSet}, spec.mode)
+		}
+		if err != nil {
+			return latencyResult{}, err
+		}
+	}
+
+	samples := make([]time.Duration, 0, spec.latencySamples)
+	total := time.Duration(0)
+	for i := 0; i < spec.latencySamples; i++ {
+		paramSet := params[i%len(params)]
+		start := time.Now()
+		var stats batchStats
+		switch stmtMode {
+		case statementModePrepared:
+			stats, err = runSinglePreparedOnce(pgConn, "latency_stmt", [][][]byte{paramSet}, spec.mode)
+		case statementModeUnprepared:
+			stats, err = runSingleUnpreparedOnce(pgConn, spec.sql, [][][]byte{paramSet}, spec.mode)
+		}
+		elapsed := time.Since(start)
+		if err != nil {
+			return latencyResult{}, err
+		}
+		if stats.completed != 1 {
+			return latencyResult{}, fmt.Errorf("latency sample completed %d queries, expected 1", stats.completed)
+		}
