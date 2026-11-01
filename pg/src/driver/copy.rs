@@ -803,3 +803,118 @@ mod tests {
             write_buf: BytesMut::with_capacity(1024),
             sql_buf: BytesMut::with_capacity(256),
             params_buf: Vec::new(),
+            prepared_statements: HashMap::new(),
+            stmt_cache: StatementCache::new(NonZeroUsize::new(2).expect("non-zero")),
+            column_info_cache: HashMap::new(),
+            process_id: 0,
+            cancel_key_bytes: Vec::new(),
+            requested_protocol_minor: PgConnection::default_protocol_minor(),
+            negotiated_protocol_minor: PgConnection::default_protocol_minor(),
+            notifications: VecDeque::new(),
+            replication_stream_active: false,
+            replication_mode_enabled: false,
+            last_replication_wal_end: None,
+            io_desynced: false,
+            pending_statement_closes: Vec::new(),
+            draining_statement_closes: false,
+        }
+    }
+
+    #[test]
+    fn parse_copy_text_row_splits_tabs() {
+        let row = parse_copy_text_row(b"a\tb\tc").unwrap();
+        assert_eq!(row, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn parse_copy_text_row_trims_cr() {
+        let row = parse_copy_text_row(b"a\tb\r").unwrap();
+        assert_eq!(row, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn parse_copy_text_row_unescapes_copy_text_values() {
+        let row = parse_copy_text_row(b"a\\tb\tline\\nnext\tc\\\\d").unwrap();
+        assert_eq!(row, vec!["a\tb", "line\nnext", "c\\d"]);
+    }
+
+    #[test]
+    fn parse_copy_text_row_rejects_copy_null_marker() {
+        let err = parse_copy_text_row(b"a\t\\N\tb").expect_err("COPY NULL must not be lossy");
+        assert!(
+            err.to_string()
+                .contains("COPY text NULL cannot be represented"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn parse_copy_text_row_rejects_invalid_utf8() {
+        let err = parse_copy_text_row(&[0xff]).expect_err("invalid UTF-8 must fail");
+        assert!(
+            err.to_string()
+                .contains("COPY text field is not valid UTF-8")
+        );
+    }
+
+    #[test]
+    fn parse_copy_text_row_rejects_incomplete_escape() {
+        let err = parse_copy_text_row(b"bad\\").expect_err("trailing backslash must fail");
+        assert!(err.to_string().contains("incomplete backslash escape"));
+    }
+
+    #[test]
+    fn parse_copy_text_row_rejects_out_of_range_octal_escape() {
+        let err = parse_copy_text_row(br"\400").expect_err("octal escape > 377 must fail");
+        assert!(err.to_string().contains("out of byte range"));
+    }
+
+    #[test]
+    fn parse_copy_text_row_rejects_hex_escape_without_digits() {
+        let err = parse_copy_text_row(br"\xG").expect_err("hex escape without digits must fail");
+        assert!(err.to_string().contains("hex escape requires"));
+    }
+
+    #[test]
+    fn copy_table_quoting_preserves_schema_qualification() {
+        assert_eq!(
+            quote_copy_table_ref("tenant_a.users").unwrap(),
+            "\"tenant_a\".\"users\""
+        );
+    }
+
+    #[test]
+    fn copy_identifier_quoting_rejects_nul_bytes() {
+        assert!(quote_copy_table_ref("tenant\0.users").is_err());
+        assert!(quote_copy_column_ident("name\0").is_err());
+    }
+
+    #[test]
+    fn copy_export_rejects_parameterized_ast_before_streaming() {
+        let cmd = Qail::export("users").filter("active", Operator::Eq, true);
+        let err = encode_copy_export_sql(&cmd).expect_err("bind params cannot be ignored");
+
+        assert!(matches!(err, PgError::Encode(msg) if msg.contains("parameterized export")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_return_with_desync_marks_protocol_error() {
+        let mut conn = test_conn();
+
+        let err = return_with_desync::<()>(
+            &mut conn,
+            PgError::Protocol("copy protocol ordering broke".to_string()),
+        )
+        .expect_err("protocol error must be returned");
+
+        assert!(err.to_string().contains("copy protocol ordering broke"));
+        assert!(conn.is_io_desynced());
+    }
+
+    #[test]
+    fn drain_copy_text_rows_handles_chunk_boundaries() {
+        let mut pending = Vec::new();
+        let mut rows: Vec<Vec<String>> = Vec::new();
+
+        drain_copy_text_rows(&mut pending, b"a\tb\nc", &mut |row: Vec<String>| {
