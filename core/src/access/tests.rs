@@ -664,3 +664,114 @@ fn correlated_subqueries_enforce_outer_read_column_policy() {
 #[test]
 fn inner_unqualified_subquery_columns_do_not_match_outer_policy() {
     let policy = AccessPolicy::new()
+        .with_table(
+            "users",
+            TableAccessPolicy::new()
+                .allow_operations([AccessOperation::Read])
+                .read_columns(ColumnRule::only(["id"])),
+        )
+        .with_table(
+            "orders",
+            TableAccessPolicy::new()
+                .allow_operations([AccessOperation::Read])
+                .read_columns(ColumnRule::only(["id", "private_note"])),
+        );
+
+    let cmd = Qail::get("users").columns(["id"]).filter(
+        "id",
+        Operator::Exists,
+        Value::Subquery(Box::new(Qail::get("orders").columns(["id"]).filter(
+            "private_note",
+            Operator::Eq,
+            "visible",
+        ))),
+    );
+
+    policy
+        .check_command(&AccessContext::anonymous(), &cmd)
+        .expect("unqualified inner columns should be checked against the inner table only");
+}
+
+#[test]
+fn cte_alias_reads_do_not_require_separate_table_policy() {
+    let policy = AccessPolicy::new().with_table(
+        "orders",
+        TableAccessPolicy::new()
+            .allow_operations([AccessOperation::Read])
+            .read_columns(ColumnRule::only(["id", "status"])),
+    );
+    let cmd = Qail::get("recent_orders")
+        .with(
+            "recent_orders",
+            Qail::get("orders").columns(["id", "status"]),
+        )
+        .columns(["id"]);
+
+    policy
+        .check_command(&AccessContext::anonymous(), &cmd)
+        .expect("CTE alias should be treated as a checked derived relation");
+}
+
+#[test]
+fn cte_body_still_enforces_base_table_policy() {
+    let policy = AccessPolicy::new().with_table(
+        "orders",
+        TableAccessPolicy::new()
+            .allow_operations([AccessOperation::Read])
+            .read_columns(ColumnRule::only(["id"])),
+    );
+    let cmd = Qail::get("recent_orders")
+        .with(
+            "recent_orders",
+            Qail::get("orders").columns(["id", "private_note"]),
+        )
+        .columns(["id"]);
+
+    assert_eq!(
+        policy
+            .check_command(&AccessContext::anonymous(), &cmd)
+            .expect_err("CTE body denied columns must still fail")
+            .kind,
+        AccessErrorKind::ColumnDenied {
+            column: "private_note".to_string()
+        }
+    );
+}
+
+#[test]
+fn super_admin_token_bypasses_policy_checks() {
+    let token = SuperAdminToken::for_system_process("access-check-test");
+    let ctx = AccessContext::super_admin(token);
+    AccessPolicy::new()
+        .check_command(&ctx, &Qail::get("missing"))
+        .expect("super admin context should bypass access policy");
+}
+
+#[test]
+fn merge_query_source_is_checked_as_read() {
+    let policy = AccessPolicy::new().with_table(
+        "orders",
+        TableAccessPolicy::new().allow_operations([AccessOperation::Update]),
+    );
+
+    let cmd = Qail::merge_into("orders")
+        .using_query_as(Qail::get("source_orders").columns(["id"]), "src")
+        .merge_on_condition(Condition {
+            left: Expr::Named("orders.id".to_string()),
+            op: Operator::Eq,
+            value: Value::Column("src.id".to_string()),
+            is_array_unnest: false,
+        })
+        .when_matched_update(&[("status", Expr::Named("src.status".to_string()))]);
+
+    let err = policy
+        .check_command(&AccessContext::anonymous(), &cmd)
+        .expect_err("merge source query table should require read policy");
+    assert_eq!(err.table, "source_orders");
+    assert_eq!(err.operation, Some(AccessOperation::Read));
+}
+
+#[test]
+fn merge_table_source_is_checked_as_read() {
+    let policy = AccessPolicy::new().with_table(
+        "orders",

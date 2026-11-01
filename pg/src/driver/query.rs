@@ -1764,3 +1764,180 @@ impl PgConnection {
                             }
                         }
                         b'C' => {}
+                        b'Z' => {
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok((row_count, send_elapsed, consume_start.elapsed()));
+                        }
+                        msg_type if is_ignorable_session_msg_type(msg_type) => {}
+                        other => {
+                            return return_with_desync(
+                                self,
+                                unexpected_backend_msg_type(
+                                    "prepared single encoded visit first-column execute",
+                                    other,
+                                ),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Sequential prepared query from pre-encoded Bind/Execute/Sync wire bytes.
+    #[inline]
+    pub async fn query_prepared_single_encoded_visit_first_four_columns_bytes<F>(
+        &mut self,
+        wire: &[u8],
+        on_row: F,
+    ) -> PgResult<usize>
+    where
+        F: FnMut([Option<&[u8]>; 4]) -> PgResult<()>,
+    {
+        let (row_count, _, _) = self
+            .query_prepared_single_encoded_visit_first_four_columns_bytes_profiled(wire, on_row)
+            .await?;
+        Ok(row_count)
+    }
+
+    /// Sequential prepared query from pre-encoded Bind/Execute/Sync wire bytes.
+    ///
+    /// Returns `(rows, send_elapsed, consume_elapsed)`.
+    #[inline]
+    pub async fn query_prepared_single_encoded_visit_first_four_columns_bytes_profiled<F>(
+        &mut self,
+        wire: &[u8],
+        mut on_row: F,
+    ) -> PgResult<(usize, Duration, Duration)>
+    where
+        F: FnMut([Option<&[u8]>; 4]) -> PgResult<()>,
+    {
+        let send_start = Instant::now();
+        self.send_bytes(wire).await?;
+        let send_elapsed = send_start.elapsed();
+        let consume_start = Instant::now();
+
+        let mut row_count = 0usize;
+        let mut columns = [None, None, None, None];
+        let mut error: Option<PgError> = None;
+        let mut flow = ExtendedFlowTracker::new(ExtendedFlowConfig::parse_bind_execute(false));
+
+        loop {
+            match self
+                .recv_fill_first_four_columns_zerocopy_fast(&mut columns)
+                .await
+            {
+                Ok(msg_type) => {
+                    if let Err(err) = flow.validate_msg_type(
+                        msg_type,
+                        "prepared single encoded visit first-four execute",
+                        error.is_some(),
+                    ) {
+                        return return_with_desync(self, err);
+                    }
+                    match msg_type {
+                        b'2' | b'T' | b'n' => {}
+                        b'D' => {
+                            if error.is_none() {
+                                if let Err(err) = on_row([
+                                    columns[0].as_deref(),
+                                    columns[1].as_deref(),
+                                    columns[2].as_deref(),
+                                    columns[3].as_deref(),
+                                ]) {
+                                    return return_callback_error_with_desync(self, err);
+                                }
+                                columns.fill(None);
+                                row_count += 1;
+                            }
+                        }
+                        b'C' => {}
+                        b'Z' => {
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok((row_count, send_elapsed, consume_start.elapsed()));
+                        }
+                        msg_type if is_ignorable_session_msg_type(msg_type) => {}
+                        other => {
+                            return return_with_desync(
+                                self,
+                                unexpected_backend_msg_type(
+                                    "prepared single encoded visit first-four execute",
+                                    other,
+                                ),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn test_conn_with_peer() -> (PgConnection, tokio::net::UnixStream) {
+        use crate::driver::connection::StatementCache;
+        use crate::driver::stream::PgStream;
+        use bytes::BytesMut;
+        use std::collections::{HashMap, VecDeque};
+        use std::num::NonZeroUsize;
+        use tokio::net::UnixStream;
+
+        let (unix_stream, peer) = UnixStream::pair().expect("unix stream pair");
+        (
+            PgConnection {
+                stream: PgStream::Unix(unix_stream),
+                buffer: BytesMut::with_capacity(1024),
+                write_buf: BytesMut::with_capacity(1024),
+                sql_buf: BytesMut::with_capacity(256),
+                params_buf: Vec::new(),
+                prepared_statements: HashMap::new(),
+                stmt_cache: StatementCache::new(NonZeroUsize::new(2).expect("non-zero")),
+                column_info_cache: HashMap::new(),
+                process_id: 0,
+                cancel_key_bytes: Vec::new(),
+                requested_protocol_minor: PgConnection::default_protocol_minor(),
+                negotiated_protocol_minor: PgConnection::default_protocol_minor(),
+                notifications: VecDeque::new(),
+                replication_stream_active: false,
+                replication_mode_enabled: false,
+                last_replication_wal_end: None,
+                io_desynced: false,
+                pending_statement_closes: Vec::new(),
+                draining_statement_closes: false,
+            },
+            peer,
+        )
+    }
+
+    #[cfg(unix)]
+    fn test_conn() -> PgConnection {
+        test_conn_with_peer().0
+    }
+
+    #[cfg(unix)]
+    fn push_backend_frame(conn: &mut PgConnection, msg_type: u8, payload: &[u8]) {
+        conn.buffer.extend_from_slice(&[msg_type]);
+        conn.buffer
+            .extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());

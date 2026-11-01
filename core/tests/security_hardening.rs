@@ -830,3 +830,141 @@ fn select_collate_and_field_access_quote_identifier_fragments() {
             },
         ],
         ..Default::default()
+    };
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("COLLATE \"C\"\"; DROP TABLE users; --\""),
+        "collation identifier was not escaped: {}",
+        sql
+    );
+    assert!(
+        !sql.contains("COLLATE \"C\"; DROP"),
+        "collation escaped identifier broke out of quotes: {}",
+        sql
+    );
+    assert!(
+        sql.contains(").\"field; DROP TABLE users; --\""),
+        "field access identifier was not quoted: {}",
+        sql
+    );
+    assert!(
+        !sql.contains(").field; DROP"),
+        "field access identifier broke out unquoted: {}",
+        sql
+    );
+}
+
+#[test]
+fn insert_column_list_quotes_identifier_fragments() {
+    let cmd = Qail {
+        action: Action::Add,
+        table: "users".to_string(),
+        columns: vec![Expr::Named("name); DROP TABLE users; --".to_string())],
+        cages: vec![payload_cage(vec![cond(
+            "name); DROP TABLE users; --",
+            Operator::Eq,
+            Value::String("Ada".to_string()),
+        )])],
+        returning: Some(vec![]),
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("\"name); DROP TABLE users; --\""),
+        "insert column identifier was not quoted: {}",
+        sql
+    );
+    assert!(
+        !sql.contains("(name); DROP"),
+        "insert column identifier broke out unquoted: {}",
+        sql
+    );
+}
+
+#[test]
+fn write_shape_error_comment_cannot_be_closed_by_a_column_name() {
+    let hostile = "a */ DROP TABLE users; /* b";
+    for cmd in [
+        Qail::add("users")
+            .columns(["id", hostile])
+            .set_value(hostile, 1)
+            .set_value("id", 2),
+        Qail::set("users")
+            .set_value(hostile, 1)
+            .set_value(hostile, 2),
+    ] {
+        let sql = cmd.to_sql();
+        assert!(sql.starts_with("/* ERROR: "), "{sql}");
+        assert!(sql.ends_with(" */"), "{sql}");
+        let body = &sql["/* ERROR: ".len()..sql.len() - " */".len()];
+        assert!(!body.contains("*/") && !body.contains("/*"), "{sql}");
+    }
+}
+
+#[test]
+fn insert_returning_rejects_unsafe_cast_target() {
+    let cmd = Qail {
+        action: Action::Add,
+        table: "users".to_string(),
+        columns: vec![Expr::Named("name".to_string())],
+        cages: vec![payload_cage(vec![cond(
+            "name",
+            Operator::Eq,
+            Value::String("Ada".to_string()),
+        )])],
+        returning: Some(vec![Expr::Cast {
+            expr: Box::new(Expr::Named("name".to_string())),
+            target_type: "text; DROP TABLE users; --".to_string(),
+            alias: None,
+        }]),
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("/* ERROR: Invalid cast target type */"),
+        "unsafe INSERT RETURNING cast target must fail closed: {}",
+        sql
+    );
+    assert!(
+        !sql.contains("DROP TABLE"),
+        "unsafe INSERT RETURNING cast target leaked into SQL: {}",
+        sql
+    );
+}
+
+#[test]
+fn insert_conflict_assignment_escapes_collation_fragment() {
+    let cmd = Qail::add("users")
+        .set_value("id", 1)
+        .set_value("name", "Ada")
+        .on_conflict_update(
+            &["id"],
+            &[(
+                "name",
+                Expr::Collate {
+                    expr: Box::new(Expr::Named("EXCLUDED.name".to_string())),
+                    collation: "C\"; DROP TABLE users; --".to_string(),
+                    alias: None,
+                },
+            )],
+        );
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("COLLATE \"C\"\"; DROP TABLE users; --\""),
+        "ON CONFLICT collation identifier was not escaped: {}",
+        sql
+    );
+    assert!(
+        !sql.contains("COLLATE \"C\"; DROP"),
+        "ON CONFLICT collation identifier broke out of quotes: {}",
+        sql
+    );
+}
+
+#[test]
+fn update_set_rejects_non_named_column_expression() {
+    let cmd = Qail {
