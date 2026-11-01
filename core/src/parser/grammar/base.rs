@@ -551,3 +551,114 @@ fn parse_do_command(input: &str) -> IResult<&str, Qail> {
             table: language,
             payload: Some(body),
             ..Default::default()
+        },
+    ))
+}
+
+fn parse_session_command(input: &str) -> IResult<&str, Qail> {
+    let (input, _) = tag_no_case("session").parse(input)?;
+    let (input, _) = multispace1(input)?;
+
+    // session set <key> = <value>
+    if let Ok((input, _)) = tag_no_case::<_, _, nom::error::Error<&str>>("set").parse(input) {
+        let (input, _) = multispace1(input)?;
+        let (input, key) = parse_session_setting_key(input)?;
+        let (input, _) = multispace0(input)?;
+        let (input, _) = opt(char('=')).parse(input)?;
+        let value = input.trim().trim_end_matches(';').trim();
+        if value.is_empty() {
+            return Err(nom::Err::Error(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::Eof,
+            )));
+        }
+        let value = strip_matching_quotes(value);
+        return Ok((
+            "",
+            Qail {
+                action: Action::SessionSet,
+                table: key.to_string(),
+                payload: Some(value.to_string()),
+                ..Default::default()
+            },
+        ));
+    }
+
+    // session show <key>
+    if let Ok((input, _)) = tag_no_case::<_, _, nom::error::Error<&str>>("show").parse(input) {
+        let (input, _) = multispace1(input)?;
+        let (input, key) = parse_session_setting_key(input)?;
+        let trailing = input.trim().trim_end_matches(';').trim();
+        if !trailing.is_empty() {
+            return Err(nom::Err::Error(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::Tag,
+            )));
+        }
+        return Ok((
+            "",
+            Qail {
+                action: Action::SessionShow,
+                table: key.to_string(),
+                ..Default::default()
+            },
+        ));
+    }
+
+    // session reset <key>
+    let (input, _) = tag_no_case("reset").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, key) = parse_session_setting_key(input)?;
+    let trailing = input.trim().trim_end_matches(';').trim();
+    if !trailing.is_empty() {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Tag,
+        )));
+    }
+    Ok((
+        "",
+        Qail {
+            action: Action::SessionReset,
+            table: key.to_string(),
+            ..Default::default()
+        },
+    ))
+}
+
+fn parse_session_setting_key(input: &str) -> IResult<&str, &str> {
+    let end = input
+        .char_indices()
+        .find_map(|(idx, ch)| (ch.is_whitespace() || ch == '=' || ch == ';').then_some(idx))
+        .unwrap_or(input.len());
+    let key = &input[..end];
+    if is_valid_session_setting_key(key) {
+        Ok((&input[end..], key))
+    } else {
+        Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Tag,
+        )))
+    }
+}
+
+fn is_valid_session_setting_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.split('.').all(|part| {
+            let mut chars = part.chars();
+            matches!(chars.next(), Some(ch) if ch.is_ascii_alphabetic() || ch == '_')
+                && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        })
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 {
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if (first == b'\'' && last == b'\'') || (first == b'"' && last == b'"') {
+            return &s[1..s.len() - 1];
+        }
+    }
+    s
+}

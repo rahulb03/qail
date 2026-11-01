@@ -525,3 +525,135 @@ fn validate_qail_limits(cmd: &Qail, depth: usize, state: &mut AstLimitState) -> 
     }
     if let Some(aliases) = &cmd.returning_aliases {
         for alias in [&aliases.before, &aliases.after].into_iter().flatten() {
+            ensure_str("qail.returning_aliases", alias)?;
+        }
+    }
+
+    ensure_len(
+        "qail.conflict_update_scope",
+        cmd.conflict_update_scope.len(),
+        MAX_AST_COLLECTION_LEN,
+    )?;
+    for condition in &cmd.conflict_update_scope {
+        validate_condition_limits(condition, depth + 1, state)?;
+    }
+
+    if let Some(on_conflict) = &cmd.on_conflict {
+        ensure_len(
+            "qail.on_conflict.columns",
+            on_conflict.columns.len(),
+            MAX_AST_COLLECTION_LEN,
+        )?;
+        for col in &on_conflict.columns {
+            ensure_str("qail.on_conflict.column", col)?;
+        }
+        if let Some(constraint) = &on_conflict.constraint {
+            ensure_str("qail.on_conflict.constraint", constraint)?;
+        }
+        if let Some(assignments) = on_conflict.action.update_assignments() {
+            ensure_len(
+                "qail.on_conflict.assignments",
+                assignments.len(),
+                MAX_AST_COLLECTION_LEN,
+            )?;
+            for (col, expr) in assignments {
+                ensure_str("qail.on_conflict.assignment.column", col)?;
+                validate_expr_limits(expr, depth + 1, state)?;
+            }
+        }
+        ensure_len(
+            "qail.on_conflict.where_conditions",
+            on_conflict.where_conditions.len(),
+            MAX_AST_COLLECTION_LEN,
+        )?;
+        for cond in &on_conflict.where_conditions {
+            validate_condition_limits(cond, depth + 1, state)?;
+        }
+    }
+
+    if let Some(merge) = &cmd.merge {
+        if let Some(alias) = &merge.target_alias {
+            ensure_str("qail.merge.target_alias", alias)?;
+        }
+        match &merge.source {
+            crate::ast::MergeSource::Table { name, alias, .. } => {
+                ensure_str("qail.merge.source.table", name)?;
+                if let Some(alias) = alias {
+                    ensure_str("qail.merge.source.alias", alias)?;
+                }
+            }
+            crate::ast::MergeSource::Query { query, alias } => {
+                validate_qail_limits(query, depth + 1, state)?;
+                if let Some(alias) = alias {
+                    ensure_str("qail.merge.source.alias", alias)?;
+                }
+            }
+        }
+        ensure_len("qail.merge.on", merge.on.len(), MAX_AST_COLLECTION_LEN)?;
+        for condition in &merge.on {
+            validate_condition_limits(condition, depth + 1, state)?;
+        }
+        ensure_len(
+            "qail.merge.clauses",
+            merge.clauses.len(),
+            MAX_AST_COLLECTION_LEN,
+        )?;
+        for clause in &merge.clauses {
+            ensure_len(
+                "qail.merge.clause.condition",
+                clause.condition.len(),
+                MAX_AST_COLLECTION_LEN,
+            )?;
+            for condition in &clause.condition {
+                validate_condition_limits(condition, depth + 1, state)?;
+            }
+            match &clause.action {
+                crate::ast::MergeAction::Update { assignments } => {
+                    ensure_len(
+                        "qail.merge.update.assignments",
+                        assignments.len(),
+                        MAX_AST_COLLECTION_LEN,
+                    )?;
+                    for (col, expr) in assignments {
+                        ensure_str("qail.merge.update.column", col)?;
+                        validate_expr_limits(expr, depth + 1, state)?;
+                    }
+                }
+                crate::ast::MergeAction::Insert {
+                    columns, values, ..
+                } => {
+                    ensure_len(
+                        "qail.merge.insert.columns",
+                        columns.len(),
+                        MAX_AST_COLLECTION_LEN,
+                    )?;
+                    for col in columns {
+                        ensure_str("qail.merge.insert.column", col)?;
+                    }
+                    ensure_len(
+                        "qail.merge.insert.values",
+                        values.len(),
+                        MAX_AST_COLLECTION_LEN,
+                    )?;
+                    for expr in values {
+                        validate_expr_limits(expr, depth + 1, state)?;
+                    }
+                }
+                crate::ast::MergeAction::Delete | crate::ast::MergeAction::DoNothing => {}
+            }
+        }
+    }
+
+    if let Some(source_query) = &cmd.source_query {
+        validate_qail_limits(source_query, depth + 1, state)?;
+    }
+
+    if let Some(channel) = &cmd.channel {
+        ensure_str("qail.channel", channel)?;
+    }
+    if let Some(payload) = &cmd.payload {
+        ensure_str("qail.payload", payload)?;
+    }
+    if let Some(savepoint_name) = &cmd.savepoint_name {
+        ensure_str("qail.savepoint_name", savepoint_name)?;
+    }

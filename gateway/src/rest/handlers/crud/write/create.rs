@@ -450,3 +450,116 @@ pub(crate) async fn create_handler(
 
         if is_batch {
             return Ok((
+                StatusCode::CREATED,
+                Json(
+                    json!({ "data": all_results, "count": all_results.len(), "branch": branch_name }),
+                ),
+            ));
+        } else {
+            let data = all_results
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| json!({"created": true}));
+            return Ok((
+                StatusCode::CREATED,
+                Json(json!({ "data": data, "branch": branch_name })),
+            ));
+        }
+    }
+
+    // Resolve PK column for Prefer: resolution=merge-duplicates
+    let prefer_conflict_col = resolve_prefer_conflict_column(
+        prefer.wants_upsert(),
+        prefer.wants_ignore_duplicates(),
+        explicit_conflict_cols.is_some(),
+        table.primary_key.as_deref(),
+    )?;
+
+    let mut all_results: Vec<Value> = Vec::with_capacity(normalized_objects.len());
+    let enforce_tenant_column = tenant_scope.is_some();
+    let tenant_column = tenant_scope_column.as_deref().unwrap_or("");
+    let has_create_triggers = !state
+        .event_engine
+        .triggers_for(&table_name, &OperationType::Create)
+        .is_empty();
+    let has_update_triggers = !state
+        .event_engine
+        .triggers_for(&table_name, &OperationType::Update)
+        .is_empty();
+    let response_requested_returning = prefer.return_mode.as_deref() == Some("representation")
+        || mutation_params.returning.is_some();
+    let mut classified_upsert_events: Vec<(OperationType, Option<Value>, Option<Value>)> =
+        Vec::new();
+    let mut ignored_conflict_noops = 0usize;
+
+    for obj in &normalized_objects {
+        let mut cmd = qail_core::ast::Qail::add(&table_name);
+        let mut conflict_update_cols: Option<Vec<String>> = None;
+
+        for (key, value) in obj {
+            let qail_val = json_to_qail_value(value);
+            cmd = cmd.set_value(key, qail_val);
+        }
+
+        // Upsert support: explicit on_conflict param takes precedence
+        if let Some(conflict_cols) = explicit_conflict_cols.as_ref() {
+            let conflict_col_refs: Vec<&str> = conflict_cols.iter().map(String::as_str).collect();
+
+            match on_conflict_action {
+                OnConflictActionParam::Nothing => {
+                    cmd = cmd.on_conflict_nothing(&conflict_col_refs);
+                }
+                OnConflictActionParam::Update => {
+                    // Default: update all provided columns on conflict
+                    // SECURITY: Filter update keys through identifier guard.
+                    conflict_update_cols = Some(conflict_cols.clone());
+                    let updates = upsert_update_assignments(
+                        obj,
+                        &conflict_col_refs,
+                        enforce_tenant_column,
+                        tenant_column,
+                    );
+                    cmd = apply_on_conflict_update_or_noop(
+                        cmd,
+                        &conflict_col_refs,
+                        &updates,
+                        UpsertConflictMode::ExplicitUpdate,
+                    )?;
+                }
+            }
+        } else if prefer.wants_ignore_duplicates() {
+            // Prefer: resolution=ignore-duplicates → DO NOTHING on PK
+            if let Some(ref pk_col) = prefer_conflict_col {
+                let cols: Vec<&str> = vec![pk_col.as_str()];
+                cmd = cmd.on_conflict_nothing(&cols);
+            }
+        } else if let Some(ref pk_col) = prefer_conflict_col {
+            // Prefer: resolution=merge-duplicates → DO UPDATE on all cols
+            let conflict_cols: Vec<&str> = vec![pk_col.as_str()];
+            conflict_update_cols = Some(vec![pk_col.clone()]);
+            // SECURITY: Filter update keys through identifier guard.
+            let updates = upsert_update_assignments(
+                obj,
+                &conflict_cols,
+                enforce_tenant_column,
+                tenant_column,
+            );
+            cmd = apply_on_conflict_update_or_noop(
+                cmd,
+                &conflict_cols,
+                &updates,
+                UpsertConflictMode::ImplicitMerge,
+            )?;
+        }
+        cmd = guard_upsert_conflict_update_tenant(
+            cmd,
+            tenant_scope
+                .as_ref()
+                .map(|(column, tenant_id)| (column.as_str(), tenant_id.as_str())),
+        );
+
+        // Returning clause: Prefer return=representation and webhook triggers
+        // need the created row even when the HTTP caller did not ask for it.
+        let classify_upsert_event =
+            conflict_update_cols.is_some() && (has_create_triggers || has_update_triggers);
+        if mutation_needs_full_returning(

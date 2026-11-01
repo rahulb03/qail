@@ -911,3 +911,118 @@ url = "postgres://localhost/test"
 [project]
 name = "fulltest"
 mode = "hybrid"
+schema = "schema.qail"
+migrations_dir = "deltas"
+schema_strict_manifest = true
+
+[postgres]
+url = "postgres://localhost/test"
+max_connections = 25
+min_connections = 5
+idle_timeout_secs = 300
+io_uring = true
+
+[postgres.rls]
+default_role = "app_user"
+super_admin_role = "super_admin"
+
+[qdrant]
+url = "http://qdrant:6333"
+grpc = "qdrant:6334"
+max_connections = 15
+
+[gateway]
+bind = "0.0.0.0:9090"
+cors = false
+policy = "policies.yaml"
+
+[access]
+path = "access-policy.toml"
+
+[gateway.cache]
+enabled = true
+max_entries = 5000
+ttl_secs = 120
+
+[[sync]]
+source_table = "products"
+target_collection = "products_search"
+trigger_column = "description"
+embedding_model = "candle:bert-base"
+"#;
+        let config = QailConfig::from_toml_str(toml_str).unwrap();
+        assert_eq!(config.project.name, "fulltest");
+        assert_eq!(config.project.schema_strict_manifest, Some(true));
+        assert_eq!(config.postgres.max_connections, 25);
+        assert_eq!(config.postgres.min_connections, 5);
+        assert!(config.postgres.io_uring);
+
+        let rls = config.postgres.rls.unwrap();
+        assert_eq!(rls.default_role.unwrap(), "app_user");
+
+        let qdrant = config.qdrant.unwrap();
+        assert_eq!(qdrant.max_connections, 15);
+
+        let gw = config.gateway.unwrap();
+        assert_eq!(gw.bind, "0.0.0.0:9090");
+        assert!(!gw.cors);
+        assert_eq!(
+            config
+                .access
+                .as_ref()
+                .and_then(|access| access.path.as_deref()),
+            Some("access-policy.toml")
+        );
+
+        let cache = gw.cache.unwrap();
+        assert_eq!(cache.max_entries, 5000);
+
+        assert_eq!(config.sync.len(), 1);
+        assert_eq!(config.sync[0].source_table, "products");
+    }
+
+    #[test]
+    fn test_backward_compat_existing_toml() {
+        // Existing qail.toml format must still parse
+        let toml_str = r#"
+[project]
+name = "legacy"
+mode = "postgres"
+
+[postgres]
+url = "postgres://localhost/legacy"
+"#;
+        let config = QailConfig::from_toml_str(toml_str).unwrap();
+        assert_eq!(config.project.name, "legacy");
+        assert_eq!(config.postgres.url, "postgres://localhost/legacy");
+        // All new fields should have defaults
+        assert_eq!(config.postgres.max_connections, 10);
+        assert!(!config.postgres.io_uring);
+        assert!(config.postgres.rls.is_none());
+        assert!(config.qdrant.is_none());
+        assert!(config.gateway.is_none());
+        assert!(config.access.is_none());
+    }
+
+    #[test]
+    fn test_parse_disabled_access_policy_without_path() {
+        let toml_str = r#"
+[access]
+enabled = false
+"#;
+        let config = QailConfig::from_toml_str(toml_str).unwrap();
+        let access = config.access.unwrap();
+        assert!(!access.enabled);
+        assert!(access.path.is_none());
+    }
+
+    #[test]
+    fn test_parse_enabled_access_policy_requires_path() {
+        let toml_str = r#"
+[access]
+enabled = true
+"#;
+        let result = QailConfig::from_toml_str(toml_str);
+        assert!(matches!(result, Err(ConfigError::Invalid(_))));
+    }
+}

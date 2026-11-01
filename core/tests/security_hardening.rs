@@ -968,3 +968,142 @@ fn insert_conflict_assignment_escapes_collation_fragment() {
 #[test]
 fn update_set_rejects_non_named_column_expression() {
     let cmd = Qail {
+        action: Action::Set,
+        table: "users".to_string(),
+        cages: vec![payload_cage(vec![Condition {
+            left: Expr::FieldAccess {
+                expr: Box::new(Expr::Named("profile".to_string())),
+                field: "field; DROP TABLE users; --".to_string(),
+                alias: None,
+            },
+            op: Operator::Eq,
+            value: Value::String("Ada".to_string()),
+            is_array_unnest: false,
+        }])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.starts_with(
+            "/* ERROR: update.payload.column must be a column with optional \
+             [integer or column] subscripts and .field selections */"
+        ),
+        "non-column UPDATE target must fail closed: {}",
+        sql
+    );
+    assert!(
+        !sql.contains(").field; DROP"),
+        "non-column UPDATE target leaked raw expression: {}",
+        sql
+    );
+}
+
+#[test]
+fn update_returning_rejects_unsafe_cast_target() {
+    let cmd = Qail {
+        action: Action::Set,
+        table: "users".to_string(),
+        cages: vec![payload_cage(vec![cond(
+            "name",
+            Operator::Eq,
+            Value::String("Ada".to_string()),
+        )])],
+        returning: Some(vec![Expr::Cast {
+            expr: Box::new(Expr::Named("name".to_string())),
+            target_type: "text; DROP TABLE users; --".to_string(),
+            alias: None,
+        }]),
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("/* ERROR: Invalid cast target type */"),
+        "unsafe UPDATE RETURNING cast target must fail closed: {}",
+        sql
+    );
+    assert!(
+        !sql.contains("DROP TABLE"),
+        "unsafe UPDATE RETURNING cast target leaked into SQL: {}",
+        sql
+    );
+}
+
+#[test]
+fn select_function_name_rejects_raw_sql_fragment() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        columns: vec![Expr::FunctionCall {
+            name: "lower); DROP TABLE users; --".to_string(),
+            args: vec![Expr::Named("name".to_string())],
+            alias: None,
+        }],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("/* ERROR: Invalid function name */"),
+        "unsafe SELECT function name must fail closed: {}",
+        sql
+    );
+    assert!(
+        !sql.contains("DROP TABLE"),
+        "unsafe SELECT function name leaked into SQL: {}",
+        sql
+    );
+}
+
+#[test]
+fn select_aliased_projection_escapes_alias_fragment() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        columns: vec![Expr::Aliased {
+            name: "name".to_string(),
+            alias: "display\"; DROP TABLE users; --".to_string(),
+        }],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("name AS \"display\"\"; DROP TABLE users; --\""),
+        "SELECT alias identifier was not escaped: {}",
+        sql
+    );
+    assert!(
+        !sql.contains("AS \"display\"; DROP"),
+        "SELECT alias identifier broke out of quotes: {}",
+        sql
+    );
+}
+
+#[test]
+fn select_aggregate_filter_uses_structured_condition_renderer() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        columns: vec![Expr::Aggregate {
+            col: "*".to_string(),
+            func: AggregateFunc::Count,
+            distinct: false,
+            filter: Some(vec![Condition {
+                left: Expr::FunctionCall {
+                    name: "lower); DROP TABLE users; --".to_string(),
+                    args: vec![Expr::Named("name".to_string())],
+                    alias: None,
+                },
+                op: Operator::Eq,
+                value: Value::String("ada".to_string()),
+                is_array_unnest: false,
+            }]),
+            alias: Some("total".to_string()),
+            args: vec![],
+            order_by: vec![],
+            within_group: vec![],
+        }],
+        ..Default::default()
+    };
