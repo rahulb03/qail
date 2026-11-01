@@ -800,3 +800,118 @@ pub fn validate_ast(cmd: &Qail) -> Result<(), SanitizeError> {
     // ── FROM / USING tables ──────────────────────────────────────────
     for t in &cmd.from_tables {
         check_table_ref("from_tables", t)?;
+    }
+    for t in &cmd.using_tables {
+        check_table_ref("using_tables", t)?;
+    }
+
+    // ── SET ops ──────────────────────────────────────────────────────
+    for (_, sub) in &cmd.set_ops {
+        validate_ast(sub)?;
+    }
+
+    // ── Source query (INSERT … SELECT) ───────────────────────────────
+    if let Some(ref sq) = cmd.source_query {
+        validate_ast(sq)?;
+    }
+
+    // ── HAVING ───────────────────────────────────────────────────────
+    for cond in &cmd.having {
+        check_expr("having", &cond.left)?;
+        check_value("having", &cond.value)?;
+    }
+
+    // ── Channel (LISTEN/NOTIFY) ──────────────────────────────────────
+    match cmd.action {
+        Action::AlterAddConstraint | Action::AlterDropConstraint => {
+            let Some(ref name) = cmd.channel else {
+                return Err(SanitizeError {
+                    field: "channel".to_string(),
+                    value: String::new(),
+                    reason: "constraint actions require a constraint name".to_string(),
+                });
+            };
+            check_ident("channel", name)?;
+
+            if matches!(cmd.action, Action::AlterAddConstraint) {
+                let Some(ref expr) = cmd.payload else {
+                    return Err(SanitizeError {
+                        field: "payload".to_string(),
+                        value: String::new(),
+                        reason: "add constraint requires a check expression".to_string(),
+                    });
+                };
+                check_sql_expr_fragment("payload", expr)?;
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(ref ch) = cmd.channel {
+        check_ident("channel", ch)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{Operator, Qail};
+
+    #[test]
+    fn valid_simple_query_passes() {
+        let cmd = Qail::get("users").columns(["id", "name"]);
+        assert!(validate_ast(&cmd).is_ok());
+    }
+
+    #[test]
+    fn pending_conflict_scope_is_sanitized() {
+        for condition in [
+            crate::ast::builders::eq("bad;identifier", "tenant-a"),
+            crate::ast::builders::eq("rows.tenant_id", Value::Column("bad;column".into())),
+        ] {
+            let mut cmd = Qail::add("rows").set_value("id", 1);
+            cmd.conflict_update_scope.push(condition);
+            assert!(validate_ast(&cmd).is_err());
+        }
+    }
+
+    #[test]
+    fn sql_injection_in_table_rejected() {
+        let cmd = Qail::get("users; DROP TABLE users; --");
+        let err = validate_ast(&cmd).unwrap_err();
+        assert_eq!(err.field, "table");
+    }
+
+    #[test]
+    fn call_action_rejected() {
+        let cmd = Qail {
+            action: Action::Call,
+            table: "my_proc()".to_string(),
+            ..Default::default()
+        };
+        let err = validate_ast(&cmd).unwrap_err();
+        assert_eq!(err.field, "action");
+    }
+
+    #[test]
+    fn do_action_rejected() {
+        let cmd = Qail {
+            action: Action::Do,
+            table: "plpgsql".to_string(),
+            ..Default::default()
+        };
+        let err = validate_ast(&cmd).unwrap_err();
+        assert_eq!(err.field, "action");
+    }
+
+    #[test]
+    fn valid_qualified_name_passes() {
+        let cmd = Qail::get("public.users").columns(["users.id", "users.name"]);
+        assert!(validate_ast(&cmd).is_ok());
+    }
+
+    #[test]
+    fn valid_long_qualified_identifier_parts_pass() {
+        let schema = "s".repeat(MAX_IDENT_LEN);

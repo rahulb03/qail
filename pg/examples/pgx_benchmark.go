@@ -1144,3 +1144,118 @@ func runLatencyMode(spec modeWorkload, stmtMode statementMode) (latencyResult, e
 		if stats.completed != 1 {
 			return latencyResult{}, fmt.Errorf("latency sample completed %d queries, expected 1", stats.completed)
 		}
+		total += elapsed
+		samples = append(samples, elapsed)
+	}
+
+	sort.Slice(samples, func(i, j int) bool {
+		return samples[i] < samples[j]
+	})
+	p50 := samples[len(samples)/2]
+	p95Idx := int(float64(len(samples))*0.95 + 0.999999999)
+	if p95Idx < 1 {
+		p95Idx = 1
+	}
+	if p95Idx > len(samples) {
+		p95Idx = len(samples)
+	}
+	p99Idx := int(float64(len(samples))*0.99 + 0.999999999)
+	if p99Idx < 1 {
+		p99Idx = 1
+	}
+	if p99Idx > len(samples) {
+		p99Idx = len(samples)
+	}
+
+	return latencyResult{
+		avgMs: total.Seconds() * 1000.0 / float64(len(samples)),
+		p50Ms: p50.Seconds() * 1000.0,
+		p95Ms: samples[p95Idx-1].Seconds() * 1000.0,
+		p99Ms: samples[p99Idx-1].Seconds() * 1000.0,
+	}, nil
+}
+
+func buildLiteralWorkload() ([]preparedCall, map[string]string, []string) {
+	templates := map[string]string{}
+	ordered := make([]string, 0, 10)
+	calls := make([]preparedCall, 0, pointBatchSize)
+
+	for i := 1; i <= pointBatchSize; i++ {
+		limit := (i % 10) + 1
+		name := fmt.Sprintf("lit_%d", limit)
+		if _, ok := templates[name]; !ok {
+			templates[name] = fmt.Sprintf("SELECT id, name FROM harbors LIMIT %d", limit)
+			ordered = append(ordered, name)
+		}
+		calls = append(calls, preparedCall{stmt: name, params: nil})
+	}
+
+	return calls, templates, ordered
+}
+
+func buildParameterizedWorkload() ([]preparedCall, map[string]string, []string) {
+	templates := map[string]string{
+		"param_id": "SELECT id, name FROM harbors WHERE id = $1",
+	}
+	ordered := []string{"param_id"}
+	calls := make([]preparedCall, 0, pointBatchSize)
+
+	for i := 1; i <= pointBatchSize; i++ {
+		id := (i % 10_000) + 1
+		calls = append(calls, preparedCall{
+			stmt:   "param_id",
+			params: [][]byte{[]byte(strconv.Itoa(id))},
+		})
+	}
+
+	return calls, templates, ordered
+}
+
+func workloadFromName(name string) ([]preparedCall, map[string]string, []string, string, error) {
+	switch name {
+	case "literal":
+		calls, templates, ordered := buildLiteralWorkload()
+		return calls, templates, ordered, "Workload A: template-cached literal LIMIT (0 bind params)", nil
+	case "param", "parameterized":
+		calls, templates, ordered := buildParameterizedWorkload()
+		return calls, templates, ordered, "Workload B: template-cached parameterized filter (1 bind param)", nil
+	default:
+		return nil, nil, nil, "", fmt.Errorf("unknown workload %q (expected literal or param)", name)
+	}
+}
+
+func runStrict(name string, calls []preparedCall, templates map[string]string, orderedNames []string) (float64, float64, error) {
+	orders := []bool{true, false, false, true}
+	runs := make([]float64, 0, len(orders))
+
+	fmt.Printf("  %s\n", name)
+	for round := range orders {
+		qps, err := runPreparedPipelineBenchmark(calls, templates, orderedNames)
+		if err != nil {
+			return 0, 0, fmt.Errorf("round %d failed: %w", round+1, err)
+		}
+		runs = append(runs, qps)
+		fmt.Printf("    Round %d: %8.0f q/s\n", round+1, qps)
+	}
+
+	return median(runs), percentile(runs, 0.95), nil
+}
+
+func printModeResult(label string, result benchmarkResult, plain bool, mode resultMode) {
+	if plain {
+		fmt.Printf("%.3f\n", result.qps)
+		return
+	}
+
+	fmt.Printf("%s: %.0f q/s", label, result.qps)
+	if result.hasRows {
+		fmt.Printf(" | %.0f rows/s", result.rowsPerSec)
+	}
+	if result.hasMiB {
+		fmt.Printf(" | %.2f MiB/s", result.mibPerSec)
+	}
+	fmt.Printf(" | checksum=0x%x", result.checksum)
+	fmt.Println()
+}
+
+func mixHash(seed uint64, bytes []byte) uint64 {
