@@ -883,3 +883,181 @@ fn compile_rename_hint_strict(from: &str, to: &str) -> Result<Qail> {
             to
         );
     }
+    if from_col == to_col {
+        bail!(
+            "Strict AST migration compiler rejects no-op rename hint '{} -> {}'",
+            from,
+            to
+        );
+    }
+
+    if !is_valid_ident_path(from_table) || !is_valid_ident(from_col) || !is_valid_ident(to_col) {
+        bail!(
+            "Strict AST migration compiler rejects invalid rename identifier in hint '{} -> {}'",
+            from,
+            to
+        );
+    }
+
+    Ok(Qail {
+        action: Action::Mod,
+        table: from_table.to_string(),
+        columns: vec![Expr::Named(format!("{from_col} -> {to_col}"))],
+        ..Default::default()
+    })
+}
+
+fn compile_drop_hint_strict(target: &str) -> Result<Qail> {
+    let target = target.trim();
+    if target.is_empty() {
+        bail!("Strict AST migration compiler got empty drop target");
+    }
+
+    if let Some(view_name) = target.strip_prefix("materialized view ").map(str::trim) {
+        let view_name = normalize_optional_if_exists_prefix(view_name);
+        if !is_valid_ident_path(&view_name) {
+            bail!(
+                "Strict AST migration compiler rejects invalid materialized view identifier in drop hint: '{}'",
+                target
+            );
+        }
+        return Ok(Qail {
+            action: Action::DropMaterializedView,
+            table: view_name,
+            ..Default::default()
+        });
+    }
+
+    if let Some(view_name) = target.strip_prefix("view ").map(str::trim) {
+        let view_name = normalize_optional_if_exists_prefix(view_name);
+        if !is_valid_ident_path(&view_name) {
+            bail!(
+                "Strict AST migration compiler rejects invalid view identifier in drop hint: '{}'",
+                target
+            );
+        }
+        return Ok(Qail {
+            action: Action::DropView,
+            table: view_name,
+            ..Default::default()
+        });
+    }
+
+    if let Some(ext_name) = target.strip_prefix("extension ").map(str::trim) {
+        let ext_name = normalize_optional_if_exists_prefix(ext_name);
+        if ext_name.is_empty() {
+            bail!(
+                "Strict AST migration compiler rejects empty extension identifier in drop hint: '{}'",
+                target
+            );
+        }
+        return Ok(Qail {
+            action: Action::DropExtension,
+            table: ext_name,
+            ..Default::default()
+        });
+    }
+
+    if let Some(seq_name) = target.strip_prefix("sequence ").map(str::trim) {
+        let seq_name = normalize_optional_if_exists_prefix(seq_name);
+        if !is_valid_ident_path(&seq_name) {
+            bail!(
+                "Strict AST migration compiler rejects invalid sequence identifier in drop hint: '{}'",
+                target
+            );
+        }
+        return Ok(Qail {
+            action: Action::DropSequence,
+            table: seq_name,
+            ..Default::default()
+        });
+    }
+
+    if let Some(enum_name) = target
+        .strip_prefix("enum ")
+        .or_else(|| target.strip_prefix("type "))
+        .map(str::trim)
+    {
+        let enum_name = normalize_optional_if_exists_prefix(enum_name);
+        if !is_valid_ident_path(&enum_name) {
+            bail!(
+                "Strict AST migration compiler rejects invalid enum/type identifier in drop hint: '{}'",
+                target
+            );
+        }
+        return Ok(Qail {
+            action: Action::DropEnum,
+            table: enum_name,
+            ..Default::default()
+        });
+    }
+
+    if let Some(function_target) = target.strip_prefix("function ").map(str::trim) {
+        let function_target = normalize_optional_if_exists_prefix(function_target);
+
+        if let Some((fn_name, _arg_sig)) = split_function_signature(&function_target) {
+            if !is_valid_ident_path(fn_name) || !is_valid_function_signature(&function_target) {
+                bail!(
+                    "Strict AST migration compiler rejects invalid function signature in drop hint: '{}'",
+                    target
+                );
+            }
+            return Ok(Qail {
+                action: Action::DropFunction,
+                table: fn_name.to_string(),
+                payload: Some(function_target),
+                ..Default::default()
+            });
+        }
+
+        if !is_valid_ident_path(&function_target) {
+            bail!(
+                "Strict AST migration compiler rejects invalid function identifier in drop hint: '{}'",
+                target
+            );
+        }
+        return Ok(Qail {
+            action: Action::DropFunction,
+            table: function_target,
+            ..Default::default()
+        });
+    }
+
+    if let Some(policy_target) = target.strip_prefix("policy ").map(str::trim) {
+        let policy_target = normalize_optional_if_exists_prefix(policy_target);
+        return compile_drop_policy_target(&policy_target, target);
+    }
+
+    if let Some(trigger_target) = target.strip_prefix("trigger ").map(str::trim) {
+        let trigger_target = normalize_optional_if_exists_prefix(trigger_target);
+        if !is_valid_ident_path(&trigger_target) || !trigger_target.contains('.') {
+            bail!(
+                "Strict AST migration compiler expects trigger drop hint as 'trigger <table>.<trigger>' (got '{}')",
+                target
+            );
+        }
+        return Ok(Qail {
+            action: Action::DropTrigger,
+            table: trigger_target,
+            ..Default::default()
+        });
+    }
+
+    if let Some(index_name) = target.strip_prefix("index ").map(str::trim) {
+        let index_name = normalize_optional_if_exists_prefix(index_name);
+        if !is_valid_ident_path(&index_name) {
+            bail!(
+                "Strict AST migration compiler rejects invalid index identifier in drop hint: '{}'",
+                target
+            );
+        }
+        return Ok(Qail {
+            action: Action::DropIndex,
+            // qail-pg AST encoder emits "DROP INDEX IF EXISTS ..." already.
+            // Keep only the raw index identifier here to avoid "IF EXISTS IF EXISTS ...".
+            table: index_name,
+            ..Default::default()
+        });
+    }
+
+    if let Some(table_name) = target.strip_prefix("table ").map(str::trim) {

@@ -1167,3 +1167,120 @@ fn extract_text_query_at_line(content: &str, line: usize) -> Option<EmbeddedQuer
                 start_line: start,
                 start_column: start_col.saturating_sub(1),
                 end_line: end,
+                end_column: end_col.saturating_sub(1),
+            });
+        }
+    }
+
+    None
+}
+
+fn extract_text_query_at_position(content: &str, position: Position) -> Option<EmbeddedQuery> {
+    for literal in extract_text_literals(content) {
+        let Some((kind, query_text, start_line, start_col, end_line, end_col)) =
+            literal_query_span(content, &literal)
+        else {
+            continue;
+        };
+
+        let query = EmbeddedQuery {
+            kind,
+            text: query_text.to_string(),
+            start_line: start_line.saturating_sub(1),
+            start_column: start_col.saturating_sub(1),
+            end_line: end_line.saturating_sub(1),
+            end_column: end_col.saturating_sub(1),
+        };
+
+        if embedded_query_contains_position(&query, position) {
+            return Some(query);
+        }
+    }
+
+    if let Some((kind, query_text, start_line, start_col, end_line, end_col)) =
+        full_document_query_span(content)
+    {
+        let query = EmbeddedQuery {
+            kind,
+            text: query_text.to_string(),
+            start_line: start_line.saturating_sub(1),
+            start_column: start_col.saturating_sub(1),
+            end_line: end_line.saturating_sub(1),
+            end_column: end_col.saturating_sub(1),
+        };
+
+        if embedded_query_contains_position(&query, position) {
+            return Some(query);
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+fn is_line_in_literal(literal: &TextLiteral, zero_based_line: usize) -> bool {
+    let line = zero_based_line + 1;
+    (literal.start_line..=literal.end_line).contains(&line)
+}
+
+pub(crate) fn embedded_query_contains_position(query: &EmbeddedQuery, position: Position) -> bool {
+    let line = position.line as usize;
+    let character = position.character as usize;
+
+    if line < query.start_line || line > query.end_line {
+        return false;
+    }
+
+    if query.start_line == query.end_line {
+        return character >= query.start_column && character <= query.end_column;
+    }
+
+    if line == query.start_line {
+        return character >= query.start_column;
+    }
+    if line == query.end_line {
+        return character <= query.end_column;
+    }
+
+    true
+}
+
+fn literal_byte_offset_to_line_col(literal: &TextLiteral, offset: usize) -> (usize, usize) {
+    let capped = offset.min(literal.text.len());
+    let mut rel_line = 0usize;
+    let mut rel_col_bytes = 0usize;
+
+    for b in literal.text.as_bytes().iter().take(capped) {
+        if *b == b'\n' {
+            rel_line += 1;
+            rel_col_bytes = 0;
+        } else {
+            rel_col_bytes += 1;
+        }
+    }
+
+    let line = literal.start_line + rel_line;
+    let column = if rel_line == 0 {
+        literal.start_column + rel_col_bytes
+    } else {
+        rel_col_bytes + 1
+    };
+
+    (line, column)
+}
+
+fn literal_query_span<'a>(
+    content: &str,
+    literal: &'a TextLiteral,
+) -> Option<(EmbeddedQueryKind, &'a str, usize, usize, usize, usize)> {
+    let (start, end) = trim_query_bounds(&literal.text)?;
+    let query_text = literal.text.get(start..end)?;
+    let kind = if looks_like_qail_query(query_text) {
+        EmbeddedQueryKind::Qail
+    } else if looks_like_sql_query(query_text) {
+        EmbeddedQueryKind::Sql
+    } else {
+        return None;
+    };
+
+    let (start_line, start_col_byte) = literal_byte_offset_to_line_col(literal, start);

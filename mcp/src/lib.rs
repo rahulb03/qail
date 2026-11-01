@@ -661,3 +661,136 @@ fn schema_summary_tool(args: &Value) -> Value {
 
 fn builder_cookbook_tool(args: &Value) -> Value {
     let topic = args.get("topic").and_then(Value::as_str).unwrap_or("all");
+    let text = cookbook(topic);
+    if text.is_empty() {
+        return tool_error(format!("Unknown cookbook topic: {topic}"));
+    }
+
+    tool_text(text)
+}
+
+fn handle_resource_read(params: &Value) -> Result<Value, McpError> {
+    let uri = required_str(params, "uri")?;
+    let Some(text) = resource_text(uri) else {
+        return Err(McpError::invalid_params(format!("Unknown resource: {uri}")));
+    };
+
+    Ok(json!({
+        "contents": [
+            {
+                "uri": uri,
+                "mimeType": "text/markdown",
+                "text": text
+            }
+        ]
+    }))
+}
+
+fn handle_prompt_get(params: &Value) -> Result<Value, McpError> {
+    let name = required_str(params, "name")?;
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let result = match name {
+        "learn_qail_ast" => json!({
+            "description": "Teach the QAIL AST Kernel to an LLM.",
+            "messages": [
+                prompt_user("Read qail://guide/ast-kernel and qail://guide/query-syntax. Then explain the QAIL AST path, the builder API, and when to call qail_parse_query versus qail_builder_cookbook.")
+            ]
+        }),
+        "explain_qail_query" => {
+            let query = required_str(&args, "query")?;
+            json!({
+                "description": "Explain a QAIL query.",
+                "messages": [
+                    prompt_user(&format!("Call qail_explain_query with this query, then explain the AST and SQL in plain language:\n\n{query}"))
+                ]
+            })
+        }
+        "write_qail_builder" => {
+            let goal = required_str(&args, "goal")?;
+            json!({
+                "description": "Write Rust QAIL builder code.",
+                "messages": [
+                    prompt_user(&format!("Use qail_builder_cookbook for relevant examples, then write Rust using qail_core::prelude::* for this goal:\n\n{goal}\n\nPrefer Qail::get/add/set/del builders and avoid app-side SQL string assembly."))
+                ]
+            })
+        }
+        other => return Err(McpError::invalid_params(format!("Unknown prompt: {other}"))),
+    };
+
+    Ok(result)
+}
+
+fn prompt_user(text: &str) -> Value {
+    json!({
+        "role": "user",
+        "content": {
+            "type": "text",
+            "text": text
+        }
+    })
+}
+
+fn resource_text(uri: &str) -> Option<&'static str> {
+    match uri {
+        "qail://guide/ast-kernel" => Some(AST_KERNEL_GUIDE),
+        "qail://guide/query-syntax" => Some(QUERY_SYNTAX_GUIDE),
+        "qail://guide/schema" => Some(SCHEMA_GUIDE),
+        "qail://guide/llm-usage" => Some(LLM_USAGE_GUIDE),
+        _ => None,
+    }
+}
+
+fn required_str<'a>(value: &'a Value, key: &str) -> Result<&'a str, McpError> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| McpError::invalid_params(format!("Missing required string: {key}")))
+}
+
+fn optional_bool(value: &Value, key: &str, default: bool) -> bool {
+    value.get(key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn dialect_arg(args: &Value) -> Result<Dialect, String> {
+    let dialect = args
+        .get("dialect")
+        .and_then(Value::as_str)
+        .unwrap_or("postgres")
+        .to_ascii_lowercase();
+
+    match dialect.as_str() {
+        "postgres" | "postgresql" => Ok(Dialect::Postgres),
+        other => Err(format!(
+            "Unsupported dialect: {other} (PostgreSQL is the only SQL target since 2.0)"
+        )),
+    }
+}
+
+fn dialect_name(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Postgres => "postgres",
+    }
+}
+
+fn parameterized_json(cmd: &Qail, dialect: Dialect) -> Value {
+    let result = cmd.to_sql_parameterized_with_dialect(dialect);
+    json!({
+        "sql": result.sql,
+        "params": result.params,
+        "namedParams": result.named_params
+    })
+}
+
+fn tool_structured(structured: Value) -> Value {
+    let text = serde_json::to_string_pretty(&structured)
+        .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialization failed\"}".to_string());
+
+    json!({
+        "content": [
+            {
+                "type": "text",
