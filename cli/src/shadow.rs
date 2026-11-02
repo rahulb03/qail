@@ -1168,3 +1168,237 @@ pub async fn introspect_schema(driver: &mut PgDriver) -> Result<Schema> {
         introspect_unique_constraints(driver, &temporal.key_names, &nulls_not_distinct_indexes)
             .await?;
     let primary_key_columns = introspect_primary_key_columns(driver, &temporal.key_names).await?;
+
+    // 2. For each table, query columns
+    for table_name in &table_names {
+        let cols_cmd = Qail::get("information_schema.columns")
+            .columns([
+                "column_name",
+                "data_type",
+                "is_nullable",
+                "column_default",
+                "is_identity",
+                "identity_generation",
+                "is_generated",
+                "generation_expression",
+                "udt_name",
+                "character_maximum_length",
+                "numeric_precision",
+                "numeric_scale",
+            ])
+            .filter("table_schema", Operator::Eq, "public")
+            .filter("table_name", Operator::Eq, table_name.clone());
+
+        let col_rows = driver
+            .fetch_all(&cols_cmd)
+            .await
+            .map_err(|e| anyhow!("Failed to query columns for {}: {}", table_name, e))?;
+
+        let mut columns = Vec::new();
+        for row in &col_rows {
+            let col_name = required_shadow_metadata_string(row, 0, "column_name")?;
+            let data_type_str = required_shadow_metadata_string(row, 1, "data_type")?;
+            let is_nullable = required_shadow_metadata_string(row, 2, "is_nullable")? == "YES";
+            let raw_default = row.get_string(3);
+            // is_identity: 'YES' for identity columns (GENERATED ALWAYS/BY DEFAULT AS IDENTITY)
+            let is_identity = row.get_string(4).map(|s| s == "YES").unwrap_or(false);
+            let identity_generation = row.get_string(5);
+            let is_generated = row.get_string(6);
+            let generation_expression = row.get_string(7);
+            let udt_name = row.get_string(8);
+            let char_max_len = row.get_string(9);
+            let numeric_precision = row.get_string(10);
+            let numeric_scale = row.get_string(11);
+
+            let catalog = column_catalog
+                .get(&(table_name.clone(), col_name.clone()))
+                .cloned()
+                .unwrap_or_default();
+            let has_serial_default = raw_default
+                .as_deref()
+                .and_then(crate::pull_catalog::nextval_sequence_name)
+                .and_then(|seq| plain_serial_sequences.get(&seq))
+                .is_some_and(|(table, column)| table == table_name && *column == col_name);
+            // Parse data type to ColumnType
+            let mapped_type = parse_column_type(
+                &data_type_str,
+                udt_name.as_deref(),
+                char_max_len.as_deref(),
+                numeric_precision.as_deref(),
+                numeric_scale.as_deref(),
+                has_serial_default,
+            );
+            let data_type = if catalog.formatted_type.is_empty() {
+                mapped_type
+            } else {
+                crate::pull_catalog::exact_column_type(mapped_type, &catalog.formatted_type).0
+            };
+            let generated = introspected_column_generation(
+                is_identity,
+                identity_generation.as_deref(),
+                is_generated.as_deref(),
+                generation_expression.as_deref(),
+                &catalog.attgenerated,
+            )
+            .map_err(|e| anyhow!("{}.{}: {}", table_name, col_name, e))?;
+
+            // Strip defaults for SERIAL and IDENTITY columns (auto-generated)
+            // nextval() for SERIAL, identity columns handle their own generation
+            let default = match &raw_default {
+                _ if has_serial_default => None,
+                _ if generated.is_some() => None, // Generated columns don't need explicit default
+                other => other.clone(),
+            };
+
+            let is_pk = primary_key_columns.contains(&(table_name.clone(), col_name.clone()));
+
+            let is_unique = single_unique_columns.contains(&(table_name.clone(), col_name.clone()));
+            let column_identity_options = if is_identity {
+                identity_options
+                    .get(&(table_name.clone(), col_name.clone()))
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            };
+
+            columns.push(Column {
+                name: col_name,
+                data_type,
+                nullable: is_nullable,
+                primary_key: is_pk,
+                unique: is_unique,
+                default,
+                foreign_key: None, // Will be filled below after FK query
+                check: None,
+                extra_checks: Vec::new(),
+                identity_options: column_identity_options,
+                generated,
+                collation: catalog.collation,
+            });
+        }
+
+        schema.tables.insert(
+            table_name.clone(),
+            Table {
+                name: table_name.clone(),
+                columns,
+                multi_column_fks: vec![],
+                exclusions: vec![],
+                enable_rls: false,
+                force_rls: false,
+                temporal_keys: temporal.keys.remove(table_name).unwrap_or_default(),
+                owner_column: None,
+            },
+        );
+    }
+
+    // 3. Query indexes
+    let idx_cmd = Qail::get("pg_indexes")
+        .columns(["indexname", "tablename", "indexdef"])
+        .filter("schemaname", Operator::Eq, "public");
+
+    let idx_rows = driver
+        .fetch_all(&idx_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query indexes: {}", e))?;
+
+    let idx_class_cmd = Qail::get("pg_catalog.pg_class")
+        .columns(["oid", "relname"])
+        .filter("relkind", Operator::Eq, "i")
+        .filter("relnamespace", Operator::Eq, public_namespace_oid.clone());
+    let idx_class_rows = driver
+        .fetch_all(&idx_class_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query index class metadata: {}", e))?;
+    let mut index_oid_to_name = std::collections::HashMap::new();
+    for row in idx_class_rows {
+        index_oid_to_name.insert(row.text(0), row.text(1));
+    }
+
+    let conidx_cmd = Qail::get("pg_catalog.pg_constraint")
+        .columns(["conindid", "contype"])
+        .filter("connamespace", Operator::Eq, public_namespace_oid.clone());
+    let conidx_rows = driver
+        .fetch_all(&conidx_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query constraint index metadata: {}", e))?;
+    let mut constraint_index_metadata = Vec::new();
+    for row in conidx_rows {
+        constraint_index_metadata.push((row.text(0), row.text(1)));
+    }
+    let constraint_index_names =
+        constraint_index_names_from_metadata(&index_oid_to_name, &constraint_index_metadata);
+
+    let unique_constraint_index_names: std::collections::HashSet<String> =
+        unique_constraint_indexes
+            .iter()
+            .map(|index| index.name.clone())
+            .collect();
+    schema.indexes.extend(unique_constraint_indexes);
+    let index_storage_params =
+        crate::pull_catalog::fetch_index_storage_params(driver, &public_namespace_oid).await?;
+
+    for row in &idx_rows {
+        let idx_name = required_shadow_metadata_string(row, 0, "indexname")?;
+        let table_name = required_shadow_metadata_string(row, 1, "tablename")?;
+        let indexdef = required_shadow_metadata_string(row, 2, "indexdef")?;
+
+        if !table_name_set.contains(&table_name) {
+            continue;
+        }
+
+        // Skip constraint-backed indexes; primary keys are represented by
+        // column flags, and unique constraints are represented by column flags
+        // or explicit composite unique indexes from introspect_unique_constraints.
+        if constraint_index_names.contains(&idx_name)
+            || unique_constraint_index_names.contains(&idx_name)
+        {
+            continue;
+        }
+
+        let mut index = index_from_pg_indexdef(idx_name, table_name, indexdef);
+        index.nulls_not_distinct = nulls_not_distinct_indexes.contains(&index.name);
+        index.storage_params = index_storage_params
+            .get(&index.name)
+            .cloned()
+            .unwrap_or_default();
+        schema.indexes.push(index);
+    }
+
+    // Same pg_constraint state pull reads, so a pulled file and the live
+    // schema compare equal instead of tripping the CHECK/FK change guards.
+    let constraint_catalog = fetch_constraint_catalog(
+        driver,
+        &public_namespace_oid,
+        version_num,
+        &table_name_set,
+        &attnum_columns,
+    )
+    .await?;
+
+    // 4. Query CHECK constraints. PostgreSQL stores CHECKs as table
+    // constraints; QAIL's schema format may render them inline on a column.
+    // Keep the live constraint expression and anchor it to a participating
+    // column only so state diff can compare table-level CHECK identity.
+    let check_catalog_cmd = Qail::get("pg_catalog.pg_constraint")
+        .table_alias("con")
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class src",
+            "src.oid",
+            "con.conrelid",
+        )
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_namespace ns",
+            "ns.oid",
+            "con.connamespace",
+        )
+        .columns_expr([
+            Expr::Named("con.conname".to_string()),
+            Expr::Named("src.relname".to_string()),
+            Expr::Named("con.conkey".to_string()),
+            Expr::FunctionCall {
+                name: "pg_catalog.pg_get_expr".to_string(),
+                args: vec![

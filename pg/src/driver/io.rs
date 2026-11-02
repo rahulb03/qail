@@ -1737,3 +1737,177 @@ mod tests {
         PgConnection {
             stream: PgStream::Unix(unix_stream),
             buffer: BytesMut::with_capacity(1024),
+            write_buf: BytesMut::with_capacity(1024),
+            sql_buf: BytesMut::with_capacity(256),
+            params_buf: Vec::new(),
+            prepared_statements: HashMap::new(),
+            stmt_cache: StatementCache::new(NonZeroUsize::new(2).expect("non-zero")),
+            column_info_cache: HashMap::new(),
+            process_id: 0,
+            cancel_key_bytes: Vec::new(),
+            requested_protocol_minor: PgConnection::default_protocol_minor(),
+            negotiated_protocol_minor: PgConnection::default_protocol_minor(),
+            notifications: VecDeque::new(),
+            replication_stream_active: false,
+            replication_mode_enabled: false,
+            last_replication_wal_end: None,
+            io_desynced: false,
+            pending_statement_closes: Vec::new(),
+            draining_statement_closes: false,
+        }
+    }
+
+    fn build_data_row_payload(columns: &[Option<&[u8]>]) -> Bytes {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(columns.len() as i16).to_be_bytes());
+        for column in columns {
+            match column {
+                Some(bytes) => {
+                    payload.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                    payload.extend_from_slice(bytes);
+                }
+                None => payload.extend_from_slice(&(-1i32).to_be_bytes()),
+            }
+        }
+        Bytes::from(payload)
+    }
+
+    fn push_data_row_frame(conn: &mut PgConnection, payload: &[u8]) {
+        let msg_len = payload.len() + 4;
+        conn.buffer.extend_from_slice(b"D");
+        conn.buffer
+            .extend_from_slice(&(msg_len as u32).to_be_bytes());
+        conn.buffer.extend_from_slice(payload);
+    }
+
+    fn push_one_column_datarow_without_column_length(conn: &mut PgConnection) {
+        push_data_row_frame(conn, &[0, 1]);
+    }
+
+    fn assert_protocol_error_contains(err: PgError, expected: &str) {
+        match err {
+            PgError::Protocol(msg) => assert!(
+                msg.contains(expected),
+                "expected protocol error containing {expected:?}, got {msg:?}"
+            ),
+            err => panic!("expected protocol error containing {expected:?}, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_first_four_columns_payload_zerocopy_reads_values() {
+        let payload = build_data_row_payload(&[Some(b"10"), None, Some(b"30"), Some(b"")]);
+        let mut columns = [None, None, None, None];
+
+        parse_first_four_columns_payload_zerocopy(payload, &mut columns).unwrap();
+
+        assert_eq!(columns[0].as_deref(), Some(&b"10"[..]));
+        assert_eq!(columns[1].as_deref(), None);
+        assert_eq!(columns[2].as_deref(), Some(&b"30"[..]));
+        assert_eq!(columns[3].as_deref(), Some(&b""[..]));
+    }
+
+    #[test]
+    fn parse_first_four_columns_payload_zerocopy_rejects_wrong_arity() {
+        let payload = build_data_row_payload(&[Some(b"1"), Some(b"2"), Some(b"3")]);
+        let mut columns = [None, None, None, None];
+
+        let err = parse_first_four_columns_payload_zerocopy(payload, &mut columns).unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("fast-path expects exactly 4 columns")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_data_zerocopy_rejects_datarow_length_4() {
+        let mut conn = test_conn();
+        conn.buffer.extend_from_slice(&[b'D', 0, 0, 0, 4]);
+
+        let err = conn.recv_data_zerocopy().await.unwrap_err();
+
+        assert!(err.to_string().contains("DataRow payload too short"));
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_data_zerocopy_rejects_datarow_length_5() {
+        let mut conn = test_conn();
+        conn.buffer.extend_from_slice(&[b'D', 0, 0, 0, 5, 0]);
+
+        let err = conn.recv_data_zerocopy().await.unwrap_err();
+
+        assert!(err.to_string().contains("DataRow payload too short"));
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_with_data_fast_desyncs_on_malformed_datarow() {
+        let mut conn = test_conn();
+        push_one_column_datarow_without_column_length(&mut conn);
+
+        let err = conn.recv_with_data_fast().await.unwrap_err();
+
+        assert_protocol_error_contains(err, "DataRow truncated");
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_fill_data_row_fast_desyncs_on_malformed_datarow() {
+        let mut conn = test_conn();
+        let mut row = Vec::new();
+        push_one_column_datarow_without_column_length(&mut conn);
+
+        let err = conn.recv_fill_data_row_fast(&mut row).await.unwrap_err();
+
+        assert_protocol_error_contains(err, "DataRow truncated");
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_fill_zerocopy_row_fast_desyncs_on_malformed_datarow() {
+        let mut conn = test_conn();
+        let mut row = PgBytesRow::default();
+        push_one_column_datarow_without_column_length(&mut conn);
+
+        let err = conn
+            .recv_fill_zerocopy_row_fast(&mut row)
+            .await
+            .unwrap_err();
+
+        assert_protocol_error_contains(err, "DataRow truncated");
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_fill_first_column_zerocopy_fast_desyncs_on_malformed_datarow() {
+        let mut conn = test_conn();
+        let mut first_column = None;
+        push_one_column_datarow_without_column_length(&mut conn);
+
+        let err = conn
+            .recv_fill_first_column_zerocopy_fast(&mut first_column)
+            .await
+            .unwrap_err();
+
+        assert_protocol_error_contains(err, "DataRow truncated");
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_fill_first_four_columns_zerocopy_fast_desyncs_on_malformed_datarow() {
+        let mut conn = test_conn();
+        let mut columns = [None, None, None, None];
+        push_one_column_datarow_without_column_length(&mut conn);
+
+        let err = conn
+            .recv_fill_first_four_columns_zerocopy_fast(&mut columns)
+            .await
