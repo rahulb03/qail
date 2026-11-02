@@ -798,3 +798,118 @@ fn apply_transform_op(expr: Expr, op: BackfillTransformOp) -> Expr {
         BackfillTransformOp::Initcap => "INITCAP",
     };
     Expr::FunctionCall {
+        name: func.to_string(),
+        args: vec![expr],
+        alias: None,
+    }
+}
+
+#[cfg(test)]
+mod pk_type_tests {
+    use super::{BackfillPkKind, classify_backfill_pk_type};
+
+    #[test]
+    fn classify_integer_pk_types() {
+        assert_eq!(
+            classify_backfill_pk_type("bigint").expect("bigint should be supported"),
+            BackfillPkKind::Integer
+        );
+        assert_eq!(
+            classify_backfill_pk_type("integer").expect("integer should be supported"),
+            BackfillPkKind::Integer
+        );
+        assert_eq!(
+            classify_backfill_pk_type("smallint").expect("smallint should be supported"),
+            BackfillPkKind::Integer
+        );
+    }
+
+    #[test]
+    fn classify_text_comparable_pk_types() {
+        assert_eq!(
+            classify_backfill_pk_type("uuid").expect("uuid should be supported"),
+            BackfillPkKind::TextComparable
+        );
+        assert_eq!(
+            classify_backfill_pk_type("character varying(255)")
+                .expect("varchar should be supported"),
+            BackfillPkKind::TextComparable
+        );
+        assert_eq!(
+            classify_backfill_pk_type("text").expect("text should be supported"),
+            BackfillPkKind::TextComparable
+        );
+    }
+
+    #[test]
+    fn reject_unsupported_pk_type() {
+        let err = classify_backfill_pk_type("jsonb").expect_err("jsonb PK should be rejected");
+        assert!(
+            err.to_string().contains("supports PK types"),
+            "error should explain supported PK types"
+        );
+    }
+}
+
+#[cfg(test)]
+mod runtime_backfill_tests {
+    use super::{BackfillSpec, BackfillTransform, BackfillTransformOp, run_chunked_backfill};
+    use qail_core::ast::{Action, Constraint, Expr, Qail};
+
+    fn test_suffix() -> String {
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{}_{}", std::process::id(), now_nanos)
+    }
+
+    #[tokio::test]
+    async fn chunked_backfill_supports_uuid_pk_runtime() {
+        let Some(url) = std::env::var("QAIL_TEST_DB_URL").ok() else {
+            eprintln!("Skipping UUID backfill runtime test (set QAIL_TEST_DB_URL)");
+            return;
+        };
+
+        let mut pg = qail_pg::PgDriver::connect_url(&url)
+            .await
+            .expect("connect QAIL_TEST_DB_URL");
+
+        let suffix = test_suffix();
+        let table = format!("bf_uuid_{}", suffix);
+        let migration_version = format!("bf_uuid_{}.backfill.up.qail", suffix);
+
+        let create_table = Qail {
+            action: Action::Make,
+            table: table.clone(),
+            columns: vec![
+                Expr::Def {
+                    name: "id".to_string(),
+                    data_type: "uuid".to_string(),
+                    constraints: vec![Constraint::PrimaryKey],
+                },
+                Expr::Def {
+                    name: "name".to_string(),
+                    data_type: "text".to_string(),
+                    constraints: vec![],
+                },
+                Expr::Def {
+                    name: "name_ci".to_string(),
+                    data_type: "text".to_string(),
+                    constraints: vec![Constraint::Nullable],
+                },
+            ],
+            ..Default::default()
+        };
+        pg.execute(&create_table).await.expect("create uuid table");
+
+        let rows = vec![
+            ("00000000-0000-0000-0000-000000000001", "  Alice  ", "alice"),
+            ("00000000-0000-0000-0000-000000000002", " Bob", "bob"),
+            ("00000000-0000-0000-0000-000000000003", "CAROL ", "carol"),
+        ];
+
+        for (id, name, _) in &rows {
+            let insert = Qail::add(table.as_str())
+                .set_value("id", *id)
+                .set_value("name", *name);
