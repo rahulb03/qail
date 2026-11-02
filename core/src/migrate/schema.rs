@@ -3925,3 +3925,396 @@ mod tests {
         let errors = schema
             .validate()
             .expect_err("CHECK references should fail validation");
+        assert!(
+            errors.iter().any(|err| {
+                err.contains("CHECK error")
+                    && err.contains("orders.status")
+                    && err.contains("orders.missing_status")
+            }),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_nested_check_on_missing_column() {
+        let mut schema = Schema::new();
+        schema.add_table(
+            Table::new("pricing_plans")
+                .column(Column::new("start_date", ColumnType::Date))
+                .column(
+                    Column::new("end_date", ColumnType::Date).check(CheckExpr::And(
+                        Box::new(CheckExpr::CompareColumns {
+                            left_column: "end_date".to_string(),
+                            op: CheckComparisonOp::GreaterOrEqual,
+                            right_column: "start_date".to_string(),
+                        }),
+                        Box::new(CheckExpr::CompareColumnToCoalesce {
+                            left_column: "end_date".to_string(),
+                            op: CheckComparisonOp::GreaterOrEqual,
+                            coalesce_column: "missing_fallback_date".to_string(),
+                            fallback: "1970-01-01".to_string(),
+                            fallback_cast: Some("date".to_string()),
+                        }),
+                    )),
+                ),
+        );
+
+        let errors = schema
+            .validate()
+            .expect_err("nested CHECK references should fail validation");
+        assert!(
+            errors
+                .iter()
+                .any(|err| err.contains("pricing_plans.missing_fallback_date")),
+            "{errors:?}"
+        );
+    }
+
+    fn validate_parsed(source: &str) -> Result<(), Vec<String>> {
+        crate::migrate::parse_qail(source)
+            .expect("schema parses")
+            .validate()
+    }
+
+    /// The shapes `qail pull` writes for a nullable enum, a boolean flag and a
+    /// zero count. `x IS NULL` is a raw operand of the `or`, and a literal is
+    /// the right side of a column comparison.
+    #[test]
+    fn test_validate_accepts_pulled_check_shapes() {
+        let source = "table lab {
+  id UUID primary_key
+  anonymized_at TIMESTAMPTZ
+  bookable_seats INT
+  lodging VARCHAR(10) check(lodging IS NULL or lodging in [aboard, resort, none]) check_name lab_lodging
+  is_active BOOLEAN check(anonymized_at IS NULL or is_active = false) check_name lab_inactive
+  closure_id UUID check(closure_id IS NULL or bookable_seats = 0) check_name lab_closed
+}
+";
+        validate_parsed(source).expect("every CHECK names real columns");
+    }
+
+    #[test]
+    fn test_validate_names_the_missing_column_inside_a_compound_check() {
+        let source = "table lab {
+  id UUID primary_key
+  lodging VARCHAR(10) check(missing_flag IS NULL or lodging in [aboard, none]) check_name lab_lodging
+  is_active BOOLEAN check(is_active = false or is_active = missing_flag_two) check_name lab_inactive
+}
+";
+        let errors = validate_parsed(source).expect_err("missing columns fail validation");
+        assert!(
+            errors.iter().any(|err| err.contains("'lab.missing_flag'")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|err| err.contains("'lab.missing_flag_two'")),
+            "{errors:?}"
+        );
+        assert_eq!(errors.len(), 2, "{errors:?}");
+    }
+
+    #[test]
+    fn test_check_expression_identifiers_skip_casts_functions_and_literals() {
+        assert_eq!(
+            check_expression_identifiers(
+                "(a)::text ~ '^x''y'::text or lower(btrim(b)) = c::character varying \
+                 or d::timestamp with time zone > now() or date '2020-01-01' < e \
+                 or \"F g\" IS NOT NULL or t.h = 0.5 or a = 1"
+            ),
+            vec!["a", "b", "c", "d", "e", "F g", "h"]
+        );
+        assert!(check_reference_column_names("false").is_empty());
+        assert!(check_reference_column_names("0").is_empty());
+        assert_eq!(check_reference_column_names("\"false\""), vec!["false"]);
+        assert_eq!(
+            check_reference_column_names("public.lodging"),
+            vec!["lodging"]
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_duplicate_check_constraint_names() {
+        let mut schema = Schema::new();
+        schema.add_table(
+            Table::new("orders")
+                .column(Column::new("status", ColumnType::Text).check_named(
+                    "orders_status_check",
+                    CheckExpr::In {
+                        column: "status".to_string(),
+                        values: vec!["pending".to_string(), "paid".to_string()],
+                    },
+                ))
+                .column(Column::new("payment_status", ColumnType::Text).check_named(
+                    "orders_status_check",
+                    CheckExpr::In {
+                        column: "payment_status".to_string(),
+                        values: vec!["pending".to_string(), "paid".to_string()],
+                    },
+                )),
+        );
+
+        let errors = schema
+            .validate()
+            .expect_err("duplicate constraint names should fail validation");
+        assert!(
+            errors
+                .iter()
+                .any(|err| { err.contains("duplicate constraint name 'orders_status_check'") }),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_duplicate_check_and_fk_constraint_names() {
+        let mut schema = Schema::new();
+        schema.add_table(
+            Table::new("schedules")
+                .column(Column::new("route_id", ColumnType::Text))
+                .column(Column::new("schedule_id", ColumnType::Text)),
+        );
+        schema.add_index(
+            Index::new(
+                "schedules_route_schedule_key",
+                "schedules",
+                vec!["route_id".to_string(), "schedule_id".to_string()],
+            )
+            .unique(),
+        );
+        schema.add_table(
+            Table::new("trips")
+                .column(Column::new("route_id", ColumnType::Text).check_named(
+                    "trips_schedule_guard",
+                    CheckExpr::NotNull {
+                        column: "route_id".to_string(),
+                    },
+                ))
+                .column(Column::new("schedule_id", ColumnType::Text))
+                .foreign_key(
+                    MultiColumnForeignKey::new(
+                        vec!["route_id".to_string(), "schedule_id".to_string()],
+                        "schedules",
+                        vec!["route_id".to_string(), "schedule_id".to_string()],
+                    )
+                    .named("trips_schedule_guard"),
+                ),
+        );
+
+        let errors = schema
+            .validate()
+            .expect_err("duplicate constraint names across constraint kinds should fail");
+        assert!(
+            errors
+                .iter()
+                .any(|err| { err.contains("duplicate constraint name 'trips_schedule_guard'") }),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_empty_constraint_names() {
+        let mut schema = Schema::new();
+        schema.add_table(Table::new("orders").column(
+            Column::new("status", ColumnType::Text).check_named(
+                " ",
+                CheckExpr::NotNull {
+                    column: "status".to_string(),
+                },
+            ),
+        ));
+
+        let errors = schema
+            .validate()
+            .expect_err("empty constraint names should fail validation");
+        assert!(
+            errors
+                .iter()
+                .any(|err| err.contains("empty CHECK constraint name")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_index_on_missing_table_or_column() {
+        let mut schema = Schema::new();
+        schema.add_table(Table::new("users").column(Column::new("email", ColumnType::Text)));
+        schema.add_index(Index::new(
+            "idx_missing_table",
+            "profiles",
+            vec!["email".to_string()],
+        ));
+        schema.add_index(Index::new(
+            "idx_missing_column",
+            "users",
+            vec!["username".to_string()],
+        ));
+
+        let errors = schema
+            .validate()
+            .expect_err("invalid indexes should fail validation");
+        assert!(
+            errors
+                .iter()
+                .any(|err| err.contains("idx_missing_table") && err.contains("profiles")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|err| err.contains("idx_missing_column") && err.contains("users.username")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_empty_index_definition() {
+        let mut schema = Schema::new();
+        schema.add_table(Table::new("users").column(Column::new("email", ColumnType::Text)));
+        schema.add_index(Index::new("idx_users_empty", "users", vec![]));
+
+        let errors = schema
+            .validate()
+            .expect_err("empty index definitions should fail validation");
+        assert!(
+            errors.iter().any(|err| {
+                err.contains("idx_users_empty") && err.contains("at least one column or expression")
+            }),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_blank_index_column_fragment() {
+        let mut schema = Schema::new();
+        schema.add_table(Table::new("users").column(Column::new("email", ColumnType::Text)));
+        schema.add_index(Index::new(
+            "idx_users_blank",
+            "users",
+            vec![" ".to_string()],
+        ));
+
+        let errors = schema
+            .validate()
+            .expect_err("blank index columns should fail validation");
+        assert!(
+            errors
+                .iter()
+                .any(|err| err.contains("idx_users_blank") && err.contains("empty column")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_mixed_index_columns_and_expressions() {
+        let mut schema = Schema::new();
+        schema.add_table(Table::new("users").column(Column::new("email", ColumnType::Text)));
+        let mut index = Index::expression(
+            "idx_users_email_lower",
+            "users",
+            vec!["lower(email)".to_string()],
+        );
+        index.columns.push("email".to_string());
+        schema.add_index(index);
+
+        let errors = schema
+            .validate()
+            .expect_err("mixed index keys should fail validation");
+        assert!(
+            errors.iter().any(|err| {
+                err.contains("idx_users_email_lower")
+                    && err.contains("cannot mix columns and expressions")
+            }),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_missing_index_include_column() {
+        let mut schema = Schema::new();
+        schema.add_table(
+            Table::new("users")
+                .column(Column::new("email", ColumnType::Text))
+                .column(Column::new("created_at", ColumnType::Timestamp)),
+        );
+        schema.add_index(
+            Index::new("idx_users_email_cover", "users", vec!["email".to_string()])
+                .include(vec!["name".to_string()]),
+        );
+
+        let errors = schema
+            .validate()
+            .expect_err("invalid INCLUDE column should fail validation");
+        assert!(
+            errors
+                .iter()
+                .any(|err| { err.contains("idx_users_email_cover") && err.contains("users.name") }),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_missing_partial_index_predicate_column() {
+        let mut schema = Schema::new();
+        schema.add_table(Table::new("users").column(Column::new("email", ColumnType::Text)));
+        schema.add_index(
+            Index::new("idx_users_active_email", "users", vec!["email".to_string()]).partial(
+                CheckExpr::NotNull {
+                    column: "deleted_at".to_string(),
+                },
+            ),
+        );
+
+        let errors = schema
+            .validate()
+            .expect_err("invalid partial-index predicates should fail validation");
+        assert!(
+            errors.iter().any(|err| {
+                err.contains("idx_users_active_email") && err.contains("users.deleted_at")
+            }),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_allows_index_sort_direction_and_opclass_columns() {
+        let mut schema = Schema::new();
+        schema.add_table(
+            Table::new("documents")
+                .column(Column::new(
+                    "embedding",
+                    ColumnType::Array(Box::new(ColumnType::Float)),
+                ))
+                .column(Column::new("created_at", ColumnType::Timestamptz)),
+        );
+        schema.add_index(
+            Index::new(
+                "idx_docs_embedding_hnsw",
+                "documents",
+                vec!["embedding vector_l2_ops".to_string()],
+            )
+            .using(IndexMethod::Hnsw),
+        );
+        schema.add_index(Index::new(
+            "idx_docs_created_at",
+            "documents",
+            vec!["created_at DESC NULLS LAST".to_string()],
+        ));
+
+        assert!(schema.validate().is_ok());
+    }
+
+    #[test]
+    fn test_schema_to_commands_preserves_fk_actions_and_checks() {
+        let mut schema = Schema::new();
+        schema.add_table(
+            Table::new("orgs").column(Column::new("id", ColumnType::Uuid).primary_key()),
+        );
+        schema.add_table(
+            Table::new("users")
+                .column(Column::new("id", ColumnType::Uuid).primary_key())
+                .column(
+                    Column::new("org_id", ColumnType::Uuid)
+                        .references("orgs", "id")
+                        .on_delete(FkAction::Cascade)
+                        .on_update(FkAction::Restrict),

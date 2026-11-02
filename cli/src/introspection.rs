@@ -4458,3 +4458,409 @@ mod tests {
 
     #[test]
     fn simple_index_column_allows_sort_modifiers_and_quoted_identifiers() {
+        assert!(is_simple_index_column("recorded_at DESC"));
+        assert!(is_simple_index_column("created_at DESC NULLS LAST"));
+        assert!(is_simple_index_column("\"position\""));
+        assert!(is_simple_index_column("public.\"position\" ASC"));
+        assert!(!is_simple_index_column("lower(email)"));
+        assert!(!is_simple_index_column("contact_info->>'email'"));
+        assert!(!is_simple_index_column("embedding vector_l2_ops"));
+    }
+
+    #[test]
+    fn resolves_composite_foreign_key_in_ordinal_order() {
+        let mut constraints = std::collections::HashMap::from([
+            (
+                "trips_schedule_fk".to_string(),
+                vec![key("trips", "schedule_id", 2), key("trips", "route_id", 1)],
+            ),
+            (
+                "schedules_route_schedule_key".to_string(),
+                vec![
+                    key("schedules", "schedule_id", 2),
+                    key("schedules", "route_id", 1),
+                ],
+            ),
+        ]);
+        sort_introspected_key_columns(&mut constraints);
+
+        let resolved = resolve_introspected_foreign_key(
+            "trips_schedule_fk",
+            &constraints["trips_schedule_fk"],
+            &constraints["schedules_route_schedule_key"],
+            &FkAction::Cascade,
+            &FkAction::Restrict,
+            Deferrable::Deferrable,
+        )
+        .expect("composite FK should resolve");
+
+        let IntrospectedForeignKey::Multi { table, foreign_key } = resolved else {
+            panic!("expected composite FK");
+        };
+
+        assert_eq!(table, "trips");
+        assert_eq!(foreign_key.name.as_deref(), Some("trips_schedule_fk"));
+        assert_eq!(foreign_key.columns, ["route_id", "schedule_id"]);
+        assert_eq!(foreign_key.ref_table, "schedules");
+        assert_eq!(foreign_key.ref_columns, ["route_id", "schedule_id"]);
+        assert_eq!(foreign_key.on_delete, FkAction::Cascade);
+        assert_eq!(foreign_key.on_update, FkAction::Restrict);
+        assert_eq!(foreign_key.deferrable, Deferrable::Deferrable);
+    }
+
+    #[test]
+    fn skips_malformed_composite_foreign_key_lengths() {
+        let resolved = resolve_introspected_foreign_key(
+            "bad_fk",
+            &[key("trips", "route_id", 1), key("trips", "schedule_id", 2)],
+            &[key("schedules", "route_id", 1)],
+            &FkAction::NoAction,
+            &FkAction::NoAction,
+            Deferrable::NotDeferrable,
+        );
+
+        assert!(resolved.is_none());
+    }
+
+    #[test]
+    fn resolves_single_column_unique_constraint_as_column_flag() {
+        let resolved = resolve_introspected_unique_constraint(
+            "users_email_key",
+            "users",
+            &[key("users", "email", 1)],
+        )
+        .expect("single-column unique should resolve");
+
+        let IntrospectedUniqueConstraint::Single { table, column } = resolved else {
+            panic!("expected single-column unique");
+        };
+
+        assert_eq!(table, "users");
+        assert_eq!(column, "email");
+    }
+
+    #[test]
+    fn resolves_composite_unique_constraint_as_ordered_unique_index() {
+        let mut constraints = std::collections::HashMap::from([(
+            "schedules_route_schedule_key".to_string(),
+            vec![
+                key("schedules", "schedule_id", 2),
+                key("schedules", "route_id", 1),
+            ],
+        )]);
+        sort_introspected_key_columns(&mut constraints);
+
+        let resolved = resolve_introspected_unique_constraint(
+            "schedules_route_schedule_key",
+            "schedules",
+            &constraints["schedules_route_schedule_key"],
+        )
+        .expect("composite unique should resolve");
+
+        let IntrospectedUniqueConstraint::Multi(index) = resolved else {
+            panic!("expected composite unique index");
+        };
+
+        assert_eq!(index.name, "schedules_route_schedule_key");
+        assert_eq!(index.table, "schedules");
+        assert_eq!(index.columns, ["route_id", "schedule_id"]);
+        assert!(index.unique);
+    }
+
+    #[test]
+    fn skips_malformed_unique_constraint_mixed_tables() {
+        let resolved = resolve_introspected_unique_constraint(
+            "bad_unique",
+            "schedules",
+            &[
+                key("schedules", "route_id", 1),
+                key("other_table", "schedule_id", 2),
+            ],
+        );
+
+        assert!(resolved.is_none());
+    }
+
+    // ── Privilege introspection ─────────────────────────────────────────
+    //
+    // Every literal below is a real `relacl` rendering taken from the Sailtix
+    // production database, so these lock in the shapes that actually occur.
+
+    #[test]
+    fn test_parse_acl_array_real_world_table() {
+        let entries =
+            parse_acl_array("{qail_masterx=arwdDxtm/qail_masterx,app_user=arwd/qail_masterx}");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].grantee.as_deref(), Some("qail_masterx"));
+        assert_eq!(entries[0].letters, "arwdDxtm");
+        assert_eq!(entries[1].grantee.as_deref(), Some("app_user"));
+        assert_eq!(entries[1].letters, "arwd");
+        assert!(!entries[1].has_grant_option);
+    }
+
+    #[test]
+    fn test_parse_acl_array_public_grantee_and_grant_option() {
+        // An empty grantee is PUBLIC; `*` marks WITH GRANT OPTION.
+        let entries = parse_acl_array("{=r/bob,alice=a*w/bob}");
+        assert_eq!(entries[0].grantee, None);
+        assert_eq!(entries[0].letters, "r");
+        assert_eq!(entries[1].grantee.as_deref(), Some("alice"));
+        assert_eq!(
+            entries[1].letters, "aw",
+            "grant-option markers are stripped from the letters"
+        );
+        assert!(entries[1].has_grant_option);
+    }
+
+    #[test]
+    fn test_parse_acl_array_quoted_role_containing_comma() {
+        // Quoted role names may contain the very characters we split on.
+        let entries = parse_acl_array("{\"odd,role=x\"=arwd/owner}");
+        assert_eq!(entries.len(), 1, "must not split inside a quoted role name");
+        assert_eq!(entries[0].grantee.as_deref(), Some("odd,role=x"));
+        assert_eq!(entries[0].letters, "arwd");
+    }
+
+    #[test]
+    fn test_parse_acl_array_empty_and_malformed() {
+        assert!(parse_acl_array("{}").is_empty());
+        assert!(
+            parse_acl_array("").is_empty(),
+            "a NULL relacl reads back as empty text"
+        );
+        assert!(parse_acl_array("not-an-array").is_empty());
+    }
+
+    #[test]
+    fn test_privileges_from_acl_letters_maps_crud() {
+        let (privs, unmodelled) = privileges_from_acl_letters("arwd", "r");
+        assert_eq!(
+            privs,
+            vec![
+                Privilege::Insert,
+                Privilege::Select,
+                Privilege::Update,
+                Privilege::Delete
+            ]
+        );
+        assert!(unmodelled.is_empty());
+    }
+
+    #[test]
+    fn test_privileges_from_acl_letters_collapses_full_set_to_all() {
+        // The full table set collapses rather than enumerating, so a new
+        // Postgres privilege letter cannot silently narrow the grant.
+        let (privs, unmodelled) = privileges_from_acl_letters("arwdDxtm", "r");
+        assert_eq!(privs, vec![Privilege::All]);
+        assert!(unmodelled.is_empty());
+
+        // Sequences have a different full set.
+        let (seq_privs, _) = privileges_from_acl_letters("rwU", "S");
+        assert_eq!(seq_privs, vec![Privilege::All]);
+    }
+
+    #[test]
+    fn test_privileges_from_acl_letters_reports_unmodelled() {
+        // TRUNCATE/REFERENCES/TRIGGER have no schema.qail spelling. They must
+        // be reported, never silently dropped.
+        let (privs, unmodelled) = privileges_from_acl_letters("rDxt", "r");
+        assert_eq!(privs, vec![Privilege::Select]);
+        assert_eq!(unmodelled, vec!['D', 'x', 't']);
+    }
+
+    #[test]
+    fn test_select_only_grant_survives_round_trip() {
+        // The exact shape of the fix for whatsapp_contacts_platform: a
+        // SELECT-only grant on a view must render and reparse intact.
+        let (privs, _) = privileges_from_acl_letters("r", "v");
+        let mut schema = qail_core::migrate::Schema::new();
+        schema.add_grant(Grant::new(privs, "whatsapp_contacts_platform", "app_user"));
+        let rendered = qail_core::migrate::to_qail_string(&schema);
+        assert!(
+            rendered.contains("grant select on whatsapp_contacts_platform to app_user"),
+            "grant missing from rendered schema: {rendered}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod owner_preservation_tests {
+    use super::*;
+    use qail_core::migrate::parse_qail;
+
+    #[test]
+    fn pull_carries_owner_forward_when_column_survives() {
+        let existing = parse_qail(
+            "table listings {\n  id UUID primary_key\n  seller_id UUID\n  owner seller_id\n}\n",
+        )
+        .unwrap();
+        // What introspection sees: same table, no owner (PostgreSQL can't know).
+        let mut pulled = parse_qail(
+            "table listings {\n  id UUID primary_key\n  seller_id UUID\n  title TEXT\n}\n",
+        )
+        .unwrap();
+        let out = merge_owner_declarations(&existing, &mut pulled);
+        assert_eq!(out.kept, vec!["listings.seller_id".to_string()]);
+        assert!(out.dropped.is_empty());
+        assert_eq!(
+            pulled.tables["listings"].owner_column.as_deref(),
+            Some("seller_id")
+        );
+        assert!(
+            to_qail_string(&pulled).contains("  owner seller_id\n"),
+            "round-trips into the rewritten file"
+        );
+    }
+
+    #[test]
+    fn pull_reports_owner_it_cannot_carry_forward() {
+        let existing = parse_qail(
+            "table listings {\n  id UUID primary_key\n  seller_id UUID\n  owner seller_id\n}\n\
+             table gone {\n  id UUID primary_key\n  user_id UUID\n  owner user_id\n}\n",
+        )
+        .unwrap();
+        let mut pulled = parse_qail("table listings {\n  id UUID primary_key\n}\n").unwrap();
+        let out = merge_owner_declarations(&existing, &mut pulled);
+        assert!(out.kept.is_empty());
+        assert_eq!(
+            out.dropped,
+            vec![
+                ("gone".to_string(), "user_id".to_string()),
+                ("listings".to_string(), "seller_id".to_string()),
+            ]
+        );
+        assert!(pulled.tables["listings"].owner_column.is_none());
+    }
+
+    #[test]
+    fn pull_distinguishes_absent_file_from_unreadable_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "qail_pull_preserve_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut pulled = parse_qail("table listings {\n  id UUID primary_key\n}\n").unwrap();
+
+        // Absent → nothing to preserve, proceed.
+        let absent = dir.join("schema.qail");
+        let out = preserve_owner_declarations(absent.to_str().unwrap(), &mut pulled).unwrap();
+        assert_eq!(out, PreservedOwners::default());
+
+        // Unreadable (a directory) → refuse; must not be treated as absent.
+        let unreadable = dir.join("schema_dir.qail");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        let err = preserve_owner_declarations(unreadable.to_str().unwrap(), &mut pulled)
+            .expect_err("a read failure other than NotFound must refuse the overwrite");
+        assert!(err.to_string().contains("cannot read it"), "{err}");
+
+        // Invalid UTF-8 → refuse as well.
+        let binary = dir.join("schema_bin.qail");
+        std::fs::write(&binary, [0xff, 0xfe, 0x00]).unwrap();
+        let err = preserve_owner_declarations(binary.to_str().unwrap(), &mut pulled)
+            .expect_err("invalid UTF-8 must refuse the overwrite");
+        assert!(err.to_string().contains("cannot read it"), "{err}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_atomically_replaces_file_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!(
+            "qail_pull_atomic_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("schema.qail");
+        std::fs::write(&target, "old").unwrap();
+
+        write_atomically(target.to_str().unwrap(), "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomically_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "qail_pull_perms_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("schema.qail");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        write_atomically(target.to_str().unwrap(), "new").unwrap();
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "replacement must not change the file mode");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_atomically_concurrent_writers_never_blend() {
+        let dir = std::env::temp_dir().join(format!(
+            "qail_pull_concurrent_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("schema.qail");
+        let path = target.to_str().unwrap().to_string();
+
+        // Each writer's payload is self-identifying and large enough that a
+        // shared temp file would visibly interleave.
+        let payloads: Vec<String> = (0..8)
+            .map(|i| format!("writer-{i}\n").repeat(2000))
+            .collect();
+        let handles: Vec<_> = payloads
+            .iter()
+            .cloned()
+            .map(|p| {
+                let path = path.clone();
+                std::thread::spawn(move || write_atomically(&path, &p))
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+
+        let final_content = std::fs::read_to_string(&target).unwrap();
+        assert!(
+            payloads.contains(&final_content),
+            "final file must be exactly one writer's payload, never a blend"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

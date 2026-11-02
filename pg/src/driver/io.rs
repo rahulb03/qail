@@ -1911,3 +1911,177 @@ mod tests {
         let err = conn
             .recv_fill_first_four_columns_zerocopy_fast(&mut columns)
             .await
+            .unwrap_err();
+
+        assert_protocol_error_contains(err, "DataRow fast-path expects exactly 4 columns");
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_data_ultra_desyncs_on_malformed_datarow() {
+        let mut conn = test_conn();
+        push_one_column_datarow_without_column_length(&mut conn);
+
+        let err = conn.recv_data_ultra().await.unwrap_err();
+
+        assert_protocol_error_contains(err, "DataRow ultra expects exactly 2 columns");
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_msg_type_fast_rejects_malformed_ready_for_query() {
+        let mut conn = test_conn();
+        conn.buffer.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'X']);
+
+        let err = conn.recv_msg_type_fast().await.unwrap_err();
+
+        assert!(err.to_string().contains("Unknown transaction status"));
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_msg_type_fast_rejects_malformed_command_complete() {
+        let mut conn = test_conn();
+        conn.buffer.extend_from_slice(&[
+            b'C', 0, 0, 0, 12, b'S', b'E', b'L', b'E', b'C', b'T', b' ', b'1',
+        ]);
+
+        let err = conn.recv_msg_type_fast().await.unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("CommandComplete missing null terminator")
+        );
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    fn push_notification_frame(conn: &mut PgConnection, channel: &str, payload: &str) {
+        let mut body = Vec::new();
+        body.extend_from_slice(&7i32.to_be_bytes());
+        body.extend_from_slice(channel.as_bytes());
+        body.push(0);
+        body.extend_from_slice(payload.as_bytes());
+        body.push(0);
+        conn.buffer.extend_from_slice(b"A");
+        conn.buffer
+            .extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        conn.buffer.extend_from_slice(&body);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_buffers_notifications_below_cap() {
+        let mut conn = test_conn();
+        for _ in 0..3 {
+            push_notification_frame(&mut conn, "jobs", "42");
+        }
+        conn.buffer.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+
+        let msg = conn.recv().await.unwrap();
+
+        assert!(matches!(msg, BackendMessage::ReadyForQuery(_)));
+        assert_eq!(conn.notifications.len(), 3);
+        assert!(!conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_desyncs_on_notification_flood() {
+        let mut conn = test_conn();
+        for _ in 0..=MAX_BUFFERED_NOTIFICATIONS {
+            push_notification_frame(&mut conn, "c", "");
+        }
+
+        let err = conn.recv().await.unwrap_err();
+
+        assert!(err.to_string().contains("notification buffer overflow"));
+        assert!(conn.is_io_desynced());
+        assert_eq!(conn.notifications.len(), MAX_BUFFERED_NOTIFICATIONS);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_msg_type_fast_desyncs_on_notification_flood() {
+        let mut conn = test_conn();
+        for _ in 0..=MAX_BUFFERED_NOTIFICATIONS {
+            push_notification_frame(&mut conn, "c", "");
+        }
+
+        let err = conn.recv_msg_type_fast().await.unwrap_err();
+
+        assert!(err.to_string().contains("notification buffer overflow"));
+        assert!(conn.is_io_desynced());
+        assert_eq!(conn.notifications.len(), MAX_BUFFERED_NOTIFICATIONS);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_without_timeout_desyncs_on_notification_flood() {
+        let mut conn = test_conn();
+        for _ in 0..=MAX_BUFFERED_NOTIFICATIONS {
+            push_notification_frame(&mut conn, "c", "");
+        }
+
+        let err = conn.recv_without_timeout().await.unwrap_err();
+
+        assert!(err.to_string().contains("notification buffer overflow"));
+        assert!(conn.is_io_desynced());
+        assert_eq!(conn.notifications.len(), MAX_BUFFERED_NOTIFICATIONS);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_desyncs_on_oversized_notification() {
+        let mut conn = test_conn();
+        let payload = "x".repeat(MAX_NOTIFICATION_BYTES + 1);
+        push_notification_frame(&mut conn, "c", &payload);
+
+        let err = conn.recv().await.unwrap_err();
+
+        assert!(err.to_string().contains("notification exceeds"));
+        assert!(conn.is_io_desynced());
+        assert!(conn.notifications.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_dropped_mid_frame_leaves_connection_desynced() {
+        use crate::driver::stream::PgStream;
+        use tokio::net::UnixStream;
+
+        let mut conn = test_conn();
+        // The peer stays open and never reads, so the socket buffer fills
+        // and write_all is still pending when the future is dropped.
+        let (unix_stream, _peer) = UnixStream::pair().expect("unix stream pair");
+        conn.stream = PgStream::Unix(unix_stream);
+        let payload = vec![b'Q'; 8 * 1024 * 1024];
+
+        let dropped = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            conn.write_all_with_timeout_inner(&payload, "test write"),
+        )
+        .await;
+        assert!(dropped.is_err(), "write_all was still pending");
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn completed_write_keeps_connection_in_sync() {
+        use crate::driver::stream::PgStream;
+        use tokio::net::UnixStream;
+
+        let mut conn = test_conn();
+        let (unix_stream, _peer) = UnixStream::pair().expect("unix stream pair");
+        conn.stream = PgStream::Unix(unix_stream);
+
+        conn.write_all_with_timeout_inner(b"Q\0\0\0\x05\0", "test write")
+            .await
+            .expect("small write completes");
+        assert!(!conn.is_io_desynced());
+    }
+}
