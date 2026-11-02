@@ -844,3 +844,124 @@ mod tests {
     #[test]
     fn query_range_extends_through_optional_suffix() {
         let lines = vec!["let rows = query(\"SELECT 1\").fetch_all(&pool).await?;"];
+        let await_end = lines[0]
+            .find(".await")
+            .map(|idx| idx + ".await".len())
+            .expect("await token expected");
+
+        let query = QueryCall {
+            start_line: 1,
+            start_column: 11,
+            end_line: 1,
+            end_column: await_end,
+            sql: "SELECT 1".to_string(),
+            sql_type: SqlType::Select,
+            binds: vec![],
+            fetch_method: FetchMethod::FetchAll,
+            return_type: None,
+            query_fn: "query".to_string(),
+        };
+
+        let content = lines.join("\n");
+        let range = query_edit_range(&content, &lines, &query);
+        assert_eq!(range.start.line, 0);
+        assert_eq!(range.start.character, 0);
+        assert_eq!(range.end.line, 0);
+        assert_eq!(
+            range.end.character as usize,
+            lines[0].encode_utf16().count()
+        );
+    }
+
+    #[test]
+    fn query_range_uses_utf16_columns() {
+        let lines = vec!["🙂 let rows = query(\"SELECT 1\").fetch_all(&pool).await?;"];
+        let await_end = lines[0]
+            .find(".await")
+            .map(|idx| idx + ".await".len())
+            .expect("await token expected");
+
+        let query = QueryCall {
+            start_line: 1,
+            start_column: 6,
+            end_line: 1,
+            end_column: await_end,
+            sql: "SELECT 1".to_string(),
+            sql_type: SqlType::Select,
+            binds: vec![],
+            fetch_method: FetchMethod::FetchAll,
+            return_type: None,
+            query_fn: "query".to_string(),
+        };
+
+        let content = lines.join("\n");
+        let range = query_edit_range(&content, &lines, &query);
+        let expected_utf16 = lines[0].encode_utf16().count();
+        assert_eq!(range.end.character as usize, expected_utf16);
+    }
+
+    #[test]
+    fn parse_did_you_mean_handles_table_and_column_messages() {
+        let table = "Table 'usrs' not found. Did you mean 'users'?";
+        assert_eq!(
+            parse_did_you_mean_replacement(table),
+            Some(("usrs".to_string(), "users".to_string()))
+        );
+
+        let column = "Column 'emial' not found in table 'users'. Did you mean 'email'?";
+        assert_eq!(
+            parse_did_you_mean_replacement(column),
+            Some(("emial".to_string(), "email".to_string()))
+        );
+    }
+
+    #[test]
+    fn schema_quickfix_replaces_token_in_diagnostic_range() {
+        let src = r#"let cmd = Qail::get("usrs").columns(["id"]);"#;
+        let diag = Diagnostic {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 0,
+                    character: src.len() as u32,
+                },
+            },
+            code: Some(NumberOrString::String("QAIL-SCHEMA".to_string())),
+            message: "Table 'usrs' not found. Did you mean 'users'?".to_string(),
+            ..Default::default()
+        };
+
+        let edit = replacement_edit_for_diagnostic(src, &diag, "usrs", "users")
+            .expect("replacement should exist");
+        let rewritten = apply_edit(src, &edit);
+        assert_eq!(
+            rewritten,
+            r#"let cmd = Qail::get("users").columns(["id"]);"#
+        );
+    }
+
+    #[test]
+    fn schema_quickfix_respects_identifier_boundaries() {
+        let src = r#"let cmd = Qail::get("users_backup");"#;
+        let diag = Diagnostic {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 0,
+                    character: src.len() as u32,
+                },
+            },
+            ..Default::default()
+        };
+
+        let edit = replacement_edit_for_diagnostic(src, &diag, "users", "accounts");
+        assert!(edit.is_none(), "partial token should not be replaced");
+    }
+
+    #[test]

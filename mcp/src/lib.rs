@@ -794,3 +794,136 @@ fn tool_structured(structured: Value) -> Value {
         "content": [
             {
                 "type": "text",
+                "text": text
+            }
+        ],
+        "structuredContent": structured,
+        "isError": false
+    })
+}
+
+fn tool_text(text: impl Into<String>) -> Value {
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": text.into()
+            }
+        ],
+        "isError": false
+    })
+}
+
+fn tool_error(message: impl Into<String>) -> Value {
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": message.into()
+            }
+        ],
+        "isError": true
+    })
+}
+
+fn error_response(id: Value, code: i64, message: impl Into<String>, data: Option<Value>) -> Value {
+    let mut error = json!({
+        "code": code,
+        "message": message.into()
+    });
+
+    if let Some(data) = data {
+        error["data"] = data;
+    }
+
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": error
+    })
+}
+
+fn explain_query(cmd: &Qail) -> Value {
+    let filters: Vec<String> = cmd
+        .cages
+        .iter()
+        .filter(|cage| matches!(cage.kind, CageKind::Filter))
+        .flat_map(|cage| cage.conditions.iter())
+        .map(condition_text)
+        .collect();
+    let payload: Vec<String> = cmd
+        .cages
+        .iter()
+        .filter(|cage| matches!(cage.kind, CageKind::Payload))
+        .flat_map(|cage| cage.conditions.iter())
+        .map(condition_text)
+        .collect();
+    let sorts: Vec<Value> = cmd
+        .cages
+        .iter()
+        .filter_map(|cage| match cage.kind {
+            CageKind::Sort(order) => Some(json!({
+                "order": format!("{order:?}"),
+                "expressions": cage
+                    .conditions
+                    .iter()
+                    .map(|condition| condition.left.to_string())
+                    .collect::<Vec<_>>()
+            })),
+            _ => None,
+        })
+        .collect();
+    let limit = cmd.cages.iter().find_map(|cage| match cage.kind {
+        CageKind::Limit(n) => Some(n),
+        _ => None,
+    });
+    let offset = cmd.cages.iter().find_map(|cage| match cage.kind {
+        CageKind::Offset(n) => Some(n),
+        _ => None,
+    });
+    let joins: Vec<Value> = cmd
+        .joins
+        .iter()
+        .map(|join| {
+            json!({
+                "kind": format!("{:?}", join.kind),
+                "table": join.table,
+                "on": join
+                    .on
+                    .as_ref()
+                    .map(|conditions| conditions.iter().map(condition_text).collect::<Vec<_>>())
+                    .unwrap_or_default(),
+                "onTrue": join.on_true
+            })
+        })
+        .collect();
+
+    json!({
+        "action": cmd.action.to_string(),
+        "table": cmd.table,
+        "columns": cmd.columns.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "joins": joins,
+        "filters": filters,
+        "payload": payload,
+        "sorts": sorts,
+        "limit": limit,
+        "offset": offset,
+        "returning": cmd.returning.as_ref().map(|exprs| {
+            exprs.iter().map(ToString::to_string).collect::<Vec<_>>()
+        }),
+        "notes": action_notes(cmd)
+    })
+}
+
+fn condition_text(condition: &Condition) -> String {
+    if condition.op.needs_value() {
+        format!(
+            "{} {} {}",
+            condition.left,
+            condition.op.sql_symbol(),
+            condition.value
+        )
+    } else {
+        format!("{} {}", condition.left, condition.op.sql_symbol())
+    }
+}
