@@ -2257,3 +2257,326 @@ mod tests {
     }
 
     #[test]
+    fn rescope_while_do_nothing_replaces_retained_guard() {
+        let table = "_rls_conflict_rescope_nothing";
+        seal_tenant_table(table, "tenant_id");
+        let updates = [("status", Expr::Named("EXCLUDED.status".into()))];
+        let query = Qail::add(table)
+            .set_value("id", 1)
+            .with_rls(&RlsContext::tenant("t-1"))
+            .unwrap()
+            .on_conflict_update(&["id"], &updates)
+            .on_conflict_nothing(&["id"])
+            .with_rls(&RlsContext::tenant("t-2"))
+            .unwrap()
+            .on_conflict_update(&["id"], &updates);
+        let guards = &query.on_conflict.as_ref().unwrap().where_conditions;
+        assert_eq!(guards, &query.conflict_update_scope);
+        let sql = query.to_sql();
+        assert!(sql.contains("tenant_id = 't-2'"), "{sql}");
+        assert!(!sql.contains("t-1"), "{sql}");
+    }
+
+    #[test]
+    fn on_conflict_unscoped_payload_does_not_imply_applied_scope() {
+        let table = "_rls_conflict_unscoped_payload";
+        seal_tenant_table(table, "tenant_id");
+        let query = Qail::add(table)
+            .set_value("id", 1)
+            .set_value("tenant_id", "t-1")
+            .on_conflict_update(
+                &["id"],
+                &[("status", Expr::Named("EXCLUDED.status".into()))],
+            );
+        assert!(query.conflict_update_scope.is_empty());
+        assert!(
+            query
+                .on_conflict
+                .as_ref()
+                .unwrap()
+                .where_conditions
+                .is_empty()
+        );
+        let json = serde_json::to_value(&query).unwrap();
+        assert!(json.get("conflict_update_scope").is_none());
+        let decoded: Qail = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, query);
+    }
+
+    #[test]
+    fn test_with_rls_injects_filter_on_get() {
+        seal_tenant_table("_rls_get_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("t-123");
+        let query = Qail::get("_rls_get_orders")
+            .with_rls(&ctx)
+            .expect("rls should apply");
+
+        let filter = query
+            .cages
+            .iter()
+            .find(|c| matches!(c.kind, CageKind::Filter));
+        assert!(filter.is_some(), "Expected filter cage");
+
+        let conditions = &filter.unwrap().conditions;
+        assert!(
+            conditions.iter().any(|c| {
+                matches!(&c.left, Expr::Named(n) if n.ends_with("tenant_id"))
+                    && matches!(&c.value, Value::String(v) if v == "t-123")
+            }),
+            "Expected tenant_id = 't-123' condition"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_resolves_primary_table_alias_on_get() {
+        seal_tenant_table("_rls_alias_get_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-alias");
+        let query = Qail::get("_rls_alias_get_orders")
+            .table_alias("o")
+            .with_rls(&ctx)
+            .expect("rls should apply through primary table alias");
+
+        let sql = query.to_sql();
+        assert!(
+            sql.contains("FROM _rls_alias_get_orders o"),
+            "expected aliased FROM table: {sql}"
+        );
+        assert!(
+            sql.contains("WHERE o.tenant_id = 'tenant-alias'"),
+            "RLS tenant filter should use the primary alias: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_injects_payload_on_add() {
+        seal_tenant_table("_rls_add_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("t-456");
+        let query = Qail::add("_rls_add_orders")
+            .set_value("total", 100)
+            .with_rls(&ctx)
+            .expect("rls should apply");
+
+        let payload = query
+            .cages
+            .iter()
+            .find(|c| matches!(c.kind, CageKind::Payload));
+        assert!(payload.is_some(), "Expected payload cage");
+
+        let conditions = &payload.unwrap().conditions;
+        assert!(
+            conditions.iter().any(|c| {
+                matches!(&c.left, Expr::Named(n) if n.ends_with("tenant_id"))
+                    && matches!(&c.value, Value::String(v) if v == "t-456")
+            }),
+            "Expected tenant_id = 't-456' in payload"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_noop_for_super_admin() {
+        seal_tenant_table("_rls_admin_orders", "tenant_id");
+
+        let token = crate::rls::SuperAdminToken::for_system_process("test_super_admin_noop");
+        let ctx = RlsContext::super_admin(token);
+        let query = Qail::get("_rls_admin_orders")
+            .with_rls(&ctx)
+            .expect("super admin rls should no-op");
+
+        let filter = query
+            .cages
+            .iter()
+            .find(|c| matches!(c.kind, CageKind::Filter));
+        assert!(filter.is_none(), "Super admin should not have filter");
+    }
+
+    #[test]
+    fn test_with_rls_noop_for_unregistered_table() {
+        ensure_initialized();
+        let ctx = RlsContext::tenant("t-789");
+        let query = Qail::get("_rls_unreg_migrations")
+            .with_rls(&ctx)
+            .expect("unregistered table rls should no-op");
+
+        let filter = query
+            .cages
+            .iter()
+            .find(|c| matches!(c.kind, CageKind::Filter));
+        assert!(
+            filter.is_none(),
+            "Unregistered table should not have filter"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_noop_for_ddl() {
+        seal_tenant_table("_rls_ddl_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("t-000");
+        let query = Qail {
+            action: Action::Make,
+            table: "_rls_ddl_orders".to_string(),
+            ..Default::default()
+        };
+        let query = query.with_rls(&ctx).expect("ddl rls should no-op");
+
+        assert!(query.cages.is_empty(), "DDL should not inject cages");
+    }
+
+    #[test]
+    fn test_with_rls_appends_to_existing_filter() {
+        seal_tenant_table("_rls_merge_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("t-merge");
+        let query = Qail::get("_rls_merge_orders")
+            .filter("status", Operator::Eq, "active")
+            .with_rls(&ctx)
+            .expect("rls should apply");
+
+        let filters: Vec<_> = query
+            .cages
+            .iter()
+            .filter(|c| matches!(c.kind, CageKind::Filter))
+            .collect();
+        assert_eq!(filters.len(), 1, "Should merge into one filter cage");
+        assert_eq!(
+            filters[0].conditions.len(),
+            2,
+            "Should have 2 conditions: status + tenant_id"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_does_not_merge_tenant_scope_into_or_filter_cage() {
+        seal_tenant_table("_rls_or_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("t-or");
+        let query = Qail::get("_rls_or_orders")
+            .or_filter("status", Operator::Eq, "active")
+            .or_filter("status", Operator::Eq, "pending")
+            .with_rls(&ctx)
+            .expect("rls should apply");
+
+        let or_filter = query
+            .cages
+            .iter()
+            .find(|c| matches!(c.kind, CageKind::Filter) && c.logical_op == LogicalOp::Or)
+            .expect("Expected OR filter cage");
+        assert_eq!(
+            or_filter.conditions.len(),
+            2,
+            "OR cage should keep only OR terms"
+        );
+        assert!(
+            !or_filter
+                .conditions
+                .iter()
+                .any(|c| is_tenant_column_condition(c, "tenant_id")),
+            "tenant scope must not be injected into OR cage"
+        );
+
+        let and_filter = query
+            .cages
+            .iter()
+            .find(|c| matches!(c.kind, CageKind::Filter) && c.logical_op == LogicalOp::And)
+            .expect("Expected AND filter cage for tenant scope");
+        assert!(
+            and_filter
+                .conditions
+                .iter()
+                .any(|c| is_tenant_column_condition(c, "tenant_id")),
+            "tenant scope must be enforced via AND cage"
+        );
+
+        let sql = query.to_sql();
+        assert!(
+            sql.contains("tenant_id = 't-or'"),
+            "Expected tenant scope in SQL: {sql}"
+        );
+        assert!(
+            !sql.contains("OR tenant_id = 't-or'"),
+            "tenant scope must not be OR-ed with user conditions: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_on_set_injects_filter() {
+        seal_tenant_table("_rls_set_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("t-set");
+        let query = Qail::set("_rls_set_orders")
+            .set_value("status", "shipped")
+            .with_rls(&ctx)
+            .expect("rls should apply");
+
+        let filter = query
+            .cages
+            .iter()
+            .find(|c| matches!(c.kind, CageKind::Filter));
+        assert!(filter.is_some(), "SET should inject filter");
+
+        let conditions = &filter.unwrap().conditions;
+        assert!(
+            conditions
+                .iter()
+                .any(|c| { matches!(&c.left, Expr::Named(n) if n.ends_with("tenant_id")) }),
+            "Expected tenant_id filter on SET"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_resolves_primary_table_alias_on_set() {
+        seal_tenant_table("_rls_alias_set_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-set-alias");
+        let query = Qail::set("_rls_alias_set_orders")
+            .table_alias("o")
+            .set_value("status", "paid")
+            .with_rls(&ctx)
+            .expect("rls should apply through UPDATE alias");
+
+        let sql = query.to_sql();
+        assert!(
+            sql.contains("UPDATE _rls_alias_set_orders o SET status = 'paid'"),
+            "expected aliased UPDATE target: {sql}"
+        );
+        assert!(
+            sql.contains("WHERE o.tenant_id = 'tenant-set-alias'"),
+            "RLS tenant filter should use the UPDATE alias: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_on_set_rejects_tenant_column_update() {
+        seal_tenant_table("_rls_set_tenant_rewrite_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-a");
+        let err = Qail::set("_rls_set_tenant_rewrite_orders")
+            .set_value("tenant_id", "tenant-b")
+            .with_rls(&ctx)
+            .expect_err("tenant column updates must fail closed");
+
+        assert!(err.to_string().contains("tenant column mutation"));
+    }
+
+    #[test]
+    fn test_with_rls_injects_filter_on_read_like_actions() {
+        let actions = [
+            (Action::Cnt, "_rls_cnt_orders"),
+            (Action::Export, "_rls_export_orders"),
+            (Action::Search, "_rls_search_vectors"),
+            (Action::Scroll, "_rls_scroll_vectors"),
+        ];
+
+        for (action, table) in actions {
+            seal_tenant_table(table, "tenant_id");
+
+            let ctx = RlsContext::tenant("tenant-read-like");
+            let query = Qail {
+                action,
+                table: table.to_string(),
+                ..Default::default()
+            }
+            .with_rls(&ctx)

@@ -2936,3 +2936,330 @@ mod tests {
             "metadata.source".to_string(),
             qail_qdrant::PayloadValue::String("web".to_string()),
         );
+        let cages = vec![Cage {
+            kind: CageKind::Filter,
+            conditions: vec![cond("\"metadata.source\"", "web")],
+            logical_op: LogicalOp::And,
+        }];
+
+        enforce_qdrant_upsert_payload_filters(&payload, &cages, "embeddings", "outgoing").unwrap();
+    }
+
+    #[test]
+    fn extract_upsert_point_rejects_invalid_json_payload() {
+        let cmd = Qail::upsert("embeddings")
+            .set_value("id", 7)
+            .set_value("vector", Value::Vector(vec![0.1, 0.2]))
+            .set_value("metadata", Value::Json("{bad".to_string()));
+
+        let err = extract_upsert_point(&cmd).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "INVALID_QDRANT_PAYLOAD");
+    }
+
+    #[test]
+    fn extract_upsert_point_rejects_json_integer_precision_drift() {
+        let cmd = Qail::upsert("embeddings")
+            .set_value("id", 7)
+            .set_value("vector", Value::Vector(vec![0.1, 0.2]))
+            .set_value(
+                "metadata",
+                Value::Json(r#"{"too_big":18446744073709551615}"#.to_string()),
+            );
+
+        let err = extract_upsert_point(&cmd).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "INVALID_QDRANT_PAYLOAD");
+        assert!(err.message.contains("signed 64-bit"));
+    }
+
+    #[test]
+    fn extract_upsert_point_rejects_empty_json_payload_object_keys() {
+        let cmd = Qail::upsert("embeddings")
+            .set_value("id", 7)
+            .set_value("vector", Value::Vector(vec![0.1, 0.2]))
+            .set_value("metadata", Value::Json(r#"{" ":"bad"}"#.to_string()));
+
+        let err = extract_upsert_point(&cmd).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "INVALID_QDRANT_PAYLOAD");
+        assert!(err.message.contains("object keys"));
+    }
+
+    #[test]
+    fn extract_upsert_point_uses_request_filter_id_only_as_fallback() {
+        let cmd = Qail::upsert("embeddings")
+            .set_value("vector", Value::Vector(vec![0.1, 0.2]))
+            .filter("id", Operator::Eq, 7);
+        let request_filters = qdrant_upsert_filter_cages(&cmd);
+
+        let point =
+            extract_upsert_point_with_filter_fallback(&cmd, cmd.vector.clone(), &request_filters)
+                .unwrap();
+
+        assert_eq!(point.id, qail_qdrant::PointId::Num(7));
+    }
+
+    #[test]
+    fn extract_upsert_point_rejects_ambiguous_filter_fallback_ids() {
+        let cmd = Qail {
+            action: Action::Upsert,
+            table: "embeddings".to_string(),
+            vector: Some(vec![0.1, 0.2]),
+            cages: vec![Cage {
+                kind: CageKind::Filter,
+                conditions: vec![
+                    value_cond("id", Value::Int(7)),
+                    value_cond("id", Value::Int(8)),
+                ],
+                logical_op: LogicalOp::Or,
+            }],
+            ..Default::default()
+        };
+        let request_filters = qdrant_upsert_filter_cages(&cmd);
+
+        let err =
+            extract_upsert_point_with_filter_fallback(&cmd, cmd.vector.clone(), &request_filters)
+                .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "AMBIGUOUS_POINT_ID");
+    }
+
+    #[test]
+    fn extract_upsert_point_rejects_or_filter_id_fallback() {
+        let cmd = Qail {
+            action: Action::Upsert,
+            table: "embeddings".to_string(),
+            vector: Some(vec![0.1, 0.2]),
+            cages: vec![Cage {
+                kind: CageKind::Filter,
+                conditions: vec![value_cond("id", Value::Int(7)), cond("region", "west")],
+                logical_op: LogicalOp::Or,
+            }],
+            ..Default::default()
+        };
+        let request_filters = qdrant_upsert_filter_cages(&cmd);
+
+        let err =
+            extract_upsert_point_with_filter_fallback(&cmd, cmd.vector.clone(), &request_filters)
+                .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "AMBIGUOUS_POINT_ID");
+    }
+
+    #[test]
+    fn extract_upsert_point_rejects_filter_id_that_conflicts_with_payload_id() {
+        let cmd = Qail::upsert("embeddings")
+            .set_value("id", 7)
+            .set_value("vector", Value::Vector(vec![0.1, 0.2]))
+            .filter("id", Operator::Eq, 8);
+        let request_filters = qdrant_upsert_filter_cages(&cmd);
+
+        let err =
+            extract_upsert_point_with_filter_fallback(&cmd, cmd.vector.clone(), &request_filters)
+                .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "AMBIGUOUS_POINT_ID");
+    }
+
+    #[test]
+    fn extract_upsert_point_rejects_ambiguous_filter_fallback_vectors() {
+        let cmd = Qail {
+            action: Action::Upsert,
+            table: "embeddings".to_string(),
+            cages: vec![
+                Cage {
+                    kind: CageKind::Payload,
+                    conditions: vec![value_cond("id", Value::Int(7))],
+                    logical_op: LogicalOp::And,
+                },
+                Cage {
+                    kind: CageKind::Filter,
+                    conditions: vec![
+                        value_cond("vector", Value::Vector(vec![0.1, 0.2])),
+                        value_cond("vector", Value::Vector(vec![0.3, 0.4])),
+                    ],
+                    logical_op: LogicalOp::Or,
+                },
+            ],
+            ..Default::default()
+        };
+        let request_filters = qdrant_upsert_filter_cages(&cmd);
+
+        let err =
+            extract_upsert_point_with_filter_fallback(&cmd, cmd.vector.clone(), &request_filters)
+                .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "AMBIGUOUS_VECTOR");
+    }
+
+    #[test]
+    fn extract_upsert_point_does_not_let_policy_filter_retarget_payload_id() {
+        let cmd = Qail::upsert("embeddings")
+            .set_value("id", "client-id")
+            .set_value("vector", Value::Vector(vec![0.1, 0.2]))
+            .filter("id", Operator::Eq, "policy-id");
+        let all_filters = qdrant_upsert_filter_cages(&cmd);
+        let request_filters = qdrant_request_filter_cages(&all_filters, &all_filters);
+
+        let point =
+            extract_upsert_point_with_filter_fallback(&cmd, cmd.vector.clone(), &request_filters)
+                .unwrap();
+
+        assert_eq!(
+            point.id,
+            qail_qdrant::PointId::Uuid("client-id".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_upsert_point_rejects_conflicting_payload_ids() {
+        // Conflicting duplicates are PRESERVED (idempotent-only collapse) so
+        // ambiguity stays fail-closed.
+        let cmd = Qail::upsert("embeddings")
+            .set_value("id", 7)
+            .set_value("id", 8)
+            .set_value("vector", Value::Vector(vec![0.1, 0.2]));
+
+        let err = extract_upsert_point(&cmd).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "AMBIGUOUS_POINT_ID");
+    }
+
+    #[test]
+    fn extract_upsert_point_drops_reserved_original_id_payload() {
+        let cmd = Qail::upsert("embeddings")
+            .set_value("id", 7)
+            .set_value("vector", Value::Vector(vec![0.1, 0.2]))
+            .set_value(ORIGINAL_POINT_ID_PAYLOAD_KEY, "victim-id");
+
+        let point = extract_upsert_point(&cmd).unwrap();
+
+        assert!(!point.payload.contains_key(ORIGINAL_POINT_ID_PAYLOAD_KEY));
+    }
+
+    #[test]
+    fn extract_upsert_point_rejects_unsupported_payload_values() {
+        let cmd = Qail::upsert("embeddings")
+            .set_value("id", 7)
+            .set_value("vector", Value::Vector(vec![0.1, 0.2]))
+            .set_value("blob", Value::Bytes(vec![1, 2, 3]));
+
+        let err = extract_upsert_point(&cmd).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn qdrant_gateway_rejects_non_finite_vectors_and_thresholds() {
+        let err = ensure_qdrant_vector_finite(&[]).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "INVALID_VECTOR");
+
+        let err = ensure_qdrant_vector_finite(&[0.1, f32::NAN]).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+
+        let err = ensure_qdrant_score_threshold_finite(Some(f32::INFINITY)).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+
+        let conditions = vec![Condition {
+            left: Expr::Named("score".to_string()),
+            op: Operator::Gt,
+            value: Value::Float(f64::NEG_INFINITY),
+            is_array_unnest: false,
+        }];
+        let err = ensure_qdrant_conditions_finite(&conditions).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn qdrant_gateway_rejects_empty_collection_and_vector_names() {
+        let err = ensure_qdrant_collection_name("  ").unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "INVALID_QDRANT_COLLECTION");
+
+        ensure_qdrant_collection_name("embeddings").expect("non-empty collection should pass");
+
+        let err = ensure_qdrant_vector_name(Some("")).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "INVALID_VECTOR");
+
+        ensure_qdrant_vector_name(Some("image")).expect("non-empty vector name should pass");
+        ensure_qdrant_vector_name(None).expect("unnamed vector should pass");
+    }
+
+    #[test]
+    fn qdrant_gateway_rejects_zero_collection_vector_size() {
+        let err = ensure_qdrant_vector_size(0).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "INVALID_VECTOR_SIZE");
+        ensure_qdrant_vector_size(1).expect("positive vector sizes should pass");
+    }
+
+    #[test]
+    fn qdrant_read_filters_accept_encoder_supported_matrix() {
+        let owner_id = uuid::Uuid::parse_str("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa").unwrap();
+        let reviewer_id = uuid::Uuid::parse_str("bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb").unwrap();
+        let conditions = vec![
+            Condition {
+                left: Expr::Named("status".to_string()),
+                op: Operator::Eq,
+                value: Value::String("open".to_string()),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("priority".to_string()),
+                op: Operator::Gte,
+                value: Value::Int(3),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("summary".to_string()),
+                op: Operator::Contains,
+                value: Value::String("refund".to_string()),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("status".to_string()),
+                op: Operator::In,
+                value: Value::Array(vec![
+                    Value::String("open".to_string()),
+                    Value::String("closed".to_string()),
+                ]),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("priority".to_string()),
+                op: Operator::In,
+                value: Value::Array(vec![Value::Int(1), Value::Int(2)]),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("owner_id".to_string()),
+                op: Operator::Eq,
+                value: Value::Uuid(owner_id),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("reviewer_id".to_string()),
+                op: Operator::In,
+                value: Value::Array(vec![
+                    Value::Uuid(reviewer_id),
+                    Value::String("external-reviewer".to_string()),
+                ]),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("status".to_string()),
+                op: Operator::Ne,
+                value: Value::String("deleted".to_string()),
+                is_array_unnest: false,
+            },
+            Condition {
