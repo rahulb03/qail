@@ -2766,3 +2766,280 @@ fn grouping_mode_without_keys_is_an_explicit_error() {
     assert_eq!(
         cmd.to_sql(),
         "SELECT COUNT(*) FROM orders GROUP BY /* ERROR: ROLLUP requires at least one grouping key */"
+    );
+}
+
+#[test]
+fn grouping_sets_with_explicit_keys_is_an_explicit_error() {
+    let mut cmd = Qail::get("orders")
+        .columns(["department"])
+        .group_by(["department"]);
+    cmd.group_by_mode = GroupByMode::GroupingSets(vec![vec!["department".to_string()]]);
+
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT department FROM orders GROUP BY /* ERROR: GROUPING SETS cannot be combined with explicit GROUP BY keys */"
+    );
+}
+
+#[test]
+fn having_renders_dedicated_aggregate_left_operand() {
+    let cmd = Qail::get("orders")
+        .columns(["department"])
+        .column_expr(count_star())
+        .having_cond(Condition {
+            left: count_star(),
+            op: Operator::Gt,
+            value: Value::Int(5),
+            is_array_unnest: false,
+        });
+
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT department, COUNT(*) FROM orders GROUP BY department HAVING COUNT(*) > 5"
+    );
+}
+
+// ============= AGGREGATE FILTER =============
+
+#[test]
+fn test_aggregate_filter() {
+    // Test PostgreSQL FILTER (WHERE ...) clause on aggregates
+    let mut cmd = Qail::get("messages");
+
+    // COUNT(*) FILTER (WHERE direction = 'outbound')
+    cmd.columns.push(Expr::Aggregate {
+        col: "*".to_string(),
+        func: AggregateFunc::Count,
+        distinct: false,
+        filter: Some(vec![Condition {
+            left: Expr::Named("direction".to_string()),
+            op: Operator::Eq,
+            value: Value::String("outbound".to_string()),
+            is_array_unnest: false,
+        }]),
+        alias: Some("sent_count".to_string()),
+        args: vec![],
+        order_by: vec![],
+        within_group: vec![],
+    });
+
+    let sql = cmd.to_sql();
+    println!("FILTER clause: {}", sql);
+    assert!(sql.contains("FILTER"));
+    assert!(sql.contains("WHERE"));
+    assert!(sql.contains("direction"));
+}
+
+// ============= RECURSIVE CTEs =============
+
+#[test]
+fn test_recursive_cte() {
+    let mut base = Qail::get("employees");
+    base.columns.push(Expr::Named("id".to_string()));
+    base.columns.push(Expr::Named("name".to_string()));
+    base.columns.push(Expr::Named("manager_id".to_string()));
+    base.cages.push(Cage {
+        kind: CageKind::Filter,
+        conditions: vec![Condition {
+            left: Expr::Named("manager_id".to_string()),
+            op: Operator::IsNull,
+            value: Value::Null,
+            is_array_unnest: false,
+        }],
+        logical_op: LogicalOp::And,
+    });
+
+    let mut recursive = Qail::get("employees");
+    recursive.columns.push(Expr::Named("id".to_string()));
+    recursive.columns.push(Expr::Named("name".to_string()));
+    recursive
+        .columns
+        .push(Expr::Named("manager_id".to_string()));
+
+    // Outer query with CTE
+    let mut cmd = Qail::get("emp_tree");
+    cmd.ctes = vec![CTEDef {
+        name: "emp_tree".to_string(),
+        recursive: true,
+        columns: vec![
+            "id".to_string(),
+            "name".to_string(),
+            "manager_id".to_string(),
+        ],
+        base_query: Box::new(base),
+        recursive_query: Some(Box::new(recursive)),
+        source_table: Some("employees".to_string()),
+        materialization: None,
+        search: None,
+        cycle: None,
+    }];
+    cmd.action = Action::With;
+
+    use crate::transpiler::dml::cte::build_cte;
+    let sql = build_cte(&cmd, Dialect::Postgres);
+    println!("RECURSIVE CTE: {}", sql);
+    assert!(sql.contains("WITH RECURSIVE"));
+    assert!(sql.contains("emp_tree"));
+    assert!(sql.contains("UNION ALL"));
+}
+
+#[test]
+fn test_postgres_recursive_cte_parenthesizes_set_op_base_term() {
+    let mut base = Qail::get("employees");
+    base.columns.push(Expr::Named("id".to_string()));
+
+    let mut second_base = Qail::get("contractors");
+    second_base.columns.push(Expr::Named("id".to_string()));
+
+    base.set_ops.push((SetOp::UnionAll, Box::new(second_base)));
+
+    let mut recursive = Qail::get("tree");
+    recursive.columns.push(Expr::Named("id".to_string()));
+
+    let mut cmd = Qail::get("tree");
+    cmd.action = Action::With;
+    cmd.ctes = vec![CTEDef {
+        name: "tree".to_string(),
+        recursive: true,
+        columns: vec!["id".to_string()],
+        base_query: Box::new(base),
+        recursive_query: Some(Box::new(recursive)),
+        source_table: None,
+        materialization: None,
+        search: None,
+        cycle: None,
+    }];
+
+    use crate::transpiler::dml::cte::build_cte;
+    let sql = build_cte(&cmd, Dialect::Postgres);
+
+    assert_eq!(
+        sql,
+        "WITH RECURSIVE tree(id) AS ((SELECT id FROM employees UNION ALL SELECT id FROM contractors) UNION ALL SELECT id FROM tree) SELECT * FROM tree"
+    );
+}
+
+#[test]
+fn test_postgres_recursive_cte_parenthesizes_set_op_recursive_term() {
+    let mut base = Qail::get("roots");
+    base.columns.push(Expr::Named("id".to_string()));
+
+    let mut recursive = Qail::get("tree");
+    recursive.columns.push(Expr::Named("id".to_string()));
+
+    let mut fallback_recursive = Qail::get("archived_tree");
+    fallback_recursive
+        .columns
+        .push(Expr::Named("id".to_string()));
+
+    recursive
+        .set_ops
+        .push((SetOp::UnionAll, Box::new(fallback_recursive)));
+
+    let mut cmd = Qail::get("tree");
+    cmd.action = Action::With;
+    cmd.ctes = vec![CTEDef {
+        name: "tree".to_string(),
+        recursive: true,
+        columns: vec!["id".to_string()],
+        base_query: Box::new(base),
+        recursive_query: Some(Box::new(recursive)),
+        source_table: None,
+        materialization: None,
+        search: None,
+        cycle: None,
+    }];
+
+    use crate::transpiler::dml::cte::build_cte;
+    let sql = build_cte(&cmd, Dialect::Postgres);
+
+    assert_eq!(
+        sql,
+        "WITH RECURSIVE tree(id) AS (SELECT id FROM roots UNION ALL (SELECT id FROM tree UNION ALL SELECT id FROM archived_tree)) SELECT * FROM tree"
+    );
+}
+
+#[test]
+fn test_postgres_recursive_cte_parenthesizes_limited_base_term() {
+    let base = Qail::get("roots").columns(["id"]).limit(1);
+
+    let mut recursive = Qail::get("tree");
+    recursive.columns.push(Expr::Named("id".to_string()));
+
+    let mut cmd = Qail::get("tree");
+    cmd.action = Action::With;
+    cmd.ctes = vec![CTEDef {
+        name: "tree".to_string(),
+        recursive: true,
+        columns: vec!["id".to_string()],
+        base_query: Box::new(base),
+        recursive_query: Some(Box::new(recursive)),
+        source_table: None,
+        materialization: None,
+        search: None,
+        cycle: None,
+    }];
+
+    use crate::transpiler::dml::cte::build_cte;
+    let sql = build_cte(&cmd, Dialect::Postgres);
+
+    assert_eq!(
+        sql,
+        "WITH RECURSIVE tree(id) AS ((SELECT id FROM roots LIMIT 1) UNION ALL SELECT id FROM tree) SELECT * FROM tree"
+    );
+}
+
+#[test]
+fn test_cte_final_select_preserves_outer_filters() {
+    let base = Qail::get("orders").columns(["id", "total", "tenant_id"]);
+    let mut cmd = Qail::get("summary")
+        .with("summary", base)
+        .eq("tenant_id", "tenant-1");
+    cmd.action = Action::With;
+
+    use crate::transpiler::dml::cte::build_cte;
+    let sql = build_cte(&cmd, Dialect::Postgres);
+
+    assert!(sql.contains("SELECT * FROM summary WHERE tenant_id = 'tenant-1'"));
+}
+
+// ============= v0.8.6: Custom JOINs & DISTINCT ON =============
+
+#[test]
+fn test_custom_join_on() {
+    // Manual construction for JOIN with ON clause
+    let mut cmd = Qail::get("users");
+    cmd.joins.push(Join {
+        table: "orders".to_string(),
+        kind: JoinKind::Inner,
+        on: Some(vec![Condition {
+            left: Expr::Named("users.id".to_string()),
+            op: Operator::Eq,
+            value: Value::Column("orders.user_id".to_string()),
+            is_array_unnest: false,
+        }]),
+        on_true: false,
+    });
+    let sql = cmd.to_sql();
+    // Identifiers are unquoted if safe in Postgres dialect implementation used
+    assert!(
+        sql.contains("INNER JOIN orders ON users.id = orders.user_id"),
+        "SQL was: {}",
+        sql
+    );
+}
+
+#[test]
+fn test_custom_join_multiple_conditions() {
+    let mut cmd = Qail::get("A");
+    cmd.joins.push(Join {
+        table: "B".to_string(),
+        kind: JoinKind::Inner,
+        on: Some(vec![
+            Condition {
+                left: Expr::Named("A.x".to_string()),
+                op: Operator::Eq,
+                value: Value::Column("B.x".to_string()),
+                is_array_unnest: false,
+            },
