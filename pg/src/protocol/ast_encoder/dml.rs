@@ -2311,3 +2311,214 @@ fn encode_merge_source(
 
 fn encode_merge_action(
     action: &MergeAction,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    match action {
+        MergeAction::Update { assignments } => {
+            buf.extend_from_slice(b"UPDATE SET ");
+            for (i, (col, expr)) in assignments.iter().enumerate() {
+                if i > 0 {
+                    buf.extend_from_slice(b", ");
+                }
+                push_identifier_ref(buf, col, false);
+                buf.extend_from_slice(b" = ");
+                encode_write_value(expr, buf, params)?;
+            }
+        }
+        MergeAction::Insert {
+            default_values: true,
+            ..
+        } => buf.extend_from_slice(b"INSERT DEFAULT VALUES"),
+        MergeAction::Insert {
+            columns,
+            values,
+            overriding,
+            ..
+        } => {
+            buf.extend_from_slice(b"INSERT");
+            if !columns.is_empty() {
+                buf.extend_from_slice(b" (");
+                for (i, col) in columns.iter().enumerate() {
+                    if i > 0 {
+                        buf.extend_from_slice(b", ");
+                    }
+                    push_identifier_ref(buf, col, false);
+                }
+                buf.extend_from_slice(b")");
+            }
+            match overriding {
+                Some(OverridingKind::SystemValue) => {
+                    buf.extend_from_slice(b" OVERRIDING SYSTEM VALUE")
+                }
+                Some(OverridingKind::UserValue) => buf.extend_from_slice(b" OVERRIDING USER VALUE"),
+                None => {}
+            }
+            buf.extend_from_slice(b" VALUES (");
+            for (i, value) in values.iter().enumerate() {
+                if i > 0 {
+                    buf.extend_from_slice(b", ");
+                }
+                encode_write_value(value, buf, params)?;
+            }
+            buf.extend_from_slice(b")");
+        }
+        MergeAction::Delete => buf.extend_from_slice(b"DELETE"),
+        MergeAction::DoNothing => buf.extend_from_slice(b"DO NOTHING"),
+    }
+    Ok(())
+}
+
+/// Encode an EXPORT command as `COPY (SELECT ...) TO STDOUT`.
+///
+/// # Arguments
+///
+/// * `cmd` — Qail AST command with `Action::Export`.
+/// * `buf` — Output buffer to append the SQL bytes to.
+/// * `params` — Accumulator for parameterized bind values.
+pub fn encode_export(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    buf.extend_from_slice(b"COPY (");
+    encode_select_with_columns(cmd, &cmd.columns, buf, params, WithScope::Nested)?;
+    buf.extend_from_slice(b") TO STDOUT");
+    Ok(())
+}
+
+/// Reject any clause beyond action + table. TRUNCATE and LOCK act on the whole
+/// relation; a filter left on the AST would otherwise be dropped silently.
+fn validate_table_only_command(cmd: &Qail, verb: &str) -> Result<(), crate::protocol::EncodeError> {
+    let bare = Qail {
+        action: cmd.action,
+        table: cmd.table.clone(),
+        ..Default::default()
+    };
+    if *cmd != bare {
+        return Err(crate::protocol::EncodeError::InvalidAst(format!(
+            "{verb} takes only a table; filters and other clauses would not apply"
+        )));
+    }
+    validate_qualified_ident("table", &cmd.table, false)
+}
+
+/// Encode `TRUNCATE TABLE <table>`.
+pub fn encode_truncate(cmd: &Qail, buf: &mut BytesMut) -> Result<(), crate::protocol::EncodeError> {
+    validate_table_only_command(cmd, "TRUNCATE")?;
+    buf.extend_from_slice(b"TRUNCATE TABLE ");
+    push_identifier_ref(buf, &cmd.table, false);
+    Ok(())
+}
+
+/// Encode `LOCK TABLE <table> IN ACCESS EXCLUSIVE MODE`, the only mode the
+/// AST models. PostgreSQL accepts LOCK only inside a transaction block.
+pub fn encode_lock_table(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+) -> Result<(), crate::protocol::EncodeError> {
+    validate_table_only_command(cmd, "LOCK TABLE")?;
+    buf.extend_from_slice(b"LOCK TABLE ");
+    push_identifier_ref(buf, &cmd.table, false);
+    buf.extend_from_slice(b" IN ACCESS EXCLUSIVE MODE");
+    Ok(())
+}
+
+/// Encode `EXPLAIN [ANALYZE] SELECT ...` for `Action::Explain` and
+/// `Action::ExplainAnalyze`. The explained query stays read-only: EXPLAIN
+/// ANALYZE executes it, so data-modifying CTE bodies are rejected.
+pub fn encode_explain(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    let prefix: &[u8] = match cmd.action {
+        Action::Explain => b"EXPLAIN ",
+        Action::ExplainAnalyze => b"EXPLAIN ANALYZE ",
+        other => return Err(crate::protocol::EncodeError::UnsupportedAction(other)),
+    };
+    let mut query = cmd.clone();
+    query.action = Action::Get;
+    buf.extend_from_slice(prefix);
+    encode_select(&query, buf, params)
+}
+
+/// `Action::Put` has no native encoding. Its preview upsert updates every
+/// payload column on conflict with no existing-row guard, so a scoped write
+/// could overwrite another scope's row.
+pub(crate) fn reject_put() -> crate::protocol::EncodeError {
+    crate::protocol::EncodeError::InvalidAst(
+        "Put has no native encoding (its upsert has no existing-row guard); \
+         use Qail::add(..).on_conflict_update(..)"
+            .to_string(),
+    )
+}
+
+fn encode_condition_group(
+    conditions: &[Condition],
+    joiner: &[u8],
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    for (idx, condition) in conditions.iter().enumerate() {
+        if idx > 0 {
+            buf.extend_from_slice(joiner);
+        }
+        encode_conditions(std::slice::from_ref(condition), buf, params)?;
+    }
+    Ok(())
+}
+
+/// Encode a WHERE clause that preserves each filter cage as its own group.
+///
+/// - AND cages are emitted first and joined internally with `AND`.
+/// - OR cages are emitted after AND cages, joined internally with `OR`, and
+///   parenthesized.
+/// - Distinct OR cages stay separate and are joined together with `AND`, so
+///   policy/user OR groups do not widen each other.
+///
+/// Example output: `WHERE is_active = $1 AND (topic ILIKE $2 OR question ILIKE $3)`
+fn encode_where(
+    cmd: &Qail,
+    buf: &mut BytesMut,
+    params: &mut Vec<Option<Vec<u8>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    if !cmd
+        .cages
+        .iter()
+        .any(|cage| cage.kind == CageKind::Filter && !cage.conditions.is_empty())
+    {
+        return Ok(());
+    }
+
+    buf.extend_from_slice(b" WHERE ");
+
+    let mut wrote_clause = false;
+    for target_op in [LogicalOp::And, LogicalOp::Or] {
+        for cage in &cmd.cages {
+            if cage.kind != CageKind::Filter
+                || cage.logical_op != target_op
+                || cage.conditions.is_empty()
+            {
+                continue;
+            }
+            if wrote_clause {
+                buf.extend_from_slice(b" AND ");
+            }
+
+            match target_op {
+                LogicalOp::And => {
+                    encode_condition_group(&cage.conditions, b" AND ", buf, params)?;
+                }
+                LogicalOp::Or => {
+                    buf.extend_from_slice(b"(");
+                    encode_condition_group(&cage.conditions, b" OR ", buf, params)?;
+                    buf.extend_from_slice(b")");
+                }
+            }
+            wrote_clause = true;
+        }
+    }
+
+    Ok(())
+}

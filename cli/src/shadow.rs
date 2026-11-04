@@ -1402,3 +1402,237 @@ pub async fn introspect_schema(driver: &mut PgDriver) -> Result<Schema> {
             Expr::FunctionCall {
                 name: "pg_catalog.pg_get_expr".to_string(),
                 args: vec![
+                    Expr::Named("con.conbin".to_string()),
+                    Expr::Named("con.conrelid".to_string()),
+                ],
+                alias: None,
+            },
+        ])
+        .filter("con.contype", Operator::Eq, "c")
+        .filter("ns.nspname", Operator::Eq, "public");
+
+    let check_catalog_rows = driver
+        .fetch_all(&check_catalog_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query CHECK constraint metadata: {}", e))?;
+
+    for row in check_catalog_rows {
+        let constraint_name = required_shadow_metadata_string(&row, 0, "constraint_name")?;
+        let table_name = required_shadow_metadata_string(&row, 1, "source_table")?;
+        if table_name.starts_with("_qail") {
+            continue;
+        }
+        let Some(raw_conkey) = row.get_string(2).filter(|value| !value.trim().is_empty()) else {
+            continue;
+        };
+        let check_clause = required_shadow_metadata_string(&row, 3, "check expression")?;
+        if is_trivial_not_null_check(&check_clause) {
+            continue;
+        };
+        let Some(expr) = parse_check_expr(&check_clause, "") else {
+            continue;
+        };
+        let source_attnums = parse_pg_attnum_array(&raw_conkey, "check conkey")?;
+        let Some(column_name) =
+            check_constraint_anchor_column(&table_name, &source_attnums, &attnum_columns, &expr)
+        else {
+            continue;
+        };
+        apply_shadow_column_check_expr(
+            &mut schema,
+            &table_name,
+            &column_name,
+            &constraint_name,
+            expr,
+        );
+    }
+
+    crate::introspection::apply_check_states(
+        schema
+            .tables
+            .iter_mut()
+            .map(|(name, table)| (name, &mut table.columns)),
+        &constraint_catalog.check_states,
+    );
+
+    // 4. Query FK constraints (batch approach, not N+1)
+    let fk_ref_cmd = Qail::get("information_schema.referential_constraints")
+        .columns(["constraint_name", "unique_constraint_name"])
+        .filter("constraint_schema", Operator::Eq, "public");
+
+    let fk_ref_rows = driver
+        .fetch_all(&fk_ref_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query FK refs: {}", e))?;
+
+    // Build bare FK constraint name → candidate referenced constraints. Source
+    // table identity is added from pg_constraint before resolving.
+    let mut fk_ref_candidates: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for row in fk_ref_rows {
+        let fk_name = required_shadow_metadata_string(&row, 0, "constraint_name")?;
+        if let Some(ref_name) = row.get_string(1).filter(|value| !value.trim().is_empty()) {
+            fk_ref_candidates.entry(fk_name).or_default().push(ref_name);
+        }
+    }
+
+    let fk_catalog_cmd = Qail::get("pg_catalog.pg_constraint")
+        .table_alias("con")
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class src",
+            "src.oid",
+            "con.conrelid",
+        )
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_class ref",
+            "ref.oid",
+            "con.confrelid",
+        )
+        .join(
+            JoinKind::Inner,
+            "pg_catalog.pg_namespace ns",
+            "ns.oid",
+            "con.connamespace",
+        )
+        .columns([
+            "con.conname",
+            "src.relname",
+            "ref.relname",
+            "con.confdeltype",
+            "con.confupdtype",
+            "con.conkey",
+            "con.confkey",
+        ])
+        .filter("con.contype", Operator::Eq, "f")
+        .filter("ns.nspname", Operator::Eq, "public");
+
+    let fk_catalog_rows = driver
+        .fetch_all(&fk_catalog_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query FK constraint metadata: {}", e))?;
+
+    let mut fk_catalog_metadata = Vec::new();
+    for row in fk_catalog_rows {
+        let constraint_name = required_shadow_metadata_string(&row, 0, "constraint_name")?;
+        let source_table = required_shadow_metadata_string(&row, 1, "source_table")?;
+        let ref_table = required_shadow_metadata_string(&row, 2, "referenced_table")?;
+        let on_delete = required_shadow_metadata_string(&row, 3, "delete_action")?;
+        let on_update = required_shadow_metadata_string(&row, 4, "update_action")?;
+        let source_attnums = parse_pg_attnum_array(
+            &required_shadow_metadata_string(&row, 5, "conkey")?,
+            "conkey",
+        )?;
+        let ref_attnums = parse_pg_attnum_array(
+            &required_shadow_metadata_string(&row, 6, "confkey")?,
+            "confkey",
+        )?;
+        fk_catalog_metadata.push((
+            constraint_name,
+            source_table,
+            ref_table,
+            parse_pg_constraint_fk_action(&on_delete),
+            parse_pg_constraint_fk_action(&on_update),
+            source_attnums,
+            ref_attnums,
+        ));
+    }
+
+    // Batch query key_column_usage for FK resolution
+    let kcu_cmd = Qail::get("information_schema.key_column_usage")
+        .columns([
+            "table_name",
+            "column_name",
+            "constraint_name",
+            "ordinal_position",
+        ])
+        .filter("table_schema", Operator::Eq, "public");
+
+    let kcu_rows = driver
+        .fetch_all(&kcu_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query key columns: {}", e))?;
+
+    let mut constraint_cols: std::collections::HashMap<
+        IntrospectedConstraintIdentity,
+        Vec<IntrospectedKeyColumn>,
+    > = std::collections::HashMap::new();
+    for row in &kcu_rows {
+        let table = required_shadow_metadata_string(row, 0, "table_name")?;
+        let column = required_shadow_metadata_string(row, 1, "column_name")?;
+        let constraint = required_shadow_metadata_string(row, 2, "constraint_name")?;
+        let ordinal_position = required_shadow_metadata_i32(row, 3, "ordinal_position")?;
+        constraint_cols
+            .entry(IntrospectedConstraintIdentity::new(
+                table.clone(),
+                constraint,
+            ))
+            .or_default()
+            .push(IntrospectedKeyColumn::new(table, column, ordinal_position));
+    }
+    sort_qualified_introspected_key_columns(&mut constraint_cols);
+
+    let mut fk_references = Vec::new();
+    for (
+        constraint_name,
+        source_table,
+        ref_table,
+        on_delete,
+        on_update,
+        source_attnums,
+        ref_attnums,
+    ) in fk_catalog_metadata
+    {
+        if !schema.tables.contains_key(&source_table) {
+            continue;
+        }
+        if let Some(candidates) = fk_ref_candidates.get(&constraint_name)
+            && let Some(ref_constraint) = candidates.iter().find(|ref_constraint| {
+                constraint_cols.contains_key(&IntrospectedConstraintIdentity::new(
+                    ref_table.clone(),
+                    (*ref_constraint).clone(),
+                ))
+            })
+        {
+            fk_references.push(IntrospectedForeignKeyReference {
+                constraint: IntrospectedConstraintIdentity::new(source_table, constraint_name),
+                referenced_constraint: IntrospectedConstraintIdentity::new(
+                    ref_table,
+                    ref_constraint.clone(),
+                ),
+                on_delete,
+                on_update,
+                deferrable: qail_core::migrate::schema::Deferrable::NotDeferrable,
+            });
+            continue;
+        }
+
+        let source_cols = source_attnums
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, attnum)| {
+                attnum_columns
+                    .get(&(source_table.clone(), *attnum))
+                    .map(|column| {
+                        IntrospectedKeyColumn::new(source_table.clone(), column.clone(), idx as i32)
+                    })
+            })
+            .collect::<Vec<_>>();
+        let ref_cols = ref_attnums
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, attnum)| {
+                attnum_columns
+                    .get(&(ref_table.clone(), *attnum))
+                    .map(|column| {
+                        IntrospectedKeyColumn::new(ref_table.clone(), column.clone(), idx as i32)
+                    })
+            })
+            .collect::<Vec<_>>();
+        if let Some(resolved) = resolve_introspected_foreign_key(
+            &constraint_name,
+            &source_cols,
+            &ref_cols,
+            &on_delete,
+            &on_update,

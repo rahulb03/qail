@@ -1358,3 +1358,139 @@ ALTER TABLE users ADD COLUMN name_ci text;
     }
 
     #[test]
+    fn test_debug_idempotency_keys_sql_shape() {
+        let input = r#"
+table idempotency_keys {
+  expires_at TIMESTAMPTZ default (now() + '24:00:00'::interval)
+  created_at TIMESTAMPTZ default now()
+  idempotency_key TEXT not_null
+  endpoint TEXT not_null
+  tenant_id UUID not_null
+  response_body JSONB not_null default '{}'
+  updated_at TIMESTAMPTZ not_null default now()
+  id UUID primary_key default gen_random_uuid()
+  status_code INT not_null
+}
+"#;
+        let cmds =
+            parse_qail_to_commands_strict(input).expect("idempotency snippet should compile");
+        let sql = commands_to_sql(&cmds);
+        println!("{sql}");
+        assert!(
+            sql.contains("CREATE TABLE idempotency_keys"),
+            "expected create table"
+        );
+        assert!(
+            sql.contains("DEFAULT (now() + '24:00:00'::interval)"),
+            "expected interval default preserved"
+        );
+    }
+
+    /// Native (executed) SQL and preview SQL for every compiled command.
+    fn pull_security_sql(input: &str) -> (Vec<String>, String) {
+        let cmds = parse_qail_to_commands_strict(input).expect("schema should compile");
+        let native = cmds
+            .iter()
+            .map(|cmd| {
+                qail_pg::protocol::AstEncoder::encode_cmd_sql(cmd)
+                    .expect("native encode")
+                    .0
+            })
+            .collect();
+        (native, commands_to_sql(&cmds))
+    }
+
+    #[test]
+    fn pull_security_view_security_invoker_reaches_native_encoder() {
+        let (native, preview) =
+            pull_security_sql("view v_owned security_invoker $$ SELECT 1 AS x $$\n");
+        assert!(
+            preview.contains("WITH (security_invoker = true)"),
+            "{preview}"
+        );
+        assert!(
+            native
+                .iter()
+                .any(|sql| sql.contains("WITH (security_invoker = true)")),
+            "executed SQL dropped security_invoker: {native:?}"
+        );
+    }
+
+    #[test]
+    fn pull_security_view_barrier_and_check_option_compile() {
+        let input = r#"
+table handles {
+  id INT primary_key
+  org_id INT
+}
+
+view v_barrier security_barrier $$
+SELECT id FROM handles
+$$
+
+view v_local check_option local $$
+SELECT id, org_id FROM handles WHERE (org_id > 0)
+$$
+
+view v_all security_invoker security_barrier check_option cascaded $$
+SELECT id, org_id FROM handles
+$$
+"#;
+        let (native, preview) = pull_security_sql(input);
+        for sql in [
+            "CREATE VIEW v_barrier WITH (security_barrier = true) AS SELECT id FROM handles",
+            "CREATE VIEW v_local AS SELECT id, org_id FROM handles WHERE (org_id > 0) WITH LOCAL CHECK OPTION",
+            "CREATE VIEW v_all WITH (security_invoker = true, security_barrier = true) AS SELECT id, org_id FROM handles WITH CASCADED CHECK OPTION",
+        ] {
+            assert!(
+                native.iter().any(|native| native == sql),
+                "{sql}\n{native:?}"
+            );
+            assert!(preview.contains(sql), "{sql}\n{preview}");
+        }
+    }
+
+    #[test]
+    fn pull_security_policy_role_list_reaches_every_role() {
+        let base = r#"
+table handles {
+  id INT primary_key
+  enable_rls
+}
+
+"#;
+        for header in [
+            "policy p_multi on handles for select to app_user, qail_app",
+            // Text written by earlier pulls: one token, comma inside.
+            "policy p_multi on handles for select to app_user,qail_app",
+        ] {
+            let input = format!("{base}{header}\n  using $$ true $$\n");
+            let (native, preview) = pull_security_sql(&input);
+            let expected =
+                "CREATE POLICY p_multi ON handles FOR SELECT TO app_user, qail_app USING (true)";
+            assert!(native.iter().any(|sql| sql == expected), "{native:?}");
+            assert!(preview.contains(expected), "{preview}");
+        }
+    }
+
+    #[test]
+    fn pull_security_exclusion_and_constraint_state_compile_after_create_table() {
+        let input = r#"
+table rooms {
+  id INT primary_key
+  tenant_id INT not_null
+}
+
+table bookings {
+  id INT primary_key check(id > 0) check_name bookings_id_positive not_valid
+  tenant_id INT not_null check(tenant_id < 1000000) check_name bookings_tenant_bounded not_enforced
+  room_id INT references rooms(id) not_valid
+  author_id INT references rooms(id) not_enforced
+  starts_at TIMESTAMPTZ not_null
+  ends_at TIMESTAMPTZ not_null
+  active BOOLEAN not_null default true
+  foreign_key (tenant_id, room_id) references rooms(tenant_id, id) constraint bookings_room_fk match_full on_delete set_null(room_id)
+  exclusion bookings_no_overlap EXCLUDE USING gist (room_id WITH =, tstzrange(starts_at, ends_at) WITH &&) WHERE (active) DEFERRABLE INITIALLY DEFERRED
+}
+
+unique index rooms_tenant_id_id_key on rooms (tenant_id, id)
