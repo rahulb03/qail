@@ -3295,3 +3295,370 @@ mod tests {
             "CREATE INDEX idx_bad ON users (\"lower(email); DROP TABLE users; --\")"
         );
 
+        let invalid_column = Qail {
+            action: Action::Index,
+            index_def: Some(Box::new(IndexDef {
+                name: "idx_bad".to_string(),
+                table: "users".to_string(),
+                columns: vec!["lower(email)\0".to_string()],
+                unique: false,
+                index_type: None,
+                include: vec![],
+                concurrently: false,
+                where_clause: None,
+                nulls_not_distinct: false,
+                storage_params: vec![],
+            })),
+            ..Default::default()
+        };
+        let err =
+            AstEncoder::encode_cmd_sql(&invalid_column).expect_err("nul index column must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("invalid index column")),
+            "unexpected error: {err}"
+        );
+
+        let invalid_method = Qail {
+            action: Action::Index,
+            index_def: Some(Box::new(IndexDef {
+                name: "idx_bad".to_string(),
+                table: "users".to_string(),
+                columns: vec!["email".to_string()],
+                unique: false,
+                index_type: Some("btree; DROP TABLE users".to_string()),
+                include: vec![],
+                concurrently: false,
+                where_clause: None,
+                nulls_not_distinct: false,
+                storage_params: vec![],
+            })),
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&invalid_method)
+            .expect_err("invalid index method must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("invalid index method")),
+            "unexpected error: {err}"
+        );
+
+        let invalid_predicate = Qail {
+            action: Action::Index,
+            index_def: Some(Box::new(IndexDef {
+                name: "idx_bad".to_string(),
+                table: "users".to_string(),
+                columns: vec!["email".to_string()],
+                unique: false,
+                index_type: Some("btree".to_string()),
+                include: vec![],
+                concurrently: false,
+                where_clause: Some("active = true; DROP TABLE users; --".to_string()),
+                nulls_not_distinct: false,
+                storage_params: vec![],
+            })),
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&invalid_predicate)
+            .expect_err("invalid index predicate must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("invalid index predicate")),
+            "unexpected error: {err}"
+        );
+
+        let invalid_nul_predicate = Qail {
+            action: Action::Index,
+            index_def: Some(Box::new(IndexDef {
+                name: "idx_bad".to_string(),
+                table: "users".to_string(),
+                columns: vec!["email".to_string()],
+                unique: false,
+                index_type: Some("btree".to_string()),
+                include: vec![],
+                concurrently: false,
+                where_clause: Some("active = true\0".to_string()),
+                nulls_not_distinct: false,
+                storage_params: vec![],
+            })),
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&invalid_nul_predicate)
+            .expect_err("nul index predicate must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("invalid index predicate")),
+            "unexpected error: {err}"
+        );
+
+        let covering_concurrent = Qail {
+            action: Action::Index,
+            index_def: Some(Box::new(IndexDef {
+                name: "idx_users_email_cover".to_string(),
+                table: "users".to_string(),
+                columns: vec!["email".to_string()],
+                unique: true,
+                index_type: Some("btree".to_string()),
+                include: vec!["name".to_string(), "created_at".to_string()],
+                concurrently: true,
+                where_clause: Some("deleted_at IS NULL".to_string()),
+                nulls_not_distinct: false,
+                storage_params: vec![],
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&covering_concurrent).unwrap().0,
+            "CREATE UNIQUE INDEX CONCURRENTLY idx_users_email_cover ON users USING btree (email) INCLUDE (name, created_at) WHERE deleted_at IS NULL"
+        );
+
+        let invalid_include = Qail {
+            action: Action::Index,
+            index_def: Some(Box::new(IndexDef {
+                name: "idx_bad".to_string(),
+                table: "users".to_string(),
+                columns: vec!["email".to_string()],
+                unique: false,
+                index_type: None,
+                include: vec!["lower(name)".to_string()],
+                concurrently: false,
+                where_clause: None,
+                nulls_not_distinct: false,
+                storage_params: vec![],
+            })),
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&invalid_include)
+            .expect_err("invalid index include column must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("invalid index include column")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_foreign_key_reference_targets_are_sanitized() {
+        use qail_core::ast::{Constraint, Expr};
+
+        let cmd = Qail {
+            action: Action::Make,
+            table: "posts".to_string(),
+            columns: vec![
+                Expr::Def {
+                    name: "user_id".to_string(),
+                    data_type: "uuid".to_string(),
+                    constraints: vec![Constraint::References(
+                        "public.users(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED"
+                            .to_string(),
+                    )],
+                },
+                Expr::Def {
+                    name: "unsafe_ref".to_string(),
+                    data_type: "uuid".to_string(),
+                    constraints: vec![Constraint::References(
+                        "users(id); DROP TABLE users; --".to_string(),
+                    )],
+                },
+            ],
+            ..Default::default()
+        };
+        let sql = AstEncoder::encode_cmd_sql(&cmd).unwrap().0;
+        assert!(sql.contains(
+            "REFERENCES public.users(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED"
+        ));
+        assert!(sql.contains("REFERENCES \"users(id); DROP TABLE users; --\""));
+        assert!(!sql.contains("REFERENCES REFERENCES"));
+    }
+
+    #[test]
+    fn test_encode_column_expression_fragments_reject_invalid_fragments() {
+        use qail_core::ast::{ColumnGeneration, Constraint, Expr};
+
+        let safe = Qail {
+            action: Action::Make,
+            table: "events".to_string(),
+            columns: vec![Expr::Def {
+                name: "safe_note".to_string(),
+                data_type: "str".to_string(),
+                constraints: vec![Constraint::Default("'semi;inside'".to_string())],
+            }],
+            ..Default::default()
+        };
+        let sql = AstEncoder::encode_cmd_sql(&safe).unwrap().0;
+        assert!(sql.contains("DEFAULT 'semi;inside'"));
+
+        let unsafe_default = Qail {
+            action: Action::Make,
+            table: "events".to_string(),
+            columns: vec![Expr::Def {
+                name: "unsafe_default".to_string(),
+                data_type: "int".to_string(),
+                constraints: vec![Constraint::Default("0; DROP TABLE users; --".to_string())],
+            }],
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&unsafe_default)
+            .expect_err("unsafe default expression must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("column default expression")),
+            "unexpected error: {err}"
+        );
+
+        let unsafe_check = Qail {
+            action: Action::Make,
+            table: "events".to_string(),
+            columns: vec![Expr::Def {
+                name: "unsafe_check".to_string(),
+                data_type: "int".to_string(),
+                constraints: vec![Constraint::Check(vec![
+                    "unsafe_check > 0; DROP TABLE users; --".to_string(),
+                ])],
+            }],
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&unsafe_check)
+            .expect_err("unsafe check expression must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("column check expression")),
+            "unexpected error: {err}"
+        );
+
+        let unsafe_constraint_check = Qail {
+            action: Action::Make,
+            table: "events".to_string(),
+            columns: vec![Expr::Def {
+                name: "unsafe_check_constraint".to_string(),
+                data_type: "int".to_string(),
+                constraints: vec![Constraint::Check(vec![
+                    "CONSTRAINT score_positive CHECK (unsafe_check_constraint > 0)\0".to_string(),
+                ])],
+            }],
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&unsafe_constraint_check)
+            .expect_err("nul column check constraint must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("column check constraint")),
+            "unexpected error: {err}"
+        );
+
+        let unsafe_generated = Qail {
+            action: Action::Make,
+            table: "events".to_string(),
+            columns: vec![Expr::Def {
+                name: "unsafe_generated".to_string(),
+                data_type: "str".to_string(),
+                constraints: vec![Constraint::Generated(ColumnGeneration::Stored(
+                    "lower(safe_note); DROP TABLE users; --".to_string(),
+                ))],
+            }],
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&unsafe_generated)
+            .expect_err("unsafe generated expression must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("generated column expression")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_column_data_type_fragments_are_sanitized() {
+        use qail_core::ast::Expr;
+
+        let unsafe_type = "text); DROP TABLE users; --";
+        let make = Qail {
+            action: Action::Make,
+            table: "events".to_string(),
+            columns: vec![
+                Expr::Def {
+                    name: "safe_custom".to_string(),
+                    data_type: "public.citext".to_string(),
+                    constraints: vec![],
+                },
+                Expr::Def {
+                    name: "unsafe_type".to_string(),
+                    data_type: unsafe_type.to_string(),
+                    constraints: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+        let sql = AstEncoder::encode_cmd_sql(&make).unwrap().0;
+        assert!(sql.contains("safe_custom public.citext NOT NULL"));
+        assert!(sql.contains("unsafe_type TEXT NOT NULL"));
+        assert!(!sql.contains("DROP TABLE"));
+
+        let alter_add = Qail {
+            action: Action::Alter,
+            table: "events".to_string(),
+            columns: vec![Expr::Def {
+                name: "unsafe_type".to_string(),
+                data_type: unsafe_type.to_string(),
+                constraints: vec![],
+            }],
+            ..Default::default()
+        };
+        let sql = AstEncoder::encode_cmd_sql(&alter_add).unwrap().0;
+        assert_eq!(
+            sql,
+            "ALTER TABLE events ADD COLUMN unsafe_type TEXT NOT NULL"
+        );
+
+        let alter_type = Qail {
+            action: Action::AlterType,
+            table: "events".to_string(),
+            columns: vec![Expr::Def {
+                name: "unsafe_type".to_string(),
+                data_type: unsafe_type.to_string(),
+                constraints: vec![],
+            }],
+            ..Default::default()
+        };
+        let sql = AstEncoder::encode_cmd_sql(&alter_type).unwrap().0;
+        assert_eq!(sql, "ALTER TABLE events ALTER COLUMN unsafe_type TYPE TEXT");
+    }
+
+    #[test]
+    fn test_encode_alter_columns_validate_shapes_and_multiple_actions() {
+        use qail_core::ast::{Expr, Value};
+
+        let multi_add = Qail {
+            action: Action::Alter,
+            table: "events".to_string(),
+            columns: vec![
+                Expr::Def {
+                    name: "title".to_string(),
+                    data_type: "text".to_string(),
+                    constraints: vec![],
+                },
+                Expr::Def {
+                    name: "attempts".to_string(),
+                    data_type: "int".to_string(),
+                    constraints: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&multi_add).unwrap().0,
+            "ALTER TABLE events ADD COLUMN title TEXT NOT NULL, ADD COLUMN attempts INT NOT NULL"
+        );
+
+        let invalid_add = Qail {
+            action: Action::Alter,
+            table: "events".to_string(),
+            columns: vec![Expr::Named("not_a_definition".to_string())],
+            ..Default::default()
+        };
+        let err =
+            AstEncoder::encode_cmd_sql(&invalid_add).expect_err("invalid alter add must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("ALTER ADD columns")),
+            "unexpected error: {err}"
+        );
+
+        let invalid_drop = Qail {
+            action: Action::AlterDrop,
+            table: "events".to_string(),
+            columns: vec![Expr::Literal(Value::Int(1))],
+            ..Default::default()
+        };
+        let err =
+            AstEncoder::encode_cmd_sql(&invalid_drop).expect_err("invalid alter drop must fail");

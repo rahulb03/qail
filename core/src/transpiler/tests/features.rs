@@ -2489,3 +2489,280 @@ fn test_postgres_set_op_parenthesizes_limited_left_operand() {
     let sql = q1.to_sql_with_dialect(Dialect::Postgres);
 
     assert_eq!(
+        sql,
+        "(SELECT id FROM employees LIMIT 5) UNION SELECT id FROM contractors"
+    );
+}
+
+#[test]
+fn test_postgres_set_op_parenthesizes_sorted_right_operand() {
+    let mut q1 = Qail::get("employees").columns(["id"]);
+    let q2 = Qail::get("contractors")
+        .columns(["id"])
+        .order_desc("id")
+        .limit(5);
+
+    q1.set_ops.push((SetOp::Union, Box::new(q2)));
+
+    let sql = q1.to_sql_with_dialect(Dialect::Postgres);
+
+    assert_eq!(
+        sql,
+        "SELECT id FROM employees UNION (SELECT id FROM contractors ORDER BY id DESC LIMIT 5)"
+    );
+}
+
+#[test]
+fn test_postgres_set_op_parenthesizes_fetch_left_operand() {
+    let mut q1 = Qail::get("employees").columns(["id"]).fetch_first(5);
+    let q2 = Qail::get("contractors").columns(["id"]);
+
+    q1.set_ops.push((SetOp::Union, Box::new(q2)));
+
+    let sql = q1.to_sql_with_dialect(Dialect::Postgres);
+
+    assert_eq!(
+        sql,
+        "(SELECT id FROM employees FETCH FIRST 5 ROWS ONLY) UNION SELECT id FROM contractors"
+    );
+}
+
+#[test]
+fn test_intersect() {
+    let mut q1 = Qail::get("premium_users");
+    q1.columns.push(Expr::Named("id".to_string()));
+
+    let mut q2 = Qail::get("verified_users");
+    q2.columns.push(Expr::Named("id".to_string()));
+
+    q1.set_ops.push((SetOp::Intersect, Box::new(q2)));
+
+    let sql = q1.to_sql();
+    println!("INTERSECT: {}", sql);
+    assert!(sql.contains("INTERSECT"));
+}
+
+// ============= CASE Expressions =============
+
+#[test]
+fn test_case_expression() {
+    let mut cmd = Qail::get("users");
+    cmd.columns.push(Expr::Named("name".to_string()));
+    cmd.columns.push(Expr::Case {
+        when_clauses: vec![
+            (
+                Condition {
+                    left: Expr::Named("status".to_string()),
+                    op: Operator::Eq,
+                    value: Value::String("active".to_string()),
+                    is_array_unnest: false,
+                },
+                Box::new(Expr::Named("1".to_string())),
+            ),
+            (
+                Condition {
+                    left: Expr::Named("status".to_string()),
+                    op: Operator::Eq,
+                    value: Value::String("pending".to_string()),
+                    is_array_unnest: false,
+                },
+                Box::new(Expr::Named("2".to_string())),
+            ),
+        ],
+        else_value: Some(Box::new(Expr::Named("0".to_string()))),
+        alias: Some("priority".to_string()),
+    });
+
+    let sql = cmd.to_sql_with_dialect(Dialect::Postgres);
+    println!("CASE: {}", sql);
+    assert!(sql.contains("CASE"));
+    assert!(sql.contains("WHEN"));
+    assert!(sql.contains("THEN"));
+    assert!(sql.contains("ELSE"));
+    assert!(sql.contains("END"));
+    assert!(sql.contains("AS"));
+}
+
+// ============= HAVING Clause =============
+
+#[test]
+fn test_having_clause() {
+    let mut cmd = Qail::get("orders");
+    cmd.columns.push(Expr::Named("customer_id".to_string()));
+    cmd.columns.push(Expr::Aggregate {
+        col: "total".to_string(),
+        func: AggregateFunc::Sum,
+        distinct: false,
+        filter: None,
+        alias: None,
+        args: vec![],
+        order_by: vec![],
+        within_group: vec![],
+    });
+    cmd.having.push(Condition {
+        left: Expr::Named("SUM(total)".to_string()),
+        op: Operator::Gt,
+        value: Value::Int(100),
+        is_array_unnest: false,
+    });
+
+    let sql = cmd.to_sql();
+    println!("HAVING: {}", sql);
+    assert!(sql.contains("HAVING"));
+    assert!(sql.contains("SUM(total)"));
+}
+
+// ============= ROLLUP / CUBE =============
+
+#[test]
+fn test_group_by_rollup() {
+    let mut cmd = Qail::get("sales");
+    cmd.columns.push(Expr::Named("region".to_string()));
+    cmd.columns.push(Expr::Named("year".to_string()));
+    cmd.columns.push(Expr::Aggregate {
+        col: "amount".to_string(),
+        func: AggregateFunc::Sum,
+        distinct: false,
+        filter: None,
+        alias: None,
+        args: vec![],
+        order_by: vec![],
+        within_group: vec![],
+    });
+    cmd.group_by_mode = GroupByMode::Rollup;
+
+    let sql = cmd.to_sql();
+    println!("ROLLUP: {}", sql);
+    assert!(sql.contains("GROUP BY ROLLUP("));
+}
+
+#[test]
+fn test_group_by_cube() {
+    let mut cmd = Qail::get("sales");
+    cmd.columns.push(Expr::Named("region".to_string()));
+    cmd.columns.push(Expr::Named("product".to_string()));
+    cmd.columns.push(Expr::Aggregate {
+        col: "amount".to_string(),
+        func: AggregateFunc::Sum,
+        distinct: false,
+        filter: None,
+        alias: None,
+        args: vec![],
+        order_by: vec![],
+        within_group: vec![],
+    });
+    cmd.group_by_mode = GroupByMode::Cube;
+
+    let sql = cmd.to_sql();
+    println!("CUBE: {}", sql);
+    assert!(sql.contains("GROUP BY CUBE("));
+}
+
+// ============= Explicit grouping keys, grouping modes, HAVING =============
+
+fn lower_name() -> Expr {
+    Expr::FunctionCall {
+        name: "lower".to_string(),
+        args: vec![Expr::Named("name".to_string())],
+        alias: None,
+    }
+}
+
+fn count_star() -> Expr {
+    Expr::Aggregate {
+        col: "*".to_string(),
+        func: AggregateFunc::Count,
+        distinct: false,
+        filter: None,
+        alias: None,
+        args: Vec::new(),
+        order_by: Vec::new(),
+        within_group: Vec::new(),
+    }
+}
+
+#[test]
+fn explicit_group_by_expr_is_rendered() {
+    let cmd = Qail::get("orders")
+        .column_expr(lower_name())
+        .group_by_expr([lower_name()]);
+
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT LOWER(name) FROM orders GROUP BY LOWER(name)"
+    );
+}
+
+#[test]
+fn explicit_group_by_replaces_projection_inference() {
+    let cmd = Qail::get("orders")
+        .columns(["department"])
+        .column_expr(count_star())
+        .group_by(["department", "region"]);
+
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT department, COUNT(*) FROM orders GROUP BY department, region"
+    );
+}
+
+#[test]
+fn every_group_by_cage_contributes_keys() {
+    let cmd = Qail::get("orders")
+        .columns(["department"])
+        .column_expr(count_star())
+        .group_by(["department"])
+        .group_by(["region"]);
+
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT department, COUNT(*) FROM orders GROUP BY department, region"
+    );
+}
+
+#[test]
+fn rollup_applies_to_explicit_group_by_keys() {
+    let mut cmd = Qail::get("orders")
+        .column_expr(lower_name())
+        .column_expr(count_star())
+        .group_by_expr([lower_name()]);
+    cmd.group_by_mode = GroupByMode::Rollup;
+
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT LOWER(name), COUNT(*) FROM orders GROUP BY ROLLUP(LOWER(name))"
+    );
+}
+
+#[test]
+fn grouping_mode_without_projected_aggregate_is_rendered() {
+    let mut rollup = Qail::get("orders").columns(["department", "region"]);
+    rollup.group_by_mode = GroupByMode::Rollup;
+    assert_eq!(
+        rollup.to_sql(),
+        "SELECT department, region FROM orders GROUP BY ROLLUP(department, region)"
+    );
+
+    let mut cube = Qail::get("orders").columns(["department"]);
+    cube.group_by_mode = GroupByMode::Cube;
+    assert_eq!(
+        cube.to_sql(),
+        "SELECT department FROM orders GROUP BY CUBE(department)"
+    );
+
+    let mut sets = Qail::get("orders").columns(["department"]);
+    sets.group_by_mode = GroupByMode::GroupingSets(vec![vec!["department".to_string()], vec![]]);
+    assert_eq!(
+        sets.to_sql(),
+        "SELECT department FROM orders GROUP BY GROUPING SETS ((department), ())"
+    );
+}
+
+#[test]
+fn grouping_mode_without_keys_is_an_explicit_error() {
+    let mut cmd = Qail::get("orders").column_expr(count_star());
+    cmd.group_by_mode = GroupByMode::Rollup;
+
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT COUNT(*) FROM orders GROUP BY /* ERROR: ROLLUP requires at least one grouping key */"

@@ -1943,3 +1943,246 @@ mod tests {
     fn test_qdrant_filter_wire_tags_match_current_proto() {
         assert_eq!(FILTER_SHOULD, 0x0A);
         assert_eq!(FILTER_MUST, 0x12);
+        assert_eq!(FILTER_MUST_NOT, 0x1A);
+        assert_eq!(CONDITION_HAS_ID, 0x1A);
+        assert_eq!(CONDITION_IS_NULL, 0x2A);
+    }
+
+    #[test]
+    fn test_encode_search_basic() {
+        let mut buf = BytesMut::with_capacity(1024);
+        let vector = vec![0.1f32, 0.2, 0.3, 0.4];
+
+        encode_search_proto(&mut buf, "test_collection", &vector, 10, None, None, false)
+            .expect("search request should encode");
+
+        // Verify starts with collection name field
+        assert_eq!(buf[0], SEARCH_COLLECTION);
+
+        // Verify buffer is not empty
+        assert!(buf.len() > 20);
+    }
+
+    #[test]
+    fn test_encode_search_rejects_invalid_request_shape() {
+        let mut buf = BytesMut::with_capacity(1024);
+        let vector = vec![0.1f32, 0.2, 0.3, 0.4];
+
+        assert_encode_error(
+            encode_search_proto(&mut buf, "", &vector, 10, None, None, false),
+            "collection name",
+        );
+        assert_encode_error(
+            encode_search_proto(&mut buf, "products", &[], 10, None, None, false),
+            "search vector",
+        );
+        assert_encode_error(
+            encode_search_proto(&mut buf, "products", &[f32::NAN], 10, None, None, false),
+            "non-finite vector value",
+        );
+        assert_encode_error(
+            encode_search_proto(&mut buf, "products", &vector, 0, None, None, false),
+            "search limit",
+        );
+        assert_encode_error(
+            encode_search_proto(
+                &mut buf,
+                "products",
+                &vector,
+                10,
+                Some(f32::INFINITY),
+                None,
+                false,
+            ),
+            "score threshold",
+        );
+        assert_encode_error(
+            encode_search_proto(&mut buf, "products", &vector, 10, None, Some(" "), false),
+            "vector name",
+        );
+    }
+
+    #[test]
+    fn test_encode_search_with_vectors_selector() {
+        let mut buf = BytesMut::with_capacity(1024);
+        let vector = vec![0.1f32, 0.2, 0.3, 0.4];
+
+        encode_search_proto(&mut buf, "test_collection", &vector, 10, None, None, true)
+            .expect("search request should encode");
+
+        let selector_offset = buf
+            .iter()
+            .position(|tag| *tag == SEARCH_WITH_VECTORS)
+            .expect("search request should include with_vectors field");
+        assert_eq!(
+            &buf[selector_offset..selector_offset + 4],
+            &[SEARCH_WITH_VECTORS, 0x02, 0x08, 0x01]
+        );
+    }
+
+    #[test]
+    fn test_encode_named_search_includes_only_named_vector_selector() {
+        let mut buf = BytesMut::with_capacity(1024);
+        let vector = vec![0.1f32, 0.2, 0.3, 0.4];
+
+        encode_search_proto(
+            &mut buf,
+            "test_collection",
+            &vector,
+            10,
+            None,
+            Some("image"),
+            true,
+        )
+        .expect("named search request should encode");
+
+        let selector_offset = buf
+            .iter()
+            .position(|tag| *tag == SEARCH_WITH_VECTORS)
+            .expect("named search request should include with_vectors field");
+        assert_eq!(
+            &buf[selector_offset..selector_offset + 11],
+            &[
+                SEARCH_WITH_VECTORS,
+                0x09,
+                0x12,
+                0x07,
+                0x0A,
+                0x05,
+                b'i',
+                b'm',
+                b'a',
+                b'g',
+                b'e'
+            ]
+        );
+    }
+
+    #[test]
+    fn test_zero_copy_vector() {
+        let mut buf = BytesMut::with_capacity(1024);
+        let vector = vec![1.0f32, 2.0, 3.0, 4.0];
+
+        encode_search_proto(&mut buf, "test", &vector, 5, None, None, false)
+            .expect("search request should encode");
+
+        // Find where vector data starts (after collection name + vector tag + length)
+        // collection: 0x0A, len(4), "test" = 6 bytes
+        // vector tag: 0x12 = 1 byte
+        // vector len: 16 (4 floats * 4 bytes) = 1 byte varint
+        // Total header: 8 bytes
+        let vector_start = 8;
+        let vector_bytes = &buf[vector_start..vector_start + 16];
+
+        // Verify floats are correctly encoded as little-endian bytes
+        let float_bytes: [u8; 4] = 1.0f32.to_le_bytes();
+        assert_eq!(&vector_bytes[0..4], &float_bytes);
+    }
+
+    #[test]
+    fn test_varint_len() {
+        assert_eq!(varint_len(0), 1);
+        assert_eq!(varint_len(1), 1);
+        assert_eq!(varint_len(127), 1);
+        assert_eq!(varint_len(128), 2);
+        assert_eq!(varint_len(16383), 2);
+        assert_eq!(varint_len(16384), 3);
+    }
+
+    #[test]
+    fn test_encode_search_with_filter() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let mut buf = BytesMut::with_capacity(1024);
+        let vector = vec![0.1f32, 0.2, 0.3];
+        let conditions = vec![
+            Condition {
+                left: Expr::Named("category".to_string()),
+                op: Operator::Eq,
+                value: Value::String("electronics".to_string()),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("price".to_string()),
+                op: Operator::Lt,
+                value: Value::Int(1000),
+                is_array_unnest: false,
+            },
+        ];
+
+        encode_search_with_filter_proto(
+            &mut buf,
+            SearchRequest {
+                collection: "products",
+                vector: &vector,
+                limit: 10,
+                score_threshold: None,
+                vector_name: None,
+                with_vectors: false,
+            },
+            &conditions,
+            false,
+        )
+        .expect("filter encoding should succeed");
+
+        // Should contain collection, vector, filter, limit, with_payload
+        assert!(buf.len() > 50);
+        // First byte should be collection tag
+        assert_eq!(buf[0], SEARCH_COLLECTION);
+        // Filter tag (0x1A) should appear somewhere after vector
+        assert!(buf.contains(&SEARCH_FILTER));
+    }
+
+    #[test]
+    fn test_encode_filtered_search_with_vectors_selector() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let mut buf = BytesMut::with_capacity(1024);
+        let vector = vec![0.1f32, 0.2, 0.3];
+        let conditions = vec![Condition {
+            left: Expr::Named("tenant_id".to_string()),
+            op: Operator::Eq,
+            value: Value::String("tenant-1".to_string()),
+            is_array_unnest: false,
+        }];
+
+        encode_search_with_filter_proto(
+            &mut buf,
+            SearchRequest {
+                collection: "products",
+                vector: &vector,
+                limit: 10,
+                score_threshold: None,
+                vector_name: None,
+                with_vectors: true,
+            },
+            &conditions,
+            false,
+        )
+        .expect("filter encoding should succeed");
+
+        assert!(
+            buf.contains(&SEARCH_WITH_VECTORS),
+            "filtered search should preserve the with_vectors selector"
+        );
+    }
+
+    #[test]
+    fn test_encode_upsert_rejects_invalid_points_and_payload() {
+        let mut buf = BytesMut::with_capacity(1024);
+
+        assert_encode_error(
+            encode_upsert_proto(&mut buf, "", &[crate::Point::new_num(1, vec![1.0])], true),
+            "collection name",
+        );
+        assert_encode_error(
+            encode_upsert_proto(&mut buf, "products", &[], true),
+            "point list",
+        );
+        assert_encode_error(
+            encode_upsert_proto(
+                &mut buf,
+                "products",
+                &[crate::Point::new(
+                    crate::PointId::Uuid(" ".to_string()),
+                    vec![1.0],

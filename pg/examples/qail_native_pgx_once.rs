@@ -1357,3 +1357,127 @@ async fn run_latency_mode(
     })
 }
 
+fn mix_hash(seed: u64, bytes: &[u8]) -> u64 {
+    let mut hash = seed;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn make_benchmark_result(stats: BatchStats, elapsed: Duration) -> BenchmarkResult {
+    let seconds = elapsed.as_secs_f64();
+    BenchmarkResult {
+        qps: stats.completed as f64 / seconds,
+        rows_per_sec: (stats.rows > 0).then(|| stats.rows as f64 / seconds),
+        mib_per_sec: (stats.bytes > 0).then(|| (stats.bytes as f64 / (1024.0 * 1024.0)) / seconds),
+        checksum: stats.checksum,
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut mode: Option<Mode> = None;
+    let mut workload = Workload::Point;
+    let mut plain = false;
+    let mut expect_workload = false;
+
+    for arg in std::env::args().skip(1) {
+        if expect_workload {
+            workload = Workload::parse(&arg)?;
+            expect_workload = false;
+            continue;
+        }
+        if arg == "--plain" {
+            plain = true;
+            continue;
+        }
+        if arg == "--workload" || arg == "--scenario" {
+            expect_workload = true;
+            continue;
+        }
+        if mode.is_none() {
+            mode = Some(Mode::parse(&arg)?);
+            continue;
+        }
+        return Err(format!("unexpected argument '{}'", arg).into());
+    }
+
+    if expect_workload {
+        return Err("missing value for --workload".into());
+    }
+
+    let mode = mode.ok_or("missing benchmark mode (single | pipeline | pool10 | latency)")?;
+    let cfg = BenchDbConfig::from_env()?;
+    let spec = WorkloadSpec::new(workload);
+    let cmds = build_command_batch(spec);
+
+    match mode {
+        Mode::Single => {
+            let result = run_single_mode(&cfg, spec, &cmds).await?;
+            if plain {
+                println!("{:.3}", result.qps);
+            } else {
+                print!("{} single: {:.0} q/s", spec.name, result.qps);
+                if let Some(rows_per_sec) = result.rows_per_sec {
+                    print!(" | {:.0} rows/s", rows_per_sec);
+                }
+                if let Some(mib_per_sec) = result.mib_per_sec {
+                    print!(" | {:.2} MiB/s", mib_per_sec);
+                }
+                print!(" | checksum=0x{:x}", result.checksum);
+                println!();
+            }
+        }
+        Mode::Pipeline => {
+            let result = run_pipeline_mode(&cfg, spec, &cmds).await?;
+            if plain {
+                println!("{:.3}", result.qps);
+            } else {
+                print!("{} pipeline: {:.0} q/s", spec.name, result.qps);
+                if let Some(rows_per_sec) = result.rows_per_sec {
+                    print!(" | {:.0} rows/s", rows_per_sec);
+                }
+                if let Some(mib_per_sec) = result.mib_per_sec {
+                    print!(" | {:.2} MiB/s", mib_per_sec);
+                }
+                print!(" | checksum=0x{:x}", result.checksum);
+                println!();
+            }
+        }
+        Mode::Pool10 => {
+            let worker_cmds = split_commands_for_pool(&cmds)?;
+            let result = run_pool10_mode(&cfg, spec, worker_cmds).await?;
+            if plain {
+                println!("{:.3}", result.qps);
+            } else {
+                print!("{} pool10: {:.0} q/s", spec.name, result.qps);
+                if let Some(rows_per_sec) = result.rows_per_sec {
+                    print!(" | {:.0} rows/s", rows_per_sec);
+                }
+                if let Some(mib_per_sec) = result.mib_per_sec {
+                    print!(" | {:.2} MiB/s", mib_per_sec);
+                }
+                print!(" | checksum=0x{:x}", result.checksum);
+                println!();
+            }
+        }
+        Mode::Latency => {
+            let result = run_latency_mode(&cfg, spec, &cmds).await?;
+            if plain {
+                println!(
+                    "{:.6},{:.6},{:.6},{:.6}",
+                    result.p50_ms, result.p95_ms, result.p99_ms, result.avg_ms
+                );
+            } else {
+                println!(
+                    "{} latency: avg={:.3} ms | p50={:.3} ms | p95={:.3} ms | p99={:.3} ms",
+                    spec.name, result.avg_ms, result.p50_ms, result.p95_ms, result.p99_ms
+                );
+            }
+        }
+    }
+
+    Ok(())
+}

@@ -1941,3 +1941,180 @@ mod tests {
         conn.buffer.extend_from_slice(&[msg_type]);
         conn.buffer
             .extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+        conn.buffer.extend_from_slice(payload);
+    }
+
+    fn error_response_payload(code: &str, message: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.push(b'S');
+        payload.extend_from_slice(b"ERROR\0");
+        payload.push(b'C');
+        payload.extend_from_slice(code.as_bytes());
+        payload.push(0);
+        payload.push(b'M');
+        payload.extend_from_slice(message.as_bytes());
+        payload.push(0);
+        payload.push(0);
+        payload
+    }
+
+    #[test]
+    fn prepared_buffer_sizing_rejects_too_many_params_before_allocation() {
+        let params = vec![None; i16::MAX as usize + 1];
+        let err = prepared_bind_execute_sync_wire_len("stmt", &params, PgEncoder::FORMAT_TEXT)
+            .expect_err("parameter overflow must be rejected");
+
+        assert!(matches!(err, PgError::Encode(msg) if msg.contains("Too many parameters")));
+    }
+
+    #[test]
+    fn sql_to_stmt_name_matches_prepared_statement_identity() {
+        let sql = "SELECT id, name FROM users WHERE id = $1";
+        let stmt = super::super::PreparedStatement::from_sql(sql);
+        assert_eq!(PgConnection::sql_to_stmt_name(sql), stmt.name());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streaming_callback_error_marks_query_connection_desynced() {
+        let mut conn = test_conn();
+
+        let err = return_callback_error_with_desync::<()>(
+            &mut conn,
+            PgError::Query("consumer stopped".to_string()),
+        )
+        .expect_err("callback error should be returned");
+
+        assert!(matches!(err, PgError::Query(msg) if msg == "consumer stopped"));
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn protocol_order_error_marks_query_connection_desynced() {
+        let (mut conn, _peer) = test_conn_with_peer();
+        push_backend_frame(&mut conn, b'D', &0i16.to_be_bytes());
+        let stmt = super::super::PreparedStatement::from_sql("SELECT 1");
+
+        conn.prepared_statements
+            .insert(stmt.name().to_string(), "SELECT 1".to_string());
+
+        let err = conn
+            .query_prepared_single_count(&stmt, &[])
+            .await
+            .expect_err("out-of-order DataRow must fail");
+
+        assert!(err.to_string().contains("DataRow before BindComplete"));
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn simple_flow_error_marks_query_connection_desynced() {
+        let (mut conn, _peer) = test_conn_with_peer();
+        push_backend_frame(&mut conn, b'Z', b"I");
+
+        let err = conn
+            .execute_simple("SELECT 1")
+            .await
+            .expect_err("ReadyForQuery before completion must fail");
+
+        assert!(err.to_string().contains("ReadyForQuery before completion"));
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn query_cached_keeps_statement_after_post_parse_error() {
+        let (mut conn, _peer) = test_conn_with_peer();
+        let sql = "SELECT $1";
+        let stmt_name = PgConnection::sql_to_stmt_name(sql);
+        let err_payload = error_response_payload("23514", "check constraint violation");
+
+        push_backend_frame(&mut conn, b'1', &[]);
+        push_backend_frame(&mut conn, b'E', &err_payload);
+        push_backend_frame(&mut conn, b'Z', b"I");
+
+        let err = conn
+            .query_cached(sql, &[Some(b"bad".to_vec())])
+            .await
+            .expect_err("execution-stage error should be returned");
+
+        assert!(matches!(err, PgError::QueryServer(_)));
+        assert!(conn.prepared_statements.contains_key(&stmt_name));
+        assert!(!conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn query_cached_removes_new_statement_when_parse_fails() {
+        let (mut conn, _peer) = test_conn_with_peer();
+        let sql = "SELECT broken";
+        let stmt_name = PgConnection::sql_to_stmt_name(sql);
+        let err_payload = error_response_payload("42601", "syntax error");
+
+        push_backend_frame(&mut conn, b'E', &err_payload);
+        push_backend_frame(&mut conn, b'Z', b"I");
+
+        let err = conn
+            .query_cached(sql, &[])
+            .await
+            .expect_err("parse-stage error should be returned");
+
+        assert!(matches!(err, PgError::QueryServer(_)));
+        assert!(!conn.prepared_statements.contains_key(&stmt_name));
+        assert!(!conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn query_prepared_single_clears_state_on_missing_statement() {
+        let (mut conn, _peer) = test_conn_with_peer();
+        let stmt = super::super::PreparedStatement::from_sql("SELECT 1");
+        let stmt_name = stmt.name().to_string();
+        conn.prepared_statements
+            .insert(stmt_name.clone(), "SELECT 1".to_string());
+        let err_payload = error_response_payload(
+            "26000",
+            &format!("prepared statement \"{}\" does not exist", stmt_name),
+        );
+
+        push_backend_frame(&mut conn, b'E', &err_payload);
+        push_backend_frame(&mut conn, b'Z', b"I");
+
+        let err = conn
+            .query_prepared_single(&stmt, &[])
+            .await
+            .expect_err("missing server statement should be returned");
+
+        assert!(matches!(err, PgError::QueryServer(_)));
+        assert!(conn.prepared_statements.is_empty());
+        assert!(!conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn query_prepared_single_reuse_clears_state_on_missing_statement() {
+        let (mut conn, _peer) = test_conn_with_peer();
+        let stmt = super::super::PreparedStatement::from_sql("SELECT 1");
+        let stmt_name = stmt.name().to_string();
+        conn.prepared_statements
+            .insert(stmt_name.clone(), "SELECT 1".to_string());
+        let err_payload = error_response_payload(
+            "26000",
+            &format!("prepared statement \"{}\" does not exist", stmt_name),
+        );
+
+        push_backend_frame(&mut conn, b'E', &err_payload);
+        push_backend_frame(&mut conn, b'Z', b"I");
+
+        let err = conn
+            .query_prepared_single_reuse_with_result_format(&stmt, &[], PgEncoder::FORMAT_TEXT)
+            .await
+            .expect_err("missing server statement should be returned");
+
+        assert!(matches!(err, PgError::QueryServer(_)));
+        assert!(conn.prepared_statements.is_empty());
+        assert!(!conn.is_io_desynced());
+    }
+}
