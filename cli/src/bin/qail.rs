@@ -877,3 +877,128 @@ EXAMPLES:
 
     With --live (drift-safe):
     qail migrate shadow schema.qail postgres://... --live"#)]
+    Shadow {
+        /// Schema diff (old.qail:new.qail) or just new.qail with --live
+        schema_diff: String,
+        /// Database URL (reads from qail.toml if not provided)
+        #[arg(short, long)]
+        url: Option<String>,
+        /// Use live database introspection instead of old.qail file (catches drift)
+        #[arg(long)]
+        live: bool,
+    },
+    /// Promote shadow database to primary
+    Promote {
+        /// Database URL (reads from qail.toml if not provided)
+        #[arg(short, long)]
+        url: Option<String>,
+    },
+    /// Abort shadow migration (drop shadow)
+    Abort {
+        /// Database URL (reads from qail.toml if not provided)
+        #[arg(short, long)]
+        url: Option<String>,
+    },
+    /// Reset database: drop all, clear history, re-apply target schema
+    #[command(after_help = r#"WHAT IT DOES:
+    Three-phase atomic reset:
+      1. DROP all objects found in the target schema
+      2. CLEAR _qail_migrations history table
+      3. CREATE all objects from the target schema
+    
+    Each phase runs in its own transaction for safety.
+
+EXAMPLES:
+    qail migrate reset schema.qail postgres://user@localhost/mydb
+    qail migrate reset schema.qail postgres://... --wait-for-lock
+    qail migrate reset schema.qail postgres://... --lock-timeout-secs 30
+
+WARNING:
+    This is destructive — all data in matching tables will be lost."#)]
+    Reset {
+        /// Target schema file (.qail)
+        schema: String,
+        /// Database URL (reads from qail.toml if not provided)
+        #[arg(short, long)]
+        url: Option<String>,
+        /// Wait for the global migration lock instead of failing fast
+        #[arg(long)]
+        wait_for_lock: bool,
+        /// Max seconds to wait for lock (implies wait-for-lock)
+        #[arg(long)]
+        lock_timeout_secs: Option<u64>,
+    },
+}
+
+#[cfg(feature = "vector")]
+#[derive(Subcommand, Clone)]
+enum VectorAction {
+    /// Create a vector collection
+    Create {
+        /// Collection name
+        collection: String,
+        /// Vector size (dimensions, e.g., 1536 for OpenAI)
+        #[arg(short, long)]
+        size: u64,
+        /// Distance metric (cosine, euclid, dot)
+        #[arg(short, long, default_value = "cosine")]
+        distance: String,
+        /// Qdrant URL (e.g., http://localhost:6334)
+        url: String,
+    },
+    /// Drop a vector collection
+    Drop {
+        /// Collection name
+        collection: String,
+        /// Qdrant URL
+        url: String,
+    },
+    /// Create backup snapshot of a collection
+    Backup {
+        /// Collection name
+        collection: String,
+        /// Output file path (optional, downloads to local file)
+        #[arg(short, long)]
+        output: Option<String>,
+        /// Qdrant REST URL (e.g., http://localhost:6333)
+        url: String,
+    },
+    /// Restore collection from snapshot
+    Restore {
+        /// Collection name
+        collection: String,
+        /// Snapshot file path or URL
+        #[arg(short, long)]
+        snapshot: String,
+        /// Qdrant REST URL
+        url: String,
+    },
+    /// List available snapshots
+    Snapshots {
+        /// Collection name
+        collection: String,
+        /// Qdrant REST URL
+        url: String,
+    },
+}
+
+/// Parse schema diff and also return old schema commands, diff commands, and paths (for shadow migration)
+fn parse_schema_diff_with_old(
+    schema_diff: &str,
+) -> Result<(
+    Vec<qail_core::ast::Qail>,
+    Vec<qail_core::ast::Qail>,
+    String,
+    String,
+)> {
+    use qail_core::migrate::{diff_schemas_checked, parse_qail_file, schema_to_commands};
+
+    if schema_diff.contains(':') && !schema_diff.starts_with("postgres") {
+        let parts: Vec<&str> = schema_diff.splitn(2, ':').collect();
+        let old_path = parts[0];
+        let new_path = parts[1];
+
+        let old_schema = parse_qail_file(old_path)
+            .map_err(|e| anyhow::anyhow!("Failed to parse old schema: {}", e))?;
+        let new_schema = parse_qail_file(new_path)
+            .map_err(|e| anyhow::anyhow!("Failed to parse new schema: {}", e))?;

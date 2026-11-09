@@ -563,3 +563,116 @@ pub(crate) async fn create_handler(
         let classify_upsert_event =
             conflict_update_cols.is_some() && (has_create_triggers || has_update_triggers);
         if mutation_needs_full_returning(
+            response_requested_returning,
+            mutation_params.returning.as_deref(),
+            has_create_triggers || classify_upsert_event,
+        ) {
+            cmd = super::apply_table_returning(cmd, table);
+        } else if mutation_params.returning.is_none() {
+            cmd = apply_create_probe_returning(cmd, table);
+        } else {
+            cmd = super::apply_mutation_returning(cmd, table, mutation_params.returning.as_deref())
+                .map_err(ApiError::parse_error)?;
+        }
+
+        let mut old_cmd = if classify_upsert_event {
+            let Some(conflict_cols) = conflict_update_cols.as_ref() else {
+                let _ = conn.rollback_and_release().await;
+                return Err(ApiError::internal(
+                    "Upsert conflict columns missing for event classification",
+                ));
+            };
+            Some(build_upsert_old_row_lookup(
+                &table_name,
+                conflict_cols,
+                obj,
+                tenant_scope
+                    .as_ref()
+                    .map(|(column, tenant_id)| (column.as_str(), tenant_id.as_str())),
+            )?)
+        } else {
+            None
+        };
+
+        // Apply RLS
+        if let Err(e) = state.policy_engine.apply_policies(&auth, &mut cmd) {
+            let _ = conn.rollback_and_release().await;
+            return Err(ApiError::forbidden(e.to_string()));
+        }
+        if let Some(ref mut old_cmd) = old_cmd {
+            if let Err(e) = state.policy_engine.apply_policies(&auth, old_cmd) {
+                let _ = conn.rollback_and_release().await;
+                return Err(ApiError::forbidden(e.to_string()));
+            }
+            state.optimize_qail_for_execution(old_cmd);
+            if let Err(e) = crate::access::check_access_policy(state.as_ref(), &auth, old_cmd) {
+                let _ = conn.rollback_and_release().await;
+                return Err(e);
+            }
+        }
+        state.optimize_qail_for_execution(&mut cmd);
+        if let Err(e) = crate::access::check_access_policy(state.as_ref(), &auth, &cmd) {
+            let _ = conn.rollback_and_release().await;
+            return Err(e);
+        }
+        let zero_row_disposition = zero_row_conflict_disposition(&cmd);
+
+        let old_data = if let Some(ref old_cmd) = old_cmd {
+            let rows = match conn.fetch_all_uncached(old_cmd).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    let _ = conn.rollback_and_release().await;
+                    return Err(ApiError::from_pg_driver_error(&e, Some(&table_name)));
+                }
+            };
+            rows.first().map(row_to_json)
+        } else {
+            None
+        };
+
+        let rows = match conn.fetch_all_uncached(&cmd).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = conn.rollback_and_release().await;
+                return Err(ApiError::from_pg_driver_error(&e, Some(&table_name)));
+            }
+        };
+
+        if rows.is_empty() {
+            match zero_row_disposition {
+                Some(ZeroRowConflictDisposition::AcceptAsNoop) => {
+                    ignored_conflict_noops += 1;
+                    continue;
+                }
+                Some(ZeroRowConflictDisposition::RejectAsConflict) => {
+                    let _ = conn.rollback_and_release().await;
+                    return Err(ApiError::with_code(
+                        "CONFLICT",
+                        "Create/upsert conflict did not affect a visible row",
+                    ));
+                }
+                None => {
+                    let _ = conn.rollback_and_release().await;
+                    return Err(ApiError::with_code("CONFLICT", "Create affected no rows"));
+                }
+            }
+        }
+
+        if !rows.is_empty() {
+            for row in &rows {
+                all_results.push(row_to_json(row));
+            }
+        }
+
+        if classify_upsert_event {
+            let new_data = rows.first().map(row_to_json);
+            match (old_data, new_data) {
+                (Some(old_data), Some(new_data)) if has_update_triggers => {
+                    classified_upsert_events.push((
+                        OperationType::Update,
+                        Some(new_data),
+                        Some(old_data),
+                    ));
+                }
+                (None, Some(new_data)) if has_create_triggers => {
+                    classified_upsert_events.push((OperationType::Create, Some(new_data), None));

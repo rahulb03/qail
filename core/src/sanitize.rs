@@ -1029,3 +1029,118 @@ mod tests {
 
     #[test]
     fn injection_in_update_from_and_delete_using_rejected() {
+        let update = Qail::set("orders")
+            .set_value("status", "paid")
+            .update_from(["accounts; DROP TABLE accounts"]);
+        let err = validate_ast(&update).unwrap_err();
+        assert_eq!(err.field, "from_tables");
+
+        let delete = Qail::del("orders").delete_using(["accounts; DROP TABLE accounts"]);
+        let err = validate_ast(&delete).unwrap_err();
+        assert_eq!(err.field, "using_tables");
+    }
+
+    #[test]
+    fn injection_in_column_rejected() {
+        let cmd = Qail::get("users").columns(["id", "name; DROP TABLE x"]);
+        let err = validate_ast(&cmd).unwrap_err();
+        assert!(err.field.contains("columns"));
+    }
+
+    #[test]
+    fn unsafe_column_value_rejected() {
+        use crate::ast::Value;
+
+        let cmd = Qail::get("orders").filter(
+            "user_id",
+            Operator::Eq,
+            Value::Column("users.id; DROP TABLE users; --".to_string()),
+        );
+
+        let err = validate_ast(&cmd).unwrap_err();
+        assert_eq!(err.field, "cage.condition.value.column");
+    }
+
+    #[test]
+    fn unsafe_named_parameter_rejected() {
+        use crate::ast::Value;
+
+        let cmd = Qail::get("users").filter(
+            "id",
+            Operator::Eq,
+            Value::NamedParam("id); DROP TABLE users; --".to_string()),
+        );
+
+        let err = validate_ast(&cmd).unwrap_err();
+        assert_eq!(err.field, "cage.condition.value.named_param");
+    }
+
+    #[test]
+    fn unsafe_raw_function_value_rejected() {
+        use crate::ast::Value;
+
+        let cmd = Qail::get("users").filter(
+            "updated_at",
+            Operator::Lt,
+            Value::Function("NOW(); DROP TABLE users; --".to_string()),
+        );
+
+        let err = validate_ast(&cmd).unwrap_err();
+        assert_eq!(err.field, "cage.condition.value.function");
+    }
+
+    #[test]
+    fn safe_raw_function_value_passes_sanitizer() {
+        use crate::ast::Value;
+
+        let cmd = Qail::get("users").filter(
+            "updated_at",
+            Operator::Lt,
+            Value::Function("NOW()".to_string()),
+        );
+
+        assert!(validate_ast(&cmd).is_ok());
+    }
+
+    #[test]
+    fn on_conflict_update_assignment_expression_injection_rejected() {
+        let cmd = Qail::add("users")
+            .set_value("id", 1)
+            .set_value("name", "Alice")
+            .on_conflict_update(
+                &["id"],
+                &[(
+                    "name",
+                    Expr::Named("EXCLUDED.name, is_admin = true".to_string()),
+                )],
+            );
+
+        let err = validate_ast(&cmd).unwrap_err();
+
+        assert_eq!(err.field, "on_conflict.assignment.expr");
+        assert!(
+            err.value.contains("EXCLUDED.name"),
+            "unexpected rejected value: {}",
+            err.value
+        );
+    }
+
+    #[test]
+    fn on_conflict_update_assignment_column_injection_rejected() {
+        let cmd = Qail::add("users")
+            .set_value("id", 1)
+            .set_value("name", "Alice")
+            .on_conflict_update(
+                &["id"],
+                &[("name, is_admin", Expr::Named("EXCLUDED.name".to_string()))],
+            );
+
+        let err = validate_ast(&cmd).unwrap_err();
+
+        assert_eq!(err.field, "on_conflict.assignment.column");
+    }
+
+    #[test]
+    fn aggregate_filter_value_expression_injection_rejected() {
+        use crate::ast::{AggregateFunc, Condition, Operator, Value};
+
