@@ -2580,3 +2580,326 @@ mod tests {
                 ..Default::default()
             }
             .with_rls(&ctx)
+            .expect("read-like action should apply RLS");
+
+            let filter = query
+                .cages
+                .iter()
+                .find(|c| matches!(c.kind, CageKind::Filter))
+                .expect("Expected filter cage");
+
+            assert!(
+                filter.conditions.iter().any(|c| {
+                    matches!(&c.left, Expr::Named(n) if n.ends_with("tenant_id"))
+                        && matches!(&c.value, Value::String(v) if v == "tenant-read-like")
+                }),
+                "Expected tenant filter on {action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_with_rls_empty_context_fails_closed_on_tenant_table() {
+        seal_tenant_table("_rls_noops_orders", "tenant_id");
+
+        // A context without tenant_id: the table is registered for
+        // tenant scope, so running it unscoped would be the silent false-green.
+        let ctx = RlsContext::user("u-no-tenant");
+        let err = Qail::get("_rls_noops_orders")
+            .with_rls(&ctx)
+            .expect_err("missing tenant on a registered table must fail closed");
+        assert!(
+            matches!(
+                &err,
+                QailBuildError::RlsScopeMissing {
+                    scope: "tenant",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_global_injects_is_null_filter() {
+        seal_tenant_table("_rls_global_get_orders", "tenant_id");
+
+        let ctx = RlsContext::global();
+        let query = Qail::get("_rls_global_get_orders")
+            .with_rls(&ctx)
+            .expect("global rls should apply");
+
+        let filter = query
+            .cages
+            .iter()
+            .find(|c| matches!(c.kind, CageKind::Filter));
+        assert!(filter.is_some(), "Expected filter cage for global scope");
+
+        let conditions = &filter.expect("filter cage").conditions;
+        assert!(
+            conditions.iter().any(|c| {
+                matches!(&c.left, Expr::Named(n) if n.ends_with("tenant_id"))
+                    && c.op == Operator::IsNull
+                    && matches!(&c.value, Value::Null)
+            }),
+            "Expected tenant_id IS NULL condition"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_global_injects_null_payload_on_add() {
+        seal_tenant_table("_rls_global_add_catalog", "tenant_id");
+
+        let ctx = RlsContext::global();
+        let query = Qail::add("_rls_global_add_catalog")
+            .set_value("name", "item")
+            .with_rls(&ctx)
+            .expect("global rls should apply");
+
+        let payload = query
+            .cages
+            .iter()
+            .find(|c| matches!(c.kind, CageKind::Payload));
+        assert!(payload.is_some(), "Expected payload cage");
+
+        let conditions = &payload.expect("payload cage").conditions;
+        assert!(
+            conditions.iter().any(|c| {
+                matches!(&c.left, Expr::Named(n) if n.ends_with("tenant_id"))
+                    && matches!(&c.value, Value::Null)
+            }),
+            "Expected tenant_id = NULL in payload"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_scopes_expression_subquery() {
+        seal_tenant_table("_rls_expr_orders", "tenant_id");
+        seal_tenant_table("_rls_expr_invoices", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-expr");
+        let mut query = Qail::get("_rls_expr_orders").columns(["id"]);
+        query.columns.push(Expr::Subquery {
+            query: Box::new(Qail::get("_rls_expr_invoices").columns(["total"])),
+            alias: Some("invoice_total".to_string()),
+        });
+
+        let query = query.with_rls(&ctx).expect("rls should apply");
+        let subquery = query
+            .columns
+            .iter()
+            .find_map(|expr| {
+                if let Expr::Subquery { query, .. } = expr {
+                    Some(query)
+                } else {
+                    None
+                }
+            })
+            .expect("expression subquery");
+
+        assert!(subquery.cages.iter().any(|cage| {
+            matches!(cage.kind, CageKind::Filter) && cage.conditions.iter().any(|condition| {
+                matches!(&condition.left, Expr::Named(name) if name.ends_with("tenant_id"))
+                    && matches!(&condition.value, Value::String(value) if value == "tenant-expr")
+            })
+        }));
+    }
+
+    fn has_tenant_filter(query: &Qail, tenant: &str) -> bool {
+        query.cages.iter().any(|cage| {
+            matches!(cage.kind, CageKind::Filter)
+                && cage.conditions.iter().any(|condition| {
+                    matches!(&condition.left, Expr::Named(name) if name.ends_with("tenant_id"))
+                        && matches!(&condition.value, Value::String(value) if value == tenant)
+                })
+        })
+    }
+
+    #[test]
+    fn test_with_rls_scopes_registered_table_inside_from_subquery() {
+        seal_tenant_table("_rls_from_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-from");
+        let inner = Qail::get("_rls_from_orders").columns(["id", "total"]);
+        let query = Qail::get("o")
+            .from_source(FromSource::subquery(inner, "o"))
+            .columns(["id"])
+            .with_rls(&ctx)
+            .expect("rls should apply");
+
+        let Some(FromSource::Subquery { query: inner, .. }) = &query.from_source else {
+            panic!("FROM subquery kept");
+        };
+        assert!(has_tenant_filter(inner, "tenant-from"), "{inner:?}");
+        // The derived alias is not a table: no predicate on the outer query.
+        assert!(!has_tenant_filter(&query, "tenant-from"));
+
+        // Fail closed: a registered table in the FROM subquery still demands scope.
+        let unscoped = Qail::get("o")
+            .from_source(FromSource::subquery(
+                Qail::get("_rls_from_orders").columns(["id"]),
+                "o",
+            ))
+            .with_rls(&RlsContext::user("user-only"));
+        assert!(unscoped.is_err(), "{unscoped:?}");
+    }
+
+    #[test]
+    fn test_with_rls_scopes_subquery_in_from_function_and_named_arg() {
+        seal_tenant_table("_rls_fn_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-fn");
+        let max_id = Expr::Subquery {
+            query: Box::new(Qail::get("_rls_fn_orders").columns(["id"])),
+            alias: None,
+        };
+        let source = FromSource::function(
+            "generate_series",
+            [
+                Expr::Literal(Value::Int(1)),
+                Expr::FunctionArg {
+                    name: None,
+                    variadic: false,
+                    value: Box::new(max_id),
+                },
+            ],
+            "g",
+        );
+        let query = Qail::get("g")
+            .from_source(source)
+            .with_rls(&ctx)
+            .expect("rls should apply");
+        let Some(FromSource::Function { args, .. }) = &query.from_source else {
+            panic!("FROM function kept");
+        };
+        let Expr::FunctionArg { value, .. } = &args[1] else {
+            panic!("argument kept");
+        };
+        let Expr::Subquery { query: inner, .. } = value.as_ref() else {
+            panic!("subquery kept");
+        };
+        assert!(has_tenant_filter(inner, "tenant-fn"), "{inner:?}");
+    }
+
+    #[test]
+    fn test_with_rls_scopes_condition_value_subquery() {
+        seal_tenant_table("_rls_condition_orders", "tenant_id");
+        seal_tenant_table("_rls_condition_invoices", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-condition");
+        let query = Qail::get("_rls_condition_orders")
+            .filter(
+                "id",
+                Operator::In,
+                Value::Subquery(Box::new(
+                    Qail::get("_rls_condition_invoices").columns(["order_id"]),
+                )),
+            )
+            .with_rls(&ctx)
+            .expect("rls should apply");
+
+        let subquery = query
+            .cages
+            .iter()
+            .flat_map(|cage| &cage.conditions)
+            .find_map(|condition| {
+                if let Value::Subquery(query) = &condition.value {
+                    Some(query)
+                } else {
+                    None
+                }
+            })
+            .expect("condition subquery");
+
+        assert!(subquery.cages.iter().any(|cage| {
+            matches!(cage.kind, CageKind::Filter)
+                && cage.conditions.iter().any(|condition| {
+                    matches!(&condition.left, Expr::Named(name) if name.ends_with("tenant_id"))
+                        && matches!(&condition.value, Value::String(value) if value == "tenant-condition")
+                })
+        }));
+    }
+
+    #[test]
+    fn test_with_rls_scopes_merge_on_and_insert_action() {
+        seal_tenant_table("_rls_merge_upsert_orders", "tenant_id");
+        seal_tenant_table("_rls_merge_source_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-merge");
+        let query = Qail::merge_into("_rls_merge_upsert_orders")
+            .target_alias("t")
+            .using_table_as("_rls_merge_source_orders", "s")
+            .merge_on_column("t.id", Operator::Eq, "s.id")
+            .when_matched_update(&[("status", Expr::Named("s.status".to_string()))])
+            .when_not_matched_insert(
+                &["id", "status"],
+                &[
+                    Expr::Named("s.id".to_string()),
+                    Expr::Named("s.status".to_string()),
+                ],
+            )
+            .with_rls(&ctx)
+            .expect("merge rls should apply");
+
+        let sql = query.to_sql();
+        assert!(
+            sql.contains("ON t.id = s.id AND t.tenant_id = s.tenant_id"),
+            "MERGE ON must preserve target/source tenant equality: {sql}"
+        );
+        assert!(
+            sql.contains("WHEN MATCHED AND t.tenant_id = 'tenant-merge' THEN UPDATE"),
+            "MERGE matched branch must be target-tenant scoped: {sql}"
+        );
+        assert!(
+            sql.contains("WHEN NOT MATCHED BY TARGET AND s.tenant_id = 'tenant-merge' THEN INSERT"),
+            "MERGE insert branch must be source-tenant scoped: {sql}"
+        );
+        assert!(
+            sql.contains("INSERT (id, status, tenant_id) VALUES (s.id, s.status, 'tenant-merge')"),
+            "MERGE insert branch must include tenant value: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_scopes_merge_inline_source_alias() {
+        seal_tenant_table("_rls_merge_inline_target_orders", "tenant_id");
+        seal_tenant_table("_rls_merge_inline_source_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-inline");
+        let query = Qail::merge_into("_rls_merge_inline_target_orders")
+            .target_alias("t")
+            .using_table("_rls_merge_inline_source_orders s")
+            .merge_on_column("t.id", Operator::Eq, "s.id")
+            .when_matched_update(&[("status", Expr::Named("s.status".to_string()))])
+            .when_not_matched_insert(
+                &["id", "status"],
+                &[
+                    Expr::Named("s.id".to_string()),
+                    Expr::Named("s.status".to_string()),
+                ],
+            )
+            .with_rls(&ctx)
+            .expect("merge rls should apply through inline source alias");
+
+        let sql = query.to_sql();
+        assert!(
+            sql.contains("USING _rls_merge_inline_source_orders s"),
+            "MERGE source should keep inline alias: {sql}"
+        );
+        assert!(
+            sql.contains("ON t.id = s.id AND t.tenant_id = s.tenant_id"),
+            "MERGE ON must scope inline source alias tenant equality: {sql}"
+        );
+        assert!(
+            sql.contains(
+                "WHEN NOT MATCHED BY TARGET AND s.tenant_id = 'tenant-inline' THEN INSERT"
+            ),
+            "MERGE insert branch must scope inline source alias: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_scopes_merge_query_source() {
+        seal_tenant_table("_rls_merge_query_target_orders", "tenant_id");
+        seal_tenant_table("_rls_merge_query_source_orders", "tenant_id");
+

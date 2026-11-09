@@ -1218,3 +1218,613 @@ fn parse_comment_text(raw: &str) -> Result<String, String> {
             let after = idx + ch.len_utf8();
             if !raw[after..].trim().is_empty() {
                 if raw[after..].contains('"') {
+                    text.push('"');
+                    continue;
+                }
+                return Err("trailing content after comment text".to_string());
+            }
+            return Ok(text);
+        }
+        text.push(ch);
+    }
+
+    Err("unterminated comment text".to_string())
+}
+
+fn is_comment_raw_target(target: &str) -> bool {
+    let t = target.trim().to_ascii_lowercase();
+    t.starts_with("function ")
+        || t.starts_with("type ")
+        || t.starts_with("policy ")
+        || t.starts_with("constraint ")
+        || t.starts_with("index ")
+        || t.starts_with("sequence ")
+        || t.starts_with("view ")
+        || t.starts_with("materialized view ")
+        || t.starts_with("schema ")
+}
+
+/// Parse a sequence definition.
+/// Single-line: `sequence order_number_seq`
+/// Multi-line:  `sequence order_number_seq { start 1000 increment 1 cache 10 }`
+fn parse_sequence<'a, I: Iterator<Item = &'a str>>(
+    first_line: &str,
+    lines: &mut std::iter::Peekable<I>,
+) -> Result<Sequence, String> {
+    let rest = first_line
+        .strip_prefix("sequence ")
+        .ok_or("Expected 'sequence' prefix")?
+        .trim();
+
+    if rest.contains('{') {
+        let name = rest
+            .split('{')
+            .next()
+            .ok_or_else(|| "sequence name is missing before '{'".to_string())?
+            .trim();
+        if name.is_empty() {
+            return Err("sequence name is missing before '{'".to_string());
+        }
+        if !is_native_table_ref(name) {
+            return Err(format!("invalid sequence name '{}'", name));
+        }
+        let mut seq = Sequence::new(name);
+
+        let mut tokens_str = rest.split('{').nth(1).unwrap_or("").to_string();
+        let mut found_closing_brace = tokens_str.contains('}');
+
+        if !found_closing_brace {
+            for line in lines.by_ref() {
+                let line = line.trim();
+                if is_blank_or_qail_comment(line) {
+                    continue;
+                }
+                tokens_str.push(' ');
+                tokens_str.push_str(line);
+                if line.contains('}') {
+                    found_closing_brace = true;
+                    break;
+                }
+            }
+        }
+        if !found_closing_brace {
+            return Err(format!("Unclosed sequence block '{}'", name));
+        }
+
+        let Some(close_idx) = tokens_str.find('}') else {
+            return Err(format!("Unclosed sequence block '{}'", name));
+        };
+        if !tokens_str[close_idx + 1..].trim().is_empty() {
+            return Err("trailing content after sequence block".to_string());
+        }
+        let tokens_str = &tokens_str[..close_idx];
+        let tokens: Vec<&str> = tokens_str.split_whitespace().collect();
+
+        let mut i = 0;
+        let mut seen_options = HashSet::new();
+        while i < tokens.len() {
+            match tokens[i] {
+                "start" if i + 1 < tokens.len() => {
+                    record_sequence_option(&mut seen_options, "start")?;
+                    seq.start = Some(tokens[i + 1].parse().map_err(|_| "invalid start value")?);
+                    i += 2;
+                }
+                "increment" if i + 1 < tokens.len() => {
+                    record_sequence_option(&mut seen_options, "increment")?;
+                    seq.increment = Some(
+                        tokens[i + 1]
+                            .parse()
+                            .map_err(|_| "invalid increment value")?,
+                    );
+                    i += 2;
+                }
+                "minvalue" if i + 1 < tokens.len() => {
+                    record_sequence_option(&mut seen_options, "minvalue")?;
+                    seq.min_value = Some(tokens[i + 1].parse().map_err(|_| "invalid minvalue")?);
+                    i += 2;
+                }
+                "maxvalue" if i + 1 < tokens.len() => {
+                    record_sequence_option(&mut seen_options, "maxvalue")?;
+                    seq.max_value = Some(tokens[i + 1].parse().map_err(|_| "invalid maxvalue")?);
+                    i += 2;
+                }
+                "cache" if i + 1 < tokens.len() => {
+                    record_sequence_option(&mut seen_options, "cache")?;
+                    seq.cache = Some(tokens[i + 1].parse().map_err(|_| "invalid cache value")?);
+                    i += 2;
+                }
+                "cycle" => {
+                    record_sequence_option(&mut seen_options, "cycle")?;
+                    seq.cycle = true;
+                    i += 1;
+                }
+                "owned_by" if i + 1 < tokens.len() => {
+                    record_sequence_option(&mut seen_options, "owned_by")?;
+                    if !is_native_column_ref(tokens[i + 1]) {
+                        return Err(format!(
+                            "invalid sequence owned_by reference '{}'",
+                            tokens[i + 1]
+                        ));
+                    }
+                    seq.owned_by = Some(tokens[i + 1].to_string());
+                    i += 2;
+                }
+                "as" if i + 1 < tokens.len() => {
+                    record_sequence_option(&mut seen_options, "as")?;
+                    if !is_native_identifier(tokens[i + 1]) {
+                        return Err(format!("invalid sequence data type '{}'", tokens[i + 1]));
+                    }
+                    seq.data_type = Some(tokens[i + 1].to_string());
+                    i += 2;
+                }
+                _ => return Err(format!("Unknown sequence option: {}", tokens[i])),
+            }
+        }
+
+        Ok(seq)
+    } else {
+        if rest.is_empty() {
+            return Err("sequence name is required".to_string());
+        }
+        if !is_native_table_ref(rest) {
+            return Err(format!("invalid sequence name '{}'", rest));
+        }
+        Ok(Sequence::new(rest))
+    }
+}
+
+fn record_sequence_option(
+    seen_options: &mut HashSet<&'static str>,
+    option: &'static str,
+) -> Result<(), String> {
+    if !seen_options.insert(option) {
+        return Err(format!("duplicate sequence option: {option}"));
+    }
+    Ok(())
+}
+
+fn push_column_check(col: &mut Column, check: CheckConstraint) {
+    if col.check.is_none() {
+        col.check = Some(check);
+    } else {
+        col.extra_checks.push(check);
+    }
+}
+
+fn last_column_check_mut(col: &mut Column) -> Option<&mut CheckConstraint> {
+    if let Some(check) = col.extra_checks.last_mut() {
+        Some(check)
+    } else {
+        col.check.as_mut()
+    }
+}
+
+/// Parse a standalone ENUM type definition.
+/// Syntax: `enum status { active, inactive, pending }`
+///         or multi-line block
+fn parse_enum<'a, I: Iterator<Item = &'a str>>(
+    first_line: &str,
+    lines: &mut std::iter::Peekable<I>,
+) -> Result<EnumType, String> {
+    let rest = first_line
+        .strip_prefix("enum ")
+        .ok_or("Expected 'enum' prefix")?
+        .trim();
+
+    if rest.contains('{') {
+        let name = rest
+            .split('{')
+            .next()
+            .ok_or_else(|| "enum name is missing before '{'".to_string())?
+            .trim();
+        if name.is_empty() {
+            return Err("enum name is missing before '{'".to_string());
+        }
+
+        let mut values_str = rest.split('{').nth(1).unwrap_or("").to_string();
+
+        if enum_body_before_closing_brace(&values_str)?.is_none() {
+            for line in lines.by_ref() {
+                let line = line.trim();
+                if is_blank_or_qail_comment(line) {
+                    continue;
+                }
+                values_str.push(' ');
+                values_str.push_str(line);
+                if enum_body_before_closing_brace(&values_str)?.is_some() {
+                    break;
+                }
+            }
+        }
+
+        let values_str = enum_body_before_closing_brace(&values_str)?
+            .ok_or_else(|| format!("enum '{}' is missing closing '}}'", name))?;
+        let values = parse_enum_values(values_str)?;
+
+        if values.is_empty() {
+            return Err(format!("enum '{}' must have at least one value", name));
+        }
+
+        Ok(EnumType::new(name, values))
+    } else {
+        Err("enum definition requires { values }".to_string())
+    }
+}
+
+fn enum_body_before_closing_brace(raw: &str) -> Result<Option<&str>, String> {
+    let mut quote: Option<char> = None;
+    let mut chars = raw.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '}' => {
+                let rest = &raw[idx + ch.len_utf8()..];
+                if !rest.trim().is_empty() {
+                    return Err("trailing content after enum block".to_string());
+                }
+                return Ok(Some(&raw[..idx]));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(None)
+}
+
+fn parse_enum_values(raw: &str) -> Result<Vec<String>, String> {
+    let mut values = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut start = 0;
+    let mut chars = raw.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            ',' => {
+                push_enum_value(&mut values, &raw[start..idx])?;
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+
+    push_enum_value(&mut values, &raw[start..])?;
+    let mut seen = HashSet::new();
+    for value in &values {
+        if !seen.insert(value) {
+            return Err(format!("duplicate enum value '{}'", value));
+        }
+    }
+    Ok(values)
+}
+
+fn push_enum_value(values: &mut Vec<String>, raw: &str) -> Result<(), String> {
+    if raw.trim().is_empty() {
+        return Err("enum value is empty".to_string());
+    }
+
+    let value = parse_enum_value(raw)?;
+    values.push(value);
+    Ok(())
+}
+
+fn parse_enum_value(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let Some(quote) = trimmed.chars().next().filter(|ch| matches!(ch, '\'' | '"')) else {
+        return Ok(trimmed.to_string());
+    };
+
+    let mut value = String::new();
+    let mut chars = trimmed.char_indices();
+    chars.next();
+    let mut chars = chars.peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        if ch == quote {
+            if chars.peek().is_some_and(|(_, next)| *next == quote) {
+                value.push(quote);
+                chars.next();
+                continue;
+            }
+
+            let after = idx + ch.len_utf8();
+            if !trimmed[after..].trim().is_empty() {
+                return Err(format!("invalid enum value token '{}'", trimmed));
+            }
+            return Ok(value);
+        }
+
+        value.push(ch);
+    }
+
+    Err(format!("unterminated quoted enum value '{}'", trimmed))
+}
+
+/// Strip a PostgreSQL 18 `period <col>` marker from the last column of a key
+/// list. A marker anywhere else is an error.
+fn strip_period_marker(columns: &mut [String]) -> Result<bool, String> {
+    let split = |col: &str| -> Option<String> {
+        let (keyword, rest) = col.split_once(char::is_whitespace)?;
+        keyword
+            .eq_ignore_ascii_case("period")
+            .then(|| rest.trim().to_string())
+    };
+    let last = columns.len().saturating_sub(1);
+    let mut period = false;
+    for (i, col) in columns.iter_mut().enumerate() {
+        if let Some(name) = split(col) {
+            if i != last {
+                return Err(format!(
+                    "`period` must mark the last key column, not '{name}'"
+                ));
+            }
+            *col = name;
+            period = true;
+        }
+    }
+    Ok(period)
+}
+
+/// Parse a table-level PostgreSQL 18 temporal key.
+/// Syntax: `primary_key (a, b, during without_overlaps) [constraint name]`
+/// or the same with `unique`.
+fn parse_temporal_key(line: &str) -> Result<TemporalKey, String> {
+    let (primary, rest) = if let Some(rest) = line.strip_prefix("primary_key") {
+        (true, rest)
+    } else if let Some(rest) = line.strip_prefix("unique") {
+        (false, rest)
+    } else {
+        return Err(format!("expected primary_key or unique key: '{}'", line));
+    };
+    let rest = rest.trim();
+    let inner_start = rest
+        .strip_prefix('(')
+        .ok_or_else(|| format!("table key missing '(': '{}'", line))?;
+    let close = inner_start
+        .find(')')
+        .ok_or_else(|| format!("table key missing ')': '{}'", line))?;
+    let mut columns: Vec<String> = inner_start[..close]
+        .split(',')
+        .map(|col| col.trim().to_string())
+        .collect();
+    let last = columns
+        .pop()
+        .ok_or_else(|| format!("table key has no columns: '{}'", line))?;
+    let period = last
+        .strip_suffix("without_overlaps")
+        .map(str::trim)
+        .filter(|col| !col.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "table-level key needs `<range_column> without_overlaps` last (only temporal keys are table-level): '{}'",
+                line
+            )
+        })?
+        .to_string();
+    if columns.is_empty() {
+        return Err(format!(
+            "temporal key needs at least one column before the period: '{}'",
+            line
+        ));
+    }
+    let mut seen = HashSet::new();
+    for col in columns.iter().chain(std::iter::once(&period)) {
+        if !is_native_identifier(col) {
+            return Err(format!("invalid temporal key column '{}'", col));
+        }
+        if !seen.insert(col.as_str()) {
+            return Err(format!("duplicate temporal key column '{}'", col));
+        }
+    }
+    let trailing = inner_start[close + 1..].trim();
+    let name = if trailing.is_empty() {
+        None
+    } else {
+        let name = trailing
+            .strip_prefix("constraint ")
+            .map(str::trim)
+            .filter(|name| is_native_identifier(name))
+            .ok_or_else(|| format!("unexpected text after temporal key: '{}'", trailing))?;
+        Some(name.to_string())
+    };
+    Ok(TemporalKey {
+        name,
+        primary,
+        columns,
+        period,
+    })
+}
+
+/// Parse a table-level multi-column foreign key.
+/// Syntax: `foreign_key (a, b) references other_table(x, y)`
+pub(crate) fn parse_multi_column_fk(line: &str) -> Result<MultiColumnForeignKey, String> {
+    let rest = line.strip_prefix("foreign_key").unwrap_or(line).trim();
+
+    // Extract local columns from (...)
+    let local_start = rest.find('(').ok_or("foreign_key missing ( for columns")?;
+    let local_end = rest.find(')').ok_or("foreign_key missing ) for columns")?;
+    let mut local_cols: Vec<String> = rest[local_start + 1..local_end]
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .collect();
+    let local_period = strip_period_marker(&mut local_cols)?;
+    if local_cols.is_empty() || local_cols.iter().any(|col| col.is_empty()) {
+        return Err("foreign_key local columns are required".to_string());
+    }
+    let mut seen_local_cols = HashSet::new();
+    for col in &local_cols {
+        if !is_native_identifier(col) {
+            return Err(format!("invalid foreign_key local column '{}'", col));
+        }
+        if !seen_local_cols.insert(col) {
+            return Err(format!("duplicate foreign_key local column '{}'", col));
+        }
+    }
+
+    // After first ) find "references"
+    let after_locals = rest[local_end + 1..].trim();
+    let ref_part = after_locals
+        .strip_prefix("references")
+        .ok_or("foreign_key missing 'references' keyword")?
+        .trim();
+
+    // Extract ref table and ref columns from table(cols)
+    let ref_paren_start = ref_part.find('(').ok_or("foreign_key ref missing (")?;
+    let ref_paren_end = ref_part.find(')').ok_or("foreign_key ref missing )")?;
+
+    let ref_table = ref_part[..ref_paren_start].trim().to_string();
+    if ref_table.is_empty() {
+        return Err("foreign_key referenced table is required".to_string());
+    }
+    if !is_native_table_ref(&ref_table) {
+        return Err(format!(
+            "invalid foreign_key referenced table '{}'",
+            ref_table
+        ));
+    }
+    let mut ref_cols: Vec<String> = ref_part[ref_paren_start + 1..ref_paren_end]
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .collect();
+    let ref_period = strip_period_marker(&mut ref_cols)?;
+    if local_period != ref_period {
+        return Err("foreign_key `period` must mark the last column on both sides".to_string());
+    }
+    let trailing = ref_part[ref_paren_end + 1..].trim();
+    if ref_cols.is_empty() || ref_cols.iter().any(|col| col.is_empty()) {
+        return Err("foreign_key referenced columns are required".to_string());
+    }
+    let mut seen_ref_cols = HashSet::new();
+    for col in &ref_cols {
+        if !is_native_identifier(col) {
+            return Err(format!("invalid foreign_key referenced column '{}'", col));
+        }
+        if !seen_ref_cols.insert(col) {
+            return Err(format!("duplicate foreign_key referenced column '{}'", col));
+        }
+    }
+    if local_cols.len() != ref_cols.len() {
+        return Err("foreign_key local/ref column counts must match".to_string());
+    }
+
+    let mut fk = MultiColumnForeignKey::new(local_cols, ref_table, ref_cols);
+    fk.period = local_period;
+    if !trailing.is_empty() {
+        apply_multi_column_fk_options(&mut fk, trailing)?;
+    }
+
+    Ok(fk)
+}
+
+fn apply_multi_column_fk_options(
+    fk: &mut MultiColumnForeignKey,
+    trailing: &str,
+) -> Result<(), String> {
+    let parts: Vec<&str> = trailing.split_whitespace().collect();
+    let mut i = 0;
+    let mut seen_name = false;
+    let mut seen_on_delete = false;
+    let mut seen_on_update = false;
+    let mut seen_deferrable = false;
+    let mut seen_state = HashSet::new();
+
+    while i < parts.len() {
+        if apply_fk_state_token(&mut fk.options, parts[i], &mut seen_state)? {
+            i += 1;
+            continue;
+        }
+        match parts[i] {
+            "constraint" | "name" if i + 1 < parts.len() => {
+                if seen_name {
+                    return Err("duplicate foreign_key constraint name".to_string());
+                }
+                let name = parts[i + 1];
+                if !is_native_identifier(name) {
+                    return Err(format!("invalid foreign_key constraint name '{}'", name));
+                }
+                seen_name = true;
+                fk.name = Some(name.to_string());
+                i += 2;
+            }
+            "constraint" | "name" => {
+                return Err(format!("{} requires a constraint name", parts[i]));
+            }
+            "on_delete" if i + 1 < parts.len() => {
+                if seen_on_delete {
+                    return Err("duplicate on_delete action".to_string());
+                }
+                seen_on_delete = true;
+                let (action, columns) = parse_fk_on_delete_token(parts[i + 1])?;
+                fk.on_delete = action;
+                fk.options.on_delete_columns = columns;
+                i += 2;
+            }
+            "on_update" if i + 1 < parts.len() => {
+                if seen_on_update {
+                    return Err("duplicate on_update action".to_string());
+                }
+                seen_on_update = true;
+                fk.on_update = parse_fk_action_str(parts[i + 1])?;
+                i += 2;
+            }
+            "on_delete" | "on_update" => {
+                return Err(format!("{} requires a foreign key action", parts[i]));
+            }
+            "deferrable" => {
+                if seen_deferrable {
+                    return Err("duplicate foreign_key deferrable option".to_string());
+                }
+                seen_deferrable = true;
+                fk.deferrable = Deferrable::Deferrable;
+                i += 1;
+            }
+            "initially_deferred" => {
+                if seen_deferrable {
+                    return Err("duplicate foreign_key deferrable option".to_string());
+                }
+                seen_deferrable = true;
+                fk.deferrable = Deferrable::InitiallyDeferred;
+                i += 1;
+            }
+            "initially_immediate" => {
+                if seen_deferrable {
+                    return Err("duplicate foreign_key deferrable option".to_string());
+                }
+                seen_deferrable = true;
+                fk.deferrable = Deferrable::InitiallyImmediate;
+                i += 1;
+            }
+            unknown => {
+                return Err(format!(
+                    "unknown foreign_key option '{}' after references",
+                    unknown
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
