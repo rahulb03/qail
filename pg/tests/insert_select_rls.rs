@@ -622,3 +622,107 @@ async fn insert_select_scope_live_isolates_preview_and_native() -> PgResult<()> 
         let rows = if native {
             driver.fetch_all_uncached(&cmd).await?
         } else {
+            driver.simple_query(&cmd.to_sql()).await?
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text(0), "1");
+        println!("native={native}: source tenant and owner predicates preserved");
+
+        driver.execute_simple(&format!("TRUNCATE {TARGET}")).await?;
+        let cmd = Qail::add(TARGET)
+            .set_value("id", 8)
+            .with_rls(&RlsContext::tenant("tenant-a"))
+            .unwrap()
+            .returning(["id", "tenant_id"]);
+        let rows = if native {
+            driver.fetch_all_uncached(&cmd).await?
+        } else {
+            driver.simple_query(&cmd.to_sql()).await?
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text(1), "tenant-a");
+    }
+    driver
+        .execute_simple(&format!(
+            "INSERT INTO {SOURCE} VALUES (2, 'tenant-a', true)"
+        ))
+        .await?;
+    for native in [false, true] {
+        for before in [false, true] {
+            driver.execute_simple(&format!("TRUNCATE {TARGET}; INSERT INTO {TARGET} VALUES (1, 'tenant-a'), (2, 'tenant-b')")).await?;
+            let ctx = RlsContext::tenant("tenant-a");
+            let mut cmd = insert(TARGET, &["id"], &["id"]).returning(["id", "tenant_id"]);
+            if before {
+                cmd = cmd.with_rls(&ctx).unwrap();
+            }
+            cmd = cmd.on_conflict_update(&["id"], &[("id", Expr::Named("EXCLUDED.id".into()))]);
+            if !before {
+                cmd = cmd.with_rls(&ctx).unwrap();
+            }
+            let rows = if native {
+                driver.fetch_all_uncached(&cmd).await?
+            } else {
+                driver.simple_query(&cmd.to_sql()).await?
+            };
+            assert_eq!(rows.len(), 1, "foreign-tenant conflict must not update");
+            assert_eq!(rows[0].text(0), "1");
+            let rows = driver
+                .simple_query(&format!("SELECT tenant_id FROM {TARGET} WHERE id = 2"))
+                .await?;
+            assert_eq!(rows[0].text(0), "tenant-b");
+            println!(
+                "native={native} scope-before-conflict={before}: own update returned, foreign update skipped"
+            );
+        }
+    }
+    driver.execute_simple(&format!(
+        "CREATE TEMP TABLE {IDENTITY} (id integer, tenant_id bigint GENERATED ALWAYS AS IDENTITY (START WITH 900));
+         CREATE TEMP TABLE qail_scope_identity_input (id integer, tenant_id bigint);
+         INSERT INTO qail_scope_identity_input VALUES (1, 42)"
+    )).await?;
+    for native in [false, true] {
+        let mut cmd = Qail::add(IDENTITY).columns(["id", "tenant_id"]);
+        cmd.source_query = Some(Box::new(
+            Qail::get("qail_scope_identity_input").columns(["id", "tenant_id"]),
+        ));
+        assert!(
+            cmd.clone()
+                .overriding_user_value()
+                .with_rls(&RlsContext::tenant("42"))
+                .is_err()
+        );
+        let cmd = cmd
+            .overriding_system_value()
+            .returning(["id", "tenant_id"])
+            .with_rls(&RlsContext::tenant("42"))
+            .unwrap();
+        let rows = if native {
+            driver.fetch_all_uncached(&cmd).await?
+        } else {
+            driver.simple_query(&cmd.to_sql()).await?
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_i64(1), Some(42));
+        let before = driver
+            .simple_query(&format!("SELECT count(*) FROM {IDENTITY}"))
+            .await?[0]
+            .text(0);
+        let late_user = cmd.overriding_user_value();
+        let result = if native {
+            driver.fetch_all_uncached(&late_user).await
+        } else {
+            driver.simple_query(&late_user.to_sql()).await
+        };
+        assert!(result.is_err());
+        let after = driver
+            .simple_query(&format!("SELECT count(*) FROM {IDENTITY}"))
+            .await?[0]
+            .text(0);
+        assert_eq!(
+            before, after,
+            "late USER override must not insert sequence-generated scope"
+        );
+        println!("native={native}: USER VALUE refused; SYSTEM VALUE stored tenant 42");
+    }
+    Ok(())
+}

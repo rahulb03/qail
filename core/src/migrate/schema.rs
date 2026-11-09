@@ -4318,3 +4318,396 @@ mod tests {
                         .references("orgs", "id")
                         .on_delete(FkAction::Cascade)
                         .on_update(FkAction::Restrict),
+                )
+                .column(
+                    Column::new("age", ColumnType::Int).check(CheckExpr::GreaterOrEqual {
+                        column: "age".to_string(),
+                        value: 18,
+                    }),
+                ),
+        );
+
+        let cmds = schema_to_commands(&schema);
+        let users_cmd = cmds
+            .iter()
+            .find(|c| c.action == crate::ast::Action::Make && c.table == "users")
+            .expect("users create command should exist");
+        let org_id_constraints = users_cmd
+            .columns
+            .iter()
+            .find_map(|e| match e {
+                crate::ast::Expr::Def {
+                    name, constraints, ..
+                } if name == "org_id" => Some(constraints),
+                _ => None,
+            })
+            .expect("org_id should exist");
+        let age_constraints = users_cmd
+            .columns
+            .iter()
+            .find_map(|e| match e {
+                crate::ast::Expr::Def {
+                    name, constraints, ..
+                } if name == "age" => Some(constraints),
+                _ => None,
+            })
+            .expect("age should exist");
+
+        assert!(
+            org_id_constraints.iter().any(|c| matches!(
+                c,
+                crate::ast::Constraint::References(target)
+                if target.contains("orgs(id)")
+                    && target.contains("ON DELETE CASCADE")
+                    && target.contains("ON UPDATE RESTRICT")
+            )),
+            "foreign key action clauses should be preserved"
+        );
+        assert!(
+            age_constraints
+                .iter()
+                .any(|c| matches!(c, crate::ast::Constraint::Check(vals) if vals.len() == 1)),
+            "check expressions should be preserved"
+        );
+    }
+
+    #[test]
+    fn schema_to_commands_preserves_table_rls_flags() {
+        let mut docs = Table::new("docs").column(Column::new("id", ColumnType::Uuid).primary_key());
+        docs.enable_rls = true;
+        docs.force_rls = true;
+
+        let mut schema = Schema::new();
+        schema.add_table(docs);
+
+        let cmds = schema_to_commands(&schema);
+        let make_idx = cmds
+            .iter()
+            .position(|cmd| cmd.action == crate::ast::Action::Make && cmd.table == "docs")
+            .expect("table create command should exist");
+        let enable_idx = cmds
+            .iter()
+            .position(|cmd| cmd.action == crate::ast::Action::AlterEnableRls && cmd.table == "docs")
+            .expect("enable RLS command should exist");
+        let force_idx = cmds
+            .iter()
+            .position(|cmd| cmd.action == crate::ast::Action::AlterForceRls && cmd.table == "docs")
+            .expect("force RLS command should exist");
+
+        assert!(make_idx < enable_idx);
+        assert!(enable_idx < force_idx);
+    }
+
+    #[test]
+    fn schema_to_commands_preserves_multi_column_foreign_keys() {
+        use crate::transpiler::ToSql;
+
+        let mut schema = Schema::new();
+        schema.add_table(
+            Table::new("schedules")
+                .column(Column::new("route_id", ColumnType::Text))
+                .column(Column::new("schedule_id", ColumnType::Text)),
+        );
+        schema.add_index(
+            Index::new(
+                "idx_schedules_route_schedule",
+                "schedules",
+                vec!["route_id".to_string(), "schedule_id".to_string()],
+            )
+            .unique(),
+        );
+        schema.add_table(
+            Table::new("trips")
+                .column(Column::new("route_id", ColumnType::Text))
+                .column(Column::new("schedule_id", ColumnType::Text))
+                .foreign_key(
+                    MultiColumnForeignKey::new(
+                        vec!["route_id".to_string(), "schedule_id".to_string()],
+                        "schedules",
+                        vec!["route_id".to_string(), "schedule_id".to_string()],
+                    )
+                    .named("fk_trips_schedule")
+                    .on_delete(FkAction::Cascade)
+                    .on_update(FkAction::Restrict)
+                    .initially_deferred(),
+                ),
+        );
+
+        let cmds = schema_to_commands(&schema);
+        let schedules_idx = cmds
+            .iter()
+            .position(|c| c.action == crate::ast::Action::Make && c.table == "schedules")
+            .expect("schedules create command should exist");
+        let trips_idx = cmds
+            .iter()
+            .position(|c| c.action == crate::ast::Action::Make && c.table == "trips")
+            .expect("trips create command should exist");
+        let unique_idx = cmds
+            .iter()
+            .position(|c| {
+                c.action == crate::ast::Action::Index
+                    && c.index_def
+                        .as_ref()
+                        .is_some_and(|idx| idx.name == "idx_schedules_route_schedule")
+            })
+            .expect("unique index command should exist");
+        let add_fk_idx = cmds
+            .iter()
+            .position(|c| c.action == crate::ast::Action::Alter && c.table == "trips")
+            .expect("trips composite foreign key ALTER command should exist");
+
+        assert!(schedules_idx < unique_idx);
+        assert!(trips_idx < unique_idx);
+        assert!(unique_idx < add_fk_idx);
+
+        let trips_cmd = cmds
+            .iter()
+            .find(|c| c.action == crate::ast::Action::Make && c.table == "trips")
+            .expect("trips create command should exist");
+        assert!(
+            trips_cmd.table_constraints.is_empty(),
+            "composite foreign keys should not be emitted inline on CREATE TABLE"
+        );
+
+        let add_fk_cmd = &cmds[add_fk_idx];
+        assert!(
+            add_fk_cmd
+                .table_constraints
+                .iter()
+                .any(|constraint| matches!(
+                        constraint,
+                        crate::ast::TableConstraint::ForeignKey {
+                            name,
+                            columns,
+                            ref_table,
+                            ref_columns,
+                            period: false,
+                            on_delete,
+                            on_update,
+                            deferrable,
+                            ..
+                        } if columns == &["route_id", "schedule_id"]
+                            && name.as_deref() == Some("fk_trips_schedule")
+                            && ref_table == "schedules"
+                            && ref_columns == &["route_id", "schedule_id"]
+                            && on_delete.as_deref() == Some("CASCADE")
+                            && on_update.as_deref() == Some("RESTRICT")
+                            && deferrable.as_deref() == Some("DEFERRABLE INITIALLY DEFERRED")
+                )),
+            "multi-column foreign key should be represented in generated commands"
+        );
+
+        let sql = add_fk_cmd.to_sql();
+        assert!(
+            sql.contains(
+                "ALTER TABLE trips ADD CONSTRAINT fk_trips_schedule FOREIGN KEY (route_id, schedule_id) REFERENCES schedules(route_id, schedule_id) ON DELETE CASCADE ON UPDATE RESTRICT DEFERRABLE INITIALLY DEFERRED"
+            ),
+            "generated SQL should include composite foreign key, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_check_expr_sql_renders_integer_in_and_column_comparison() {
+        assert_eq!(
+            check_expr_to_sql(&CheckExpr::InIntegers {
+                column: "duration_hours".to_string(),
+                values: vec![8, 10, 12],
+            }),
+            "duration_hours IN (8, 10, 12)"
+        );
+
+        assert_eq!(
+            check_expr_to_sql(&CheckExpr::CompareColumns {
+                left_column: "origin_harbor_id".to_string(),
+                op: CheckComparisonOp::NotEqual,
+                right_column: "destination_harbor_id".to_string(),
+            }),
+            "origin_harbor_id <> destination_harbor_id"
+        );
+
+        assert_eq!(
+            check_expr_to_sql(&CheckExpr::TextCompare {
+                column: "module".to_string(),
+                op: CheckComparisonOp::NotEqual,
+                value: "charter".to_string(),
+            }),
+            "module <> 'charter'"
+        );
+
+        assert_eq!(
+            check_expr_to_sql(&CheckExpr::CompareColumnToCoalesce {
+                left_column: "start_date".to_string(),
+                op: CheckComparisonOp::LessOrEqual,
+                coalesce_column: "end_date".to_string(),
+                fallback: "2099-12-31".to_string(),
+                fallback_cast: Some("date".to_string()),
+            }),
+            "start_date <= COALESCE(end_date, '2099-12-31'::date)"
+        );
+
+        assert_eq!(
+            check_expr_to_sql(&CheckExpr::LowerTrimEquals {
+                column: "slug".to_string(),
+            }),
+            "slug = lower(btrim(slug))"
+        );
+    }
+
+    fn gt(column: &str) -> Box<CheckExpr> {
+        Box::new(CheckExpr::GreaterThan {
+            column: column.to_string(),
+            value: 0,
+        })
+    }
+
+    #[test]
+    fn test_check_printer_groups_mixed_and_or() {
+        assert_eq!(
+            check_expr_str(&CheckExpr::And(
+                gt("a"),
+                Box::new(CheckExpr::Or(gt("b"), gt("c")))
+            )),
+            "a > 0 and (b > 0 or c > 0)"
+        );
+        assert_eq!(
+            check_expr_str(&CheckExpr::Or(
+                Box::new(CheckExpr::And(gt("a"), gt("b"))),
+                gt("c")
+            )),
+            "(a > 0 and b > 0) or c > 0"
+        );
+        assert_eq!(
+            check_expr_str(&CheckExpr::Or(
+                gt("a"),
+                Box::new(CheckExpr::And(gt("b"), gt("c")))
+            )),
+            "a > 0 or (b > 0 and c > 0)"
+        );
+        // One operator all the way down needs no grouping.
+        assert_eq!(
+            check_expr_str(&CheckExpr::And(
+                gt("a"),
+                Box::new(CheckExpr::And(gt("b"), gt("c")))
+            )),
+            "a > 0 and b > 0 and c > 0"
+        );
+        assert_eq!(
+            check_expr_str(&CheckExpr::Or(
+                gt("a"),
+                Box::new(CheckExpr::Or(gt("b"), gt("c")))
+            )),
+            "a > 0 or b > 0 or c > 0"
+        );
+    }
+
+    #[test]
+    fn test_check_printer_groups_raw_sql_operands_and_not() {
+        assert_eq!(
+            check_expr_str(&CheckExpr::And(
+                Box::new(CheckExpr::Sql("x = 1 OR y = 2".to_string())),
+                gt("c"),
+            )),
+            "(x = 1 OR y = 2) and c > 0"
+        );
+        assert_eq!(
+            check_expr_str(&CheckExpr::Or(
+                Box::new(CheckExpr::Sql("x BETWEEN 1 AND 5".to_string())),
+                gt("c"),
+            )),
+            "(x BETWEEN 1 AND 5) or c > 0"
+        );
+        // An operator inside a literal or a call is not an operand boundary.
+        assert_eq!(
+            check_expr_str(&CheckExpr::And(
+                Box::new(CheckExpr::Sql("note <> 'a or b'".to_string())),
+                gt("c"),
+            )),
+            "note <> 'a or b' and c > 0"
+        );
+        assert_eq!(
+            check_expr_str(&CheckExpr::Not(Box::new(CheckExpr::Or(gt("a"), gt("b"))))),
+            "not (a > 0 or b > 0)"
+        );
+        assert_eq!(check_expr_str(&CheckExpr::Not(gt("a"))), "not a > 0");
+    }
+
+    /// `pg_get_constraintdef` text, parsed the way `qail pull` parses it,
+    /// printed into schema.qail and parsed back. Returns the printed schema,
+    /// the SQL of the pulled tree and the SQL of the re-parsed tree.
+    fn round_trip_pulled_check(constraint_def: &str) -> (String, String, String) {
+        let clause = constraint_def
+            .strip_prefix("CHECK ")
+            .expect("pg_get_constraintdef CHECK text");
+        let pulled =
+            crate::migrate::parse_check_expr_fragment(clause).expect("pulled CHECK parses");
+        let mut schema = Schema::new();
+        schema.add_table(
+            Table::new("t").column(
+                Column::new("c", ColumnType::Text).check_named("t_c_check", pulled.clone()),
+            ),
+        );
+        let printed = to_qail_string(&schema);
+        let reparsed = crate::migrate::parse_qail(&printed).expect("printed schema parses");
+        let back = &reparsed.tables["t"].columns[0]
+            .check
+            .as_ref()
+            .expect("re-parsed CHECK")
+            .expr;
+        (printed, check_expr_to_sql(&pulled), check_expr_to_sql(back))
+    }
+
+    #[test]
+    fn test_pulled_check_round_trip_keeps_or_inside_and() {
+        // langs check as PostgreSQL 17 prints it (lab, 2026-11-18).
+        let (printed, pulled, back) = round_trip_pulled_check(
+            "CHECK (((cardinality(languages) <= 8) AND ((cardinality(languages) = 0) OR ((array_ndims(languages) = 1) AND (array_to_string(languages, ','::text) ~ '^[a-z]{2}(,[a-z]{2})*$'::text) AND (char_length(array_to_string(languages, ','::text)) = ((3 * cardinality(languages)) - 1))))))",
+        );
+        assert!(
+            printed.contains(
+                "check(cardinality(languages) <= 8 and (cardinality(languages) = 0 or (array_ndims(languages) = 1 and array_to_string(languages, ','::text) ~ '^[a-z]{2}(,[a-z]{2})*$'::text and char_length(array_to_string(languages, ','::text)) = ((3 * cardinality(languages)) - 1)))) check_name t_c_check"
+            ),
+            "{printed}"
+        );
+        assert_eq!(
+            pulled,
+            "(cardinality(languages) <= 8) AND ((cardinality(languages) = 0) OR ((array_ndims(languages) = 1) AND ((array_to_string(languages, ','::text) ~ '^[a-z]{2}(,[a-z]{2})*$'::text) AND (char_length(array_to_string(languages, ','::text)) = ((3 * cardinality(languages)) - 1)))))"
+        );
+        assert_eq!(back, pulled);
+    }
+
+    #[test]
+    fn test_pulled_check_round_trip_nested_and_or() {
+        for (def, printed_check, sql) in [
+            (
+                "CHECK ((((a > 0) AND (b > 0)) OR (c > 0)))",
+                "check((a > 0 and b > 0) or c > 0)",
+                "((a > 0) AND (b > 0)) OR (c > 0)",
+            ),
+            (
+                "CHECK (((a > 0) AND ((b > 0) OR (c > 0))))",
+                "check(a > 0 and (b > 0 or c > 0))",
+                "(a > 0) AND ((b > 0) OR (c > 0))",
+            ),
+            (
+                "CHECK (((a > 0) OR ((b > 0) AND (c > 0))))",
+                "check(a > 0 or (b > 0 and c > 0))",
+                "(a > 0) OR ((b > 0) AND (c > 0))",
+            ),
+            (
+                "CHECK ((NOT ((a > 0) AND (b > 0))))",
+                "check(not (a > 0 and b > 0))",
+                "NOT ((a > 0) AND (b > 0))",
+            ),
+            (
+                "CHECK ((((distance_basis)::text <> 'garage_loop'::text) OR (garage_id IS NOT NULL)))",
+                "check(distance_basis <> 'garage_loop' or garage_id IS NOT NULL)",
+                "(distance_basis <> 'garage_loop') OR (garage_id IS NOT NULL)",
+            ),
+        ] {
+            let (printed, pulled, back) = round_trip_pulled_check(def);
+            assert!(printed.contains(printed_check), "{def}\n{printed}");
+            assert_eq!(pulled, sql, "{def}");
+            assert_eq!(back, pulled, "{def}");
+        }
+    }
+}

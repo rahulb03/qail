@@ -3662,3 +3662,369 @@ mod tests {
         };
         let err =
             AstEncoder::encode_cmd_sql(&invalid_drop).expect_err("invalid alter drop must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("ALTER DROP columns")),
+            "unexpected error: {err}"
+        );
+
+        let invalid_type = Qail {
+            action: Action::AlterType,
+            table: "events".to_string(),
+            columns: vec![Expr::Named("not_a_definition".to_string())],
+            ..Default::default()
+        };
+        let err =
+            AstEncoder::encode_cmd_sql(&invalid_type).expect_err("invalid alter type must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("ALTER TYPE columns")),
+            "unexpected error: {err}"
+        );
+
+        let invalid_rename = Qail {
+            action: Action::Mod,
+            table: "events".to_string(),
+            columns: vec![Expr::Named("old_name new_name".to_string())],
+            ..Default::default()
+        };
+        let err =
+            AstEncoder::encode_cmd_sql(&invalid_rename).expect_err("invalid rename must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("old -> new")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_alter_set_default_rejects_invalid_fragments() {
+        use qail_core::ast::Expr;
+
+        let safe = Qail {
+            action: Action::AlterSetDefault,
+            table: "events".to_string(),
+            columns: vec![Expr::Named("note".to_string())],
+            payload: Some("'semi;inside'".to_string()),
+            ..Default::default()
+        };
+        let sql = AstEncoder::encode_cmd_sql(&safe).unwrap().0;
+        assert_eq!(
+            sql,
+            "ALTER TABLE events ALTER COLUMN note SET DEFAULT 'semi;inside'"
+        );
+
+        let unsafe_default = Qail {
+            action: Action::AlterSetDefault,
+            table: "events".to_string(),
+            columns: vec![Expr::Named("score".to_string())],
+            payload: Some("0; DROP TABLE events; --".to_string()),
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&unsafe_default)
+            .expect_err("unsafe default expression must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("invalid default expression")),
+            "unexpected error: {err}"
+        );
+
+        let unsafe_nul_default = Qail {
+            action: Action::AlterSetDefault,
+            table: "events".to_string(),
+            columns: vec![Expr::Named("score".to_string())],
+            payload: Some("0\0".to_string()),
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&unsafe_nul_default)
+            .expect_err("nul default expression must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("invalid default expression")),
+            "unexpected error: {err}"
+        );
+
+        let missing_column = Qail {
+            action: Action::AlterDropDefault,
+            table: "events".to_string(),
+            columns: vec![],
+            ..Default::default()
+        };
+        let err =
+            AstEncoder::encode_cmd_sql(&missing_column).expect_err("missing column must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("ALTER DROP DEFAULT")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_savepoint_commands() {
+        let savepoint = Qail {
+            action: Action::Savepoint,
+            savepoint_name: Some("sp1".to_string()),
+            ..Default::default()
+        };
+        let (sql, params) = AstEncoder::encode_cmd_sql(&savepoint).unwrap();
+        assert_eq!(sql, "SAVEPOINT \"sp1\"");
+        assert!(params.is_empty());
+
+        let rollback = Qail {
+            action: Action::RollbackToSavepoint,
+            savepoint_name: Some("sp1".to_string()),
+            ..Default::default()
+        };
+        let (sql, params) = AstEncoder::encode_cmd_sql(&rollback).unwrap();
+        assert_eq!(sql, "ROLLBACK TO SAVEPOINT \"sp1\"");
+        assert!(params.is_empty());
+
+        let release = Qail {
+            action: Action::ReleaseSavepoint,
+            savepoint_name: Some("sp1".to_string()),
+            ..Default::default()
+        };
+        let (sql, params) = AstEncoder::encode_cmd_sql(&release).unwrap();
+        assert_eq!(sql, "RELEASE SAVEPOINT \"sp1\"");
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_savepoint_quotes_untrusted_name() {
+        let savepoint = Qail {
+            action: Action::Savepoint,
+            savepoint_name: Some("sp\"; DROP TABLE users; --\0tail".to_string()),
+            ..Default::default()
+        };
+        let (sql, params) = AstEncoder::encode_cmd_sql(&savepoint).unwrap();
+        assert_eq!(sql, "SAVEPOINT \"sp\"\"; DROP TABLE users; --tail\"");
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_pubsub_rejects_nul_channel() {
+        let listen = Qail::listen("tenant\0events");
+        let err = AstEncoder::encode_cmd_sql(&listen).expect_err("NUL channel must fail");
+        assert_eq!(err, EncodeError::NullByte);
+
+        let notify = Qail::notify("tenant\0events", "payload");
+        let err = AstEncoder::encode_cmd(&notify).expect_err("NUL channel must fail on wire path");
+        assert_eq!(err, EncodeError::NullByte);
+    }
+
+    #[test]
+    fn test_encode_create_view_with_payload() {
+        let cmd = Qail {
+            action: Action::CreateView,
+            table: "active_users".to_string(),
+            payload: Some("SELECT id FROM users WHERE active = true".to_string()),
+            ..Default::default()
+        };
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert_eq!(
+            sql,
+            "CREATE VIEW active_users AS SELECT id FROM users WHERE active = true"
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_view_payload_fragments_reject_invalid_fragments() {
+        let safe = Qail {
+            action: Action::CreateView,
+            table: "notes_view".to_string(),
+            payload: Some("SELECT 'semi;inside' AS note".to_string()),
+            ..Default::default()
+        };
+        let (sql, params) = AstEncoder::encode_cmd_sql(&safe).unwrap();
+        assert_eq!(
+            sql,
+            "CREATE VIEW notes_view AS SELECT 'semi;inside' AS note"
+        );
+        assert!(params.is_empty());
+
+        let unsafe_view = Qail {
+            action: Action::CreateView,
+            table: "active_users".to_string(),
+            payload: Some("SELECT id FROM users; DROP TABLE users; --".to_string()),
+            ..Default::default()
+        };
+        let err =
+            AstEncoder::encode_cmd_sql(&unsafe_view).expect_err("unsafe view query must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("view query")),
+            "unexpected error: {err}"
+        );
+
+        let unsafe_materialized = Qail {
+            action: Action::CreateMaterializedView,
+            table: "booking_stats".to_string(),
+            payload: Some("SELECT COUNT(*) FROM bookings; DROP TABLE bookings; --".to_string()),
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&unsafe_materialized)
+            .expect_err("unsafe materialized view query must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("materialized view query")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_comment_on_targets_are_sanitized() {
+        use qail_core::ast::Expr;
+
+        let safe = Qail {
+            action: Action::CommentOn,
+            table: "FUNCTION public.cleanup(numeric(10,2), text)".to_string(),
+            columns: vec![Expr::Named("cleanup helper".to_string())],
+            ..Default::default()
+        };
+        let (sql, params) = AstEncoder::encode_cmd_sql(&safe).unwrap();
+        assert_eq!(
+            sql,
+            "COMMENT ON FUNCTION public.cleanup(numeric(10,2), text) IS 'cleanup helper'"
+        );
+        assert!(params.is_empty());
+
+        let unsafe_target = Qail {
+            action: Action::CommentOn,
+            table: "TABLE users; DROP TABLE users; --".to_string(),
+            columns: vec![Expr::Named("owner's note".to_string())],
+            ..Default::default()
+        };
+        let (sql, params) = AstEncoder::encode_cmd_sql(&unsafe_target).unwrap();
+        assert_eq!(
+            sql,
+            "COMMENT ON TABLE \"TABLE users; DROP TABLE users; --\" IS 'owner''s note'"
+        );
+        assert!(params.is_empty());
+
+        let nul_comment = Qail {
+            action: Action::CommentOn,
+            table: "TABLE users".to_string(),
+            columns: vec![Expr::Named("owner's note\0".to_string())],
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&nul_comment)
+            .expect_err("NUL comment text must fail closed");
+        assert_eq!(err, EncodeError::NullByte);
+    }
+
+    #[test]
+    fn test_encode_create_view_rejects_mutating_source_query() {
+        let cmd = Qail {
+            action: Action::CreateView,
+            table: "active_users".to_string(),
+            source_query: Some(Box::new(Qail::del("users"))),
+            ..Default::default()
+        };
+
+        let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("mutating view source must fail");
+
+        assert!(
+            err.to_string()
+                .contains("read-only SELECT query slot requires get/with action"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_create_materialized_view_with_payload() {
+        let cmd = Qail {
+            action: Action::CreateMaterializedView,
+            table: "booking_stats".to_string(),
+            payload: Some("SELECT COUNT(*) AS total FROM bookings".to_string()),
+            ..Default::default()
+        };
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert_eq!(
+            sql,
+            "CREATE MATERIALIZED VIEW booking_stats AS SELECT COUNT(*) AS total FROM bookings"
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_drop_trigger_table_target() {
+        let cmd = Qail {
+            action: Action::DropTrigger,
+            table: "users.trg_users_updated".to_string(),
+            ..Default::default()
+        };
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert_eq!(sql, "DROP TRIGGER IF EXISTS trg_users_updated ON users");
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_grant() {
+        use qail_core::ast::Expr;
+
+        let cmd = Qail {
+            action: Action::Grant,
+            table: "users".to_string(),
+            columns: vec![
+                Expr::Named("SELECT".to_string()),
+                Expr::Named("INSERT".to_string()),
+            ],
+            payload: Some("app_role".to_string()),
+            ..Default::default()
+        };
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert_eq!(sql, "GRANT SELECT, INSERT ON users TO app_role");
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_grant_rejects_invalid_privileges() {
+        use qail_core::ast::Expr;
+
+        let grant = Qail {
+            action: Action::Grant,
+            table: "users".to_string(),
+            columns: vec![
+                Expr::Named("all privileges".to_string()),
+                Expr::Named("temp".to_string()),
+            ],
+            payload: Some("app_role".to_string()),
+            ..Default::default()
+        };
+        let (sql, params) = AstEncoder::encode_cmd_sql(&grant).unwrap();
+        assert_eq!(sql, "GRANT ALL PRIVILEGES, TEMPORARY ON users TO app_role");
+        assert!(params.is_empty());
+
+        let mixed_invalid = Qail {
+            action: Action::Grant,
+            table: "users".to_string(),
+            columns: vec![
+                Expr::Named("SELECT".to_string()),
+                Expr::Named("INSERT; DROP TABLE users; --".to_string()),
+            ],
+            payload: Some("app_role".to_string()),
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&mixed_invalid)
+            .expect_err("mixed invalid privileges must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("invalid privilege")),
+            "unexpected error: {err}"
+        );
+
+        let revoke = Qail {
+            action: Action::Revoke,
+            table: "users".to_string(),
+            columns: vec![Expr::Named("UPDATE; DROP TABLE users; --".to_string())],
+            payload: Some("app_role".to_string()),
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&revoke).expect_err("invalid privileges must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("invalid privilege")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_encode_revoke() {
+        use qail_core::ast::Expr;
+
+        let cmd = Qail {
+            action: Action::Revoke,
+            table: "users".to_string(),
+            columns: vec![Expr::Named("UPDATE".to_string())],
+            payload: Some("app_role".to_string()),
