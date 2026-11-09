@@ -918,3 +918,119 @@ mod tests {
         let mut rows: Vec<Vec<String>> = Vec::new();
 
         drain_copy_text_rows(&mut pending, b"a\tb\nc", &mut |row: Vec<String>| {
+            rows.push(row);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rows, vec![vec!["a".to_string(), "b".to_string()]]);
+        assert_eq!(pending, b"c");
+
+        drain_copy_text_rows(&mut pending, b"\td\n", &mut |row: Vec<String>| {
+            rows.push(row);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec!["a".to_string(), "b".to_string()],
+                vec!["c".to_string(), "d".to_string()]
+            ]
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn flush_pending_copy_text_row_rejects_final_partial_line() {
+        let pending = b"x\ty".to_vec();
+        let err = flush_pending_copy_text_row(&pending)
+            .expect_err("partial final COPY row must fail closed");
+        assert!(matches!(err, PgError::Protocol(msg) if msg.contains("truncated row")));
+        assert_eq!(pending, b"x\ty");
+    }
+
+    #[test]
+    fn callback_error_bubbles_from_row_drainer() {
+        let mut pending = Vec::new();
+        let mut on_row =
+            |_row: Vec<String>| -> PgResult<()> { Err(PgError::Query("fail".to_string())) };
+
+        let err = drain_copy_text_rows(&mut pending, b"a\tb\n", &mut on_row).unwrap_err();
+        assert!(matches!(err, PgError::Query(msg) if msg == "fail"));
+    }
+
+    #[test]
+    fn row_error_consumes_that_row_and_keeps_the_rest_pending() {
+        let mut pending = Vec::new();
+        let mut seen = 0usize;
+        let mut on_row = |_row: Vec<String>| -> PgResult<()> {
+            seen += 1;
+            if seen == 2 {
+                return Err(PgError::Query("second".to_string()));
+            }
+            Ok(())
+        };
+        let err =
+            drain_copy_text_rows(&mut pending, b"a\tb\nc\td\ne\tf\ng", &mut on_row).unwrap_err();
+        assert!(matches!(err, PgError::Query(msg) if msg == "second"));
+        assert_eq!(pending, b"e\tf\ng");
+
+        let mut pending = Vec::new();
+        let mut on_row = |_row: Vec<String>| -> PgResult<()> { Ok(()) };
+        drain_copy_text_rows(&mut pending, b"a\tb\n\\x\nc\td", &mut on_row)
+            .expect_err("an invalid escape must fail the row");
+        assert_eq!(pending, b"c\td");
+    }
+
+    #[test]
+    fn drain_copy_text_rows_rejects_newline_free_row_over_cap() {
+        let mut pending = Vec::new();
+        let mut on_row = |_row: Vec<String>| -> PgResult<()> {
+            panic!("no row should complete without a newline")
+        };
+        let chunk = vec![b'x'; super::MAX_COPY_TEXT_ROW_BYTES + 1];
+
+        let err = drain_copy_text_rows(&mut pending, &chunk, &mut on_row).unwrap_err();
+
+        assert!(matches!(err, PgError::Protocol(msg) if msg.contains("exceeds")));
+        assert!(
+            pending.is_empty(),
+            "overflowed accumulator must be released"
+        );
+    }
+
+    #[test]
+    fn drain_copy_text_rows_caps_accumulation_across_chunks() {
+        let mut pending = Vec::new();
+        let mut on_row = |_row: Vec<String>| -> PgResult<()> {
+            panic!("no row should complete without a newline")
+        };
+        let chunk = vec![b'x'; super::MAX_COPY_TEXT_ROW_BYTES / 2 + 1];
+
+        drain_copy_text_rows(&mut pending, &chunk, &mut on_row).unwrap();
+        let err = drain_copy_text_rows(&mut pending, &chunk, &mut on_row).unwrap_err();
+
+        assert!(matches!(err, PgError::Protocol(msg) if msg.contains("exceeds")));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn drain_copy_text_rows_accepts_large_frame_of_complete_rows() {
+        let mut pending = Vec::new();
+        let mut rows = 0usize;
+        let mut on_row = |_row: Vec<String>| -> PgResult<()> {
+            rows += 1;
+            Ok(())
+        };
+        // One frame larger than the row cap, made entirely of small
+        // newline-terminated rows: legal per COPY frame-boundary rules.
+        let row_count = super::MAX_COPY_TEXT_ROW_BYTES / 4 + 1;
+        let chunk = b"a\tb\n".repeat(row_count);
+        assert!(chunk.len() > super::MAX_COPY_TEXT_ROW_BYTES);
+
+        drain_copy_text_rows(&mut pending, &chunk, &mut on_row).unwrap();
+
+        assert_eq!(rows, row_count);
+        assert!(pending.is_empty());
+    }
+}

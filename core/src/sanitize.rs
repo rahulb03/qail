@@ -915,3 +915,117 @@ mod tests {
     #[test]
     fn valid_long_qualified_identifier_parts_pass() {
         let schema = "s".repeat(MAX_IDENT_LEN);
+        let table = "t".repeat(MAX_IDENT_LEN);
+        let cmd = Qail::get(format!("{schema}.{table}")).columns(["id"]);
+
+        assert!(validate_ast(&cmd).is_ok());
+    }
+
+    #[test]
+    fn empty_qualified_identifier_part_is_rejected() {
+        let err = validate_ast(&Qail::get("public..users")).unwrap_err();
+
+        assert_eq!(err.field, "table");
+    }
+
+    #[test]
+    fn query_and_mutation_table_aliases_pass_sanitizer() {
+        assert!(validate_ast(&Qail::get("public.users u")).is_ok());
+        assert!(validate_ast(&Qail::set("public.users AS u").set_value("active", true)).is_ok());
+        assert!(validate_ast(&Qail::del("public.users u")).is_ok());
+    }
+
+    #[test]
+    fn ddl_table_alias_shape_is_rejected() {
+        let err = validate_ast(&Qail::make("public.users u")).unwrap_err();
+        assert_eq!(err.field, "table");
+    }
+
+    #[test]
+    fn alter_add_constraint_rejects_unsafe_payload() {
+        let cmd = Qail {
+            action: crate::ast::Action::AlterAddConstraint,
+            table: "users".to_string(),
+            channel: Some("users_active_check".to_string()),
+            payload: Some("active); DROP TABLE users; --".to_string()),
+            ..Default::default()
+        };
+
+        let err = validate_ast(&cmd).unwrap_err();
+        assert_eq!(err.field, "payload");
+    }
+
+    #[test]
+    fn alter_add_constraint_allows_quoted_delimiter_payload() {
+        let cmd = Qail {
+            action: crate::ast::Action::AlterAddConstraint,
+            table: "events".to_string(),
+            channel: Some("events_kind_check".to_string()),
+            payload: Some("kind <> 'semi;inside'".to_string()),
+            ..Default::default()
+        };
+
+        assert!(validate_ast(&cmd).is_ok());
+    }
+
+    #[test]
+    fn injection_in_join_table_rejected() {
+        use crate::ast::JoinKind;
+        let cmd = Qail::get("users").join(
+            JoinKind::Left,
+            "orders; DROP TABLE x",
+            "users.id",
+            "orders.user_id",
+        );
+        let err = validate_ast(&cmd).unwrap_err();
+        assert!(err.field.contains("joins"));
+    }
+
+    #[test]
+    fn malformed_join_table_reference_rejected() {
+        use crate::ast::JoinKind;
+        let cmd = Qail::get("users").join(
+            JoinKind::Left,
+            "orders DROP TABLE x",
+            "users.id",
+            "orders.user_id",
+        );
+        let err = validate_ast(&cmd).unwrap_err();
+        assert!(err.field.contains("joins"));
+    }
+
+    #[test]
+    fn update_from_and_delete_using_aliases_pass_sanitizer() {
+        let update = Qail::set("orders")
+            .set_value("status", "paid")
+            .update_from(["accounts a"]);
+        assert!(validate_ast(&update).is_ok());
+
+        let delete = Qail::del("orders").delete_using(["accounts a"]);
+        assert!(validate_ast(&delete).is_ok());
+    }
+
+    #[test]
+    fn merge_inline_source_alias_passes_sanitizer() {
+        let cmd = Qail::merge_into("orders")
+            .target_alias("o")
+            .using_table("stage_orders s")
+            .merge_on_column("o.id", Operator::Eq, "s.order_id")
+            .when_matched_do_nothing();
+
+        assert!(validate_ast(&cmd).is_ok());
+    }
+
+    #[test]
+    fn malformed_merge_source_table_reference_rejected() {
+        let cmd = Qail::merge_into("orders")
+            .using_table("stage_orders DROP TABLE x")
+            .merge_on_column("orders.id", Operator::Eq, "stage_orders.order_id")
+            .when_matched_do_nothing();
+
+        let err = validate_ast(&cmd).unwrap_err();
+        assert_eq!(err.field, "merge.source.table");
+    }
+
+    #[test]
+    fn injection_in_update_from_and_delete_using_rejected() {

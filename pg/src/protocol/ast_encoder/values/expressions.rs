@@ -1106,3 +1106,126 @@ pub fn encode_value(
                 uuid_buf.push(if lo < 10 { b'0' + lo } else { b'a' + lo - 10 });
             }
             params.push(Some(uuid_buf));
+            write_param_placeholder(buf, params.len());
+        }
+        Value::Array(arr) => {
+            let mut arr_buf = Vec::with_capacity(arr.len() * 8 + 2);
+            arr_buf.push(b'{');
+            for (i, v) in arr.iter().enumerate() {
+                if i > 0 {
+                    arr_buf.push(b',');
+                }
+                write_value_to_array(&mut arr_buf, v)?;
+            }
+            arr_buf.push(b'}');
+            params.push(Some(arr_buf));
+            write_param_placeholder(buf, params.len());
+        }
+        Value::Function(f) => {
+            // R9: Reject injection markers in function expressions.
+            // The parser generates safe values like "NOW() - INTERVAL '24 hours'",
+            // but guard against programmatic misuse.
+            if f.len() > 1024
+                || f.contains(';')
+                || f.contains("--")
+                || f.contains("/*")
+                || f.contains("*/")
+            {
+                return Err(super::super::EncodeError::UnsafeExpression(format!(
+                    "Value::Function rejected: suspicious content in '{}'",
+                    &f[..f.len().min(80)]
+                )));
+            }
+            buf.extend_from_slice(f.as_bytes());
+        }
+        Value::Column(col) => {
+            push_identifier_ref(buf, col, false);
+        }
+        Value::Subquery(q) => {
+            buf.extend_from_slice(b"(");
+            super::super::dml::encode_select(q, buf, params)?;
+            buf.extend_from_slice(b")");
+        }
+        Value::Timestamp(ts) => {
+            params.push(Some(ts.as_bytes().to_vec()));
+            write_param_placeholder(buf, params.len());
+        }
+        Value::Interval { amount, unit } => {
+            let mut interval_buf = Vec::with_capacity(16);
+            interval_buf.extend_from_slice(amount.to_string().as_bytes());
+            interval_buf.push(b' ');
+            interval_buf.extend_from_slice(unit.to_string().as_bytes());
+            params.push(Some(interval_buf));
+            write_param_placeholder(buf, params.len());
+        }
+        Value::NullUuid => {
+            params.push(None);
+            write_param_placeholder(buf, params.len());
+        }
+        Value::Bytes(bytes) => {
+            // AST Binds declare every parameter as text (format count 0), so
+            // raw bytes would be parsed as bytea input: data `\x4142` would
+            // store as `AB` and NUL/non-UTF-8 bytes are rejected. Send the
+            // bytea hex input form instead.
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut hex_buf = Vec::with_capacity(2 + bytes.len() * 2);
+            hex_buf.extend_from_slice(b"\\x");
+            for byte in bytes {
+                hex_buf.push(HEX[usize::from(byte >> 4)]);
+                hex_buf.push(HEX[usize::from(byte & 0x0f)]);
+            }
+            params.push(Some(hex_buf));
+            write_param_placeholder(buf, params.len());
+        }
+        Value::Expr(expr) => {
+            encode_column_expr_inner(expr, buf, Some(params))?;
+        }
+        Value::Vector(vec) => {
+            // Encode vector as PostgreSQL array format: '{1.0,2.0,3.0}'
+            let mut arr_buf = Vec::with_capacity(vec.len() * 12 + 2);
+            arr_buf.push(b'{');
+            for (i, v) in vec.iter().enumerate() {
+                reject_non_finite_f32("vector parameter", *v)?;
+                if i > 0 {
+                    arr_buf.push(b',');
+                }
+                arr_buf.extend_from_slice(v.to_string().as_bytes());
+            }
+            arr_buf.push(b'}');
+            params.push(Some(arr_buf));
+            write_param_placeholder(buf, params.len());
+        }
+        Value::Json(json) => {
+            // JSONB: encode as text parameter with escaping
+            params.push(Some(json.as_bytes().to_vec()));
+            write_param_placeholder(buf, params.len());
+        }
+    }
+    Ok(())
+}
+
+/// Write a scalar data value into a PostgreSQL array text parameter.
+pub fn write_value_to_array(
+    buf: &mut Vec<u8>,
+    value: &Value,
+) -> Result<(), crate::protocol::EncodeError> {
+    use crate::protocol::EncodeError;
+
+    match value {
+        Value::Int(n) => {
+            if (0..100).contains(n) {
+                buf.extend_from_slice(NUMERIC_VALUES[*n as usize]);
+            } else {
+                buf.extend_from_slice(n.to_string().as_bytes());
+            }
+        }
+        Value::String(s) | Value::Timestamp(s) | Value::Json(s) => {
+            write_quoted_array_element(buf, s)?
+        }
+        Value::Bool(b) => buf.extend_from_slice(if *b { b"t" } else { b"f" }),
+        Value::Null | Value::NullUuid => buf.extend_from_slice(b"NULL"),
+        Value::Float(f) => {
+            reject_non_finite_f64("array float value", *f)?;
+            buf.extend_from_slice(f.to_string().as_bytes());
+        }
+        Value::Uuid(uuid) => buf.extend_from_slice(uuid.to_string().as_bytes()),
