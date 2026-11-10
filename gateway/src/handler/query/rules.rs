@@ -685,3 +685,118 @@ pub(crate) fn query_complexity(cmd: &qail_core::ast::Qail) -> (usize, usize, usi
             join_count += child_joins;
         }
     }
+
+    if let Some(ref source_query) = cmd.source_query {
+        let (child_depth, child_filters, child_joins) = query_complexity(source_query);
+        depth += child_depth;
+        filter_count += child_filters;
+        join_count += child_joins;
+    }
+
+    for (_, set_query) in &cmd.set_ops {
+        let (child_depth, child_filters, child_joins) = query_complexity(set_query);
+        depth += child_depth;
+        filter_count += child_filters;
+        join_count += child_joins;
+    }
+
+    depth += nested_complexity.0;
+    filter_count += nested_complexity.1;
+    join_count += nested_complexity.2;
+
+    (depth, filter_count, join_count)
+}
+
+pub(crate) fn qail_table_name(table_ref: &str) -> String {
+    table_ref
+        .split_whitespace()
+        .next()
+        .unwrap_or(table_ref)
+        .trim_matches('"')
+        .to_string()
+}
+
+pub(crate) fn cache_tables_for_qail(cmd: &qail_core::ast::Qail) -> Vec<String> {
+    fn push_table(tables: &mut Vec<String>, table_ref: &str) {
+        let table = qail_table_name(table_ref);
+        if !table.is_empty() && !tables.iter().any(|existing| existing == &table) {
+            tables.push(table);
+        }
+    }
+
+    fn collect(cmd: &qail_core::ast::Qail, tables: &mut Vec<String>) {
+        let cte_names: Vec<&str> = cmd.ctes.iter().map(|cte| cte.name.as_str()).collect();
+        let base_table = qail_table_name(&cmd.table);
+        // A typed FROM source's `table` is its alias; its query is collected below.
+        if !cte_names.iter().any(|name| *name == base_table) && cmd.from_source.is_none() {
+            push_table(tables, &cmd.table);
+        }
+
+        for cte in &cmd.ctes {
+            collect(&cte.base_query, tables);
+            if let Some(ref recursive_query) = cte.recursive_query {
+                collect(recursive_query, tables);
+            }
+        }
+
+        if let Some(ref source_query) = cmd.source_query {
+            collect(source_query, tables);
+        }
+
+        if let Some(query) = from_source_query(cmd) {
+            collect(query, tables);
+        }
+        for expr in from_source_args(cmd) {
+            for_each_expr_subquery(expr, &mut |query| collect(query, tables));
+        }
+
+        for (_, set_query) in &cmd.set_ops {
+            collect(set_query, tables);
+        }
+
+        for join in &cmd.joins {
+            let join_table = qail_table_name(&join.table);
+            if !cte_names.iter().any(|name| *name == join_table) {
+                push_table(tables, &join.table);
+            }
+            if let Some(conditions) = &join.on {
+                for condition in conditions {
+                    for_each_condition_subquery(condition, &mut |query| collect(query, tables));
+                }
+            }
+        }
+
+        for expr in &cmd.columns {
+            for_each_expr_subquery(expr, &mut |query| collect(query, tables));
+        }
+        for expr in &cmd.distinct_on {
+            for_each_expr_subquery(expr, &mut |query| collect(query, tables));
+        }
+        if let Some(returning) = &cmd.returning {
+            for expr in returning {
+                for_each_expr_subquery(expr, &mut |query| collect(query, tables));
+            }
+        }
+        for cage in &cmd.cages {
+            for condition in &cage.conditions {
+                for_each_condition_subquery(condition, &mut |query| collect(query, tables));
+            }
+        }
+        for condition in &cmd.having {
+            for_each_condition_subquery(condition, &mut |query| collect(query, tables));
+        }
+        if let Some(on_conflict) = &cmd.on_conflict
+            && let qail_core::ast::ConflictAction::DoUpdate { assignments } = &on_conflict.action
+        {
+            for (_, expr) in assignments {
+                for_each_expr_subquery(expr, &mut |query| collect(query, tables));
+            }
+        }
+        if let Some(merge) = &cmd.merge {
+            if let MergeSource::Query { query, .. } = &merge.source {
+                collect(query, tables);
+            }
+            for condition in &merge.on {
+                for_each_condition_subquery(condition, &mut |query| collect(query, tables));
+            }
+            for clause in &merge.clauses {

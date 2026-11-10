@@ -2316,3 +2316,235 @@ pub fn encode_alter_sequence(
         };
         buf.extend_from_slice(b" ");
         buf.extend_from_slice(option.as_bytes());
+    }
+    Ok(())
+}
+
+/// Encode DROP SEQUENCE statement.
+pub fn encode_drop_sequence(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"DROP SEQUENCE IF EXISTS ");
+    push_identifier(buf, &cmd.table);
+}
+
+/// Encode CREATE TYPE ... AS ENUM statement.
+pub fn encode_create_enum(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"CREATE TYPE ");
+    push_identifier(buf, &cmd.table);
+    buf.extend_from_slice(b" AS ENUM (");
+
+    let mut first = true;
+    for col in &cmd.columns {
+        if let Expr::Named(val) = col {
+            if !first {
+                buf.extend_from_slice(b", ");
+            }
+            first = false;
+            buf.extend_from_slice(b"'");
+            buf.extend_from_slice(escape_sql_string_literal(val).as_bytes());
+            buf.extend_from_slice(b"'");
+        }
+    }
+
+    buf.extend_from_slice(b")");
+}
+
+/// Encode DROP TYPE statement.
+pub fn encode_drop_enum(cmd: &Qail, buf: &mut BytesMut) {
+    buf.extend_from_slice(b"DROP TYPE IF EXISTS ");
+    push_identifier(buf, &cmd.table);
+}
+
+/// Encode ALTER TYPE ... ADD VALUE IF NOT EXISTS statement(s).
+pub fn encode_alter_enum_add_value(cmd: &Qail, buf: &mut BytesMut) {
+    let mut first = true;
+    for col in &cmd.columns {
+        if let Expr::Named(val) = col {
+            if !first {
+                buf.extend_from_slice(b"; ");
+            }
+            first = false;
+            buf.extend_from_slice(b"ALTER TYPE ");
+            push_identifier(buf, &cmd.table);
+            buf.extend_from_slice(b" ADD VALUE IF NOT EXISTS '");
+            buf.extend_from_slice(escape_sql_string_literal(val).as_bytes());
+            buf.extend_from_slice(b"'");
+        }
+    }
+}
+
+// ── Pub/Sub commands ───────────────────────────────────────────────
+
+/// Encode LISTEN "channel".
+pub fn encode_listen(cmd: &Qail, buf: &mut BytesMut) {
+    let channel = cmd.channel.as_deref().unwrap_or("");
+    buf.extend_from_slice(b"LISTEN \"");
+    // Escape double-quotes in channel name
+    buf.extend_from_slice(channel.replace('"', "\"\"").as_bytes());
+    buf.extend_from_slice(b"\"");
+}
+
+/// Encode UNLISTEN "channel".
+pub fn encode_unlisten(cmd: &Qail, buf: &mut BytesMut) {
+    let channel = cmd.channel.as_deref().unwrap_or("");
+    buf.extend_from_slice(b"UNLISTEN \"");
+    buf.extend_from_slice(channel.replace('"', "\"\"").as_bytes());
+    buf.extend_from_slice(b"\"");
+}
+
+/// Encode NOTIFY "channel", 'payload'.
+pub fn encode_notify(cmd: &Qail, buf: &mut BytesMut) {
+    let channel = cmd.channel.as_deref().unwrap_or("");
+    buf.extend_from_slice(b"NOTIFY \"");
+    buf.extend_from_slice(channel.replace('"', "\"\"").as_bytes());
+    buf.extend_from_slice(b"\"");
+    if let Some(ref payload) = cmd.payload {
+        buf.extend_from_slice(b", '");
+        buf.extend_from_slice(escape_sql_string_literal(payload).as_bytes());
+        buf.extend_from_slice(b"'");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_alter_add_column_renders_check_constraint() {
+        let cmd = Qail {
+            action: Action::Alter,
+            table: "players".to_string(),
+            columns: vec![Expr::Def {
+                name: "score".to_string(),
+                data_type: "int".to_string(),
+                constraints: vec![Constraint::Check(vec!["score >= 0".to_string()])],
+            }],
+            ..Default::default()
+        };
+        let mut buf = BytesMut::new();
+
+        encode_alter_add_column(&cmd, &mut buf).unwrap();
+
+        let sql = String::from_utf8(buf.to_vec()).expect("encoded SQL should be UTF-8");
+        assert!(
+            sql.contains("CHECK (score >= 0)"),
+            "add-column SQL should preserve CHECK constraint, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn encode_alter_add_check_constraint_renders_sql() {
+        let cmd = Qail {
+            action: Action::AlterAddConstraint,
+            table: "odyssey_legs".to_string(),
+            channel: Some("odyssey_legs_arrival_day_offset_check".to_string()),
+            payload: Some(
+                "arrival_day_offset >= 0 AND arrival_day_offset <= 7 AND arrival_day_offset >= departure_day_offset"
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        let mut buf = BytesMut::new();
+
+        encode_alter_add_check_constraint(&cmd, &mut buf).unwrap();
+
+        let sql = String::from_utf8(buf.to_vec()).expect("encoded SQL should be UTF-8");
+        assert_eq!(
+            sql,
+            "ALTER TABLE odyssey_legs ADD CONSTRAINT odyssey_legs_arrival_day_offset_check CHECK (arrival_day_offset >= 0 AND arrival_day_offset <= 7 AND arrival_day_offset >= departure_day_offset)"
+        );
+    }
+
+    #[test]
+    fn encode_alter_drop_constraint_renders_sql() {
+        let cmd = Qail {
+            action: Action::AlterDropConstraint,
+            table: "odyssey_legs".to_string(),
+            channel: Some("odyssey_legs_check".to_string()),
+            ..Default::default()
+        };
+        let mut buf = BytesMut::new();
+
+        encode_alter_drop_constraint(&cmd, &mut buf).unwrap();
+
+        let sql = String::from_utf8(buf.to_vec()).expect("encoded SQL should be UTF-8");
+        assert_eq!(
+            sql,
+            "ALTER TABLE odyssey_legs DROP CONSTRAINT odyssey_legs_check"
+        );
+    }
+
+    #[test]
+    fn encode_alter_add_check_constraint_rejects_unsafe_expression() {
+        let cmd = Qail {
+            action: Action::AlterAddConstraint,
+            table: "odyssey_legs".to_string(),
+            channel: Some("odyssey_legs_arrival_day_offset_check".to_string()),
+            payload: Some("arrival_day_offset >= 0; DROP TABLE users".to_string()),
+            ..Default::default()
+        };
+        let mut buf = BytesMut::new();
+
+        let err = encode_alter_add_check_constraint(&cmd, &mut buf)
+            .expect_err("unsafe check expression must fail");
+        assert!(
+            matches!(&err, crate::protocol::EncodeError::InvalidAst(message) if message.contains("check constraint expression")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn encode_alter_add_column_rejects_invalid_default_expression() {
+        let cmd = Qail {
+            action: Action::Alter,
+            table: "players".to_string(),
+            columns: vec![Expr::Def {
+                name: "score".to_string(),
+                data_type: "int".to_string(),
+                constraints: vec![Constraint::Default("0; DROP TABLE users; --".to_string())],
+            }],
+            ..Default::default()
+        };
+        let mut buf = BytesMut::new();
+
+        let err = encode_alter_add_column(&cmd, &mut buf)
+            .expect_err("unsafe add-column default must fail");
+
+        assert!(
+            matches!(&err, crate::protocol::EncodeError::InvalidAst(message) if message.contains("column default expression")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn encode_alter_add_column_renders_unique_constraint() {
+        let cmd = Qail {
+            action: Action::Alter,
+            table: "users".to_string(),
+            columns: vec![Expr::Def {
+                name: "email".to_string(),
+                data_type: "text".to_string(),
+                constraints: vec![Constraint::Unique],
+            }],
+            ..Default::default()
+        };
+        let mut buf = BytesMut::new();
+
+        encode_alter_add_column(&cmd, &mut buf).unwrap();
+
+        let sql = String::from_utf8(buf.to_vec()).expect("encoded SQL should be UTF-8");
+        assert!(
+            sql.contains("UNIQUE"),
+            "add-column SQL should preserve UNIQUE constraint, got: {sql}"
+        );
+    }
+
+    #[test]
+    fn encode_alter_add_column_renders_composite_fk_options() {
+        let cmd = Qail {
+            action: Action::Alter,
+            table: "trips".to_string(),
+            table_constraints: vec![TableConstraint::ForeignKey {
+                name: Some("fk_trips_schedule".to_string()),
+                columns: vec!["route_id".to_string(), "schedule_id".to_string()],
+                ref_table: "schedules".to_string(),
+                ref_columns: vec!["route_id".to_string(), "schedule_id".to_string()],

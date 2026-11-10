@@ -775,3 +775,115 @@ fn merge_query_source_is_checked_as_read() {
 fn merge_table_source_is_checked_as_read() {
     let policy = AccessPolicy::new().with_table(
         "orders",
+        TableAccessPolicy::new().allow_operations([AccessOperation::Update]),
+    );
+
+    let cmd = Qail::merge_into("orders")
+        .using_table_as("source_orders", "src")
+        .merge_on_condition(Condition {
+            left: Expr::Named("orders.id".to_string()),
+            op: Operator::Eq,
+            value: Value::Column("src.id".to_string()),
+            is_array_unnest: false,
+        })
+        .when_matched_update(&[("status", Expr::Named("src.status".to_string()))]);
+
+    let err = policy
+        .check_command(&AccessContext::anonymous(), &cmd)
+        .expect_err("merge source table should require read policy");
+    assert_eq!(err.table, "source_orders");
+    assert_eq!(err.operation, Some(AccessOperation::Read));
+}
+
+#[test]
+fn merge_table_source_with_restrictive_columns_requires_query_source() {
+    let policy = AccessPolicy::new()
+        .with_table(
+            "orders",
+            TableAccessPolicy::new().allow_operations([AccessOperation::Update]),
+        )
+        .with_table(
+            "source_orders",
+            TableAccessPolicy::new()
+                .allow_operations([AccessOperation::Read])
+                .read_columns(ColumnRule::only(["id"])),
+        );
+
+    let cmd = Qail::merge_into("orders")
+        .using_table_as("source_orders", "src")
+        .merge_on_condition(Condition {
+            left: Expr::Named("orders.id".to_string()),
+            op: Operator::Eq,
+            value: Value::Column("src.id".to_string()),
+            is_array_unnest: false,
+        })
+        .when_matched_update(&[("status", Expr::Named("src.status".to_string()))]);
+
+    assert_eq!(
+        policy
+            .check_command(&AccessContext::anonymous(), &cmd)
+            .expect_err("restrictive source table columns need an explicit query source")
+            .kind,
+        AccessErrorKind::SourceTableColumnPolicyUnsupported
+    );
+}
+
+#[test]
+fn access_policy_loads_from_toml_and_json() {
+    let toml_policy = r#"
+default_decision = "deny"
+
+[tables.Orders]
+operations = ["read"]
+read_columns = { only = ["id", "status"] }
+require_any_role = ["operator"]
+require_scopes = ["orders:read"]
+"#;
+    let policy = AccessPolicy::from_toml_str(toml_policy).unwrap();
+    policy
+        .check_command(
+            &AccessContext::subject("user-1")
+                .with_role("operator")
+                .with_scope("orders:read"),
+            &Qail::get("orders").columns(["id", "status"]),
+        )
+        .expect("TOML policy should allow declared columns");
+    assert!(policy.tables.contains_key("orders"));
+
+    let json_policy = r#"{
+        "default_decision": "deny",
+        "tables": {
+            "orders": {
+                "operations": ["read"],
+                "read_columns": {"only": ["id"]}
+            }
+        }
+    }"#;
+    let policy = AccessPolicy::from_json_str(json_policy).unwrap();
+    policy
+        .check_command(
+            &AccessContext::anonymous(),
+            &Qail::get("orders").columns(["id"]),
+        )
+        .expect("JSON policy should allow declared column");
+}
+
+#[test]
+fn access_policy_rejects_unsupported_file_extensions() {
+    let path = std::env::temp_dir().join(format!(
+        "qail-access-policy-{}-{}.yaml",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&path, "default_decision: deny").unwrap();
+    let err = AccessPolicy::load_from_path(&path).unwrap_err();
+    let _ = std::fs::remove_file(&path);
+
+    assert!(matches!(
+        err,
+        AccessPolicyLoadError::UnsupportedExtension(extension) if extension == "yaml"
+    ));
+}
