@@ -1229,3 +1229,126 @@ pub fn write_value_to_array(
             buf.extend_from_slice(f.to_string().as_bytes());
         }
         Value::Uuid(uuid) => buf.extend_from_slice(uuid.to_string().as_bytes()),
+        Value::Interval { amount, unit } => {
+            write_quoted_array_element(buf, &format!("{amount} {unit}"))?;
+        }
+        Value::Param(n) => {
+            return Err(EncodeError::InvalidAst(format!(
+                "unresolved positional parameter ${n} cannot be encoded inside array data"
+            )));
+        }
+        Value::NamedParam(name) => {
+            return Err(EncodeError::InvalidAst(format!(
+                "unresolved named parameter :{name} cannot be encoded inside array data"
+            )));
+        }
+        Value::Function(_)
+        | Value::Array(_)
+        | Value::Subquery(_)
+        | Value::Column(_)
+        | Value::Bytes(_)
+        | Value::Expr(_)
+        | Value::Vector(_) => {
+            return Err(EncodeError::InvalidAst(format!(
+                "unsupported array element value: {value:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn write_quoted_array_element(
+    buf: &mut Vec<u8>,
+    value: &str,
+) -> Result<(), crate::protocol::EncodeError> {
+    if value.as_bytes().contains(&0) {
+        return Err(crate::protocol::EncodeError::NullByte);
+    }
+
+    buf.push(b'"');
+    for byte in value.bytes() {
+        if byte == b'"' || byte == b'\\' {
+            buf.push(b'\\');
+        }
+        buf.push(byte);
+    }
+    buf.push(b'"');
+    Ok(())
+}
+
+/// Encode window frame (`ROWS|RANGE|GROUPS BETWEEN ... AND ... [EXCLUDE ...]`).
+fn encode_window_frame(
+    frame: &WindowFrame,
+    buf: &mut BytesMut,
+) -> Result<(), crate::protocol::EncodeError> {
+    let sql = frame
+        .to_sql()
+        .map_err(|reason| crate::protocol::EncodeError::InvalidAst(reason.to_string()))?;
+    buf.extend_from_slice(sql.as_bytes());
+    Ok(())
+}
+
+/// `key DIR, ...` of an aggregate ORDER BY / WITHIN GROUP; sort-key values
+/// bind in text order like any other projection expression.
+fn encode_aggregate_sort_keys(
+    cages: &[qail_core::ast::Cage],
+    buf: &mut BytesMut,
+    mut params: Option<&mut Vec<Option<Vec<u8>>>>,
+) -> Result<(), crate::protocol::EncodeError> {
+    for (i, cage) in cages.iter().enumerate() {
+        if i > 0 {
+            buf.extend_from_slice(b", ");
+        }
+        let (key, order) =
+            aggregate_sort_key(cage).map_err(crate::protocol::EncodeError::InvalidAst)?;
+        encode_column_expr_inner(key, buf, params.as_deref_mut())?;
+        buf.extend_from_slice(sort_order_sql(order).as_bytes());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{encode_conditions, encode_value};
+    use bytes::BytesMut;
+    use qail_core::ast::{Condition, Expr, Operator, Qail, Value};
+    use uuid::Uuid;
+
+    #[test]
+    fn encode_uuid_array_parameter_uses_raw_uuid_tokens() {
+        let uuid = Uuid::parse_str("b0e72b4f-c883-42ce-a5a9-96de097d6c54").unwrap();
+        let value = Value::Array(vec![Value::Uuid(uuid)]);
+        let mut sql = BytesMut::new();
+        let mut params = Vec::new();
+
+        encode_value(&value, &mut sql, &mut params).unwrap();
+
+        assert_eq!(sql.as_ref(), b"$1");
+        assert_eq!(params.len(), 1);
+        assert_eq!(
+            params[0].as_deref(),
+            Some(b"{b0e72b4f-c883-42ce-a5a9-96de097d6c54}".as_slice())
+        );
+    }
+
+    #[test]
+    fn encode_array_string_parameter_escapes_backslashes_and_quotes() {
+        let value = Value::Array(vec![Value::String("a\\b\"c".to_string())]);
+        let mut sql = BytesMut::new();
+        let mut params = Vec::new();
+
+        encode_value(&value, &mut sql, &mut params).unwrap();
+
+        assert_eq!(sql.as_ref(), b"$1");
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].as_deref(), Some(br#"{"a\\b\"c"}"#.as_slice()));
+    }
+
+    #[test]
+    fn encode_array_string_parameter_rejects_null_bytes() {
+        let value = Value::Array(vec![Value::String("bad\0value".to_string())]);
+        let mut sql = BytesMut::new();
+        let mut params = Vec::new();
+
+        let err = encode_value(&value, &mut sql, &mut params).unwrap_err();
+

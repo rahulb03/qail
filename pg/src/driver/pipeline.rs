@@ -1772,3 +1772,200 @@ impl PgConnection {
         PgEncoder::encode_sync_to(&mut self.write_buf);
         self.flush_write_buf().await?;
 
+        let mut row = super::PgBytesRow::default();
+        let mut error: Option<PgError> = None;
+        let mut flow = FastExtendedFlowTracker::new(FastExtendedFlowConfig {
+            expected_queries: params_batch.len(),
+            allow_parse_complete: false,
+            require_parse_before_bind: false,
+            no_data_counts_as_completion: true,
+            allow_no_data_nonterminal: false,
+            expected_parse_completes: Some(0),
+        });
+
+        loop {
+            match self.recv_fill_zerocopy_row_fast(&mut row).await {
+                Ok(msg_type) => {
+                    if let Err(err) = flow.validate_msg_type(
+                        msg_type,
+                        "pipeline_execute_prepared_visit_bytes_rows",
+                        error.is_some(),
+                    ) {
+                        return return_with_desync(self, err);
+                    }
+                    match msg_type {
+                        b'2' | b'T' | b'C' | b'n' => {}
+                        b'D' => {
+                            if error.is_none() {
+                                if let Err(err) = on_row(&row) {
+                                    return return_callback_error_with_desync(self, err);
+                                }
+                                row.release_payload();
+                            }
+                        }
+                        b'Z' => {
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok(flow.completed_queries());
+                        }
+                        msg_type if is_ignorable_session_msg_type(msg_type) => {}
+                        other => {
+                            return return_with_desync(
+                                self,
+                                unexpected_backend_msg_type(
+                                    "pipeline_execute_prepared_visit_bytes_rows",
+                                    other,
+                                ),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Pipeline execution with first-column visitor for scalar result sets.
+    pub async fn pipeline_execute_prepared_visit_first_column_bytes<F>(
+        &mut self,
+        stmt: &super::PreparedStatement,
+        params_batch: &[Vec<Option<Vec<u8>>>],
+        mut on_value: F,
+    ) -> PgResult<usize>
+    where
+        F: FnMut(Option<&[u8]>) -> PgResult<()>,
+    {
+        if params_batch.is_empty() {
+            return Ok(0);
+        }
+
+        if !self.records_prepared_statement(stmt) {
+            return Err(PgError::Query(
+                "Statement not prepared. Call prepare() first.".to_string(),
+            ));
+        }
+
+        reserve_prepared_pipeline_write_buf(self, stmt, params_batch, PgEncoder::FORMAT_TEXT)?;
+        for params in params_batch {
+            PgEncoder::encode_bind_to(&mut self.write_buf, &stmt.name, params)
+                .map_err(|e| PgError::Encode(e.to_string()))?;
+            PgEncoder::encode_execute_to(&mut self.write_buf);
+        }
+
+        PgEncoder::encode_sync_to(&mut self.write_buf);
+        self.flush_write_buf().await?;
+
+        let mut first_column: Option<Bytes> = None;
+        let mut error: Option<PgError> = None;
+        let mut flow = FastExtendedFlowTracker::new(FastExtendedFlowConfig {
+            expected_queries: params_batch.len(),
+            allow_parse_complete: false,
+            require_parse_before_bind: false,
+            no_data_counts_as_completion: true,
+            allow_no_data_nonterminal: false,
+            expected_parse_completes: Some(0),
+        });
+
+        loop {
+            match self
+                .recv_fill_first_column_zerocopy_fast(&mut first_column)
+                .await
+            {
+                Ok(msg_type) => {
+                    if let Err(err) = flow.validate_msg_type(
+                        msg_type,
+                        "pipeline_execute_prepared_visit_first_column_bytes",
+                        error.is_some(),
+                    ) {
+                        return return_with_desync(self, err);
+                    }
+                    match msg_type {
+                        b'2' | b'T' | b'C' | b'n' => {}
+                        b'D' => {
+                            if error.is_none() {
+                                if let Err(err) = on_value(first_column.as_deref()) {
+                                    return return_callback_error_with_desync(self, err);
+                                }
+                                first_column = None;
+                            }
+                        }
+                        b'Z' => {
+                            if let Some(err) = error {
+                                return Err(err);
+                            }
+                            return Ok(flow.completed_queries());
+                        }
+                        msg_type if is_ignorable_session_msg_type(msg_type) => {}
+                        other => {
+                            return return_with_desync(
+                                self,
+                                unexpected_backend_msg_type(
+                                    "pipeline_execute_prepared_visit_first_column_bytes",
+                                    other,
+                                ),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if matches!(&e, PgError::QueryServer(_)) {
+                        capture_query_server_error(self, &mut error, e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Pipeline execution with fixed 4-column visitor for scalar result sets.
+    pub async fn pipeline_execute_prepared_visit_first_four_columns_bytes<F>(
+        &mut self,
+        stmt: &super::PreparedStatement,
+        params_batch: &[Vec<Option<Vec<u8>>>],
+        mut on_row: F,
+    ) -> PgResult<usize>
+    where
+        F: FnMut([Option<&[u8]>; 4]) -> PgResult<()>,
+    {
+        if params_batch.is_empty() {
+            return Ok(0);
+        }
+
+        if !self.records_prepared_statement(stmt) {
+            return Err(PgError::Query(
+                "Statement not prepared. Call prepare() first.".to_string(),
+            ));
+        }
+
+        reserve_prepared_pipeline_write_buf(self, stmt, params_batch, PgEncoder::FORMAT_TEXT)?;
+        for params in params_batch {
+            PgEncoder::encode_bind_to(&mut self.write_buf, &stmt.name, params)
+                .map_err(|e| PgError::Encode(e.to_string()))?;
+            PgEncoder::encode_execute_to(&mut self.write_buf);
+        }
+
+        PgEncoder::encode_sync_to(&mut self.write_buf);
+        self.flush_write_buf().await?;
+
+        let mut columns = [None, None, None, None];
+        let mut error: Option<PgError> = None;
+        let mut flow = FastExtendedFlowTracker::new(FastExtendedFlowConfig {
+            expected_queries: params_batch.len(),
+            allow_parse_complete: false,
+            require_parse_before_bind: false,
+            no_data_counts_as_completion: true,
+            allow_no_data_nonterminal: false,
+            expected_parse_completes: Some(0),
+        });
+
+        loop {
+            match self
+                .recv_fill_first_four_columns_zerocopy_fast(&mut columns)

@@ -529,3 +529,109 @@ impl BackendMessage {
             }
         }
         if i + 1 != payload.len() {
+            return Err("ErrorResponse has trailing bytes after terminator".to_string());
+        }
+        Ok(fields)
+    }
+
+    fn decode_parameter_description(payload: &[u8]) -> Result<Self, String> {
+        if payload.len() < 2 {
+            return Err("ParameterDescription payload too short".to_string());
+        }
+        let raw_count = i16::from_be_bytes([payload[0], payload[1]]);
+        if raw_count < 0 {
+            return Err(format!("ParameterDescription invalid count: {}", raw_count));
+        }
+        let count = raw_count as usize;
+        let expected_len = 2 + count * 4;
+        if payload.len() < expected_len {
+            return Err(format!(
+                "ParameterDescription truncated: expected {} bytes, got {}",
+                expected_len,
+                payload.len()
+            ));
+        }
+        let mut oids = Vec::with_capacity(count);
+        let mut pos = 2;
+        for _ in 0..count {
+            oids.push(u32::from_be_bytes([
+                payload[pos],
+                payload[pos + 1],
+                payload[pos + 2],
+                payload[pos + 3],
+            ]));
+            pos += 4;
+        }
+        if pos != payload.len() {
+            return Err("ParameterDescription has trailing bytes".to_string());
+        }
+        Ok(BackendMessage::ParameterDescription(oids))
+    }
+
+    fn decode_copy_in_response(payload: &[u8]) -> Result<Self, String> {
+        if payload.len() < 3 {
+            return Err("CopyInResponse payload too short".to_string());
+        }
+        let format = payload[0];
+        if format > 1 {
+            return Err(format!(
+                "CopyInResponse invalid overall format code: {}",
+                format
+            ));
+        }
+        let num_columns = if payload.len() >= 3 {
+            let raw = i16::from_be_bytes([payload[1], payload[2]]);
+            if raw < 0 {
+                return Err(format!(
+                    "CopyInResponse invalid negative column count: {}",
+                    raw
+                ));
+            }
+            raw as usize
+        } else {
+            0
+        };
+        let mut column_formats = Vec::with_capacity(num_columns);
+        let mut pos = 3usize;
+        for _ in 0..num_columns {
+            if pos + 2 > payload.len() {
+                return Err("CopyInResponse truncated column format list".to_string());
+            }
+            let raw = i16::from_be_bytes([payload[pos], payload[pos + 1]]);
+            if !(0..=1).contains(&raw) {
+                return Err(format!("CopyInResponse invalid format code: {}", raw));
+            }
+            column_formats.push(raw as u8);
+            pos += 2;
+        }
+        if pos != payload.len() {
+            return Err("CopyInResponse has trailing bytes".to_string());
+        }
+        Ok(BackendMessage::CopyInResponse {
+            format,
+            column_formats,
+        })
+    }
+
+    fn decode_copy_out_response(payload: &[u8]) -> Result<Self, String> {
+        if payload.len() < 3 {
+            return Err("CopyOutResponse payload too short".to_string());
+        }
+        let format = payload[0];
+        if format > 1 {
+            return Err(format!(
+                "CopyOutResponse invalid overall format code: {}",
+                format
+            ));
+        }
+        let num_columns = if payload.len() >= 3 {
+            let raw = i16::from_be_bytes([payload[1], payload[2]]);
+            if raw < 0 {
+                return Err(format!(
+                    "CopyOutResponse invalid negative column count: {}",
+                    raw
+                ));
+            }
+            raw as usize
+        } else {
+            0

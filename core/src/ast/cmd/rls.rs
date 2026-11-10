@@ -2903,3 +2903,326 @@ mod tests {
         seal_tenant_table("_rls_merge_query_target_orders", "tenant_id");
         seal_tenant_table("_rls_merge_query_source_orders", "tenant_id");
 
+        let ctx = RlsContext::tenant("tenant-query");
+        let source = Qail::get("_rls_merge_query_source_orders").columns(["id", "status"]);
+        let query = Qail::merge_into("_rls_merge_query_target_orders")
+            .target_alias("t")
+            .using_query_as(source, "s")
+            .merge_on_column("t.id", Operator::Eq, "s.id")
+            .when_not_matched_insert(
+                &["id", "status"],
+                &[
+                    Expr::Named("s.id".to_string()),
+                    Expr::Named("s.status".to_string()),
+                ],
+            )
+            .with_rls(&ctx)
+            .expect("merge rls should apply");
+
+        let merge = query.merge.as_ref().expect("merge spec");
+        let MergeSource::Query {
+            query: source_query,
+            ..
+        } = &merge.source
+        else {
+            panic!("expected query source");
+        };
+        assert!(
+            source_query.cages.iter().any(|cage| {
+                matches!(cage.kind, CageKind::Filter)
+                    && cage.conditions.iter().any(|condition| {
+                        matches!(&condition.left, Expr::Named(name) if name.ends_with("tenant_id"))
+                            && condition.op == Operator::Eq
+                            && matches!(&condition.value, Value::String(value) if value == "tenant-query")
+                    })
+            }),
+            "MERGE query source must be tenant-scoped"
+        );
+        assert!(
+            source_query
+                .columns
+                .iter()
+                .any(|expr| matches!(expr, Expr::Named(name) if name.ends_with("tenant_id"))),
+            "MERGE query source must project tenant_id for ON classification"
+        );
+
+        let sql = query.to_sql();
+        assert!(
+            sql.contains("ON t.id = s.id AND t.tenant_id = s.tenant_id"),
+            "MERGE query source ON must include target/source tenant equality: {sql}"
+        );
+        assert!(
+            sql.contains("WHEN NOT MATCHED BY TARGET AND s.tenant_id = 'tenant-query' THEN INSERT"),
+            "MERGE query source insert branch must be source-tenant scoped: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_scopes_aliased_merge_query_source_table() {
+        seal_tenant_table("_rls_merge_query_alias_target_orders", "tenant_id");
+        seal_tenant_table("_rls_merge_query_alias_source_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-query-alias");
+        let source = Qail::get("_rls_merge_query_alias_source_orders")
+            .table_alias("base")
+            .columns(["id", "status"]);
+        let query = Qail::merge_into("_rls_merge_query_alias_target_orders")
+            .target_alias("t")
+            .using_query_as(source, "s")
+            .merge_on_column("t.id", Operator::Eq, "s.id")
+            .when_matched_update(&[("status", Expr::Named("s.status".to_string()))])
+            .when_not_matched_insert(
+                &["id", "status"],
+                &[
+                    Expr::Named("s.id".to_string()),
+                    Expr::Named("s.status".to_string()),
+                ],
+            )
+            .with_rls(&ctx)
+            .expect("merge rls should apply through aliased source query table");
+
+        let sql = query.to_sql();
+        assert!(
+            sql.contains("FROM _rls_merge_query_alias_source_orders base WHERE base.tenant_id = 'tenant-query-alias'"),
+            "MERGE source query should be scoped through its base-table alias: {sql}"
+        );
+        assert!(
+            sql.contains("ON t.id = s.id AND t.tenant_id = s.tenant_id"),
+            "MERGE query source ON must include outer source tenant equality: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_scopes_cte_backed_merge_source() {
+        seal_tenant_table("_rls_merge_cte_target_orders", "tenant_id");
+        seal_tenant_table("_rls_merge_cte_source_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-cte");
+        let incoming =
+            Qail::get("_rls_merge_cte_source_orders").columns(["id", "status", "tenant_id"]);
+        let source_query = Qail::get("incoming").columns(["id", "status", "tenant_id"]);
+        let query = Qail::merge_into("_rls_merge_cte_target_orders")
+            .target_alias("t")
+            .with("incoming", incoming)
+            .using_query_as(source_query, "s")
+            .merge_on_column("t.id", Operator::Eq, "s.id")
+            .when_matched_update(&[("status", Expr::Named("s.status".to_string()))])
+            .when_not_matched_insert(
+                &["id", "status"],
+                &[
+                    Expr::Named("s.id".to_string()),
+                    Expr::Named("s.status".to_string()),
+                ],
+            )
+            .with_rls(&ctx)
+            .expect("merge rls should apply");
+
+        let cte = query.ctes.first().expect("incoming CTE");
+        assert!(
+            cte.base_query.cages.iter().any(|cage| {
+                matches!(cage.kind, CageKind::Filter) && cage.conditions.iter().any(|condition| {
+                    matches!(&condition.left, Expr::Named(name) if name.ends_with("tenant_id"))
+                        && condition.op == Operator::Eq
+                        && matches!(&condition.value, Value::String(value) if value == "tenant-cte")
+                })
+            }),
+            "outer MERGE CTE source must be tenant-scoped"
+        );
+
+        let sql = query.to_sql();
+        assert!(
+            sql.contains("ON t.id = s.id AND t.tenant_id = s.tenant_id"),
+            "CTE-backed MERGE query source ON must include tenant equality: {sql}"
+        );
+        assert!(
+            sql.contains("WHEN NOT MATCHED BY TARGET AND s.tenant_id = 'tenant-cte' THEN INSERT"),
+            "CTE-backed MERGE insert branch must be source-tenant scoped: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_scopes_cte_alias_queries_before_table_lookup() {
+        seal_tenant_table("_rls_cte_alias_source_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-alias");
+        let query = Qail::get("incoming")
+            .with(
+                "incoming",
+                Qail::get("_rls_cte_alias_source_orders").columns(["id", "tenant_id"]),
+            )
+            .with_rls(&ctx)
+            .expect("cte alias query should still scope registered CTE body");
+
+        let cte = query.ctes.first().expect("incoming CTE");
+        assert!(
+            cte.base_query.cages.iter().any(|cage| {
+                matches!(cage.kind, CageKind::Filter)
+                    && cage.conditions.iter().any(|condition| {
+                        matches!(&condition.left, Expr::Named(name) if name.ends_with("tenant_id"))
+                            && matches!(&condition.value, Value::String(value) if value == "tenant-alias")
+                    })
+            }),
+            "registered CTE bodies must be scoped even when outer table is a CTE alias"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_rejects_merge_tenant_column_update() {
+        seal_tenant_table("_rls_merge_tenant_rewrite_orders", "tenant_id");
+        seal_tenant_table("_rls_merge_tenant_rewrite_source", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-a");
+        let err = Qail::merge_into("_rls_merge_tenant_rewrite_orders")
+            .using_table_as("_rls_merge_tenant_rewrite_source", "s")
+            .merge_on_column("_rls_merge_tenant_rewrite_orders.id", Operator::Eq, "s.id")
+            .when_matched_update(&[("tenant_id", Expr::Named("s.tenant_id".to_string()))])
+            .with_rls(&ctx)
+            .expect_err("MERGE tenant column updates must fail closed");
+
+        assert!(err.to_string().contains("tenant column mutation"));
+    }
+
+    #[test]
+    fn test_with_rls_global_scopes_merge_query_source() {
+        seal_tenant_table("_rls_global_merge_query_target", "tenant_id");
+        seal_tenant_table("_rls_global_merge_query_source", "tenant_id");
+
+        let source = Qail::get("_rls_global_merge_query_source").columns(["id", "name"]);
+        let query = Qail::merge_into("_rls_global_merge_query_target")
+            .using_query_as(source, "s")
+            .merge_on_column("_rls_global_merge_query_target.id", Operator::Eq, "s.id")
+            .when_not_matched_insert(
+                &["id", "name"],
+                &[
+                    Expr::Named("s.id".to_string()),
+                    Expr::Named("s.name".to_string()),
+                ],
+            )
+            .with_rls(&RlsContext::global())
+            .expect("global merge rls should apply");
+
+        let merge = query.merge.as_ref().expect("merge spec");
+        let MergeSource::Query {
+            query: source_query,
+            ..
+        } = &merge.source
+        else {
+            panic!("expected query source");
+        };
+        assert!(
+            source_query.cages.iter().any(|cage| {
+                matches!(cage.kind, CageKind::Filter)
+                    && cage.conditions.iter().any(|condition| {
+                        matches!(&condition.left, Expr::Named(name) if name.ends_with("tenant_id"))
+                            && condition.op == Operator::IsNull
+                            && matches!(condition.value, Value::Null)
+                    })
+            }),
+            "global MERGE query source must be scoped to NULL tenant rows"
+        );
+
+        let sql = query.to_sql();
+        assert!(
+            sql.contains("ON _rls_global_merge_query_target.id = s.id AND _rls_global_merge_query_target.tenant_id = s.tenant_id"),
+            "global MERGE query source ON must include target/source tenant equality: {sql}"
+        );
+        assert!(
+            sql.contains("WHEN NOT MATCHED BY TARGET AND s.tenant_id IS NULL THEN INSERT"),
+            "global MERGE query source insert branch must be source-tenant scoped: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_rejects_merge_query_source_without_tenant_projection() {
+        seal_tenant_table("_rls_merge_aggregate_target", "tenant_id");
+        seal_tenant_table("_rls_merge_aggregate_source", "tenant_id");
+
+        let mut source = Qail::get("_rls_merge_aggregate_source");
+        source.columns.push(Expr::Aggregate {
+            col: "*".to_string(),
+            func: crate::ast::AggregateFunc::Count,
+            distinct: false,
+            filter: None,
+            alias: Some("total".to_string()),
+            args: vec![],
+            order_by: vec![],
+            within_group: vec![],
+        });
+
+        let err = Qail::merge_into("_rls_merge_aggregate_target")
+            .target_alias("t")
+            .using_query_as(source, "s")
+            .merge_on_column("t.id", Operator::Eq, "s.id")
+            .when_not_matched_insert(&["id"], &[Expr::Named("s.id".to_string())])
+            .with_rls(&RlsContext::tenant("tenant-aggregate"))
+            .expect_err("aggregate query source without tenant projection must fail closed");
+
+        assert!(err.to_string().contains("MERGE query sources"));
+    }
+
+    #[test]
+    fn test_with_rls_rejects_grouped_merge_query_source_without_tenant_projection() {
+        seal_tenant_table("_rls_merge_grouped_target", "tenant_id");
+        seal_tenant_table("_rls_merge_grouped_source", "tenant_id");
+
+        let mut rollup = Qail::get("_rls_merge_grouped_source").columns(["id"]);
+        rollup.group_by_mode = crate::ast::GroupByMode::Rollup;
+        let explicit = Qail::get("_rls_merge_grouped_source")
+            .columns(["id"])
+            .group_by(["id"]);
+
+        for source in [rollup, explicit] {
+            let err = Qail::merge_into("_rls_merge_grouped_target")
+                .target_alias("t")
+                .using_query_as(source, "s")
+                .merge_on_column("t.id", Operator::Eq, "s.id")
+                .when_not_matched_insert(&["id"], &[Expr::Named("s.id".to_string())])
+                .with_rls(&RlsContext::tenant("tenant-grouped"))
+                .expect_err("grouped query source without tenant projection must fail closed");
+
+            assert!(err.to_string().contains("MERGE query sources"));
+        }
+    }
+
+    #[test]
+    fn test_with_rls_scopes_merge_by_source_delete_without_target_only_on_predicate() {
+        seal_tenant_table("_rls_merge_prune_orders", "tenant_id");
+        seal_tenant_table("_rls_merge_prune_source_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-prune");
+        let query = Qail::merge_into("_rls_merge_prune_orders")
+            .target_alias("t")
+            .using_table_as("_rls_merge_prune_source_orders", "s")
+            .merge_on_column("t.id", Operator::Eq, "s.id")
+            .when_not_matched_by_source_delete()
+            .with_rls(&ctx)
+            .expect("merge rls should apply");
+
+        let sql = query.to_sql();
+        assert!(
+            sql.contains("ON t.id = s.id AND t.tenant_id = s.tenant_id"),
+            "MERGE ON should use target/source tenant equality, not a target-only literal: {sql}"
+        );
+        assert!(
+            sql.contains("WHEN NOT MATCHED BY SOURCE AND t.tenant_id = 'tenant-prune' THEN DELETE"),
+            "BY SOURCE delete must be target-tenant scoped in the WHEN branch: {sql}"
+        );
+        assert!(
+            !sql.contains("ON t.id = s.id AND t.tenant_id = 'tenant-prune'"),
+            "target-only tenant predicates in ON can misclassify BY SOURCE rows: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_global_scopes_merge_to_null_tenant() {
+        seal_tenant_table("_rls_global_merge_catalog", "tenant_id");
+        seal_tenant_table("_rls_global_merge_source", "tenant_id");
+
+        let query = Qail::merge_into("_rls_global_merge_catalog")
+            .using_table_as("_rls_global_merge_source", "s")
+            .merge_on_column("_rls_global_merge_catalog.id", Operator::Eq, "s.id")
+            .when_not_matched_insert(
+                &["id", "name"],
+                &[
+                    Expr::Named("s.id".to_string()),
+                    Expr::Named("s.name".to_string()),

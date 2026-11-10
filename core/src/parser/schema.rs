@@ -1773,3 +1773,181 @@ mod tests {
         ] {
             let err = Schema::parse(input).expect_err("empty index columns should fail");
             assert!(
+                err.contains("Parse error") || err.contains("Unexpected content"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_version_directive() {
+        let input = r#"
+            -- qail: version=1
+            table users (
+                id uuid primary_key
+            )
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        assert_eq!(schema.version, Some(1));
+        assert_eq!(schema.tables.len(), 1);
+
+        // Without version directive
+        let input_no_version = r#"
+            table items (
+                id uuid primary_key
+            )
+        "#;
+        let schema2 = Schema::parse(input_no_version).expect("parse failed");
+        assert_eq!(schema2.version, None);
+    }
+
+    // =========================================================================
+    // Policy + enable_rls tests
+    // =========================================================================
+
+    #[test]
+    fn test_enable_rls_table() {
+        let input = r#"
+            table orders (
+                id uuid primary_key,
+                tenant_id uuid not null
+            ) enable_rls
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        assert_eq!(schema.tables.len(), 1);
+        assert!(schema.tables[0].enable_rls);
+    }
+
+    #[test]
+    fn test_parse_policy_basic() {
+        let input = r#"
+            table orders (
+                id uuid primary_key,
+                tenant_id uuid not null
+            ) enable_rls
+
+            policy orders_isolation on orders
+                for all
+                using (tenant_id = current_setting('app.current_tenant_id')::uuid)
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        assert_eq!(schema.tables.len(), 1);
+        assert_eq!(schema.policies.len(), 1);
+
+        let policy = &schema.policies[0];
+        assert_eq!(policy.name, "orders_isolation");
+        assert_eq!(policy.table, "orders");
+        assert_eq!(policy.target, PolicyTarget::All);
+        assert!(policy.using.is_some());
+
+        // Verify the expression is a typed Binary, not raw SQL
+        let using = policy.using.as_ref().unwrap();
+        let Expr::Binary {
+            left, op, right, ..
+        } = using
+        else {
+            panic!("Expected Binary, got {using:?}");
+        };
+        assert_eq!(*op, BinaryOp::Eq);
+
+        let Expr::Named(n) = left.as_ref() else {
+            panic!("Expected Named, got {left:?}");
+        };
+        assert_eq!(n, "tenant_id");
+
+        let Expr::Cast {
+            target_type,
+            expr: cast_expr,
+            ..
+        } = right.as_ref()
+        else {
+            panic!("Expected Cast, got {right:?}");
+        };
+        assert_eq!(target_type, "uuid");
+
+        let Expr::FunctionCall { name, args, .. } = cast_expr.as_ref() else {
+            panic!("Expected FunctionCall, got {cast_expr:?}");
+        };
+        assert_eq!(name, "current_setting");
+        assert_eq!(args.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_policy_with_check() {
+        let input = r#"
+            table orders (
+                id uuid primary_key
+            )
+
+            policy orders_write on orders
+                for insert
+                with check (tenant_id = current_setting('app.current_tenant_id')::uuid)
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        let policy = &schema.policies[0];
+        assert_eq!(policy.target, PolicyTarget::Insert);
+        assert!(policy.with_check.is_some());
+        assert!(policy.using.is_none());
+    }
+
+    #[test]
+    fn test_parse_policy_restrictive_with_role() {
+        let input = r#"
+            table secrets (
+                id uuid primary_key
+            )
+
+            policy admin_only on secrets
+                for select
+                restrictive
+                to app_user
+                using (current_setting('app.is_super_admin')::boolean = true)
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        let policy = &schema.policies[0];
+        assert_eq!(policy.target, PolicyTarget::Select);
+        assert_eq!(policy.permissiveness, PolicyPermissiveness::Restrictive);
+        assert_eq!(policy.role.as_deref(), Some("app_user"));
+        assert!(policy.using.is_some());
+    }
+
+    #[test]
+    fn test_parse_policy_or_expr() {
+        let input = r#"
+            table orders (
+                id uuid primary_key
+            )
+
+            policy tenant_or_admin on orders
+                for all
+                using (tenant_id = current_setting('app.current_tenant_id')::uuid or current_setting('app.is_super_admin')::boolean = true)
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        let policy = &schema.policies[0];
+
+        assert!(
+            matches!(
+                policy.using.as_ref().unwrap(),
+                Expr::Binary {
+                    op: BinaryOp::Or,
+                    ..
+                }
+            ),
+            "Expected Binary OR, got {:?}",
+            policy.using
+        );
+    }
+
+    #[test]
+    fn test_parse_policy_string_literals_escape_and_fail_closed() {
+        let input = r#"
+            table users (
+                id uuid primary_key,
+                name text
+            )
