@@ -1061,3 +1061,180 @@ fn compile_drop_hint_strict(target: &str) -> Result<Qail> {
     }
 
     if let Some(table_name) = target.strip_prefix("table ").map(str::trim) {
+        let table_name = normalize_optional_if_exists_prefix(table_name);
+        if !is_valid_ident_path(&table_name) {
+            bail!(
+                "Strict AST migration compiler rejects invalid table identifier in drop hint: '{}'",
+                target
+            );
+        }
+        return Ok(Qail {
+            action: Action::Drop,
+            table: table_name,
+            ..Default::default()
+        });
+    }
+
+    if let Some(column_target) = target.strip_prefix("column ").map(str::trim) {
+        let column_target = normalize_optional_if_exists_prefix(column_target);
+        return compile_drop_column_target(&column_target, target);
+    }
+
+    // Legacy hint style: `drop table_name` or `drop table.column`
+    let normalized_target = normalize_optional_if_exists_prefix(target);
+    if normalized_target.contains('.') {
+        return compile_drop_column_target(&normalized_target, target);
+    }
+
+    if !is_valid_ident_path(&normalized_target) {
+        bail!(
+            "Strict AST migration compiler rejects invalid drop target identifier: '{}'",
+            target
+        );
+    }
+    Ok(Qail {
+        action: Action::Drop,
+        table: normalized_target,
+        ..Default::default()
+    })
+}
+
+fn compile_drop_column_target(column_target: &str, original_target: &str) -> Result<Qail> {
+    let Some((table, column)) = split_table_column_target(column_target) else {
+        bail!(
+            "Strict AST migration compiler expected '<table>.<column>' in drop hint, got '{}'",
+            original_target
+        );
+    };
+    if !is_valid_ident_path(table) || !is_valid_ident(column) {
+        bail!(
+            "Strict AST migration compiler rejects invalid column drop hint: '{}'",
+            original_target
+        );
+    }
+    Ok(Qail {
+        action: Action::AlterDrop,
+        table: table.to_string(),
+        columns: vec![Expr::Named(column.to_string())],
+        ..Default::default()
+    })
+}
+
+fn compile_drop_policy_target(policy_target: &str, original_target: &str) -> Result<Qail> {
+    let Some((policy_name, table_name)) = split_policy_target(policy_target) else {
+        bail!(
+            "Strict AST migration compiler expects policy drop hint as 'policy <name> on <table>' or 'policy <table>.<name>' (got '{}')",
+            original_target
+        );
+    };
+    if !is_valid_ident(policy_name) || !is_valid_ident_path(table_name) {
+        bail!(
+            "Strict AST migration compiler rejects invalid policy drop hint: '{}'",
+            original_target
+        );
+    }
+    Ok(Qail {
+        action: Action::DropPolicy,
+        table: table_name.to_string(),
+        payload: Some(policy_name.to_string()),
+        ..Default::default()
+    })
+}
+
+fn split_policy_target(target: &str) -> Option<(&str, &str)> {
+    if let Some((name, table)) = target.split_once(" on ") {
+        let name = name.trim();
+        let table = table.trim();
+        if !name.is_empty() && !table.is_empty() {
+            return Some((name, table));
+        }
+    }
+
+    let (table, policy) = split_table_column_target(target)?;
+    Some((policy, table))
+}
+
+fn split_table_column_target(target: &str) -> Option<(&str, &str)> {
+    let (table, column) = target.rsplit_once('.')?;
+    let table = table.trim();
+    let column = column.trim();
+    if table.is_empty() || column.is_empty() {
+        return None;
+    }
+    Some((table, column))
+}
+
+fn normalize_optional_if_exists_prefix(target: &str) -> String {
+    let tokens: Vec<&str> = target.split_whitespace().collect();
+    if tokens.len() >= 3
+        && tokens[0].eq_ignore_ascii_case("if")
+        && tokens[1].eq_ignore_ascii_case("exists")
+    {
+        tokens[2..].join(" ")
+    } else {
+        target.trim().to_string()
+    }
+}
+
+fn split_function_signature(target: &str) -> Option<(&str, &str)> {
+    let open = target.find('(')?;
+    if !target.ends_with(')') || open == 0 {
+        return None;
+    }
+    let name = target[..open].trim();
+    let args = &target[open + 1..target.len() - 1];
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, args))
+}
+
+fn is_valid_function_signature(target: &str) -> bool {
+    let Some((name, args)) = split_function_signature(target) else {
+        return false;
+    };
+    if !is_valid_ident_path(name) {
+        return false;
+    }
+    if args.contains(';') || args.contains('\n') || args.contains('\r') || args.contains('\0') {
+        return false;
+    }
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for ch in args.chars() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => {
+                let Some(next) = paren_depth.checked_sub(1) else {
+                    return false;
+                };
+                paren_depth = next;
+            }
+            '[' => bracket_depth += 1,
+            ']' => {
+                let Some(next) = bracket_depth.checked_sub(1) else {
+                    return false;
+                };
+                bracket_depth = next;
+            }
+            _ if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == ',' || ch == ' ' => {
+            }
+            _ => return false,
+        }
+    }
+    paren_depth == 0 && bracket_depth == 0
+}
+
+fn is_valid_ident_path(path: &str) -> bool {
+    let mut seen = false;
+    for part in path.split('.') {
+        seen = true;
+        if !is_valid_ident(part.trim()) {
+            return false;
+        }
+    }
+    seen
+}
+
+fn is_valid_ident(ident: &str) -> bool {
+    let mut chars = ident.chars();

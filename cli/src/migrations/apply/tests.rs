@@ -1494,3 +1494,139 @@ table bookings {
 }
 
 unique index rooms_tenant_id_id_key on rooms (tenant_id, id)
+"#;
+        let (native, preview) = pull_security_sql(input);
+        let create = native
+            .iter()
+            .find(|sql| sql.starts_with("CREATE TABLE bookings"))
+            .expect("bookings CREATE TABLE");
+        // PostgreSQL ignores NOT VALID inside CREATE TABLE.
+        assert!(!create.contains("NOT VALID"), "{create}");
+        assert!(
+            create.contains("author_id INT REFERENCES rooms(id) NOT ENFORCED"),
+            "{create}"
+        );
+        assert!(!create.contains("room_id INT REFERENCES"), "{create}");
+        assert!(!create.contains("CHECK (id > 0)"), "{create}");
+        for sql in [
+            "ALTER TABLE bookings ADD CONSTRAINT bookings_room_fk FOREIGN KEY (tenant_id, room_id) REFERENCES rooms(tenant_id, id) MATCH FULL ON DELETE SET NULL (room_id)",
+            "ALTER TABLE bookings ADD CONSTRAINT bookings_id_positive CHECK (id > 0) NOT VALID, ADD CONSTRAINT bookings_tenant_bounded CHECK (tenant_id < 1000000) NOT ENFORCED, ADD FOREIGN KEY (room_id) REFERENCES rooms(id) NOT VALID, ADD CONSTRAINT bookings_no_overlap EXCLUDE USING gist (room_id WITH =, tstzrange(starts_at, ends_at) WITH &&) WHERE (active) DEFERRABLE INITIALLY DEFERRED",
+        ] {
+            assert!(
+                native.iter().any(|native| native == sql),
+                "{sql}\n{native:?}"
+            );
+        }
+        assert!(
+            preview.contains("MATCH FULL ON DELETE SET NULL (room_id)"),
+            "{preview}"
+        );
+        assert!(preview.contains("CHECK (id > 0) NOT VALID"), "{preview}");
+        assert!(
+            preview.contains("CONSTRAINT bookings_no_overlap EXCLUDE USING gist"),
+            "{preview}"
+        );
+    }
+
+    #[test]
+    fn pull_security_unique_nulls_not_distinct_compiles() {
+        let input = r#"
+table handles {
+  id INT primary_key
+  org_id INT
+  handle TEXT
+}
+
+unique index handles_org_partial on handles (org_id) include (handle) nulls_not_distinct where (id > 0)
+"#;
+        let (native, preview) = pull_security_sql(input);
+        let expected = "CREATE UNIQUE INDEX handles_org_partial ON handles USING btree (org_id) INCLUDE (handle) NULLS NOT DISTINCT WHERE (id > 0)";
+        assert!(native.iter().any(|sql| sql == expected), "{native:?}");
+        assert!(preview.contains(expected), "{preview}");
+    }
+
+    #[test]
+    fn pull_security_unsupported_marker_refuses_strict_compile() {
+        let input = r#"
+unsupported "table events is partitioned (RANGE (created_at)); partitioning is not modelled"
+
+table events {
+  id BIGINT not_null
+  enable_rls
+  force_rls
+}
+"#;
+        let err = parse_qail_to_commands_strict(input)
+            .expect_err("a schema with unsupported objects must not compile");
+        let err = format!("{err:#}");
+        assert!(err.contains("table events is partitioned"), "{err}");
+    }
+
+    #[test]
+    fn test_strict_compile_attaches_sequence_owner_after_its_table() {
+        // The owner table's default needs the sequence, and OWNED BY needs the
+        // table: create the sequence first, attach ownership after CREATE TABLE.
+        let input = r#"
+sequence owner_seq { start 500 cache 5 owned_by owner_t.id }
+sequence external_seq { owned_by elsewhere.id }
+
+table owner_t {
+  id INT primary_key default nextval('owner_seq'::regclass)
+}
+"#;
+        let cmds = parse_qail_to_commands_strict(input).expect("owned sequence compiles");
+        let sql = commands_to_sql(&cmds);
+        let create_seq = sql
+            .find("CREATE SEQUENCE owner_seq")
+            .expect("create sequence");
+        let create_table = sql.find("CREATE TABLE owner_t").expect("create table");
+        let attach = sql
+            .find("ALTER SEQUENCE owner_seq OWNED BY owner_t.id")
+            .expect("ownership attached");
+        assert!(create_seq < create_table && create_table < attach, "{sql}");
+        assert!(
+            !sql.contains("CREATE SEQUENCE owner_seq START WITH 500 CACHE 5 OWNED BY"),
+            "{sql}"
+        );
+        // An owner outside this migration already exists: keep it inline.
+        assert!(
+            sql.contains("CREATE SEQUENCE external_seq OWNED BY elsewhere.id"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn test_strict_compile_keeps_pulled_trigger_and_function_properties() {
+        let input = r#"
+table trig_t {
+  id INT primary_key
+  val INT
+}
+
+function trg_fn() returns trigger language plpgsql security_definer set "search_path TO 'public'" $$
+BEGIN RETURN NULL; END
+$$
+
+trigger trig_when on trig_t before update of val execute trg_fn when (old.val IS DISTINCT FROM new.val)
+trigger trig_rows on trig_t after update for_each_statement old_table old_rows new_table new_rows execute trg_fn
+"#;
+        let cmds = parse_qail_to_commands_strict(input).expect("pulled triggers compile");
+        let sql = commands_to_sql(&cmds);
+        assert!(
+            sql.contains("SECURITY DEFINER SET search_path TO 'public' AS"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                "FOR EACH ROW WHEN (old.val IS DISTINCT FROM new.val) EXECUTE FUNCTION trg_fn()"
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                "REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT"
+            ),
+            "{sql}"
+        );
+    }
+}

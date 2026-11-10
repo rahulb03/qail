@@ -4028,3 +4028,370 @@ mod tests {
             table: "users".to_string(),
             columns: vec![Expr::Named("UPDATE".to_string())],
             payload: Some("app_role".to_string()),
+            ..Default::default()
+        };
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert_eq!(sql, "REVOKE UPDATE ON users FROM app_role");
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_create_policy() {
+        use qail_core::ast::{BinaryOp, Expr, Value};
+        use qail_core::migrate::policy::RlsPolicy;
+
+        let policy = RlsPolicy::create("users_isolation", "users")
+            .for_all()
+            .using(Expr::Binary {
+                left: Box::new(Expr::Named("tenant_id".to_string())),
+                op: BinaryOp::Eq,
+                right: Box::new(Expr::Cast {
+                    expr: Box::new(Expr::FunctionCall {
+                        name: "current_setting".to_string(),
+                        args: vec![Expr::Literal(Value::String(
+                            "app.current_tenant_id".to_string(),
+                        ))],
+                        alias: None,
+                    }),
+                    target_type: "uuid".to_string(),
+                    alias: None,
+                }),
+                alias: None,
+            });
+
+        let cmd = Qail {
+            action: Action::CreatePolicy,
+            policy_def: Some(Box::new(policy)),
+            ..Default::default()
+        };
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert_eq!(
+            sql,
+            "CREATE POLICY users_isolation ON users FOR ALL USING ((tenant_id = CURRENT_SETTING('app.current_tenant_id')::uuid))"
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_policy_expression_fragments_reject_invalid_fragments() {
+        use qail_core::ast::Expr;
+        use qail_core::migrate::policy::RlsPolicy;
+
+        let policy = RlsPolicy::create("unsafe_policy", "users")
+            .for_all()
+            .using(Expr::Named(
+                "tenant_id = current_setting('app.tenant')::uuid; DROP TABLE users; --".to_string(),
+            ))
+            .with_check(Expr::Named("note = 'semi;inside'".to_string()));
+
+        let cmd = Qail {
+            action: Action::CreatePolicy,
+            policy_def: Some(Box::new(policy)),
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("unsafe policy expression must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("policy expression")),
+            "unexpected error: {err}"
+        );
+
+        let nul_policy = RlsPolicy::create("nul_policy", "users")
+            .for_all()
+            .using(Expr::Named(
+                "tenant_id = current_setting('app.tenant')::uuid\0".to_string(),
+            ));
+        let cmd = Qail {
+            action: Action::CreatePolicy,
+            policy_def: Some(Box::new(nul_policy)),
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&cmd).expect_err("nul policy expression must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("policy expression")),
+            "unexpected error: {err}"
+        );
+
+        let safe_policy = RlsPolicy::create("safe_policy", "users")
+            .for_all()
+            .with_check(Expr::Named("note = 'semi;inside'".to_string()));
+        let cmd = Qail {
+            action: Action::CreatePolicy,
+            policy_def: Some(Box::new(safe_policy)),
+            ..Default::default()
+        };
+        let sql = AstEncoder::encode_cmd_sql(&cmd).unwrap().0;
+        assert!(sql.contains("WITH CHECK (note = 'semi;inside')"));
+    }
+
+    #[test]
+    fn test_encode_drop_policy() {
+        let cmd = Qail {
+            action: Action::DropPolicy,
+            table: "users".to_string(),
+            payload: Some("users_isolation".to_string()),
+            ..Default::default()
+        };
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert_eq!(sql, "DROP POLICY IF EXISTS users_isolation ON users");
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_create_function_with_args() {
+        let cmd = Qail {
+            action: Action::CreateFunction,
+            function_def: Some(Box::new(qail_core::ast::FunctionDef {
+                name: "sum_one".to_string(),
+                args: vec!["v int".to_string()],
+                returns: "int".to_string(),
+                body: "BEGIN RETURN v + 1; END;".to_string(),
+                language: Some("plpgsql".to_string()),
+                volatility: None,
+                options: Default::default(),
+            })),
+            ..Default::default()
+        };
+        let (sql, params) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert_eq!(
+            sql,
+            "CREATE OR REPLACE FUNCTION sum_one(v int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN v + 1; END; $$"
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_encode_function_definition_rejects_invalid_fragments() {
+        let invalid_arg = Qail {
+            action: Action::CreateFunction,
+            function_def: Some(Box::new(qail_core::ast::FunctionDef {
+                name: "notice_boom".to_string(),
+                args: vec!["v int); DROP TABLE users; --".to_string()],
+                returns: "int".to_string(),
+                body: "BEGIN RETURN; END;".to_string(),
+                language: Some("plpgsql".to_string()),
+                volatility: None,
+                options: Default::default(),
+            })),
+            ..Default::default()
+        };
+        let err =
+            AstEncoder::encode_cmd_sql(&invalid_arg).expect_err("invalid function arg must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("invalid function argument")),
+            "unexpected error: {err}"
+        );
+
+        let invalid_return = Qail {
+            action: Action::CreateFunction,
+            function_def: Some(Box::new(qail_core::ast::FunctionDef {
+                name: "notice_boom".to_string(),
+                args: vec![
+                    "amount numeric(10,2)".to_string(),
+                    "OUT result text".to_string(),
+                ],
+                returns: "int; DROP TABLE users".to_string(),
+                body: "BEGIN RETURN; END;".to_string(),
+                language: Some("plpgsql".to_string()),
+                volatility: None,
+                options: Default::default(),
+            })),
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&invalid_return)
+            .expect_err("invalid function return type must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("invalid function return type")),
+            "unexpected error: {err}"
+        );
+
+        let invalid_volatility = Qail {
+            action: Action::CreateFunction,
+            function_def: Some(Box::new(qail_core::ast::FunctionDef {
+                name: "notice_boom".to_string(),
+                args: vec![
+                    "amount numeric(10,2)".to_string(),
+                    "OUT result text".to_string(),
+                ],
+                returns: "int".to_string(),
+                body: "BEGIN RETURN; END;".to_string(),
+                language: Some("plpgsql".to_string()),
+                volatility: Some("stable; DROP TABLE users".to_string()),
+                options: Default::default(),
+            })),
+            ..Default::default()
+        };
+        let err = AstEncoder::encode_cmd_sql(&invalid_volatility)
+            .expect_err("invalid function volatility must fail");
+        assert!(
+            matches!(&err, EncodeError::InvalidAst(message) if message.contains("invalid function volatility")),
+            "unexpected error: {err}"
+        );
+
+        let valid_drop = Qail {
+            action: Action::DropFunction,
+            payload: Some("public.cleanup(numeric(10,2), text)".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&valid_drop).unwrap().0,
+            "DROP FUNCTION IF EXISTS public.cleanup(numeric(10,2), text)"
+        );
+
+        let malicious_drop = Qail {
+            action: Action::DropFunction,
+            payload: Some("public.cleanup(int); DROP TABLE users; --".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&malicious_drop).unwrap().0,
+            "DROP FUNCTION IF EXISTS public.\"cleanup(int); DROP TABLE users; --\""
+        );
+    }
+
+    #[test]
+    fn test_encode_procedural_bodies_use_non_colliding_dollar_quotes() {
+        let do_cmd = Qail {
+            action: Action::Do,
+            table: "plpgsql".to_string(),
+            payload: Some("BEGIN RAISE NOTICE $$boom$$; END;".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&do_cmd).unwrap().0,
+            "DO $qail_body_1$ BEGIN RAISE NOTICE $$boom$$; END; $qail_body_1$ LANGUAGE plpgsql"
+        );
+
+        let function_cmd = Qail {
+            action: Action::CreateFunction,
+            function_def: Some(Box::new(qail_core::ast::FunctionDef {
+                name: "notice_boom".to_string(),
+                args: vec![],
+                returns: "void".to_string(),
+                body: "BEGIN RAISE NOTICE $$boom$$; END;".to_string(),
+                language: Some("plpgsql".to_string()),
+                volatility: None,
+                options: Default::default(),
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&function_cmd).unwrap().0,
+            "CREATE OR REPLACE FUNCTION notice_boom() RETURNS void LANGUAGE plpgsql AS $qail_body_1$ BEGIN RAISE NOTICE $$boom$$; END; $qail_body_1$"
+        );
+    }
+
+    #[test]
+    fn test_encode_call_targets_are_sanitized() {
+        let valid = Qail {
+            action: Action::Call,
+            table: "maintenance.refresh()".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&valid).unwrap().0,
+            "CALL maintenance.refresh()"
+        );
+
+        let malicious = Qail {
+            action: Action::Call,
+            table: "refresh(); DROP TABLE users; --".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            AstEncoder::encode_cmd_sql(&malicious).unwrap().0,
+            "CALL \"refresh(); DROP TABLE users; --\""
+        );
+    }
+
+    #[test]
+    fn test_encode_batch_mixed_dml_ddl() {
+        use qail_core::ast::Expr;
+
+        let ddl = Qail {
+            action: qail_core::ast::Action::Make,
+            table: "new_table".to_string(),
+            columns: vec![Expr::Def {
+                name: "id".to_string(),
+                data_type: "serial".to_string(),
+                constraints: vec![],
+            }],
+            ..Default::default()
+        };
+        let dml = Qail::get("new_table").columns(["id"]);
+
+        let result = AstEncoder::encode_batch(&[ddl, dml]);
+        assert!(
+            result.is_ok(),
+            "Mixed DDL+DML batch should work: {:?}",
+            result.err()
+        );
+
+        let buf = result.unwrap();
+        let wire_str = String::from_utf8_lossy(&buf);
+        assert!(
+            wire_str.contains("CREATE TABLE"),
+            "Should contain DDL: {}",
+            wire_str
+        );
+        assert!(
+            wire_str.contains("SELECT"),
+            "Should contain DML: {}",
+            wire_str
+        );
+    }
+
+    #[test]
+    fn test_encode_batch_with_binary_result_format() {
+        let cmd = Qail::get("users").columns(["id"]);
+        let wire = AstEncoder::encode_batch_with_result_format(&[cmd], 1).unwrap();
+
+        let parse_len = i32::from_be_bytes([wire[1], wire[2], wire[3], wire[4]]) as usize;
+        let bind_start = 1 + parse_len;
+        assert_eq!(wire[bind_start], b'B');
+        let bind_len = i32::from_be_bytes([
+            wire[bind_start + 1],
+            wire[bind_start + 2],
+            wire[bind_start + 3],
+            wire[bind_start + 4],
+        ]);
+        let bind_content = &wire[bind_start + 5..bind_start + 1 + bind_len as usize];
+        assert_eq!(&bind_content[6..10], &[0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn test_regular_get_encoding() {
+        let cmd = Qail::get("users").columns(["id", "name"]);
+        let (sql, _) = AstEncoder::encode_cmd_sql(&cmd).unwrap();
+        assert!(sql.contains("SELECT"), "Normal GET should produce SELECT");
+        assert!(
+            sql.contains("FROM users"),
+            "Normal GET should have FROM clause"
+        );
+    }
+    #[test]
+    fn conflicting_duplicate_payload_columns_fail_the_insert_encode() {
+        // rc.2 regression: the AST-level idempotent collapse preserves
+        // CONFLICTING duplicates on purpose — this encoder error is the
+        // fail-closed backstop that must fire for them.
+        let cmd = Qail::add("orders")
+            .set_value("tenant_id", "t-real")
+            .set_value("tenant_id", "t-spoof")
+            .set_value("total", 1);
+        let err = AstEncoder::encode_cmd_sql(&cmd).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("assigns column more than once"),
+            "conflicting duplicate must fail encode: {msg}"
+        );
+        assert!(msg.contains("tenant_id"), "{msg}");
+
+        // The idempotent duplicate collapsed at the AST level, so the same
+        // INSERT with an identical repeated stamp encodes cleanly.
+        let ok = Qail::add("orders")
+            .set_value("tenant_id", "t-real")
+            .set_value("tenant_id", "t-real")
+            .set_value("total", 1);
+        let (sql, _) = AstEncoder::encode_cmd_sql(&ok).expect("idempotent stamp encodes");
+        assert!(sql.contains("tenant_id"), "{sql}");
+    }
+}
