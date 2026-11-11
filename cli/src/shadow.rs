@@ -1636,3 +1636,237 @@ pub async fn introspect_schema(driver: &mut PgDriver) -> Result<Schema> {
             &ref_cols,
             &on_delete,
             &on_update,
+            qail_core::migrate::schema::Deferrable::NotDeferrable,
+        ) {
+            let resolved = resolved.with_options(
+                constraint_catalog
+                    .fk_options
+                    .get(&(source_table, constraint_name.clone())),
+            );
+            match resolved {
+                IntrospectedForeignKey::Single {
+                    table,
+                    column,
+                    foreign_key,
+                } => {
+                    if let Some(table_def) = schema.tables.get_mut(&table)
+                        && let Some(col) = table_def.columns.iter_mut().find(|c| c.name == column)
+                    {
+                        col.foreign_key = Some(foreign_key);
+                    }
+                }
+                IntrospectedForeignKey::Multi { table, foreign_key } => {
+                    if let Some(table_def) = schema.tables.get_mut(&table) {
+                        table_def.multi_column_fks.push(foreign_key);
+                    }
+                }
+            }
+        }
+    }
+
+    // Resolve FKs
+    for fk_reference in &fk_references {
+        let options = constraint_catalog.fk_options.get(&(
+            fk_reference.constraint.table.clone(),
+            fk_reference.constraint.name.clone(),
+        ));
+        match resolve_qualified_introspected_foreign_key(fk_reference, &constraint_cols)
+            .map(|resolved| resolved.with_options(options))
+        {
+            Some(IntrospectedForeignKey::Single {
+                table,
+                column,
+                foreign_key,
+            }) => {
+                if let Some(table) = schema.tables.get_mut(table.as_str()) {
+                    for col in table.columns.iter_mut() {
+                        if col.name == column {
+                            col.foreign_key = Some(foreign_key.clone());
+                        }
+                    }
+                }
+            }
+            Some(IntrospectedForeignKey::Multi { table, foreign_key }) => {
+                if let Some(table) = schema.tables.get_mut(table.as_str()) {
+                    table.multi_column_fks.push(foreign_key);
+                }
+            }
+            None => {}
+        }
+    }
+
+    for (table, constraint_name) in &temporal.foreign_keys {
+        mark_period_foreign_key(
+            schema
+                .tables
+                .get_mut(table)
+                .map(|table| table.multi_column_fks.as_mut_slice()),
+            table,
+            constraint_name,
+        )?;
+    }
+
+    // 5. Query RLS status from pg_class
+    let rls_cmd = public_rls_status_cmd(public_namespace_oid.clone());
+
+    let rls_rows = driver
+        .fetch_all(&rls_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query RLS: {}", e))?;
+
+    for row in rls_rows {
+        let tbl_name = row.text(0);
+        let enable = row.text(1) == "t";
+        let force = row.text(2) == "t";
+        if (enable || force)
+            && let Some(table) = schema.tables.get_mut(&tbl_name)
+        {
+            table.enable_rls = enable;
+            table.force_rls = force;
+        }
+    }
+
+    let mut exclusions = constraint_catalog.exclusions;
+    for (name, table) in schema.tables.iter_mut() {
+        table.exclusions = exclusions.remove(name).unwrap_or_default();
+    }
+
+    // Partitioning and inheritance have no model; markers keep a checked diff
+    // from treating these tables as plain ones.
+    let hierarchy_rows = driver
+        .fetch_all(&table_hierarchy_cmd(public_namespace_oid))
+        .await
+        .map_err(|e| anyhow!("Failed to query table partitioning/inheritance: {}", e))?;
+    schema.unsupported = constraint_catalog.unsupported;
+    for row in hierarchy_rows {
+        let table = row.text(0);
+        if !schema.tables.contains_key(&table) {
+            continue;
+        }
+        let parent = row.get_string(3).filter(|s| !s.is_empty());
+        let partition_key = row.get_string(4).filter(|s| !s.is_empty());
+        let partition_bound = row.get_string(5).filter(|s| !s.is_empty());
+        if let Some(marker) = table_hierarchy_marker(
+            &table,
+            &row.text(1),
+            row.text(2) == "t",
+            parent.as_deref(),
+            partition_key.as_deref(),
+            partition_bound.as_deref(),
+        ) {
+            schema.unsupported.push(marker);
+        }
+    }
+    schema.unsupported.sort();
+    schema.unsupported.dedup();
+
+    Ok(schema)
+}
+
+async fn introspect_primary_key_columns(
+    driver: &mut PgDriver,
+    temporal_key_names: &std::collections::HashSet<String>,
+) -> Result<std::collections::HashSet<(String, String)>> {
+    use qail_core::ast::Operator;
+
+    let pk_cmd = Qail::get("information_schema.table_constraints")
+        .columns(["table_name", "constraint_name"])
+        .filter("table_schema", Operator::Eq, "public")
+        .filter("constraint_type", Operator::Eq, "PRIMARY KEY");
+
+    let pk_rows = driver
+        .fetch_all(&pk_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query PK constraints: {}", e))?;
+
+    let mut pk_constraints = std::collections::HashSet::new();
+    for row in &pk_rows {
+        let table = required_shadow_metadata_string(row, 0, "table_name")?;
+        let constraint = required_shadow_metadata_string(row, 1, "constraint_name")?;
+        if table.starts_with("_qail") || temporal_key_names.contains(&constraint) {
+            continue;
+        }
+        pk_constraints.insert((table, constraint));
+    }
+
+    if pk_constraints.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+
+    let kcu_cmd = Qail::get("information_schema.key_column_usage")
+        .columns([
+            "table_name",
+            "column_name",
+            "constraint_name",
+            "ordinal_position",
+        ])
+        .filter("table_schema", Operator::Eq, "public");
+
+    let kcu_rows = driver
+        .fetch_all(&kcu_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query PK columns: {}", e))?;
+
+    let mut constraint_columns: std::collections::HashMap<
+        (String, String),
+        Vec<IntrospectedKeyColumn>,
+    > = std::collections::HashMap::new();
+    for row in &kcu_rows {
+        let table = required_shadow_metadata_string(row, 0, "table_name")?;
+        let column = required_shadow_metadata_string(row, 1, "column_name")?;
+        let constraint = required_shadow_metadata_string(row, 2, "constraint_name")?;
+        let ordinal_position = required_shadow_metadata_i32(row, 3, "ordinal_position")?;
+        constraint_columns
+            .entry((table.clone(), constraint))
+            .or_default()
+            .push(IntrospectedKeyColumn::new(table, column, ordinal_position));
+    }
+
+    Ok(resolve_introspected_primary_key_columns(
+        &pk_constraints,
+        &constraint_columns,
+    ))
+}
+
+fn resolve_introspected_primary_key_columns(
+    pk_constraints: &std::collections::HashSet<(String, String)>,
+    constraint_columns: &std::collections::HashMap<(String, String), Vec<IntrospectedKeyColumn>>,
+) -> std::collections::HashSet<(String, String)> {
+    let mut primary_key_columns = std::collections::HashSet::new();
+
+    for (table, constraint) in pk_constraints {
+        if let Some(columns) = constraint_columns.get(&(table.clone(), constraint.clone())) {
+            for column in columns {
+                primary_key_columns.insert((table.clone(), column.column.clone()));
+            }
+        }
+    }
+
+    primary_key_columns
+}
+
+fn constraint_index_names_from_metadata(
+    index_oid_to_name: &std::collections::HashMap<String, String>,
+    constraint_indexes: &[(String, String)],
+) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    for (conindid, contype) in constraint_indexes {
+        if matches!(contype.as_str(), "p" | "u" | "x")
+            && conindid != "0"
+            && let Some(name) = index_oid_to_name.get(conindid)
+        {
+            names.insert(name.clone());
+        }
+    }
+    names
+}
+
+async fn introspect_unique_constraints(
+    driver: &mut PgDriver,
+    temporal_key_names: &std::collections::HashSet<String>,
+    nulls_not_distinct_indexes: &std::collections::HashSet<String>,
+) -> Result<(
+    std::collections::HashSet<(String, String)>,
+    Vec<Index>,
+    std::collections::HashSet<String>,
+)> {

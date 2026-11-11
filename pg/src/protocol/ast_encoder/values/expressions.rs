@@ -1352,3 +1352,127 @@ mod tests {
 
         let err = encode_value(&value, &mut sql, &mut params).unwrap_err();
 
+        assert_eq!(err, crate::protocol::EncodeError::NullByte);
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn encode_float_parameter_rejects_non_finite_values() {
+        let value = Value::Float(f64::NAN);
+        let mut sql = BytesMut::new();
+        let mut params = Vec::new();
+
+        let err = encode_value(&value, &mut sql, &mut params).unwrap_err();
+
+        assert!(
+            matches!(err, crate::protocol::EncodeError::InvalidAst(ref message) if message.contains("must be finite")),
+            "{err}"
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn encode_vector_parameter_rejects_non_finite_values() {
+        let value = Value::Vector(vec![1.0, f32::INFINITY]);
+        let mut sql = BytesMut::new();
+        let mut params = Vec::new();
+
+        let err = encode_value(&value, &mut sql, &mut params).unwrap_err();
+
+        assert!(
+            matches!(err, crate::protocol::EncodeError::InvalidAst(ref message) if message.contains("must be finite")),
+            "{err}"
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn encode_array_parameter_rejects_expression_only_values() {
+        let value = Value::Array(vec![Value::NamedParam("tenant_id".to_string())]);
+        let mut sql = BytesMut::new();
+        let mut params = Vec::new();
+
+        let err = encode_value(&value, &mut sql, &mut params).unwrap_err();
+
+        assert!(
+            matches!(err, crate::protocol::EncodeError::InvalidAst(ref message) if message.contains("unresolved named parameter :tenant_id")),
+            "{err}"
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn encode_value_subquery_appends_to_outer_params() {
+        let subquery =
+            Qail::get("users")
+                .column("id")
+                .filter("tenant_id", Operator::Eq, "tenant-b");
+        let mut sql = BytesMut::new();
+        let mut params = vec![Some(b"tenant-a".to_vec())];
+
+        encode_value(&Value::Subquery(Box::new(subquery)), &mut sql, &mut params).unwrap();
+
+        let sql = String::from_utf8(sql.to_vec()).unwrap();
+        assert!(
+            sql.contains("$2"),
+            "subquery should continue outer placeholder numbering: {sql}"
+        );
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[1].as_deref(), Some(b"tenant-b".as_slice()));
+    }
+
+    #[test]
+    fn encode_exists_subquery_appends_to_outer_params() {
+        let subquery =
+            Qail::get("users")
+                .column("id")
+                .filter("tenant_id", Operator::Eq, "tenant-b");
+        let cond = Condition {
+            left: Expr::Named("ignored".to_string()),
+            op: Operator::Exists,
+            value: Value::Subquery(Box::new(subquery)),
+            is_array_unnest: false,
+        };
+        let mut sql = BytesMut::new();
+        let mut params = vec![Some(b"tenant-a".to_vec())];
+
+        encode_conditions(&[cond], &mut sql, &mut params).unwrap();
+
+        let sql = String::from_utf8(sql.to_vec()).unwrap();
+        assert!(sql.contains("EXISTS ("), "expected EXISTS SQL: {sql}");
+        assert!(
+            sql.contains("$2"),
+            "EXISTS subquery should continue outer placeholder numbering: {sql}"
+        );
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[1].as_deref(), Some(b"tenant-b".as_slice()));
+    }
+
+    #[test]
+    fn encode_exists_ignores_left_expr_without_truncation_panic() {
+        let subquery = Qail::get("users").column("id");
+        let cond = Condition {
+            left: Expr::Aliased {
+                name: "ignored".to_string(),
+                alias: "display_is_longer_than_encoded".to_string(),
+            },
+            op: Operator::Exists,
+            value: Value::Subquery(Box::new(subquery)),
+            is_array_unnest: false,
+        };
+        let mut sql = BytesMut::new();
+        let mut params = Vec::new();
+
+        encode_conditions(&[cond], &mut sql, &mut params).unwrap();
+
+        let sql = String::from_utf8(sql.to_vec()).unwrap();
+        assert!(
+            sql.starts_with("EXISTS ("),
+            "expected clean EXISTS SQL: {sql}"
+        );
+        assert!(
+            !sql.contains("ignored"),
+            "EXISTS left expression should not leak into SQL: {sql}"
+        );
+    }
+}

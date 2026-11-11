@@ -605,3 +605,125 @@ impl PgPool {
             }
         }
     }
+
+    /// Acquire a connection with RLS context, statement timeout, AND lock timeout.
+    ///
+    /// Like `acquire_with_rls_timeout()`, but also sets `lock_timeout` to prevent
+    /// queries from blocking indefinitely on row/table locks.
+    /// When `lock_timeout_ms` is 0, the lock_timeout clause is omitted.
+    pub async fn acquire_with_rls_timeouts(
+        &self,
+        ctx: qail_core::rls::RlsContext,
+        statement_timeout_ms: u32,
+        lock_timeout_ms: u32,
+    ) -> PgResult<PooledConnection> {
+        // SAFETY: RLS context + timeouts set immediately below via context_to_sql_with_timeouts().
+        let mut conn = self.acquire_raw().await?;
+
+        let sql = crate::driver::rls::context_to_sql_with_timeouts(
+            &ctx,
+            statement_timeout_ms,
+            lock_timeout_ms,
+        );
+        let pg_conn = conn.get_mut()?;
+        if let Err(e) = execute_simple_with_timeout(
+            pg_conn,
+            &sql,
+            self.inner.config.connect_timeout,
+            "pool acquire_with_rls_timeouts setup",
+        )
+        .await
+        {
+            if let Ok(pg_conn) = conn.get_mut() {
+                let _ = pg_conn.execute_simple("ROLLBACK").await;
+            }
+            conn.release().await;
+            return Err(e);
+        }
+
+        conn.rls_dirty = true;
+
+        Ok(conn)
+    }
+
+    /// Scoped connection helper that guarantees `release()` after closure execution.
+    pub async fn with_rls_timeouts<T, F>(
+        &self,
+        ctx: qail_core::rls::RlsContext,
+        statement_timeout_ms: u32,
+        lock_timeout_ms: u32,
+        f: F,
+    ) -> PgResult<T>
+    where
+        F: for<'a> FnOnce(&'a mut PooledConnection) -> ScopedPoolFuture<'a, T>,
+    {
+        let mut conn = self
+            .acquire_with_rls_timeouts(ctx, statement_timeout_ms, lock_timeout_ms)
+            .await?;
+        let out = f(&mut conn).await;
+        match out {
+            Ok(value) => {
+                conn.release_checked().await?;
+                Ok(value)
+            }
+            Err(err) => {
+                let _ = conn.rollback_and_release().await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Acquire a connection for system-level operations (no tenant context).
+    ///
+    /// Sets RLS session variables to maximally restrictive values:
+    /// - `app.current_tenant_id` = nil UUID
+    /// - `app.is_super_admin = false`
+    ///
+    /// Use this for startup introspection, migrations, and health checks
+    /// that must not operate within any tenant scope.
+    pub async fn acquire_system(&self) -> PgResult<PooledConnection> {
+        let ctx = qail_core::rls::RlsContext::empty();
+        self.acquire_with_rls(ctx).await
+    }
+
+    /// Acquire a connection scoped to global/platform rows.
+    ///
+    /// Shorthand for `acquire_with_rls(RlsContext::global())`.
+    /// Use this for shared reference data (for example: currencies, ports,
+    /// vessel types) stored as `tenant_id IS NULL`.
+    pub async fn acquire_global(&self) -> PgResult<PooledConnection> {
+        self.acquire_with_rls(qail_core::rls::RlsContext::global())
+            .await
+    }
+
+    /// Acquire a connection scoped to a specific tenant.
+    ///
+    /// Shorthand for `acquire_with_rls(RlsContext::tenant(tenant_id))`.
+    /// Use this when you already know the tenant UUID and want a
+    /// tenant-scoped connection in a single call.
+    ///
+    /// # Example
+    /// ```ignore
+    /// let mut conn = pool.acquire_for_tenant("550e8400-...").await?;
+    /// // All queries through `conn` are now scoped to this tenant
+    /// ```
+    pub async fn acquire_for_tenant(&self, tenant_id: &str) -> PgResult<PooledConnection> {
+        self.acquire_with_rls(qail_core::rls::RlsContext::tenant(tenant_id))
+            .await
+    }
+
+    /// Acquire a connection with branch context pre-configured.
+    ///
+    /// Sets PostgreSQL session variable `app.branch_id` for data virtualization.
+    /// When the connection is dropped, it automatically clears the branch context.
+    ///
+    /// # Example
+    /// ```ignore
+    /// use qail_core::branch::BranchContext;
+    ///
+    /// let ctx = BranchContext::branch("feature-auth");
+    /// let mut conn = pool.acquire_with_branch(&ctx).await?;
+    /// // All queries through `conn` are now branch-aware
+    /// ```
+    pub async fn acquire_with_branch(
+        &self,

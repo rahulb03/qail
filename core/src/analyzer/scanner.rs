@@ -699,3 +699,120 @@ SELECT total FROM orders WHERE status = 'paid';
     }
 
     #[test]
+    fn test_scan_with_details_includes_zero_ref_files_in_directories() {
+        let scanner = CodebaseScanner::new();
+        let root = std::env::temp_dir().join(format!(
+            "qail_scanner_details_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir temp root");
+
+        let with_ref = root.join("with_ref.ts");
+        std::fs::write(&with_ref, r#"const q = "get users fields id";"#).expect("write with_ref");
+        let no_ref = root.join("no_ref.ts");
+        std::fs::write(&no_ref, r#"const msg = "hello";"#).expect("write no_ref");
+
+        let result = scanner.scan_with_details(&root);
+
+        let mut entries = result
+            .files
+            .iter()
+            .map(|f| {
+                (
+                    f.file.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                    f.mode,
+                    f.ref_count,
+                )
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|(name, _, _)| *name);
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, "no_ref.ts");
+        assert_eq!(entries[0].1, AnalysisMode::TextSemantic);
+        assert_eq!(entries[0].2, 0);
+        assert_eq!(entries[1].0, "with_ref.ts");
+        assert_eq!(entries[1].1, AnalysisMode::TextSemantic);
+        assert_eq!(entries[1].2, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_scan_with_details_includes_tsx_and_jsx_files() {
+        let scanner = CodebaseScanner::new();
+        let root = std::env::temp_dir().join(format!(
+            "qail_scanner_jsx_tsx_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir temp root");
+
+        let tsx = root.join("widget.tsx");
+        std::fs::write(&tsx, r#"const q = "get users fields id";"#).expect("write tsx");
+        let jsx = root.join("panel.jsx");
+        std::fs::write(&jsx, r#"const s = "SELECT id FROM users";"#).expect("write jsx");
+
+        let result = scanner.scan_with_details(&root);
+
+        let mut files = result
+            .files
+            .iter()
+            .map(|f| {
+                (
+                    f.file.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                    f.ref_count,
+                )
+            })
+            .collect::<Vec<_>>();
+        files.sort_by_key(|(name, _)| *name);
+
+        assert_eq!(files, vec![("panel.jsx", 1), ("widget.tsx", 1)]);
+        assert_eq!(result.refs.len(), 2, "{:?}", result.refs);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_scan_with_details_includes_modern_js_module_files() {
+        let scanner = CodebaseScanner::new();
+        let root = std::env::temp_dir().join(format!(
+            "qail_scanner_modern_js_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir temp root");
+
+        for ext in ["mjs", "cjs", "mts", "cts"] {
+            std::fs::write(
+                root.join(format!("query.{ext}")),
+                r#"const sql = "SELECT id FROM users";"#,
+            )
+            .expect("write module source");
+        }
+
+        let result = scanner.scan_with_details(&root);
+
+        let mut files = result
+            .files
+            .iter()
+            .filter_map(|file| file.file.extension().and_then(|ext| ext.to_str()))
+            .collect::<Vec<_>>();
+        files.sort_unstable();
+
+        assert_eq!(files, vec!["cjs", "cts", "mjs", "mts"]);
+        assert_eq!(result.refs.len(), 4, "{:?}", result.refs);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
