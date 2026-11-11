@@ -657,3 +657,135 @@ fn validate_qail_limits(cmd: &Qail, depth: usize, state: &mut AstLimitState) -> 
     if let Some(savepoint_name) = &cmd.savepoint_name {
         ensure_str("qail.savepoint_name", savepoint_name)?;
     }
+
+    ensure_len(
+        "qail.from_tables",
+        cmd.from_tables.len(),
+        MAX_AST_COLLECTION_LEN,
+    )?;
+    for table in &cmd.from_tables {
+        ensure_str("qail.from_table", table)?;
+    }
+
+    ensure_len(
+        "qail.using_tables",
+        cmd.using_tables.len(),
+        MAX_AST_COLLECTION_LEN,
+    )?;
+    for table in &cmd.using_tables {
+        ensure_str("qail.using_table", table)?;
+    }
+
+    if let Some((_, percent, _seed)) = cmd.sample
+        && !percent.is_finite()
+    {
+        return Err("qail.sample.percent must be finite".to_string());
+    }
+
+    if let Some(vector) = &cmd.vector {
+        ensure_len("qail.vector", vector.len(), MAX_AST_VECTOR_LEN)?;
+    }
+    if let Some(vector_name) = &cmd.vector_name {
+        ensure_str("qail.vector_name", vector_name)?;
+    }
+    if let Some(function_def) = &cmd.function_def {
+        validate_function_def_limits(function_def)?;
+    }
+    if let Some(trigger_def) = &cmd.trigger_def {
+        validate_trigger_def_limits(trigger_def)?;
+    }
+    if let Some(policy_def) = &cmd.policy_def {
+        validate_policy_def_limits(policy_def, depth + 1, state)?;
+    }
+
+    Ok(())
+}
+
+fn validate_join_limits(
+    join: &crate::ast::Join,
+    depth: usize,
+    state: &mut AstLimitState,
+) -> Result<(), String> {
+    ensure_depth(depth, "Join")?;
+    state.bump("Join")?;
+    ensure_str("join.table", &join.table)?;
+    if let Some(on) = &join.on {
+        ensure_len("join.on", on.len(), MAX_AST_COLLECTION_LEN)?;
+        for cond in on {
+            validate_condition_limits(cond, depth + 1, state)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_cage_limits(
+    cage: &crate::ast::Cage,
+    depth: usize,
+    state: &mut AstLimitState,
+) -> Result<(), String> {
+    use crate::ast::CageKind;
+
+    ensure_depth(depth, "Cage")?;
+    state.bump("Cage")?;
+    ensure_len(
+        "cage.conditions",
+        cage.conditions.len(),
+        MAX_AST_COLLECTION_LEN,
+    )?;
+    for cond in &cage.conditions {
+        validate_condition_limits(cond, depth + 1, state)?;
+    }
+    match cage.kind {
+        CageKind::Limit(v) | CageKind::Offset(v) | CageKind::Sample(v) => {
+            ensure_len("cage.numeric", v, usize::MAX)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_condition_limits(
+    cond: &crate::ast::Condition,
+    depth: usize,
+    state: &mut AstLimitState,
+) -> Result<(), String> {
+    ensure_depth(depth, "Condition")?;
+    state.bump("Condition")?;
+    validate_expr_limits(&cond.left, depth + 1, state)?;
+    validate_value_limits(&cond.value, depth + 1, state)
+}
+
+fn validate_expr_limits(
+    expr: &crate::ast::Expr,
+    depth: usize,
+    state: &mut AstLimitState,
+) -> Result<(), String> {
+    use crate::ast::{ColumnGeneration, Constraint, Expr, WindowFrame};
+
+    ensure_depth(depth, "Expr")?;
+    state.bump("Expr")?;
+
+    match expr {
+        Expr::Star | Expr::Default => {}
+        Expr::Named(name) => ensure_str("expr.named", name)?,
+        Expr::Aliased { name, alias } => {
+            ensure_str("expr.aliased.name", name)?;
+            ensure_str("expr.aliased.alias", alias)?;
+        }
+        Expr::Aggregate {
+            col,
+            filter,
+            alias,
+            args,
+            order_by,
+            within_group,
+            ..
+        } => {
+            ensure_str("expr.aggregate.col", col)?;
+            ensure_len("expr.aggregate.args", args.len(), MAX_AST_COLLECTION_LEN)?;
+            for arg in args {
+                validate_expr_limits(arg, depth + 1, state)?;
+            }
+            if let Some(filters) = filter {
+                ensure_len(
+                    "expr.aggregate.filter",

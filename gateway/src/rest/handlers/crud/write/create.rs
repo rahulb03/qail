@@ -676,3 +676,116 @@ pub(crate) async fn create_handler(
                 }
                 (None, Some(new_data)) if has_create_triggers => {
                     classified_upsert_events.push((OperationType::Create, Some(new_data), None));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let has_results = !all_results.is_empty();
+    let response_needs_rows = response_requested_returning && !prefer.wants_minimal();
+
+    if !classified_upsert_events.is_empty() {
+        for (operation, new_data, old_data) in classified_upsert_events {
+            if let Err(e) = state
+                .event_engine
+                .enqueue_durable(&mut conn, &table_name, operation, new_data, old_data)
+                .await
+            {
+                let _ = conn.rollback_and_release().await;
+                return Err(ApiError::from_pg_driver_error(&e, Some(&table_name)));
+            }
+        }
+    } else if has_create_triggers {
+        let event_new = if !has_results {
+            None
+        } else if response_needs_rows && is_batch {
+            Some(json!(all_results.clone()))
+        } else if response_needs_rows {
+            all_results.first().cloned()
+        } else if is_batch {
+            Some(Value::Array(std::mem::take(&mut all_results)))
+        } else {
+            Some(all_results.remove(0))
+        };
+
+        if let Some(new_data) = event_new
+            && let Err(e) = state
+                .event_engine
+                .enqueue_durable(
+                    &mut conn,
+                    &table_name,
+                    OperationType::Create,
+                    Some(new_data),
+                    None,
+                )
+                .await
+        {
+            let _ = conn.rollback_and_release().await;
+            return Err(ApiError::from_pg_driver_error(&e, Some(&table_name)));
+        }
+    }
+
+    conn.release_checked()
+        .await
+        .map_err(|e| ApiError::from_pg_driver_error(&e, Some(&table_name)))?;
+
+    // Invalidate cache
+    state.cache.invalidate_table(&table_name);
+
+    let response_status = if !has_results && ignored_conflict_noops > 0 {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+
+    // Prefer: return=minimal → no response body. Ignore-duplicate no-ops use
+    // 200 so clients do not mistake them for new rows.
+    if prefer.wants_minimal() {
+        return Ok((response_status, Json(json!({}))));
+    }
+
+    if is_batch {
+        let response_results = if response_requested_returning {
+            project_mutation_returning_rows(all_results, mutation_params.returning.as_deref())?
+        } else {
+            Vec::new()
+        };
+        let count = response_results.len();
+        Ok((
+            response_status,
+            Json(json!({
+                "data": response_results,
+                "count": count,
+            })),
+        ))
+    } else {
+        let data = if response_requested_returning {
+            project_mutation_returning_rows(all_results, mutation_params.returning.as_deref())?
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| json!({"created": false}))
+        } else {
+            json!({"created": has_results})
+        };
+        Ok((response_status, Json(json!({ "data": data }))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        OnConflictActionParam, UpsertConflictMode, ZeroRowConflictDisposition,
+        apply_create_probe_returning, apply_on_conflict_update_or_noop, branch_insert_overlay_key,
+        build_upsert_old_row_lookup, create_request_can_skip_required_validation,
+        guard_upsert_conflict_update_tenant, normalize_create_object_for_tenant,
+        object_value_for_column, parse_explicit_on_conflict_columns,
+        parse_explicit_on_conflict_param, parse_on_conflict_action, pk_to_overlay_key,
+        resolve_prefer_conflict_column, upsert_update_assignments, validate_create_batch_size,
+        zero_row_conflict_disposition,
+    };
+    use crate::schema::{GatewayColumn, GatewayTable};
+    use qail_core::ast::{CageKind, ConflictAction, Expr, Operator, Value as QailValue};
+    use serde_json::{Map, Value, json};
+
+    fn test_column(name: &str, primary_key: bool) -> GatewayColumn {

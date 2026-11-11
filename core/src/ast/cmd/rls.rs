@@ -3226,3 +3226,326 @@ mod tests {
                 &[
                     Expr::Named("s.id".to_string()),
                     Expr::Named("s.name".to_string()),
+                ],
+            )
+            .with_rls(&RlsContext::global())
+            .expect("global merge rls should apply");
+
+        let sql = query.to_sql();
+        assert!(
+            sql.contains(
+                "ON _rls_global_merge_catalog.id = s.id AND _rls_global_merge_catalog.tenant_id = s.tenant_id"
+            ),
+            "global MERGE ON must preserve target/source tenant equality: {sql}"
+        );
+        assert!(
+            sql.contains("WHEN NOT MATCHED BY TARGET AND s.tenant_id IS NULL THEN INSERT"),
+            "global MERGE insert branch must be source-null scoped: {sql}"
+        );
+        assert!(
+            sql.contains("INSERT (id, name, tenant_id) VALUES (s.id, s.name, NULL)"),
+            "global MERGE insert branch must include NULL tenant: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_is_idempotent_on_filter_scope() {
+        seal_tenant_table("_rls_idempotent_get_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("t-idempotent");
+        let query = Qail::get("_rls_idempotent_get_orders")
+            .with_rls(&ctx)
+            .expect("rls should apply")
+            .with_rls(&ctx);
+        let query = query.expect("rls should remain idempotent");
+
+        let filter = query
+            .cages
+            .iter()
+            .find(|c| matches!(c.kind, CageKind::Filter))
+            .expect("filter cage");
+
+        let tenant_matches = filter
+            .conditions
+            .iter()
+            .filter(|c| matches!(&c.left, Expr::Named(n) if n.ends_with("tenant_id")))
+            .count();
+        assert_eq!(tenant_matches, 1, "tenant scope should not duplicate");
+    }
+
+    #[test]
+    fn test_with_rls_add_positional_payload_aligns_insert_columns() {
+        seal_tenant_table("_rls_positional_add_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-positional");
+        let query = Qail::add("_rls_positional_add_orders")
+            .columns(["id", "total"])
+            .values([Value::Int(1), Value::Int(100)])
+            .with_rls(&ctx)
+            .expect("rls should apply");
+
+        let sql = query.to_sql();
+        assert!(
+            sql.contains("tenant_id"),
+            "tenant column should be injected"
+        );
+        assert!(
+            sql.contains("VALUES (1, 100, 'tenant-positional')"),
+            "insert payload should include injected tenant value in positional order: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_with_rls_add_positional_payload_overrides_existing_tenant_column_value() {
+        seal_tenant_table("_rls_positional_add_override_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-final");
+        let query = Qail::add("_rls_positional_add_override_orders")
+            .columns(["id", "tenant_id", "total"])
+            .values([
+                Value::Int(1),
+                Value::String("tenant-wrong".to_string()),
+                Value::Int(50),
+            ])
+            .with_rls(&ctx)
+            .expect("rls should apply");
+
+        let sql = query.to_sql();
+        assert!(sql.contains("'tenant-final'"));
+        assert!(!sql.contains("'tenant-wrong'"));
+    }
+
+    #[test]
+    fn test_with_rls_add_positional_payload_without_columns_errors() {
+        seal_tenant_table("_rls_positional_add_without_columns_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-without-columns");
+        let err = Qail::add("_rls_positional_add_without_columns_orders")
+            .values([Value::Int(1), Value::Int(100)])
+            .with_rls(&ctx)
+            .expect_err("positional payload without columns should fail");
+
+        assert!(err.to_string().contains("requires explicit columns"));
+    }
+
+    #[test]
+    fn test_with_rls_replaces_qualified_tenant_filter() {
+        seal_tenant_table("_rls_qualified_tenant_filter_orders", "tenant_id");
+
+        let ctx = RlsContext::tenant("tenant-final");
+        let query = Qail::get("_rls_qualified_tenant_filter_orders")
+            .filter("orders.tenant_id", Operator::Eq, "tenant-wrong")
+            .with_rls(&ctx)
+            .expect("rls should apply");
+
+        let sql = query.to_sql();
+        assert!(sql.contains("'tenant-final'"));
+        assert!(!sql.contains("'tenant-wrong'"));
+    }
+    // ── 42702 regression: injected predicates must be table-qualified ──
+
+    #[test]
+    fn tenant_injection_is_qualified_on_joined_get() {
+        seal_tenant_table("_rls_q_articles", "tenant_id");
+        seal_tenant_table("_rls_q_authors", "tenant_id");
+        let ctx = RlsContext::tenant("t-1");
+        let cmd = Qail::get("_rls_q_articles")
+            .columns(["_rls_q_articles.id", "_rls_q_authors.name"])
+            .inner_join(
+                "_rls_q_authors",
+                "_rls_q_articles.author_id",
+                "_rls_q_authors.id",
+            )
+            .with_rls(&ctx)
+            .expect("with_rls");
+        let sql = cmd.to_sql();
+        // A bare `tenant_id = $x` is ambiguous the moment another joined
+        // table carries the column — Postgres 42702. The primary predicate
+        // must name its relation.
+        assert!(
+            sql.contains("_rls_q_articles.tenant_id"),
+            "primary tenant predicate must be table-qualified: {sql}"
+        );
+    }
+
+    #[test]
+    fn tenant_injection_is_qualified_on_update_and_delete() {
+        seal_tenant_table("_rls_q_upd", "tenant_id");
+        let ctx = RlsContext::tenant("t-1");
+        let upd = Qail::set("_rls_q_upd")
+            .set_value("x", 1)
+            .with_rls(&ctx)
+            .expect("with_rls")
+            .to_sql();
+        assert!(
+            upd.contains("_rls_q_upd.tenant_id"),
+            "UPDATE tenant predicate must be table-qualified: {upd}"
+        );
+        let del = Qail::del("_rls_q_upd")
+            .eq("id", "r-1")
+            .with_rls(&ctx)
+            .expect("with_rls")
+            .to_sql();
+        assert!(
+            del.contains("_rls_q_upd.tenant_id"),
+            "DELETE tenant predicate must be table-qualified: {del}"
+        );
+    }
+
+    #[test]
+    fn global_scope_injection_is_qualified_on_joined_get() {
+        seal_tenant_table("_rls_q_globals", "tenant_id");
+        seal_tenant_table("_rls_q_globals_kin", "tenant_id");
+        let ctx = RlsContext::global();
+        let sql = Qail::get("_rls_q_globals")
+            .inner_join(
+                "_rls_q_globals_kin",
+                "_rls_q_globals.kin_id",
+                "_rls_q_globals_kin.id",
+            )
+            .with_rls(&ctx)
+            .expect("with_rls")
+            .to_sql();
+        assert!(
+            sql.contains("_rls_q_globals.tenant_id"),
+            "global IS NULL predicate must be table-qualified: {sql}"
+        );
+    }
+
+    #[test]
+    fn schema_qualified_injection_dedups_bare_and_relation_qualified_predicates() {
+        // rc.2 P1: the injected `public.orders.tenant_id` must SUPERSEDE a
+        // caller-supplied bare `tenant_id` (and an `orders.tenant_id`) on the
+        // same relation — not coexist with it.
+        for existing in ["tenant_id", "_rls_sq_orders.tenant_id"] {
+            seal_tenant_table("public._rls_sq_orders", "tenant_id");
+            let ctx = RlsContext::tenant("t-1");
+            let cmd = Qail::get("public._rls_sq_orders")
+                .eq(existing, "t-1")
+                .with_rls(&ctx)
+                .expect("with_rls");
+            let scope_predicates = cmd
+                .cages
+                .iter()
+                .filter(|c| matches!(c.kind, CageKind::Filter))
+                .flat_map(|c| c.conditions.iter())
+                .filter(|cond| matches!(&cond.left, Expr::Named(n) if n.ends_with("tenant_id")))
+                .count();
+            assert_eq!(
+                scope_predicates,
+                1,
+                "exactly one scope predicate must remain for existing={existing}: {}",
+                cmd.to_sql()
+            );
+        }
+    }
+
+    #[test]
+    fn identical_set_value_after_injection_collapses_to_one_entry() {
+        // with_rls FIRST (payload injection), identical explicit stamp AFTER
+        // — the production metering shape. The idempotent duplicate collapses
+        // to exactly one tenant_id payload entry.
+        seal_tenant_table("_rls_sv_ledger", "tenant_id");
+        let ctx = RlsContext::tenant("t-ctx");
+        let cmd = Qail::add("_rls_sv_ledger")
+            .with_rls(&ctx)
+            .expect("with_rls")
+            .set_value("tenant_id", "t-ctx")
+            .set_value("metric", "core_transactions");
+        let payload_tenants = cmd
+            .cages
+            .iter()
+            .filter(|c| matches!(c.kind, CageKind::Payload))
+            .flat_map(|c| c.conditions.iter())
+            .filter(|cond| matches!(&cond.left, Expr::Named(n) if n == "tenant_id"))
+            .count();
+        assert_eq!(payload_tenants, 1, "{}", cmd.to_sql());
+        assert!(cmd.to_sql().contains("'t-ctx'"));
+    }
+
+    #[test]
+    fn schema_qualified_cross_join_keeps_the_joined_scope_predicate() {
+        // A REAL cross join (JoinKind::Cross, on: None): its scope predicate
+        // lands in the filter cage where the primary injection de-dup runs —
+        // exactly the path that deleted it before the joined qualifiers were
+        // last-segment normalized. (An INNER join's predicate lives in ON
+        // and never exercises this path.)
+        seal_tenant_table("public._rls_sqj_a", "tenant_id");
+        seal_tenant_table("public._rls_sqj_b", "tenant_id");
+        let ctx = RlsContext::tenant("t-1");
+        let mut q = Qail::get("public._rls_sqj_a");
+        q.joins.push(crate::ast::Join {
+            table: "public._rls_sqj_b b".to_string(),
+            kind: JoinKind::Cross,
+            on: None,
+            on_true: true,
+        });
+        let sql = q.with_rls(&ctx).expect("with_rls").to_sql();
+        assert!(
+            sql.contains("_rls_sqj_a.tenant_id = 't-1'"),
+            "primary predicate must survive: {sql}"
+        );
+        assert!(
+            sql.contains("b.tenant_id = 't-1'"),
+            "cross-joined predicate must survive primary injection de-dup: {sql}"
+        );
+    }
+
+    #[test]
+    fn schema_qualified_cross_join_keeps_the_joined_scope_predicate_under_global() {
+        seal_tenant_table("public._rls_sqjg_a", "tenant_id");
+        seal_tenant_table("public._rls_sqjg_b", "tenant_id");
+        let mut q = Qail::get("public._rls_sqjg_a");
+        q.joins.push(crate::ast::Join {
+            table: "public._rls_sqjg_b b".to_string(),
+            kind: JoinKind::Cross,
+            on: None,
+            on_true: true,
+        });
+        let sql = q
+            .with_rls(&RlsContext::global())
+            .expect("with_rls")
+            .to_sql();
+        assert!(
+            sql.contains("_rls_sqjg_a.tenant_id IS NULL"),
+            "primary IS NULL predicate must survive: {sql}"
+        );
+        assert!(
+            sql.contains("b.tenant_id IS NULL"),
+            "cross-joined IS NULL predicate must survive: {sql}"
+        );
+    }
+
+    #[test]
+    fn identical_stamp_collapses_in_both_call_orders() {
+        seal_tenant_table("_rls_dup_orders_a", "tenant_id");
+        let ctx = RlsContext::tenant("t-9");
+        // with_rls first, identical stamp after.
+        let first = Qail::add("_rls_dup_orders_a")
+            .with_rls(&ctx)
+            .expect("with_rls")
+            .set_value("tenant_id", "t-9")
+            .set_value("x", 1);
+        // stamp first, with_rls after (injection replaces).
+        let second = Qail::add("_rls_dup_orders_a")
+            .set_value("tenant_id", "t-9")
+            .set_value("x", 1)
+            .with_rls(&ctx)
+            .expect("with_rls");
+        for (label, cmd) in [("rls-first", first), ("stamp-first", second)] {
+            let n = cmd
+                .cages
+                .iter()
+                .filter(|c| matches!(c.kind, CageKind::Payload))
+                .flat_map(|c| c.conditions.iter())
+                .filter(|cond| matches!(&cond.left, Expr::Named(n) if n == "tenant_id"))
+                .count();
+            assert_eq!(n, 1, "{label}: {}", cmd.to_sql());
+        }
+    }
+
+    #[test]
+    fn conflicting_stamp_after_injection_is_preserved_for_the_encoder_error() {
+        // A later set_value must NOT silently override the injected scope —
+        // the conflicting duplicate survives so the encoder's
+        // assigns-column-more-than-once error stays fail-closed.
