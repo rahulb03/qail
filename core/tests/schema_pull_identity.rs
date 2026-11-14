@@ -446,3 +446,115 @@ fn schema_validation_rejects_identity_options_without_identity() {
         "{errors:?}"
     );
 }
+
+fn function_cmd(options: FunctionOptions) -> Qail {
+    Qail {
+        action: Action::CreateFunction,
+        function_def: Some(Box::new(FunctionDef {
+            name: "f".into(),
+            args: vec![],
+            returns: "int".into(),
+            body: "SELECT 1".into(),
+            language: Some("sql".into()),
+            volatility: Some("stable".into()),
+            options,
+        })),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn function_options_render_and_reject_unsafe_settings() {
+    let sql = function_cmd(FunctionOptions {
+        strict: true,
+        security_definer: true,
+        leakproof: true,
+        parallel: Some("safe".into()),
+        cost: Some("5".into()),
+        rows: None,
+        config: vec!["search_path TO 'public', 'pg_temp'".into()],
+    })
+    .to_sql();
+    assert_eq!(
+        sql,
+        "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql STABLE STRICT SECURITY DEFINER LEAKPROOF PARALLEL SAFE COST 5 SET search_path TO 'public', 'pg_temp' AS $$ SELECT 1 $$"
+    );
+    for bad in [
+        FunctionOptions {
+            config: vec!["search_path TO public; DROP TABLE x".into()],
+            ..Default::default()
+        },
+        FunctionOptions {
+            config: vec!["bad name TO 1".into()],
+            ..Default::default()
+        },
+        FunctionOptions {
+            parallel: Some("sometimes".into()),
+            ..Default::default()
+        },
+        FunctionOptions {
+            cost: Some("NaN".into()),
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            function_cmd(bad).to_sql(),
+            "/* ERROR: Invalid function options */"
+        );
+    }
+}
+
+fn trigger_cmd(condition: Option<&str>, old_table: Option<&str>) -> Qail {
+    Qail {
+        action: Action::CreateTrigger,
+        trigger_def: Some(Box::new(TriggerDef {
+            name: "t".into(),
+            table: "x".into(),
+            timing: TriggerTiming::After,
+            events: vec![TriggerEvent::Update],
+            update_columns: vec![],
+            for_each_row: old_table.is_none(),
+            execute_function: "f".into(),
+            condition: condition.map(str::to_string),
+            old_table: old_table.map(str::to_string),
+            new_table: None,
+        })),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn trigger_when_and_transition_tables_render() {
+    assert_eq!(
+        trigger_cmd(Some("old.a IS DISTINCT FROM new.a"), None).to_sql(),
+        "CREATE TRIGGER t AFTER UPDATE ON x FOR EACH ROW WHEN (old.a IS DISTINCT FROM new.a) EXECUTE FUNCTION f()"
+    );
+    assert_eq!(
+        trigger_cmd(None, Some("old_rows")).to_sql(),
+        "CREATE TRIGGER t AFTER UPDATE ON x REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION f()"
+    );
+    assert_eq!(
+        trigger_cmd(Some("true); DROP TABLE x; --"), None).to_sql(),
+        "/* ERROR: Invalid trigger WHEN condition */"
+    );
+    assert_eq!(
+        trigger_cmd(None, Some("a b")).to_sql(),
+        "/* ERROR: Invalid trigger transition tables */"
+    );
+}
+
+#[test]
+fn collate_identity_and_index_options_render_or_reject() {
+    let make = |constraints: Vec<Constraint>| Qail {
+        action: Action::Make,
+        table: "t".into(),
+        columns: vec![Expr::Def {
+            name: "c".into(),
+            data_type: "TEXT".into(),
+            constraints,
+        }],
+        ..Default::default()
+    };
+    assert!(
+        make(vec![Constraint::Collate("C".into())])
+            .to_sql()

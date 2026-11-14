@@ -694,3 +694,119 @@ async fn simple_query_allows_command_then_result_statement_sequence() {
         let (msg_type, payload) = read_frontend_frame(&mut sock).await;
         assert_eq!(msg_type, b'Q');
         assert!(payload.ends_with(&[0]));
+
+        // Statement 1: command-only completion.
+        sock.write_all(&command_complete("UPDATE 1")).await.unwrap();
+        // Statement 2: row-producing statement.
+        sock.write_all(&row_description_zero_cols()).await.unwrap();
+        sock.write_all(&data_row_zero_cols()).await.unwrap();
+        sock.write_all(&command_complete("SELECT 1")).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn =
+        PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+            .await
+            .unwrap();
+
+    let rows = conn.simple_query("UPDATE x; SELECT 1").await.unwrap();
+    assert_eq!(rows.len(), 1, "expected only row-producing statement rows");
+    assert_eq!(rows[0].columns.len(), 0);
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn driver_fetch_all_uncached_rejects_data_before_bind() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let seq = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(seq.first().copied(), Some(b'P'));
+        assert!(seq.contains(&b'B'));
+        assert!(seq.contains(&b'D'));
+        assert!(seq.contains(&b'E'));
+
+        sock.write_all(&parse_complete()).await.unwrap();
+        sock.write_all(&data_row_zero_cols()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut driver = PgDriver::connect_with_password("127.0.0.1", port, "test_user", "test_db", "")
+        .await
+        .unwrap();
+
+    let err = match driver.fetch_all_uncached(&Qail::get("users")).await {
+        Ok(_) => panic!("expected protocol error"),
+        Err(e) => e,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("DataRow before BindComplete"),
+        "unexpected error message: {msg}"
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn driver_fetch_all_fast_rejects_data_before_bind() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let seq = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(seq.first().copied(), Some(b'P'));
+        assert!(seq.contains(&b'B'));
+        assert!(seq.contains(&b'D'));
+        assert!(seq.contains(&b'E'));
+
+        sock.write_all(&parse_complete()).await.unwrap();
+        sock.write_all(&data_row_zero_cols()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut driver = PgDriver::connect_with_password("127.0.0.1", port, "test_user", "test_db", "")
+        .await
+        .unwrap();
+
+    let err = match driver.fetch_all_fast(&Qail::get("users")).await {
+        Ok(_) => panic!("expected protocol error"),
+        Err(e) => e,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("DataRow before BindComplete"),
+        "unexpected error message: {msg}"
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn driver_fetch_all_fast_rejects_ready_before_completion() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let seq = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(seq.first().copied(), Some(b'P'));
+        assert!(seq.contains(&b'B'));
+        assert!(seq.contains(&b'D'));
