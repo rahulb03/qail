@@ -934,3 +934,137 @@ mod tests {
 
     #[test]
     fn encode_search_request_rejects_non_finite_threshold_json() {
+        let json_bytes = encode_search_request(&[0.1], 10, None, Some(f32::INFINITY), false);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+
+        assert!(json["error"].as_str().unwrap().contains("score threshold"));
+    }
+
+    #[test]
+    fn encode_upsert_request_rejects_non_finite_payload_json() {
+        let point = Point::new("test-id", vec![0.5, 0.5])
+            .with_payload("score", PayloadValue::Float(f64::INFINITY));
+        let json_bytes = encode_upsert_request(&[point]);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+
+        assert!(json["error"].as_str().unwrap().contains("non-finite float"));
+    }
+
+    #[test]
+    fn encode_upsert_request_rejects_empty_point_list_json() {
+        let json_bytes = encode_upsert_request(&[]);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+
+        assert!(json["error"].as_str().unwrap().contains("point list"));
+    }
+
+    #[test]
+    fn encode_upsert_request_rejects_empty_payload_keys_json() {
+        let mut nested = crate::point::Payload::new();
+        nested.insert("".to_string(), PayloadValue::String("bad".to_string()));
+        let point = Point::new("test-id", vec![0.5, 0.5])
+            .with_payload("  ", PayloadValue::String("bad".to_string()));
+        let json_bytes = encode_upsert_request(&[point]);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+        assert!(json["error"].as_str().unwrap().contains("field name"));
+
+        let point = Point::new("test-id", vec![0.5, 0.5])
+            .with_payload("metadata", PayloadValue::Object(nested));
+        let json_bytes = encode_upsert_request(&[point]);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+        assert!(json["error"].as_str().unwrap().contains("field name"));
+    }
+
+    #[test]
+    fn encode_upsert_request_rejects_empty_point_ids_json() {
+        let point = Point::new(PointId::Uuid(" ".to_string()), vec![0.5, 0.5]);
+        let json_bytes = encode_upsert_request(&[point]);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+
+        assert!(json["error"].as_str().unwrap().contains("point id"));
+    }
+
+    #[test]
+    fn encode_multi_vector_request_rejects_non_finite_vector_json() {
+        let point = crate::point::MultiVectorPoint::new("test-id")
+            .with_vector("image", vec![0.5, f32::NEG_INFINITY]);
+        let json_bytes = encode_upsert_multi_vector_request(&[point]);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap()
+                .contains("non-finite vector value")
+        );
+    }
+
+    #[test]
+    fn encode_multi_vector_request_rejects_empty_named_vector_set_json() {
+        let point = crate::point::MultiVectorPoint::new("test-id");
+        let json_bytes = encode_upsert_multi_vector_request(&[point]);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap()
+                .contains("at least one named vector")
+        );
+    }
+
+    #[test]
+    fn encode_multi_vector_request_rejects_empty_point_list_json() {
+        let json_bytes = encode_upsert_multi_vector_request(&[]);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+
+        assert!(json["error"].as_str().unwrap().contains("point list"));
+    }
+
+    #[test]
+    fn encode_multi_vector_request_rejects_empty_payload_keys_json() {
+        let point = crate::point::MultiVectorPoint::new("test-id")
+            .with_vector("image", vec![0.1, 0.2])
+            .with_payload("", PayloadValue::String("bad".to_string()));
+        let json_bytes = encode_upsert_multi_vector_request(&[point]);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+
+        assert!(json["error"].as_str().unwrap().contains("field name"));
+    }
+
+    #[test]
+    fn encode_multi_vector_request_rejects_empty_named_vector_name_json() {
+        let point =
+            crate::point::MultiVectorPoint::new("test-id").with_vector("  ", vec![0.1, 0.2]);
+        let json_bytes = encode_upsert_multi_vector_request(&[point]);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap()
+                .contains("vector name must not be empty")
+        );
+    }
+
+    #[test]
+    fn encode_multi_vector_request_rejects_empty_point_ids_json() {
+        let point = crate::point::MultiVectorPoint::new(PointId::Uuid("".to_string()))
+            .with_vector("image", vec![0.1, 0.2]);
+        let json_bytes = encode_upsert_multi_vector_request(&[point]);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+
+        assert!(json["error"].as_str().unwrap().contains("point id"));
+    }
+
+    #[test]
+    fn encode_create_collection_request_rejects_zero_vector_size_json() {
+        let json_bytes = encode_create_collection_request(0, "Cosine");
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+
+        assert!(json["error"].as_str().unwrap().contains("vector_size"));
+    }
+
+    #[test]
+    fn encode_create_collection_request_validates_distance_json() {
+        let json_bytes = encode_create_collection_request(32, "cosine");

@@ -587,3 +587,121 @@ impl ToSql for Qail {
                     escape_identifier(lang)
                 )
             }
+            Action::SessionSet => {
+                let value = self.payload.as_deref().unwrap_or("");
+                format!(
+                    "SET {} = '{}'",
+                    session_setting_name_to_sql(&self.table),
+                    escape_sql_string_literal(value)
+                )
+            }
+            Action::SessionShow => {
+                format!("SHOW {}", session_setting_name_to_sql(&self.table))
+            }
+            Action::SessionReset => {
+                format!("RESET {}", session_setting_name_to_sql(&self.table))
+            }
+            Action::CreateDatabase => {
+                format!("CREATE DATABASE {}", escape_identifier(&self.table))
+            }
+            Action::DropDatabase => {
+                format!("DROP DATABASE IF EXISTS {}", escape_identifier(&self.table))
+            }
+            Action::Grant => {
+                let role = self.payload.as_deref().unwrap_or("");
+                if let Some(privs) = privileges_to_sql(&self.columns) {
+                    format!(
+                        "GRANT {} ON {} TO {}",
+                        privs,
+                        escape_identifier(&self.table),
+                        escape_identifier(role)
+                    )
+                } else {
+                    "/* ERROR: Invalid privileges */".to_string()
+                }
+            }
+            Action::Revoke => {
+                let role = self.payload.as_deref().unwrap_or("");
+                if let Some(privs) = privileges_to_sql(&self.columns) {
+                    format!(
+                        "REVOKE {} ON {} FROM {}",
+                        privs,
+                        escape_identifier(&self.table),
+                        escape_identifier(role)
+                    )
+                } else {
+                    "/* ERROR: Invalid privileges */".to_string()
+                }
+            }
+            Action::CreatePolicy => {
+                if let Some(policy) = &self.policy_def {
+                    policy::create_policy_sql(policy)
+                } else {
+                    "-- CreatePolicy requires policy_def".to_string()
+                }
+            }
+            Action::DropPolicy => {
+                if let Some(policy) = &self.policy_def {
+                    policy::drop_policy_sql(&policy.name, &policy.table)
+                } else if let Some(policy_name) = &self.payload {
+                    policy::drop_policy_sql(policy_name, &self.table)
+                } else {
+                    "-- DropPolicy requires policy name + table".to_string()
+                }
+            }
+        }
+    }
+}
+
+fn session_setting_name_to_sql(name: &str) -> String {
+    if is_valid_session_setting_name(name) {
+        name.to_string()
+    } else {
+        escape_identifier(name)
+    }
+}
+
+fn quote_single_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn dollar_quote_block(body: &str) -> String {
+    for idx in 0..=body.len() {
+        let tag = if idx == 0 {
+            String::new()
+        } else {
+            format!("qail_body_{idx}")
+        };
+        let delimiter = format!("${tag}$");
+        if !body.contains(&delimiter) {
+            return format!("{delimiter} {body} {delimiter}");
+        }
+    }
+
+    format!("'{}'", escape_sql_string_literal(body))
+}
+
+fn call_target_to_sql(target: &str) -> String {
+    let target = target.trim().trim_end_matches(';').trim();
+    if target.is_empty()
+        || target.contains('\0')
+        || target.contains(';')
+        || target.contains("--")
+        || target.contains("/*")
+        || target.contains("*/")
+    {
+        return escape_identifier(target);
+    }
+
+    match target.split_once('(') {
+        Some((name, args)) if args.ends_with(')') && !args[..args.len() - 1].contains('(') => {
+            format!("{}({}", escape_identifier(name.trim()), args)
+        }
+        None => escape_identifier(target),
+        _ => escape_identifier(target),
+    }
+}
+
+fn contains_unquoted_statement_delimiter(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = 0;

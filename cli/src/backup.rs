@@ -668,3 +668,115 @@ pub async fn snapshot_column_to_db(
 ) -> Result<u64> {
     snapshot_column_to_db_as(
         driver,
+        migration_version,
+        table,
+        column,
+        SnapshotType::DropColumn,
+    )
+    .await
+}
+
+async fn snapshot_column_to_db_as(
+    driver: &mut PgDriver,
+    migration_version: &str,
+    table: &str,
+    column: &str,
+    snapshot_type: SnapshotType,
+) -> Result<u64> {
+    // Ensure snapshots table exists
+    ensure_snapshots_table(driver).await?;
+
+    // Fetch all rows with id and column value
+    let cmd = Qail::get(table).columns(["id", column]);
+    let rows = driver
+        .fetch_all(&cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to fetch column data: {}", e))?;
+
+    let mut saved = 0u64;
+
+    for row in rows {
+        let row_id = required_backup_row_string(&row, 0, "row_id")?;
+        let value = row.get_string(1);
+
+        if let Some(val) = value {
+            // Insert snapshot record
+            let snapshot_cmd = Qail::add("_qail_data_snapshots")
+                .columns([
+                    "migration_version",
+                    "table_name",
+                    "column_name",
+                    "row_id",
+                    "value_json",
+                    "snapshot_type",
+                ])
+                .values([
+                    migration_version.to_string(),
+                    table.to_string(),
+                    column.to_string(),
+                    row_id,
+                    snapshot_json_string(&val)?,
+                    snapshot_type.to_string(),
+                ]);
+
+            driver
+                .execute(&snapshot_cmd)
+                .await
+                .map_err(|e| anyhow!("Failed to save snapshot: {}", e))?;
+
+            saved += 1;
+        }
+    }
+
+    Ok(saved)
+}
+
+/// Create database-stored snapshot for a dropped table (Phase 2)
+pub async fn snapshot_table_to_db(
+    driver: &mut PgDriver,
+    migration_version: &str,
+    table: &str,
+) -> Result<u64> {
+    // Ensure snapshots table exists
+    ensure_snapshots_table(driver).await?;
+
+    // Fetch all rows as JSON
+    let cmd = Qail::get(table);
+    let rows = driver
+        .fetch_all(&cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to fetch table data: {}", e))?;
+
+    let mut saved = 0u64;
+
+    for (idx, row) in rows.iter().enumerate() {
+        // Try to get row ID from first column, or use index
+        let row_id = row.get_string(0).unwrap_or_else(|| idx.to_string());
+        let value_json = snapshot_row_json(row)?;
+
+        // Insert snapshot record
+        let snapshot_cmd = Qail::add("_qail_data_snapshots")
+            .columns([
+                "migration_version",
+                "table_name",
+                "row_id",
+                "value_json",
+                "snapshot_type",
+            ])
+            .values([
+                migration_version.to_string(),
+                table.to_string(),
+                row_id,
+                value_json,
+                SnapshotType::DropTable.to_string(),
+            ]);
+
+        driver
+            .execute(&snapshot_cmd)
+            .await
+            .map_err(|e| anyhow!("Failed to save table snapshot: {}", e))?;
+
+        saved += 1;
+    }
+
+    Ok(saved)

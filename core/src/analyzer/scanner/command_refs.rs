@@ -730,3 +730,125 @@ fn push_plain_column_ref(name: &str, cols: &mut Vec<String>, seen: &mut HashSet<
 fn split_column_ref(name: &str) -> (Option<&str>, &str) {
     name.rsplit_once('.')
         .map(|(qualifier, column)| {
+            let qualifier = qualifier.trim();
+            let column = column.trim();
+            (
+                if qualifier.is_empty() {
+                    None
+                } else {
+                    Some(qualifier)
+                },
+                column,
+            )
+        })
+        .unwrap_or((None, name.trim()))
+}
+
+fn split_table_reference(table_ref: &str) -> (&str, Option<&str>) {
+    let parts = table_ref.split_whitespace().collect::<Vec<_>>();
+    match parts.as_slice() {
+        [table, alias] => (table, Some(alias)),
+        [table, as_keyword, alias] if as_keyword.eq_ignore_ascii_case("as") => (table, Some(alias)),
+        _ => (table_ref.trim(), None),
+    }
+}
+
+fn ident_eq(left: &str, right: &str) -> bool {
+    left.trim_matches('"')
+        .eq_ignore_ascii_case(right.trim_matches('"'))
+}
+
+fn is_column_like_aggregate_arg(arg: &str) -> bool {
+    let arg = arg.trim();
+    !arg.is_empty()
+        && arg != "*"
+        && !arg.chars().all(|ch| ch.is_ascii_digit())
+        && arg
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '"'))
+}
+
+fn bare_ident(name: &str) -> &str {
+    name.trim_matches('"')
+        .rsplit_once('.')
+        .map_or(name.trim_matches('"'), |(_, bare)| bare.trim_matches('"'))
+}
+
+#[cfg(test)]
+fn extract_payload_columns(cmd: &crate::Qail) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+
+    for cage in &cmd.cages {
+        if !matches!(cage.kind, CageKind::Payload) {
+            continue;
+        }
+
+        for cond in &cage.conditions {
+            if let Expr::Named(name) = &cond.left {
+                push_plain_column_ref(name, &mut cols, &mut seen);
+            }
+        }
+    }
+
+    cols
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::ast::{Action, AggregateFunc, CTEDef, Join, JoinKind, Operator, Qail};
+    use crate::parse;
+
+    use super::*;
+
+    #[test]
+    fn test_set_payload_column_extraction() {
+        let cmd = parse("set users values name = \"Alice\", status = \"active\" where id = $1")
+            .expect("set parse");
+        let columns = extract_payload_columns(&cmd);
+        assert_eq!(columns, vec!["name", "status"]);
+    }
+
+    #[test]
+    fn test_command_reference_tracks_filter_columns() {
+        let cmd = parse("get users fields id where email = $1 order by created_at desc")
+            .expect("get parse");
+        let reference =
+            command_to_reference(Path::new("src/users.ts"), 1, &cmd).expect("reference");
+
+        assert_eq!(reference.table, "users");
+        assert_eq!(reference.columns, vec!["id", "email", "created_at"]);
+    }
+
+    #[test]
+    fn test_command_reference_normalizes_primary_table_alias() {
+        let cmd =
+            Qail::get("users u")
+                .columns(["u.id"])
+                .filter("u.email", Operator::Eq, Value::Param(1));
+        let reference =
+            command_to_reference(Path::new("src/users.ts"), 1, &cmd).expect("reference");
+
+        assert_eq!(reference.table, "users");
+        assert_eq!(reference.columns, vec!["id", "email"]);
+    }
+
+    #[test]
+    fn test_command_references_track_native_qail_subqueries() {
+        let cmd =
+            parse("get users fields id where exists (get orders fields user_id where total > $1)")
+                .expect("get parse");
+        let refs = command_to_references(Path::new("src/users.ts"), 1, &cmd);
+
+        assert_eq!(refs.len(), 2, "{refs:?}");
+
+        let users = refs
+            .iter()
+            .find(|reference| reference.table == "users")
+            .expect("users reference");
+        assert_eq!(users.columns, vec!["id"]);
+
+        let orders = refs
+            .iter()
