@@ -983,3 +983,167 @@ fn decode_named_vectors_output(data: &[u8]) -> QdrantResult<Option<Vec<f32>>> {
                 if let Some(next) = decode_named_vector_output_entry(entry_data)? {
                     if vector.is_some() {
                         return Err(QdrantError::Decode(
+                            "Multiple named vectors cannot be represented as a single dense vector"
+                                .to_string(),
+                        ));
+                    }
+                    vector = Some(next);
+                }
+            }
+            _ => {
+                skip_field(&mut buf, wire_type)?;
+            }
+        }
+    }
+
+    Ok(vector)
+}
+
+fn decode_named_vector_output_entry(data: &[u8]) -> QdrantResult<Option<Vec<f32>>> {
+    let mut key = None;
+    let mut vector = None;
+    let mut buf = data;
+
+    while !buf.is_empty() {
+        let (field_number, wire_type) = decode_tag(&mut buf)?;
+        match field_number {
+            NAMED_VECTOR_ENTRY_KEY => {
+                if wire_type != WIRE_LEN {
+                    return Err(QdrantError::Decode(
+                        "Invalid wire type for named vector key".to_string(),
+                    ));
+                }
+                let key_data = read_submessage(&mut buf)?;
+                let decoded_key = std::str::from_utf8(key_data).map_err(|e| {
+                    QdrantError::Decode(format!("Invalid UTF-8 named vector key: {e}"))
+                })?;
+                ensure_non_empty_decoded_name(decoded_key, "Named vector key")?;
+                set_decoded_string(&mut key, decoded_key.to_string(), "named vector key")?;
+            }
+            NAMED_VECTOR_ENTRY_VALUE => {
+                if wire_type != WIRE_LEN {
+                    return Err(QdrantError::Decode(
+                        "Invalid wire type for named vector value".to_string(),
+                    ));
+                }
+                let value_data = read_submessage(&mut buf)?;
+                if let Some(next) = decode_vector_output(value_data)? {
+                    set_decoded_vector(&mut vector, next)?;
+                }
+            }
+            _ => {
+                skip_field(&mut buf, wire_type)?;
+            }
+        }
+    }
+
+    if vector.is_some() && key.is_none() {
+        return Err(QdrantError::Decode("Missing named vector key".to_string()));
+    }
+
+    Ok(vector)
+}
+
+fn decode_packed_f32_vector(float_data: &[u8]) -> QdrantResult<Vec<f32>> {
+    if float_data.is_empty() {
+        return Err(QdrantError::Decode("Empty vector data".to_string()));
+    }
+    if !float_data.len().is_multiple_of(4) {
+        return Err(QdrantError::Decode(
+            "Invalid vector data length".to_string(),
+        ));
+    }
+    let count = float_data.len() / 4;
+    let mut result = Vec::with_capacity(count);
+    for i in 0..count {
+        let offset = i * 4;
+        let bytes: [u8; 4] = float_data[offset..offset + 4]
+            .try_into()
+            .map_err(|_| QdrantError::Decode("Invalid vector data length".to_string()))?;
+        let value = f32::from_le_bytes(bytes);
+        if !value.is_finite() {
+            return Err(QdrantError::Decode(
+                "Invalid non-finite vector value".to_string(),
+            ));
+        }
+        result.push(value);
+    }
+    Ok(result)
+}
+
+// ============================================================================
+// PointId Decoder
+// ============================================================================
+
+/// Decode a PointId message.
+fn decode_point_id(data: &[u8]) -> QdrantResult<PointId> {
+    let mut id = None;
+    let mut buf = data;
+
+    while !buf.is_empty() {
+        let (field_number, wire_type) = decode_tag(&mut buf)?;
+
+        match field_number {
+            POINT_ID_NUM => {
+                if wire_type != WIRE_VARINT {
+                    skip_field(&mut buf, wire_type)?;
+                    continue;
+                }
+                let num = decode_varint(&mut buf)?;
+                set_decoded_point_id(&mut id, PointId::Num(num), "point id")?;
+            }
+            POINT_ID_UUID => {
+                if wire_type != WIRE_LEN {
+                    skip_field(&mut buf, wire_type)?;
+                    continue;
+                }
+                let uuid_data = read_submessage(&mut buf)?;
+                let uuid_str = std::str::from_utf8(uuid_data)
+                    .map_err(|e| QdrantError::Decode(format!("Invalid UTF-8: {}", e)))?;
+                ensure_non_empty_decoded_name(uuid_str, "Point UUID")?;
+                set_decoded_point_id(&mut id, PointId::Uuid(uuid_str.to_string()), "point id")?;
+            }
+            _ => {
+                skip_field(&mut buf, wire_type)?;
+            }
+        }
+    }
+
+    id.ok_or_else(|| QdrantError::Decode("Missing point id".to_string()))
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_varint() {
+        let mut buf: &[u8] = &[0x01];
+        assert_eq!(decode_varint(&mut buf).unwrap(), 1);
+        assert!(buf.is_empty());
+
+        let mut buf: &[u8] = &[0xAC, 0x02];
+        assert_eq!(decode_varint(&mut buf).unwrap(), 300);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_decode_varint_rejects_u64_overflow() {
+        let mut data = [0xFF; 10];
+        data[9] = 0x7F;
+        let mut buf: &[u8] = &data;
+
+        let err = decode_varint(&mut buf).unwrap_err();
+        assert!(err.to_string().contains("overflows u64"));
+    }
+
+    #[test]
+    fn test_decode_varint_rejects_unterminated_tenth_byte() {
+        let data = [0x80; 10];
+        let mut buf: &[u8] = &data;
+
+        let err = decode_varint(&mut buf).unwrap_err();

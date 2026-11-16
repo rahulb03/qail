@@ -1828,3 +1828,613 @@ fn apply_multi_column_fk_options(
 
     Ok(())
 }
+
+/// Parse a view definition.
+/// Syntax: `view name $$ SELECT ... $$`
+///     or: `materialized view name $$ SELECT ... $$`
+///     or multi-line block
+fn parse_view<'a, I: Iterator<Item = &'a str>>(
+    first_line: &str,
+    lines: &mut std::iter::Peekable<I>,
+) -> Result<ViewDef, String> {
+    let materialized = first_line.starts_with("materialized ");
+    let rest = if materialized {
+        first_line
+            .strip_prefix("materialized view ")
+            .ok_or("Expected 'materialized view' prefix")?
+            .trim()
+    } else {
+        first_line
+            .strip_prefix("view ")
+            .ok_or("Expected 'view' prefix")?
+            .trim()
+    };
+
+    if let Some((dollar_pos, delimiter)) = find_dollar_delimiter(rest) {
+        // `view <name> [security_invoker] [security_barrier]
+        //  [check_option local|cascaded] $$ … $$`. security_invoker makes the
+        // view evaluate its base tables with the caller's rights so their RLS
+        // still applies (see ViewDef::security_invoker).
+        let mut header = rest[..dollar_pos].split_whitespace();
+        let name = header.next().unwrap_or("");
+        if name.is_empty() {
+            return Err("view name is required".to_string());
+        }
+        if !is_native_table_ref(name) {
+            return Err(format!("invalid view name '{}'", name));
+        }
+        let mut security_invoker = false;
+        let mut security_barrier = false;
+        let mut check_option = None;
+        while let Some(option) = header.next() {
+            match option {
+                "security_invoker" if !security_invoker => security_invoker = true,
+                "security_barrier" if !security_barrier => security_barrier = true,
+                "check_option" if check_option.is_none() => {
+                    check_option = Some(match header.next() {
+                        Some("local") => ViewCheckOption::Local,
+                        Some("cascaded") => ViewCheckOption::Cascaded,
+                        other => {
+                            return Err(format!(
+                                "view '{}' check_option must be local or cascaded, got {:?}",
+                                name, other
+                            ));
+                        }
+                    });
+                }
+                other => {
+                    return Err(format!(
+                        "unknown or duplicate view option '{}' on '{}'",
+                        other, name
+                    ));
+                }
+            }
+        }
+        if materialized && (security_barrier || check_option.is_some()) {
+            return Err(format!(
+                "materialized view '{}' cannot use security_barrier or check_option",
+                name
+            ));
+        }
+        let body = collect_dollar_body(
+            &rest[dollar_pos + delimiter.len()..],
+            lines,
+            &delimiter,
+            "view",
+        )?;
+
+        let mut view = ViewDef::new(name, body.trim());
+        if materialized {
+            view = view.materialized();
+        }
+        if security_invoker {
+            view = view.security_invoker();
+        }
+        if security_barrier {
+            view = view.security_barrier();
+        }
+        if let Some(option) = check_option {
+            view = view.check_option(option);
+        }
+        Ok(view)
+    } else {
+        Err("view body must be wrapped in a dollar-quoted block".to_string())
+    }
+}
+
+/// Parse a function definition.
+/// Syntax: `function name(args) returns type language lang $$ body $$`
+fn parse_function<'a, I: Iterator<Item = &'a str>>(
+    first_line: &str,
+    lines: &mut std::iter::Peekable<I>,
+) -> Result<SchemaFunctionDef, String> {
+    let rest = first_line
+        .strip_prefix("function ")
+        .ok_or("Expected 'function' prefix")?
+        .trim();
+
+    // Extract name and args
+    let paren_start = rest.find('(').ok_or("function missing (")?;
+    let paren_end = find_matching_paren(rest, paren_start).ok_or("function missing )")?;
+
+    let name = rest[..paren_start].trim();
+    if name.is_empty() {
+        return Err("function name is required".to_string());
+    }
+    if !is_native_table_ref(name) {
+        return Err(format!("invalid function name '{}'", name));
+    }
+    let args_str = &rest[paren_start + 1..paren_end];
+    let args = split_function_args(args_str)?;
+    validate_function_args(&args)?;
+
+    let after_args = rest[paren_end + 1..].trim();
+
+    let (body_start_idx, delimiter) = find_dollar_delimiter(after_args)
+        .ok_or_else(|| "function body must be wrapped in a dollar-quoted block".to_string())?;
+    let header = after_args[..body_start_idx].trim();
+    let (returns, language, volatility, options) = parse_function_header(header)?;
+
+    let body = collect_dollar_body(
+        &after_args[body_start_idx + delimiter.len()..],
+        lines,
+        &delimiter,
+        "function",
+    )?
+    .trim()
+    .to_string();
+
+    let mut func = SchemaFunctionDef::new(name, &returns, body);
+    func.language = language;
+    func.args = args;
+    func.volatility = volatility;
+    func.options = options;
+
+    Ok(func)
+}
+
+/// Function header option keywords that follow `language`/volatility.
+const FUNCTION_OPTION_KEYWORDS: &[&str] = &[
+    "strict",
+    "security_definer",
+    "leakproof",
+    "parallel",
+    "cost",
+    "rows",
+    "set",
+];
+
+/// Parse a qail double-quoted string starting at `raw[0]`; returns the
+/// unescaped value and the byte length consumed.
+fn parse_qail_quoted_prefix(raw: &str) -> Option<(String, usize)> {
+    let mut chars = raw.char_indices().peekable();
+    if chars.next()?.1 != '"' {
+        return None;
+    }
+    let mut value = String::new();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '"' {
+            if chars.peek().is_some_and(|(_, next)| *next == '"') {
+                chars.next();
+                value.push('"');
+                continue;
+            }
+            return Some((value, idx + 1));
+        }
+        value.push(ch);
+    }
+    None
+}
+
+fn find_matching_paren(raw: &str, open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut chars = raw[open_idx..].char_indices().peekable();
+
+    while let Some((relative_idx, ch)) = chars.next() {
+        let idx = open_idx + relative_idx;
+
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn split_function_args(args: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut chars = args.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return Err("unbalanced parentheses in function arguments".to_string());
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => {
+                let arg = args[start..idx].trim();
+                if arg.is_empty() {
+                    return Err("empty function argument".to_string());
+                }
+                out.push(arg.to_string());
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+
+    if quote.is_some() {
+        return Err("unterminated quote in function arguments".to_string());
+    }
+    if depth != 0 {
+        return Err("unbalanced parentheses in function arguments".to_string());
+    }
+    let arg = args[start..].trim();
+    if arg.is_empty() {
+        if !args.trim().is_empty() {
+            return Err("empty function argument".to_string());
+        }
+    } else {
+        out.push(arg.to_string());
+    }
+
+    Ok(out)
+}
+
+fn validate_function_args(args: &[String]) -> Result<(), String> {
+    let mut seen_names = HashSet::new();
+    for arg in args {
+        let Some(name) = function_arg_name(arg)? else {
+            continue;
+        };
+        let key = name.to_ascii_lowercase();
+        if !seen_names.insert(key) {
+            return Err(format!("duplicate function argument '{}'", name));
+        }
+    }
+    Ok(())
+}
+
+fn function_arg_name(arg: &str) -> Result<Option<&str>, String> {
+    let mut parts = arg.split_whitespace();
+    let Some(first) = parts.next() else {
+        return Ok(None);
+    };
+    let second = parts.next();
+    let name = if matches!(
+        first.to_ascii_lowercase().as_str(),
+        "in" | "out" | "inout" | "variadic"
+    ) {
+        let Some(name) = second else {
+            return Err(format!(
+                "function argument mode '{}' requires a name",
+                first
+            ));
+        };
+        name
+    } else if second.is_some() {
+        first
+    } else {
+        return Ok(None);
+    };
+    if !is_native_identifier(name) {
+        return Err(format!("invalid function argument name '{}'", name));
+    }
+    Ok(Some(name))
+}
+
+#[derive(Debug)]
+struct HeaderWord {
+    start: usize,
+    end: usize,
+    depth: usize,
+}
+
+type FunctionHeader = (String, String, Option<String>, crate::ast::FunctionOptions);
+
+fn parse_function_header(header: &str) -> Result<FunctionHeader, String> {
+    let words = header_word_spans(header);
+    let returns_matches: Vec<usize> = words
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, word)| {
+            (word.depth == 0 && header[word.start..word.end].eq_ignore_ascii_case("returns"))
+                .then_some(idx)
+        })
+        .collect();
+    if returns_matches.len() > 1 {
+        return Err("function has duplicate returns clauses".to_string());
+    }
+    let language_matches: Vec<usize> = words
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, word)| {
+            (word.depth == 0 && header[word.start..word.end].eq_ignore_ascii_case("language"))
+                .then_some(idx)
+        })
+        .collect();
+    if language_matches.len() > 1 {
+        return Err("function has duplicate language clauses".to_string());
+    }
+    let returns_idx = returns_matches.first().copied();
+    let language_idx = language_matches.first().copied();
+    let volatility_matches: Vec<usize> = words
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, word)| {
+            if word.depth != 0 {
+                return None;
+            }
+            matches!(
+                header[word.start..word.end].to_ascii_lowercase().as_str(),
+                "volatile" | "stable" | "immutable"
+            )
+            .then_some(idx)
+        })
+        .collect();
+    if volatility_matches.len() > 1 {
+        return Err("function has duplicate volatility clauses".to_string());
+    }
+    let volatility_idx = volatility_matches.first().copied();
+    let option_idxs: Vec<usize> = words
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, word)| {
+            (word.depth == 0
+                && FUNCTION_OPTION_KEYWORDS
+                    .contains(&header[word.start..word.end].to_ascii_lowercase().as_str()))
+            .then_some(idx)
+        })
+        .collect();
+
+    let returns_idx = returns_idx.ok_or_else(|| "function missing returns clause".to_string())?;
+    let start = words[returns_idx].end;
+    let end = [language_idx, volatility_idx]
+        .into_iter()
+        .flatten()
+        .chain(option_idxs.iter().copied())
+        .filter(|next_idx| *next_idx > returns_idx)
+        .min()
+        .map(|next_idx| words[next_idx].start)
+        .unwrap_or(header.len());
+    let returns = header[start..end].trim();
+    if returns.is_empty() {
+        return Err("function returns clause requires a type".to_string());
+    }
+
+    let language_idx =
+        language_idx.ok_or_else(|| "function missing language clause".to_string())?;
+    let language = words
+        .get(language_idx + 1)
+        .map(|word| header[word.start..word.end].to_string())
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "function language clause requires a language".to_string())?;
+    if !is_native_identifier(&language) {
+        return Err(format!("invalid function language '{}'", language));
+    }
+
+    let volatility =
+        volatility_idx.map(|idx| header[words[idx].start..words[idx].end].to_ascii_lowercase());
+
+    let mut covered = vec![false; words.len()];
+    covered[returns_idx] = true;
+    for (idx, word) in words.iter().enumerate() {
+        if word.start >= start && word.end <= end {
+            covered[idx] = true;
+        }
+    }
+    covered[language_idx] = true;
+    if let Some(language_value_idx) = language_idx.checked_add(1)
+        && language_value_idx < covered.len()
+    {
+        covered[language_value_idx] = true;
+    }
+    if let Some(idx) = volatility_idx {
+        covered[idx] = true;
+    }
+
+    let mut options = crate::ast::FunctionOptions::default();
+    let mut seen_options = HashSet::new();
+    for &idx in &option_idxs {
+        if covered[idx] {
+            // A value word of an earlier option (e.g. `set "rows TO 5"`).
+            continue;
+        }
+        let keyword = header[words[idx].start..words[idx].end].to_ascii_lowercase();
+        if keyword != "set" && !seen_options.insert(keyword.clone()) {
+            return Err(format!("function has duplicate {keyword} clauses"));
+        }
+        covered[idx] = true;
+        let value_word = words.get(idx + 1);
+        let mut take_value = |label: &str| -> Result<String, String> {
+            let word = value_word.ok_or_else(|| format!("function {label} requires a value"))?;
+            covered[idx + 1] = true;
+            Ok(header[word.start..word.end].to_string())
+        };
+        match keyword.as_str() {
+            "strict" => options.strict = true,
+            "security_definer" => options.security_definer = true,
+            "leakproof" => options.leakproof = true,
+            "parallel" => {
+                let value = take_value("parallel")?.to_ascii_lowercase();
+                if !matches!(value.as_str(), "safe" | "restricted" | "unsafe") {
+                    return Err(format!("invalid function parallel mode '{value}'"));
+                }
+                options.parallel = Some(value);
+            }
+            "cost" | "rows" => {
+                let value = take_value(&keyword)?;
+                if !value.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0) {
+                    return Err(format!("invalid function {keyword} '{value}'"));
+                }
+                if keyword == "cost" {
+                    options.cost = Some(value);
+                } else {
+                    options.rows = Some(value);
+                }
+            }
+            _ => {
+                let word = value_word.ok_or("function set requires a quoted setting")?;
+                let (value, consumed) = parse_qail_quoted_prefix(&header[word.start..])
+                    .ok_or("function set requires a quoted setting")?;
+                let value_end = word.start + consumed;
+                for (other_idx, other) in words.iter().enumerate() {
+                    if other.start >= word.start && other.end <= value_end {
+                        covered[other_idx] = true;
+                    }
+                }
+                if value.trim().is_empty() {
+                    return Err("function set setting is empty".to_string());
+                }
+                options.config.push(value);
+            }
+        }
+    }
+
+    for (idx, word) in words.iter().enumerate() {
+        if !covered[idx] {
+            return Err(format!(
+                "unknown function header token '{}'",
+                &header[word.start..word.end]
+            ));
+        }
+    }
+
+    Ok((returns.to_string(), language, volatility, options))
+}
+
+fn header_word_spans(header: &str) -> Vec<HeaderWord> {
+    let mut words = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut start_depth = 0usize;
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut chars = header.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        if ch.is_whitespace() {
+            if let Some(word_start) = start.take() {
+                words.push(HeaderWord {
+                    start: word_start,
+                    end: idx,
+                    depth: start_depth,
+                });
+            }
+            continue;
+        }
+
+        if start.is_none() {
+            start = Some(idx);
+            start_depth = depth;
+        }
+
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    if let Some(word_start) = start {
+        words.push(HeaderWord {
+            start: word_start,
+            end: header.len(),
+            depth: start_depth,
+        });
+    }
+
+    words
+}
+
+fn find_dollar_delimiter(raw: &str) -> Option<(usize, String)> {
+    let mut search_start = 0;
+    while let Some(relative_open) = raw[search_start..].find('$') {
+        let open = search_start + relative_open;
+        let tag_start = open + 1;
+        let relative_close = raw[tag_start..].find('$')?;
+        let close = tag_start + relative_close;
+        let tag = &raw[tag_start..close];
+        if tag
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            return Some((open, raw[open..=close].to_string()));
+        }
+        search_start = tag_start;
+    }
+
+    None
+}
+
+fn collect_dollar_body<'a, I: Iterator<Item = &'a str>>(
+    first_fragment: &str,
+    lines: &mut std::iter::Peekable<I>,
+    delimiter: &str,
+    kind: &str,
+) -> Result<String, String> {
+    let mut body = String::new();
+    if let Some(closing) = first_fragment.find(delimiter) {
+        body.push_str(&first_fragment[..closing]);
+        let trailing = &first_fragment[closing + delimiter.len()..];
+        if !trailing.trim().is_empty() {
+            return Err(format!(
+                "{kind} body has trailing content after closing delimiter"
+            ));
+        }
+        return Ok(body);
+    }
+
+    body.push_str(first_fragment);
+    for line in lines.by_ref() {
+        if let Some(closing) = line.find(delimiter) {
+            body.push('\n');
+            body.push_str(&line[..closing]);
+            let trailing = &line[closing + delimiter.len()..];
+            if !trailing.trim().is_empty() {
+                return Err(format!(
+                    "{kind} body has trailing content after closing delimiter"
+                ));
+            }
+            return Ok(body);
+        }
+        body.push('\n');
+        body.push_str(line);
+    }
+
+    Err(format!(
+        "{kind} body is missing closing delimiter {delimiter}"
+    ))
+}
+
+/// Parse a trigger definition.
+/// Syntax: `trigger name on table before|after insert|update|delete execute function_name`

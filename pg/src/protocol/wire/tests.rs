@@ -788,3 +788,116 @@ fn decode_portal_suspended_with_payload_returns_error() {
             .unwrap_err()
             .contains("PortalSuspended")
     );
+}
+
+#[test]
+fn decode_empty_query_response() {
+    let buf = wire_msg(b'I', &[]);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    assert!(matches!(msg, BackendMessage::EmptyQueryResponse));
+}
+
+#[test]
+fn decode_empty_query_response_with_payload_returns_error() {
+    let buf = wire_msg(b'I', &[0xAA]);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("EmptyQueryResponse")
+    );
+}
+
+// ========== NotificationResponse tests ==========
+
+#[test]
+fn decode_notification_response() {
+    let mut payload = 1i32.to_be_bytes().to_vec();
+    payload.extend_from_slice(b"my_channel\0");
+    payload.extend_from_slice(b"hello world\0");
+    let buf = wire_msg(b'A', &payload);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    match msg {
+        BackendMessage::NotificationResponse {
+            process_id,
+            channel,
+            payload,
+        } => {
+            assert_eq!(process_id, 1);
+            assert_eq!(channel, "my_channel");
+            assert_eq!(payload, "hello world");
+        }
+        _ => panic!("Expected NotificationResponse"),
+    }
+}
+
+#[test]
+fn decode_notification_too_short() {
+    let buf = wire_msg(b'A', &[0, 0]); // need at least 4 bytes
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("too short")
+    );
+}
+
+#[test]
+fn decode_notification_missing_payload_terminator_returns_error() {
+    let mut payload = 1i32.to_be_bytes().to_vec();
+    payload.extend_from_slice(b"my_channel\0");
+    payload.extend_from_slice(b"hello world"); // no final null terminator
+    let buf = wire_msg(b'A', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("payload null terminator")
+    );
+}
+
+#[test]
+fn decode_notification_empty_channel_returns_error() {
+    let mut payload = 1i32.to_be_bytes().to_vec();
+    payload.extend_from_slice(b"\0payload\0");
+    let buf = wire_msg(b'A', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("channel is empty")
+    );
+}
+
+#[test]
+fn decode_notification_invalid_utf8_returns_error() {
+    let mut payload = 1i32.to_be_bytes().to_vec();
+    payload.extend_from_slice(&[0xff, 0]);
+    payload.extend_from_slice(b"payload\0");
+    let buf = wire_msg(b'A', &payload);
+
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("NotificationResponse channel is not valid UTF-8")
+    );
+}
+
+// ========== CopyInResponse / CopyOutResponse tests ==========
+
+#[test]
+fn decode_copy_in_response_empty_payload() {
+    let buf = wire_msg(b'G', &[]);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("too short")
+    );
+}
+
+#[test]
+fn decode_copy_out_response_empty_payload() {
+    let buf = wire_msg(b'H', &[]);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("too short")
+    );
+}
+
