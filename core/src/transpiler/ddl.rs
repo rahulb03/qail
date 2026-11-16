@@ -1658,3 +1658,154 @@ pub fn index_storage_params_sql(params: &[String]) -> Result<String, String> {
             .and_then(|v| v.strip_suffix('\''))
             .map(|v| v.replace("''", "'"))
             .unwrap_or_else(|| value.to_string());
+        rendered.push(format!(
+            "{} = '{}'",
+            name.to_ascii_lowercase(),
+            value.replace('\'', "''")
+        ));
+    }
+    Ok(format!(" WITH ({})", rendered.join(", ")))
+}
+
+fn planner_estimate_sql(value: &str, label: &str) -> Result<String, String> {
+    let value = value.trim();
+    match value.parse::<f64>() {
+        Ok(n) if n.is_finite() && n > 0.0 => Ok(value.to_string()),
+        _ => Err(format!("invalid function {label}: {value:?}")),
+    }
+}
+
+/// Function properties after volatility: STRICT, SECURITY DEFINER, LEAKPROOF,
+/// PARALLEL, COST, ROWS, and SET clauses (leading space included).
+pub fn function_options_sql(options: &FunctionOptions) -> Result<String, String> {
+    let mut sql = String::new();
+    if options.strict {
+        sql.push_str(" STRICT");
+    }
+    if options.security_definer {
+        sql.push_str(" SECURITY DEFINER");
+    }
+    if options.leakproof {
+        sql.push_str(" LEAKPROOF");
+    }
+    if let Some(parallel) = &options.parallel {
+        let parallel = match parallel.trim().to_ascii_lowercase().as_str() {
+            "safe" => "SAFE",
+            "restricted" => "RESTRICTED",
+            "unsafe" => "UNSAFE",
+            _ => return Err(format!("invalid function parallel mode: {parallel:?}")),
+        };
+        sql.push_str(" PARALLEL ");
+        sql.push_str(parallel);
+    }
+    if let Some(cost) = &options.cost {
+        sql.push_str(" COST ");
+        sql.push_str(&planner_estimate_sql(cost, "cost")?);
+    }
+    if let Some(rows) = &options.rows {
+        sql.push_str(" ROWS ");
+        sql.push_str(&planner_estimate_sql(rows, "rows")?);
+    }
+    for setting in &options.config {
+        sql.push_str(" SET ");
+        sql.push_str(&function_setting_sql(setting)?);
+    }
+    Ok(sql)
+}
+
+/// Validate one `name TO value` / `name = value` SET clause.
+fn function_setting_sql(setting: &str) -> Result<String, String> {
+    let setting = setting.trim();
+    let err = || format!("invalid function SET clause: {setting:?}");
+    if setting.contains('\n') || setting.contains('\r') {
+        return Err(err());
+    }
+    let (name, rest) = setting.split_once(char::is_whitespace).ok_or_else(err)?;
+    if name.is_empty() || !name.split('.').all(is_plain_sql_name) {
+        return Err(err());
+    }
+    let rest = rest.trim_start();
+    let value = if let Some(value) = rest.strip_prefix("TO ") {
+        value
+    } else if let Some(value) = rest.strip_prefix("to ") {
+        value
+    } else if let Some(value) = rest.strip_prefix('=') {
+        value
+    } else {
+        return Err(err());
+    };
+    let value = value.trim();
+    if value.is_empty() || contains_unquoted_statement_delimiter(value) {
+        return Err(err());
+    }
+    Ok(format!("{} TO {}", name.to_ascii_lowercase(), value))
+}
+
+/// ` REFERENCING OLD TABLE AS a NEW TABLE AS b` (empty when neither is set).
+pub fn trigger_referencing_sql(
+    old_table: Option<&str>,
+    new_table: Option<&str>,
+) -> Result<String, String> {
+    if old_table.is_none() && new_table.is_none() {
+        return Ok(String::new());
+    }
+    let mut sql = " REFERENCING".to_string();
+    for (label, name) in [("OLD", old_table), ("NEW", new_table)] {
+        let Some(name) = name else { continue };
+        let name = name.trim();
+        if !is_plain_sql_name(name) {
+            return Err(format!("invalid trigger transition table name: {name:?}"));
+        }
+        sql.push_str(&format!(
+            " {label} TABLE AS {}",
+            super::escape_identifier(name)
+        ));
+    }
+    Ok(sql)
+}
+
+/// ` WHEN (condition)` (empty when no condition is set).
+pub fn trigger_when_sql(condition: Option<&str>) -> Result<String, String> {
+    let Some(condition) = condition else {
+        return Ok(String::new());
+    };
+    let condition = condition.trim();
+    if condition.is_empty()
+        || condition.contains('\0')
+        || contains_unquoted_statement_delimiter(condition)
+        || !parens_balanced(condition)
+    {
+        return Err(format!("invalid trigger WHEN condition: {condition:?}"));
+    }
+    Ok(format!(" WHEN ({condition})"))
+}
+
+fn parens_balanced(input: &str) -> bool {
+    let mut depth = 0i64;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek() == Some(&q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && quote.is_none()
+}

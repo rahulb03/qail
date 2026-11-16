@@ -3043,3 +3043,280 @@ fn test_custom_join_multiple_conditions() {
                 value: Value::Column("B.x".to_string()),
                 is_array_unnest: false,
             },
+            Condition {
+                left: Expr::Named("A.y".to_string()),
+                op: Operator::Eq,
+                value: Value::Column("B.y".to_string()),
+                is_array_unnest: false,
+            },
+        ]),
+        on_true: false,
+    });
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("INNER JOIN B ON A.x = B.x AND A.y = B.y"),
+        "SQL was: {}",
+        sql
+    );
+    // Verify AST structure
+    assert!(cmd.joins[0].on.is_some());
+    assert_eq!(cmd.joins[0].on.as_ref().unwrap().len(), 2);
+}
+
+#[test]
+fn test_join_on_array_unnest_expands_to_exists() {
+    // Array-membership join condition: must expand to EXISTS/unnest exactly
+    // like WHERE conditions do — `uuid[] = uuid` verbatim is invalid SQL that
+    // only fails at runtime (the wire encoder had this gap; keep both paths
+    // covered).
+    let cmd = Qail::get("odyssey_connections")
+        .columns(["odyssey_connections.id", "ol.id"])
+        .inner_join_conds(
+            "odyssey_legs ol",
+            vec![Condition {
+                left: Expr::Named("odyssey_connections.leg_ids".to_string()),
+                op: Operator::Eq,
+                value: Value::Column("ol.id".to_string()),
+                is_array_unnest: true,
+            }],
+        );
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains(
+            "INNER JOIN odyssey_legs ol ON EXISTS (SELECT 1 FROM unnest(odyssey_connections.leg_ids) _el WHERE _el = ol.id)"
+        ),
+        "SQL was: {}",
+        sql
+    );
+}
+
+#[test]
+fn test_distinct_on() {
+    // Manual construction for DISTINCT ON
+    let mut cmd = Qail::get("employees");
+    cmd.distinct_on = vec![
+        Expr::Named("department".to_string()),
+        Expr::Named("role".to_string()),
+    ];
+
+    // Transpiler check (Postgres default)
+    let sql = cmd.to_sql();
+    assert!(
+        sql.starts_with("SELECT DISTINCT ON (department, role)"),
+        "SQL was: {}",
+        sql
+    );
+}
+
+#[test]
+fn test_table_alias_renders_as_reference_and_qualifies_filters() {
+    let cmd = Qail::get("users").table_alias("u").eq("u.active", true);
+
+    assert_eq!(cmd.to_sql(), "SELECT * FROM users u WHERE u.active = true");
+}
+
+#[test]
+fn test_join_alias_renders_as_reference_and_qualifies_filters() {
+    let cmd = Qail::get("orders")
+        .table_alias("o")
+        .left_join_conds(
+            "inventory inv",
+            vec![Condition {
+                left: Expr::Named("inv.order_id".to_string()),
+                op: Operator::Eq,
+                value: Value::Column("o.id".to_string()),
+                is_array_unnest: false,
+            }],
+        )
+        .eq("inv.capacity", 10);
+
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT * FROM orders o LEFT JOIN inventory inv ON inv.order_id = o.id WHERE inv.capacity = 10"
+    );
+}
+
+#[test]
+fn test_schema_qualified_table_condition_renders_as_column_reference() {
+    let cmd = Qail::get("public.users").eq("public.users.id", 42);
+    let sql = cmd.to_sql();
+
+    assert_eq!(sql, "SELECT * FROM public.users WHERE public.users.id = 42");
+    assert!(
+        !sql.contains("->"),
+        "schema-qualified table reference was rendered as JSON access: {sql}"
+    );
+}
+
+#[test]
+fn test_schema_qualified_table_alias_condition_prefers_alias() {
+    let cmd = Qail::get("public.users")
+        .table_alias("u")
+        .eq("public.users.id", 42);
+
+    assert_eq!(cmd.to_sql(), "SELECT * FROM public.users u WHERE u.id = 42");
+}
+
+#[test]
+fn test_schema_qualified_join_conditions_resolve_both_sides() {
+    let cmd = Qail::get("public.orders").table_alias("o").left_join_conds(
+        "crm.users u",
+        vec![Condition {
+            left: Expr::Named("crm.users.id".to_string()),
+            op: Operator::Eq,
+            value: Value::Column("public.orders.user_id".to_string()),
+            is_array_unnest: false,
+        }],
+    );
+
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT * FROM public.orders o LEFT JOIN crm.users u ON u.id = o.user_id"
+    );
+}
+
+#[test]
+fn test_schema_qualified_alias_projection_prefers_alias() {
+    let cmd = Qail::get("public.orders")
+        .table_alias("o")
+        .columns(["public.orders.id", "public.orders.status"]);
+
+    assert_eq!(cmd.to_sql(), "SELECT o.id, o.status FROM public.orders o");
+}
+
+#[test]
+fn test_schema_qualified_alias_aggregate_group_by_prefers_alias() {
+    let cmd = Qail::get("public.orders").table_alias("o").columns_expr([
+        Expr::Named("public.orders.customer_id".to_string()),
+        Expr::Aggregate {
+            col: "public.orders.total".to_string(),
+            func: AggregateFunc::Sum,
+            distinct: false,
+            filter: None,
+            alias: Some("total".to_string()),
+            args: vec![],
+            order_by: vec![],
+            within_group: vec![],
+        },
+    ]);
+
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT o.customer_id, SUM(o.total) AS total FROM public.orders o GROUP BY o.customer_id"
+    );
+}
+
+#[test]
+fn test_schema_qualified_alias_distinct_and_order_by_prefer_alias() {
+    let cmd = Qail::get("public.orders")
+        .table_alias("o")
+        .columns(["public.orders.id"])
+        .distinct_on(["public.orders.id"])
+        .order_by("public.orders.created_at", SortOrder::Desc);
+
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT DISTINCT ON (o.id) o.id FROM public.orders o ORDER BY o.created_at DESC"
+    );
+}
+
+#[test]
+fn test_schema_qualified_alias_window_partition_order_prefer_alias() {
+    let cmd = Qail::get("public.orders")
+        .table_alias("o")
+        .columns_expr([Expr::Window {
+            name: "rn".to_string(),
+            func: "row_number".to_string(),
+            params: vec![],
+            filter: None,
+            partition: vec!["public.orders.customer_id".to_string()],
+            order: vec![Cage {
+                kind: CageKind::Sort(SortOrder::Desc),
+                conditions: vec![Condition {
+                    left: Expr::Named("public.orders.created_at".to_string()),
+                    op: Operator::Eq,
+                    value: Value::Null,
+                    is_array_unnest: false,
+                }],
+                logical_op: LogicalOp::And,
+            }],
+            frame: None,
+        }]);
+
+    assert_eq!(
+        cmd.to_sql(),
+        "SELECT ROW_NUMBER() OVER (PARTITION BY o.customer_id ORDER BY o.created_at DESC) AS rn FROM public.orders o"
+    );
+}
+
+#[test]
+fn test_update_from_alias_renders_as_table_reference() {
+    let cmd = Qail::set("orders")
+        .set_value("status", Value::Column("p.status".to_string()))
+        .update_from(["payments p"])
+        .filter(
+            "orders.payment_id",
+            Operator::Eq,
+            Value::Column("p.id".to_string()),
+        );
+
+    assert_eq!(
+        cmd.to_sql(),
+        "UPDATE orders SET status = p.status FROM payments p WHERE orders.payment_id = p.id"
+    );
+}
+
+#[test]
+fn test_update_target_alias_renders_as_table_reference() {
+    let cmd = Qail::set("orders")
+        .table_alias("o")
+        .set_value("status", "paid")
+        .filter("o.id", Operator::Eq, 7);
+
+    assert_eq!(
+        cmd.to_sql(),
+        "UPDATE orders o SET status = 'paid' WHERE o.id = 7"
+    );
+}
+
+#[test]
+fn test_delete_using_alias_renders_as_table_reference() {
+    let cmd = Qail::del("sessions").delete_using(["users u"]).filter(
+        "sessions.user_id",
+        Operator::Eq,
+        Value::Column("u.id".to_string()),
+    );
+
+    assert_eq!(
+        cmd.to_sql(),
+        "DELETE FROM sessions USING users u WHERE sessions.user_id = u.id"
+    );
+}
+
+#[test]
+fn test_delete_target_alias_renders_as_table_reference() {
+    let cmd = Qail::del("sessions")
+        .table_alias("s")
+        .filter("s.id", Operator::Eq, 7);
+
+    assert_eq!(cmd.to_sql(), "DELETE FROM sessions s WHERE s.id = 7");
+}
+
+#[test]
+fn test_condition_parameterized_preserves_column_rhs() {
+    let generator = PostgresGenerator::new();
+    let cmd = Qail::get("public.orders").table_alias("o");
+    let condition = Condition {
+        left: Expr::Named("public.orders.user_id".to_string()),
+        op: Operator::Eq,
+        value: Value::Column("public.orders.account_id".to_string()),
+        is_array_unnest: false,
+    };
+    let mut params = ParamContext::new();
+
+    let sql = condition.to_sql_parameterized(&generator, Some(&cmd), &mut params);
+
+    assert_eq!(sql, "o.user_id = o.account_id");
+    assert!(params.params.is_empty());
+    assert!(params.named_params.is_empty());
+}

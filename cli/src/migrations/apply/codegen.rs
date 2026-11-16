@@ -1238,3 +1238,180 @@ fn is_valid_ident_path(path: &str) -> bool {
 
 fn is_valid_ident(ident: &str) -> bool {
     let mut chars = ident.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn compile_parser_schema_strict(schema: &Schema) -> Result<Vec<Qail>> {
+    let mut cmds = Vec::<Qail>::new();
+
+    for table in &schema.tables {
+        let mut cols = Vec::<Expr>::new();
+        for col in &table.columns {
+            if col.type_params.is_some() {
+                bail!(
+                    "Strict AST migration compiler does not support parameterized type '{}({:?})' on {}.{} yet",
+                    col.typ,
+                    col.type_params,
+                    table.name,
+                    col.name
+                );
+            }
+            if col.is_array {
+                bail!(
+                    "Strict AST migration compiler does not support array type '{}[]' on {}.{} yet",
+                    col.typ,
+                    table.name,
+                    col.name
+                );
+            }
+            if col.check.is_some() {
+                bail!(
+                    "Strict AST migration compiler does not support CHECK constraints on {}.{} yet",
+                    table.name,
+                    col.name
+                );
+            }
+
+            let mut constraints = Vec::new();
+            if col.primary_key {
+                constraints.push(Constraint::PrimaryKey);
+            }
+            if col.nullable {
+                constraints.push(Constraint::Nullable);
+            }
+            if col.unique {
+                constraints.push(Constraint::Unique);
+            }
+            if let Some(default) = &col.default_value {
+                constraints.push(Constraint::Default(default.clone()));
+            }
+            if let Some(reference) = &col.references {
+                constraints.push(Constraint::References(reference.clone()));
+            }
+
+            cols.push(Expr::Def {
+                name: col.name.clone(),
+                data_type: col.typ.clone(),
+                constraints,
+            });
+        }
+
+        cmds.push(Qail {
+            action: Action::Make,
+            table: table.name.clone(),
+            columns: cols,
+            ..Default::default()
+        });
+
+        if table.enable_rls {
+            cmds.push(Qail {
+                action: Action::AlterEnableRls,
+                table: table.name.clone(),
+                ..Default::default()
+            });
+            // Parser-schema `enable_rls` historically expands to ENABLE + FORCE.
+            cmds.push(Qail {
+                action: Action::AlterForceRls,
+                table: table.name.clone(),
+                ..Default::default()
+            });
+        }
+    }
+
+    for idx in &schema.indexes {
+        cmds.push(Qail {
+            action: Action::Index,
+            index_def: Some(Box::new(IndexDef {
+                name: idx.name.clone(),
+                table: idx.table.clone(),
+                columns: idx.columns.clone(),
+                unique: idx.unique,
+                index_type: None,
+                include: vec![],
+                concurrently: false,
+                where_clause: None,
+                nulls_not_distinct: false,
+                storage_params: vec![],
+            })),
+            ..Default::default()
+        });
+    }
+
+    cmds.extend(compile_policies_strict(&schema.policies)?);
+
+    if cmds.is_empty() {
+        bail!("No executable AST commands found in migration");
+    }
+    Ok(cmds)
+}
+
+fn parse_explicit_apply_commands(content: &str) -> Result<Option<Vec<Qail>>> {
+    let mut cmds = Vec::new();
+    let mut saw_explicit_command = false;
+    let mut passthrough_segment = String::new();
+    let mut segment_start_line = 1usize;
+    let mut last_line_no = 0usize;
+
+    for (line_no, raw_line) in content.lines().enumerate() {
+        let line_no = line_no + 1;
+        last_line_no = line_no;
+        let line = raw_line.trim();
+
+        if line
+            .split_whitespace()
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("alter"))
+        {
+            let compiled_segment = compile_non_explicit_apply_segment(&passthrough_segment)
+                .map_err(|err| anyhow!("Lines {}-{}: {}", segment_start_line, line_no - 1, err))?;
+            cmds.extend(compiled_segment);
+            passthrough_segment.clear();
+
+            saw_explicit_command = true;
+            cmds.push(
+                parse_explicit_alter_line(line)
+                    .map_err(|err| anyhow!("Line {}: {}", line_no, err))?,
+            );
+            segment_start_line = line_no + 1;
+            continue;
+        }
+
+        passthrough_segment.push_str(raw_line);
+        passthrough_segment.push('\n');
+    }
+
+    if !saw_explicit_command {
+        return Ok(None);
+    }
+
+    let trailing_segment = compile_non_explicit_apply_segment(&passthrough_segment)
+        .map_err(|err| anyhow!("Lines {}-{}: {}", segment_start_line, last_line_no, err))?;
+    cmds.extend(trailing_segment);
+
+    Ok(Some(cmds))
+}
+
+fn parse_explicit_alter_line(line: &str) -> Result<Qail> {
+    let rest = strip_keyword(line, "alter")
+        .ok_or_else(|| {
+            anyhow!(
+                "expected 'alter <table> add <column:type[:constraints]>' or constraint operation"
+            )
+        })?
+        .trim();
+
+    let (table, remainder) =
+        split_first_word(rest).ok_or_else(|| anyhow!("expected table name after 'alter'"))?;
+
+    if let Some(drop_tail) = strip_keyword(remainder, "drop")
+        && let Some(constraint_tail) = strip_keyword(drop_tail, "constraint")
+    {
+        return parse_explicit_alter_drop_constraint_line(table, constraint_tail);
+    }
+
+    if let Some(add_tail) = strip_keyword(remainder, "add")
+        && let Some(constraint_tail) = strip_keyword(add_tail, "constraint")
