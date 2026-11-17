@@ -552,3 +552,114 @@ impl PgBytesRow {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::protocol::types::oid;
+    use crate::types::{Json, Uuid};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn single_col_info(name: &str, oid: u32, format: i16) -> Arc<super::super::ColumnInfo> {
+        let mut name_to_index = HashMap::new();
+        name_to_index.insert(name.to_string(), 0);
+        Arc::new(super::super::ColumnInfo {
+            name_to_index,
+            oids: vec![oid],
+            formats: vec![format],
+        })
+    }
+
+    #[test]
+    fn test_get_string() {
+        let row = PgRow {
+            columns: vec![Some(b"hello".to_vec()), None, Some(b"world".to_vec())],
+            column_info: None,
+        };
+
+        assert_eq!(row.get_string(0), Some("hello".to_string()));
+        assert_eq!(row.get_string(1), None);
+        assert_eq!(row.get_string(2), Some("world".to_string()));
+    }
+
+    #[test]
+    fn test_get_i32() {
+        let row = PgRow {
+            columns: vec![
+                Some(b"42".to_vec()),
+                Some(b"-123".to_vec()),
+                Some(b"not_a_number".to_vec()),
+            ],
+            column_info: None,
+        };
+
+        assert_eq!(row.get_i32(0), Some(42));
+        assert_eq!(row.get_i32(1), Some(-123));
+        assert_eq!(row.get_i32(2), None);
+    }
+
+    #[test]
+    fn test_get_bool() {
+        let row = PgRow {
+            columns: vec![
+                Some(b"t".to_vec()),
+                Some(b"f".to_vec()),
+                Some(b"true".to_vec()),
+                Some(b"false".to_vec()),
+                Some(b"T".to_vec()),
+                Some(b"FALSE".to_vec()),
+                Some(b" 1 ".to_vec()),
+            ],
+            column_info: None,
+        };
+
+        assert_eq!(row.get_bool(0), Some(true));
+        assert_eq!(row.get_bool(1), Some(false));
+        assert_eq!(row.get_bool(2), Some(true));
+        assert_eq!(row.get_bool(3), Some(false));
+        assert_eq!(row.get_bool(4), Some(true));
+        assert_eq!(row.get_bool(5), Some(false));
+        assert_eq!(row.get_bool(6), Some(true));
+    }
+
+    #[test]
+    fn test_is_null() {
+        let row = PgRow {
+            columns: vec![Some(b"value".to_vec()), None],
+            column_info: None,
+        };
+
+        assert!(!row.is_null(0));
+        assert!(row.is_null(1));
+        assert!(row.is_null(99)); // Out of bounds
+    }
+
+    #[test]
+    fn test_try_get_i64_binary() {
+        let row = PgRow {
+            columns: vec![Some(42i64.to_be_bytes().to_vec())],
+            column_info: Some(single_col_info("count", oid::INT8, 1)),
+        };
+
+        let value: i64 = row.try_get(0).unwrap();
+        assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn test_try_get_i64_text_by_name() {
+        let row = PgRow {
+            columns: vec![Some(b"123".to_vec())],
+            column_info: Some(single_col_info("total", oid::INT8, 0)),
+        };
+
+        let value: i64 = row.try_get_by_name("total").unwrap();
+        assert_eq!(value, 123);
+    }
+
+    #[test]
+    fn test_try_get_opt_null() {
+        let row = PgRow {
+            columns: vec![None],
+            column_info: Some(single_col_info("maybe_count", oid::INT8, 1)),
+        };
+
+        let value: Option<i64> = row.try_get_opt(0).unwrap();
+        assert_eq!(value, None);
