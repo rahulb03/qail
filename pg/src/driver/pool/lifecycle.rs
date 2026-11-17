@@ -727,3 +727,124 @@ impl PgPool {
     /// ```
     pub async fn acquire_with_branch(
         &self,
+        ctx: &qail_core::branch::BranchContext,
+    ) -> PgResult<PooledConnection> {
+        // SAFETY: Branch context is set immediately below via branch_context_sql().
+        let mut conn = self.acquire_raw().await?;
+
+        if let Some(branch_name) = ctx.branch_name() {
+            let sql = crate::driver::branch_sql::branch_context_sql(branch_name);
+            let pg_conn = conn.get_mut()?;
+            if let Err(e) = execute_simple_with_timeout(
+                pg_conn,
+                &sql,
+                self.inner.config.connect_timeout,
+                "pool acquire_with_branch setup",
+            )
+            .await
+            {
+                if let Ok(pg_conn) = conn.get_mut() {
+                    let _ = pg_conn.execute_simple("ROLLBACK").await;
+                }
+                conn.release().await;
+                return Err(e);
+            }
+            conn.rls_dirty = true; // Reuse dirty flag for auto-reset
+        }
+
+        Ok(conn)
+    }
+
+    /// Get the current number of idle connections.
+    pub async fn idle_count(&self) -> usize {
+        self.inner.connections.lock().await.len()
+    }
+
+    /// Get the number of connections currently in use.
+    pub fn active_count(&self) -> usize {
+        self.inner.active_count.load(Ordering::Relaxed)
+    }
+
+    /// Get the maximum number of connections.
+    pub fn max_connections(&self) -> usize {
+        self.inner.config.max_connections
+    }
+
+    /// Plan auto count strategy for a given batch length.
+    pub fn plan_auto_count(&self, batch_len: usize) -> AutoCountPlan {
+        AutoCountPlan::for_pool(
+            batch_len,
+            self.inner.config.max_connections,
+            self.inner.semaphore.available_permits(),
+        )
+    }
+
+    /// Execute commands with runtime auto strategy and return count + plan.
+    pub async fn execute_count_auto_with_plan(
+        &self,
+        cmds: &[qail_core::ast::Qail],
+    ) -> PgResult<(usize, AutoCountPlan)> {
+        let plan = self.plan_auto_count(cmds.len());
+
+        let completed = match plan.path {
+            AutoCountPath::SingleCached => {
+                if cmds.is_empty() {
+                    0
+                } else {
+                    let mut conn = self.acquire_system().await?;
+                    let run_result = conn.fetch_all_cached(&cmds[0]).await;
+                    conn.release().await;
+                    let _ = run_result?;
+                    1
+                }
+            }
+            AutoCountPath::PipelineOneShot | AutoCountPath::PipelineCached => {
+                let mode = if matches!(plan.path, AutoCountPath::PipelineOneShot) {
+                    AstPipelineMode::OneShot
+                } else {
+                    AstPipelineMode::Cached
+                };
+
+                let mut pooled = self.acquire_system().await?;
+                let run_result = {
+                    let conn = pooled.get_mut()?;
+                    conn.pipeline_execute_count_ast_with_mode(cmds, mode).await
+                };
+                pooled.release().await;
+                run_result?
+            }
+            AutoCountPath::PoolParallel => {
+                if cmds.is_empty() {
+                    0
+                } else {
+                    let all_cmds = Arc::new(cmds.to_vec());
+                    let mut tasks: JoinSet<PgResult<usize>> = JoinSet::new();
+
+                    for worker in 0..plan.workers {
+                        let start = worker * plan.chunk_size;
+                        if start >= all_cmds.len() {
+                            break;
+                        }
+                        let end = (start + plan.chunk_size).min(all_cmds.len());
+                        let pool = self.clone();
+                        let all_cmds = Arc::clone(&all_cmds);
+
+                        tasks.spawn(async move {
+                            let mut pooled = pool.acquire_system().await?;
+                            let run_result = {
+                                let conn = pooled.get_mut()?;
+                                conn.pipeline_execute_count_ast_with_mode(
+                                    &all_cmds[start..end],
+                                    AstPipelineMode::Auto,
+                                )
+                                .await
+                            };
+                            pooled.release().await;
+                            run_result
+                        });
+                    }
+
+                    let mut total = 0usize;
+                    while let Some(joined) = tasks.join_next().await {
+                        match joined {
+                            Ok(Ok(count)) => {

@@ -770,3 +770,131 @@ fn prepare_expr_subquery_guards(
         }
         Expr::Cast { expr, .. } | Expr::Mod { col: expr, .. } | Expr::Collate { expr, .. } => {
             prepare_expr_subquery_guards(state, auth, expr, plan)?;
+        }
+        Expr::Window {
+            params,
+            filter,
+            order,
+            ..
+        } => {
+            for expr in params {
+                prepare_expr_subquery_guards(state, auth, expr, plan)?;
+            }
+            for condition in filter.iter_mut().flatten() {
+                prepare_condition_subquery_guards(state, auth, condition, plan)?;
+            }
+            for cage in order {
+                for condition in &mut cage.conditions {
+                    prepare_condition_subquery_guards(state, auth, condition, plan)?;
+                }
+            }
+        }
+        Expr::Case {
+            when_clauses,
+            else_value,
+            ..
+        } => {
+            for (condition, then_expr) in when_clauses {
+                prepare_condition_subquery_guards(state, auth, condition, plan)?;
+                prepare_expr_subquery_guards(state, auth, then_expr, plan)?;
+            }
+            if let Some(expr) = else_value {
+                prepare_expr_subquery_guards(state, auth, expr, plan)?;
+            }
+        }
+        Expr::FunctionCall { args, .. } => {
+            for expr in args {
+                prepare_expr_subquery_guards(state, auth, expr, plan)?;
+            }
+        }
+        Expr::SpecialFunction { args, .. } => {
+            for (_, expr) in args {
+                prepare_expr_subquery_guards(state, auth, expr, plan)?;
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            prepare_expr_subquery_guards(state, auth, left, plan)?;
+            prepare_expr_subquery_guards(state, auth, right, plan)?;
+        }
+        Expr::Literal(value) => prepare_value_subquery_guards(state, auth, value, plan)?,
+        Expr::ArrayConstructor { elements, .. } | Expr::RowConstructor { elements, .. } => {
+            for expr in elements {
+                prepare_expr_subquery_guards(state, auth, expr, plan)?;
+            }
+        }
+        Expr::Subscript { expr, index, .. } => {
+            prepare_expr_subquery_guards(state, auth, expr, plan)?;
+            prepare_expr_subquery_guards(state, auth, index, plan)?;
+        }
+        Expr::ArraySlice {
+            expr, lower, upper, ..
+        } => {
+            prepare_expr_subquery_guards(state, auth, expr, plan)?;
+            for bound in [lower, upper].into_iter().flatten() {
+                prepare_expr_subquery_guards(state, auth, bound, plan)?;
+            }
+        }
+        Expr::FieldAccess { expr, .. } | Expr::FunctionArg { value: expr, .. } => {
+            prepare_expr_subquery_guards(state, auth, expr, plan)?
+        }
+        Expr::Subquery { query, .. } | Expr::Exists { query, .. } => {
+            if let Some(subquery_plan) = prepare_tenant_guarded_query_inner(
+                state,
+                auth,
+                query,
+                TenantGuardMode::InsertSource,
+            )? {
+                merge_tenant_guard_plan(plan, subquery_plan);
+            }
+        }
+        Expr::Star
+        | Expr::Named(_)
+        | Expr::Aliased { .. }
+        | Expr::Def { .. }
+        | Expr::JsonAccess { .. }
+        | Expr::Default => {}
+    }
+
+    Ok(())
+}
+
+fn prepare_embedded_subquery_guards(
+    state: &crate::GatewayState,
+    auth: &crate::auth::AuthContext,
+    cmd: &mut Qail,
+    plan: &mut Option<TenantGuardPlan>,
+) -> Result<(), TenantProjectionError> {
+    for expr in &mut cmd.columns {
+        prepare_expr_subquery_guards(state, auth, expr, plan)?;
+    }
+    for expr in &mut cmd.distinct_on {
+        prepare_expr_subquery_guards(state, auth, expr, plan)?;
+    }
+    if let Some(returning) = &mut cmd.returning {
+        for expr in returning {
+            prepare_expr_subquery_guards(state, auth, expr, plan)?;
+        }
+    }
+    for cage in &mut cmd.cages {
+        for condition in &mut cage.conditions {
+            prepare_condition_subquery_guards(state, auth, condition, plan)?;
+        }
+    }
+    for condition in &mut cmd.having {
+        prepare_condition_subquery_guards(state, auth, condition, plan)?;
+    }
+    for join in &mut cmd.joins {
+        if let Some(conditions) = &mut join.on {
+            for condition in conditions {
+                prepare_condition_subquery_guards(state, auth, condition, plan)?;
+            }
+        }
+    }
+    if let Some(on_conflict) = &mut cmd.on_conflict
+        && let qail_core::ast::ConflictAction::DoUpdate { assignments } = &mut on_conflict.action
+    {
+        for (_, expr) in assignments {
+            prepare_expr_subquery_guards(state, auth, expr, plan)?;
+        }
+    }
+    if let Some(merge) = &mut cmd.merge {

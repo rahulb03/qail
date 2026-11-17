@@ -2438,3 +2438,613 @@ fn collect_dollar_body<'a, I: Iterator<Item = &'a str>>(
 
 /// Parse a trigger definition.
 /// Syntax: `trigger name on table before|after insert|update|delete execute function_name`
+fn parse_trigger(line: &str) -> Result<SchemaTriggerDef, String> {
+    let rest = line
+        .strip_prefix("trigger ")
+        .ok_or("Expected 'trigger' prefix")?
+        .trim();
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+
+    if parts.len() < 6 {
+        return Err("trigger requires: name on table timing event execute func".to_string());
+    }
+
+    let name = parts[0];
+    if !is_native_identifier(name) {
+        return Err(format!("invalid trigger name '{}'", name));
+    }
+
+    // Find "on" keyword
+    let on_idx = parts
+        .iter()
+        .position(|&p| p == "on")
+        .ok_or("trigger missing 'on' keyword")?;
+    let table = parts.get(on_idx + 1).ok_or("trigger missing table name")?;
+    if !is_native_table_ref(table) {
+        return Err(format!("invalid trigger table '{}'", table));
+    }
+
+    let timing = parts
+        .get(on_idx + 2)
+        .ok_or("trigger missing timing")?
+        .to_uppercase();
+    if !matches!(timing.as_str(), "BEFORE" | "AFTER") {
+        return Err(format!("unsupported trigger timing: {timing}"));
+    }
+
+    // Collect events (INSERT, UPDATE, DELETE, etc.) until "execute"
+    let mut events = Vec::new();
+    let mut update_columns = Vec::new();
+    let mut exec_idx = None;
+    for (j, part) in parts.iter().enumerate().skip(on_idx + 3) {
+        if part.eq_ignore_ascii_case("execute") {
+            exec_idx = Some(j);
+            break;
+        }
+    }
+
+    let exec_idx = exec_idx.ok_or("trigger missing 'execute' keyword")?;
+    let mut event_tokens = &parts[on_idx + 3..exec_idx];
+
+    // Clauses between the events and `execute`:
+    // `for_each_statement`, `old_table <name>`, `new_table <name>`.
+    let mut for_each_row = true;
+    let mut old_table = None;
+    let mut new_table = None;
+    if let Some(clause_start) = event_tokens.iter().position(|tok| {
+        matches!(
+            *tok,
+            "for_each_statement" | "for_each_row" | "old_table" | "new_table"
+        )
+    }) {
+        let clause_tokens = &event_tokens[clause_start..];
+        event_tokens = &event_tokens[..clause_start];
+        let mut seen_clauses = HashSet::new();
+        let mut j = 0;
+        while j < clause_tokens.len() {
+            let clause = clause_tokens[j];
+            let key = if clause.starts_with("for_each_") {
+                "for_each"
+            } else {
+                clause
+            };
+            if !seen_clauses.insert(key) {
+                return Err(format!("duplicate trigger clause '{}'", clause));
+            }
+            match clause {
+                "for_each_statement" => for_each_row = false,
+                "for_each_row" => for_each_row = true,
+                "old_table" | "new_table" => {
+                    let name = clause_tokens
+                        .get(j + 1)
+                        .ok_or_else(|| format!("trigger {clause} requires a name"))?;
+                    if !is_native_identifier(name) {
+                        return Err(format!("invalid trigger {clause} name '{}'", name));
+                    }
+                    if clause == "old_table" {
+                        old_table = Some(name.to_string());
+                    } else {
+                        new_table = Some(name.to_string());
+                    }
+                    j += 1;
+                }
+                other => return Err(format!("unknown trigger clause '{}'", other)),
+            }
+            j += 1;
+        }
+    }
+
+    let mut chunks: Vec<Vec<&str>> = Vec::new();
+    let mut current = Vec::new();
+    for tok in event_tokens {
+        if tok.eq_ignore_ascii_case("or") {
+            if !current.is_empty() {
+                chunks.push(current);
+                current = Vec::new();
+            }
+            continue;
+        }
+        current.push(*tok);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+
+    let mut seen_events = HashSet::new();
+    for chunk in chunks {
+        if chunk.is_empty() {
+            continue;
+        }
+        if chunk.len() >= 3
+            && chunk[0].eq_ignore_ascii_case("update")
+            && chunk[1].eq_ignore_ascii_case("of")
+        {
+            if !seen_events.insert("UPDATE".to_string()) {
+                return Err("duplicate trigger event: UPDATE".to_string());
+            }
+            events.push("UPDATE".to_string());
+            let before_count = update_columns.len();
+            let mut seen_cols = HashSet::new();
+            let cols = chunk[2..].join(" ");
+            for col in cols.split(',') {
+                let c = col.trim();
+                if c.is_empty() {
+                    return Err("trigger update of contains an empty column".to_string());
+                }
+                if !seen_cols.insert(c.to_string()) {
+                    return Err(format!("duplicate trigger update column '{}'", c));
+                }
+                if !is_native_identifier(c) {
+                    return Err(format!("invalid trigger update column '{}'", c));
+                }
+                update_columns.push(c.to_string());
+            }
+            if update_columns.len() == before_count {
+                return Err("trigger update of requires at least one column".to_string());
+            }
+            continue;
+        }
+        let event = chunk.join(" ").to_uppercase();
+        if !matches!(event.as_str(), "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE") {
+            return Err(format!("unsupported trigger event: {event}"));
+        }
+        if !seen_events.insert(event.clone()) {
+            return Err(format!("duplicate trigger event: {event}"));
+        }
+        events.push(event);
+    }
+    if events.is_empty() {
+        return Err("trigger requires at least one event".to_string());
+    }
+
+    // Arguments may contain spaces, so the call is the raw text after the
+    // `execute` token, not the remaining whitespace tokens. `parts` are
+    // subslices of `rest`, so the pointer difference is a byte offset.
+    let exec_tok = parts[exec_idx];
+    let call_start = exec_tok.as_ptr() as usize - rest.as_ptr() as usize + exec_tok.len();
+    let call = rest[call_start..].trim();
+    if call.is_empty() {
+        return Err("trigger missing function name".to_string());
+    }
+    // `execute f('a', 42) when (cond)`: the call, then an optional WHEN.
+    let (func_name, func_args, after_call) = split_trigger_function_call(call)?;
+    let mut condition = None;
+    let after_call = after_call.trim();
+    if !after_call.is_empty() {
+        let Some(raw) = after_call
+            .strip_prefix("when")
+            .filter(|raw| raw.starts_with(char::is_whitespace))
+        else {
+            return Err("trailing content after trigger function".to_string());
+        };
+        // Take the raw text so whitespace inside literals survives.
+        let raw = raw.trim();
+        let close = find_matching_paren(raw, 0)
+            .filter(|close| raw.starts_with('(') && *close == raw.len() - 1)
+            .ok_or("trigger when condition must be wrapped in parentheses")?;
+        let inner = raw[1..close].trim();
+        if inner.is_empty() {
+            return Err("trigger when condition is empty".to_string());
+        }
+        condition = Some(inner.to_string());
+    }
+
+    let mut trigger = SchemaTriggerDef::new(name, *table, func_name);
+    trigger.timing = timing;
+    trigger.events = events;
+    trigger.update_columns = update_columns;
+    trigger.for_each_row = for_each_row;
+    trigger.old_table = old_table;
+    trigger.new_table = new_table;
+    trigger.condition = condition;
+    trigger.execute_args = func_args;
+
+    Ok(trigger)
+}
+
+/// Parse a trigger function call: `func`, `func()`, or `func('a', 42)`.
+///
+/// Accepts what `pg_get_triggerdef` prints after `EXECUTE FUNCTION` (and so
+/// what `qail pull` writes): single-quoted strings with `''` escapes. Also
+/// accepts unsigned numeric constants, which PostgreSQL converts to strings;
+/// an integer that fits `int4` is stored as PostgreSQL prints it (`007` →
+/// `"7"`). Bare identifiers are rejected: PostgreSQL case-folds them, so
+/// they must be written quoted.
+pub fn parse_trigger_function_call(call: &str) -> Result<(String, Vec<String>), String> {
+    let (name, args, rest) = split_trigger_function_call(call)?;
+    if !rest.trim().is_empty() {
+        return Err("trailing content after trigger function".to_string());
+    }
+    Ok((name, args))
+}
+
+/// Parse the leading function call; returns name, arguments and the text
+/// after the call (empty, or a clause that follows it).
+fn split_trigger_function_call(call: &str) -> Result<(String, Vec<String>, &str), String> {
+    let call = call.trim();
+    let name_end = call
+        .find(|ch: char| ch == '(' || ch.is_whitespace())
+        .unwrap_or(call.len());
+    let name = &call[..name_end];
+    if !is_native_table_ref(name) {
+        return Err(format!("invalid trigger function '{}'", name));
+    }
+    let rest = call[name_end..].trim_start();
+    let Some(mut rest) = rest.strip_prefix('(') else {
+        return Ok((name.to_string(), Vec::new(), rest));
+    };
+
+    let mut args = Vec::new();
+    rest = rest.trim_start();
+    if let Some(after) = rest.strip_prefix(')') {
+        rest = after;
+    } else {
+        loop {
+            let (arg, after) = parse_trigger_function_arg(rest, name)?;
+            args.push(arg);
+            let after = after.trim_start();
+            if let Some(after) = after.strip_prefix(',') {
+                rest = after.trim_start();
+            } else if let Some(after) = after.strip_prefix(')') {
+                rest = after;
+                break;
+            } else {
+                return Err(format!(
+                    "trigger function '{}' arguments must be separated by ',' and closed by ')'",
+                    name
+                ));
+            }
+        }
+    }
+    Ok((name.to_string(), args, rest.trim_start()))
+}
+
+/// Parse one trigger argument; returns its string value and the remaining input.
+fn parse_trigger_function_arg<'a>(input: &'a str, func: &str) -> Result<(String, &'a str), String> {
+    if let Some(body) = input.strip_prefix('\'') {
+        let mut value = String::new();
+        let mut chars = body.char_indices();
+        while let Some((i, ch)) = chars.next() {
+            if ch != '\'' {
+                value.push(ch);
+                continue;
+            }
+            if body[i + 1..].starts_with('\'') {
+                value.push('\'');
+                chars.next();
+                continue;
+            }
+            return Ok((value, &body[i + 1..]));
+        }
+        return Err(format!(
+            "unterminated string argument in trigger function '{}'",
+            func
+        ));
+    }
+
+    let end = input
+        .find(|ch: char| ch == ',' || ch == ')' || ch.is_whitespace())
+        .unwrap_or(input.len());
+    let token = &input[..end];
+    let is_numeric = match token.split_once('.') {
+        None => !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()),
+        Some((int, frac)) => {
+            !frac.is_empty()
+                && int.bytes().all(|b| b.is_ascii_digit())
+                && frac.bytes().all(|b| b.is_ascii_digit())
+        }
+    };
+    if !is_numeric {
+        return Err(format!(
+            "unsupported argument '{}' in trigger function '{}' (use a quoted string or an unsigned number)",
+            token, func
+        ));
+    }
+    // PostgreSQL's grammar turns an int4 constant into its printed form and
+    // keeps every other numeric constant as written.
+    let value = match token.parse::<i32>() {
+        Ok(n) if !token.contains('.') => n.to_string(),
+        _ => token.to_string(),
+    };
+    Ok((value, &input[end..]))
+}
+
+/// Parse GRANT/REVOKE.
+/// Syntax: `grant select, insert on users to app_role`
+///     or: `revoke all on users from public`
+fn parse_grant(line: &str) -> Result<Grant, String> {
+    let is_revoke = line.starts_with("revoke ");
+    let rest = if is_revoke {
+        line.strip_prefix("revoke ")
+            .ok_or("Expected 'revoke' prefix")?
+    } else {
+        line.strip_prefix("grant ")
+            .ok_or("Expected 'grant' prefix")?
+    }
+    .trim();
+
+    // Find "on" keyword
+    let on_idx = rest
+        .find(" on ")
+        .ok_or("grant/revoke missing 'on' keyword")?;
+    let privs_str = &rest[..on_idx].trim();
+    let after_on = rest[on_idx + 4..].trim();
+
+    // Find "to" or "from" keyword
+    let (obj_str, role_str) = if is_revoke {
+        split_grant_subject(after_on, "from")
+            .ok_or_else(|| "revoke missing 'from' keyword".to_string())?
+    } else {
+        split_grant_subject(after_on, "to")
+            .ok_or_else(|| "grant missing 'to' keyword".to_string())?
+    };
+    if obj_str.trim().is_empty() {
+        return Err("grant/revoke object is required".to_string());
+    }
+    if role_str.trim().is_empty() {
+        return Err("grant/revoke role is required".to_string());
+    }
+
+    let mut privileges = Vec::new();
+    let mut seen_privileges = HashSet::new();
+    for raw_privilege in privs_str.split(',') {
+        let privilege_key = raw_privilege.trim().to_uppercase();
+        let privilege = parse_privilege(raw_privilege)?;
+        if privilege_key == "ALL" && !seen_privileges.is_empty()
+            || privilege_key != "ALL" && seen_privileges.contains("ALL")
+        {
+            return Err("ALL privilege cannot be combined with specific privileges".to_string());
+        }
+        if !seen_privileges.insert(privilege_key.clone()) {
+            return Err(format!("duplicate grant/revoke privilege: {privilege_key}"));
+        }
+        privileges.push(privilege);
+    }
+
+    if is_revoke {
+        Ok(Grant::revoke(privileges, obj_str.trim(), role_str.trim()))
+    } else {
+        Ok(Grant::new(privileges, obj_str.trim(), role_str.trim()))
+    }
+}
+
+fn split_grant_subject(after_on: &str, keyword: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = after_on.split_whitespace().collect();
+    let idx = parts
+        .iter()
+        .position(|part| part.eq_ignore_ascii_case(keyword))?;
+    Some((parts[..idx].join(" "), parts[idx + 1..].join(" ")))
+}
+
+fn parse_privilege(raw: &str) -> Result<Privilege, String> {
+    match raw.trim().to_uppercase().as_str() {
+        "ALL" => Ok(Privilege::All),
+        "SELECT" => Ok(Privilege::Select),
+        "INSERT" => Ok(Privilege::Insert),
+        "UPDATE" => Ok(Privilege::Update),
+        "DELETE" => Ok(Privilege::Delete),
+        "USAGE" => Ok(Privilege::Usage),
+        "EXECUTE" => Ok(Privilege::Execute),
+        "" => Err("grant/revoke privilege is empty".to_string()),
+        other => Err(format!("unknown grant/revoke privilege: {other}")),
+    }
+}
+
+/// Parse QAIL FK action string to FkAction enum.
+/// Accepts: cascade, set_null, set_default, restrict, no_action
+fn parse_fk_action_str(s: &str) -> Result<FkAction, String> {
+    match s {
+        "cascade" => Ok(FkAction::Cascade),
+        "set_null" => Ok(FkAction::SetNull),
+        "set_default" => Ok(FkAction::SetDefault),
+        "restrict" => Ok(FkAction::Restrict),
+        "no_action" => Ok(FkAction::NoAction),
+        other => Err(format!("unknown foreign key action: {other}")),
+    }
+}
+
+/// `on_delete` token: an action, optionally with a column subset written as
+/// `set_null(a,b)` / `set_default(a)` (PostgreSQL 15+).
+fn parse_fk_on_delete_token(token: &str) -> Result<(FkAction, Vec<String>), String> {
+    let Some((action, rest)) = token.split_once('(') else {
+        return Ok((parse_fk_action_str(token)?, Vec::new()));
+    };
+    let action = parse_fk_action_str(action)?;
+    if !matches!(action, FkAction::SetNull | FkAction::SetDefault) {
+        return Err(format!(
+            "on_delete column list requires set_null or set_default: {token}"
+        ));
+    }
+    let inner = rest
+        .strip_suffix(')')
+        .ok_or_else(|| format!("unclosed on_delete column list: {token}"))?;
+    let columns = inner
+        .split(',')
+        .map(|col| col.trim().to_string())
+        .collect::<Vec<_>>();
+    if columns.iter().any(|col| !is_native_identifier(col)) {
+        return Err(format!("invalid on_delete column list: {token}"));
+    }
+    Ok((action, columns))
+}
+
+/// Shared parsing for the FK state tokens accepted after a column FK and a
+/// table-level `foreign_key` line. Returns false when `token` is not one.
+fn apply_fk_state_token(
+    options: &mut ForeignKeyOptions,
+    token: &str,
+    seen: &mut HashSet<&'static str>,
+) -> Result<bool, String> {
+    let key = match token {
+        "match_full" => "match_full",
+        "not_valid" => "not_valid",
+        "not_enforced" => "not_enforced",
+        _ => return Ok(false),
+    };
+    if !seen.insert(key) {
+        return Err(format!("duplicate foreign key option '{}'", key));
+    }
+    match key {
+        "match_full" => options.match_full = true,
+        "not_valid" => options.not_valid = true,
+        _ => options.not_enforced = true,
+    }
+    Ok(true)
+}
+
+fn apply_fk_action_options(
+    mut col: Column,
+    parts: &[&str],
+    i: &mut usize,
+) -> Result<Column, String> {
+    let mut seen_on_delete = false;
+    let mut seen_on_update = false;
+    let mut seen_deferrable = false;
+    let mut seen_state = HashSet::new();
+    while *i + 1 < parts.len() {
+        if let Some(fk) = col.foreign_key.as_mut()
+            && apply_fk_state_token(&mut fk.options, parts[*i + 1], &mut seen_state)?
+        {
+            *i += 1;
+            continue;
+        }
+        match parts[*i + 1] {
+            "on_delete" if *i + 2 < parts.len() => {
+                if seen_on_delete {
+                    return Err("duplicate on_delete action".to_string());
+                }
+                seen_on_delete = true;
+                let (action, columns) = parse_fk_on_delete_token(parts[*i + 2])?;
+                col = col.on_delete(action);
+                if let Some(fk) = col.foreign_key.as_mut() {
+                    fk.options.on_delete_columns = columns;
+                }
+                *i += 2;
+            }
+            "on_update" if *i + 2 < parts.len() => {
+                if seen_on_update {
+                    return Err("duplicate on_update action".to_string());
+                }
+                seen_on_update = true;
+                let action = parse_fk_action_str(parts[*i + 2])?;
+                col = col.on_update(action);
+                *i += 2;
+            }
+            "on_delete" | "on_update" => {
+                return Err(format!("{} requires a foreign key action", parts[*i + 1]));
+            }
+            "deferrable" => {
+                if seen_deferrable {
+                    return Err("duplicate foreign key deferrable option".to_string());
+                }
+                seen_deferrable = true;
+                col = col.deferrable();
+                *i += 1;
+            }
+            "initially_deferred" => {
+                if seen_deferrable {
+                    return Err("duplicate foreign key deferrable option".to_string());
+                }
+                seen_deferrable = true;
+                col = col.initially_deferred();
+                *i += 1;
+            }
+            "initially_immediate" => {
+                if seen_deferrable {
+                    return Err("duplicate foreign key deferrable option".to_string());
+                }
+                seen_deferrable = true;
+                col = col.initially_immediate();
+                *i += 1;
+            }
+            _ => break,
+        }
+    }
+
+    Ok(col)
+}
+
+fn parse_fk_reference_target(raw: &str) -> Result<(&str, &str), String> {
+    let paren_start = raw
+        .find('(')
+        .ok_or_else(|| format!("invalid foreign key reference target: {raw}"))?;
+    let paren_end = raw[paren_start + 1..]
+        .find(')')
+        .map(|idx| paren_start + 1 + idx)
+        .ok_or_else(|| format!("invalid foreign key reference target: {raw}"))?;
+    if !raw[paren_end + 1..].trim().is_empty() {
+        return Err(format!(
+            "trailing content in foreign key reference target: {raw}"
+        ));
+    }
+
+    let table = raw[..paren_start].trim();
+    let column = raw[paren_start + 1..paren_end].trim();
+    if !is_native_table_ref(table) || !is_native_identifier(column) {
+        return Err(format!("invalid foreign key reference target: {raw}"));
+    }
+
+    Ok((table, column))
+}
+
+fn is_native_table_ref(value: &str) -> bool {
+    let mut parts = value.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    !first.is_empty() && is_native_identifier(first) && parts.all(is_native_identifier)
+}
+
+fn is_native_column_ref(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('.').collect();
+    parts.len() >= 2 && parts.iter().all(|part| is_native_identifier(part))
+}
+
+fn is_native_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn parse_index_method_str(s: &str) -> Result<IndexMethod, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "btree" => Ok(IndexMethod::BTree),
+        "hash" => Ok(IndexMethod::Hash),
+        "gin" => Ok(IndexMethod::Gin),
+        "gist" => Ok(IndexMethod::Gist),
+        "brin" => Ok(IndexMethod::Brin),
+        "spgist" => Ok(IndexMethod::SpGist),
+        "hnsw" => Ok(IndexMethod::Hnsw),
+        "ivfflat" => Ok(IndexMethod::IvfFlat),
+        "" => Err("index method is empty".to_string()),
+        other => Err(format!("unknown index method: {other}")),
+    }
+}
+
+fn is_column_constraint_keyword(token: &str) -> bool {
+    matches!(
+        token,
+        "primary_key"
+            | "not_null"
+            | "nullable"
+            | "unique"
+            | "default"
+            | "generated_identity"
+            | "generated_by_default_identity"
+            | "references"
+            | "on_delete"
+            | "on_update"
+            | "deferrable"
+            | "initially_deferred"
+            | "initially_immediate"
+            | "check_name"
+            | "match_full"
+            | "not_valid"
+            | "not_enforced"
+            | "collate"
+    ) || token.starts_with("check(")
+        || token.starts_with("generated_stored(")
+        || token.starts_with("generated_virtual(")
+        || token.starts_with("generated_identity(")
+        || token.starts_with("generated_by_default_identity(")

@@ -3263,3 +3263,329 @@ mod tests {
                 is_array_unnest: false,
             },
             Condition {
+                left: Expr::Named("priority".to_string()),
+                op: Operator::NotIn,
+                value: Value::Array(vec![Value::Int(4), Value::Int(5)]),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("deleted_at".to_string()),
+                op: Operator::IsNotNull,
+                value: Value::Null,
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("summary".to_string()),
+                op: Operator::NotLike,
+                value: Value::String("refund".to_string()),
+                is_array_unnest: false,
+            },
+        ];
+        let groups = vec![vec![
+            Condition {
+                left: Expr::Named("archived".to_string()),
+                op: Operator::Eq,
+                value: Value::Bool(false),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("ID".to_string()),
+                op: Operator::In,
+                value: Value::Array(vec![
+                    Value::Int(7),
+                    Value::String("uuid-like-id".to_string()),
+                ]),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("ID".to_string()),
+                op: Operator::NotIn,
+                value: Value::Array(vec![
+                    Value::Int(8),
+                    Value::String("other-uuid-like-id".to_string()),
+                ]),
+                is_array_unnest: false,
+            },
+        ]];
+
+        validate_qdrant_read_filters(&conditions, &groups).unwrap();
+    }
+
+    #[test]
+    fn qdrant_read_filters_accept_null_uuid_for_is_null() {
+        let conditions = vec![Condition {
+            left: Expr::Named("deleted_at".to_string()),
+            op: Operator::IsNull,
+            value: Value::NullUuid,
+            is_array_unnest: false,
+        }];
+
+        validate_qdrant_read_filters(&conditions, &[]).unwrap();
+    }
+
+    #[test]
+    fn qdrant_read_filters_reject_empty_text_filters() {
+        for (op, value) in [
+            (Operator::Contains, ""),
+            (Operator::Contains, " "),
+            (Operator::Like, ""),
+            (Operator::Like, "\t"),
+        ] {
+            let conditions = vec![Condition {
+                left: Expr::Named("summary".to_string()),
+                op,
+                value: Value::String(value.to_string()),
+                is_array_unnest: false,
+            }];
+
+            let err = validate_qdrant_read_filters(&conditions, &[]).unwrap_err();
+
+            assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(err.code, "INVALID_QDRANT_FILTER");
+        }
+    }
+
+    #[test]
+    fn qdrant_tenant_read_id_filter_rewrites_to_scoped_physical_id() {
+        let mut cmd =
+            Qail::search("embeddings")
+                .vector(vec![0.1, 0.2])
+                .filter("id", Operator::Eq, 7);
+
+        rewrite_tenant_scoped_qdrant_read_id_filters(&mut cmd, "tenant-a");
+        let (conditions, _) = split_filter_conditions(&cmd);
+
+        let expected = tenant_scoped_qdrant_point_id(&qail_qdrant::PointId::Num(7), "tenant-a");
+        let expected = match expected {
+            qail_qdrant::PointId::Uuid(value) => Value::String(value),
+            qail_qdrant::PointId::Num(value) => Value::Int(value as i64),
+        };
+        assert_eq!(conditions.len(), 1);
+        assert_eq!(conditions[0].left, Expr::Named("id".to_string()));
+        assert_eq!(conditions[0].value, expected);
+    }
+
+    #[test]
+    fn qdrant_tenant_read_id_filter_rewrites_case_variant_id_fields() {
+        let mut cmd =
+            Qail::search("embeddings")
+                .vector(vec![0.1, 0.2])
+                .filter("ID", Operator::Eq, 7);
+
+        rewrite_tenant_scoped_qdrant_read_id_filters(&mut cmd, "tenant-a");
+        let (conditions, _) = split_filter_conditions(&cmd);
+
+        let expected = tenant_scoped_qdrant_point_id(&qail_qdrant::PointId::Num(7), "tenant-a");
+        let expected = match expected {
+            qail_qdrant::PointId::Uuid(value) => Value::String(value),
+            qail_qdrant::PointId::Num(value) => Value::Int(value as i64),
+        };
+        assert_eq!(conditions.len(), 1);
+        assert_eq!(conditions[0].left, Expr::Named("ID".to_string()));
+        assert_eq!(conditions[0].value, expected);
+    }
+
+    #[test]
+    fn qdrant_read_filters_reject_invalid_point_id_values() {
+        let conditions = vec![Condition {
+            left: Expr::Named("id".to_string()),
+            op: Operator::Eq,
+            value: Value::Float(1.5),
+            is_array_unnest: false,
+        }];
+
+        let err = validate_qdrant_read_filters(&conditions, &[]).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "INVALID_QDRANT_FILTER");
+
+        let conditions = vec![Condition {
+            left: Expr::Named("id".to_string()),
+            op: Operator::Eq,
+            value: Value::String(" ".to_string()),
+            is_array_unnest: false,
+        }];
+
+        let err = validate_qdrant_read_filters(&conditions, &[]).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "INVALID_QDRANT_FILTER");
+    }
+
+    #[test]
+    fn qdrant_read_filters_reject_quoted_empty_field_names() {
+        for field in ["\"\"", "\"   \""] {
+            let conditions = vec![Condition {
+                left: Expr::Named(field.to_string()),
+                op: Operator::Eq,
+                value: Value::String("value".to_string()),
+                is_array_unnest: false,
+            }];
+
+            let err = validate_qdrant_read_filters(&conditions, &[]).unwrap_err();
+
+            assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(err.code, "INVALID_QDRANT_FILTER");
+        }
+    }
+
+    #[test]
+    fn qdrant_upsert_filters_reject_quoted_empty_field_names_and_ids() {
+        let cages = vec![Cage {
+            kind: CageKind::Filter,
+            conditions: vec![Condition {
+                left: Expr::Named("\"   \"".to_string()),
+                op: Operator::Eq,
+                value: Value::String("value".to_string()),
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::And,
+        }];
+
+        let err = validate_qdrant_upsert_filter_cages(&cages).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+
+        let cages = vec![Cage {
+            kind: CageKind::Filter,
+            conditions: vec![Condition {
+                left: Expr::Named("id".to_string()),
+                op: Operator::Eq,
+                value: Value::String(" ".to_string()),
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::And,
+        }];
+
+        let err = validate_qdrant_upsert_filter_cages(&cages).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn qdrant_upsert_filters_reject_non_finite_float_values() {
+        for value in [
+            Value::Float(f64::NAN),
+            Value::Float(f64::INFINITY),
+            Value::Array(vec![
+                Value::String("ok".to_string()),
+                Value::Float(f64::NAN),
+            ]),
+        ] {
+            let cages = vec![Cage {
+                kind: CageKind::Filter,
+                conditions: vec![value_cond("rank", value)],
+                logical_op: LogicalOp::And,
+            }];
+
+            let err = validate_qdrant_upsert_filter_cages(&cages).unwrap_err();
+
+            assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[test]
+    fn qdrant_read_filters_reject_invalid_in_and_float_equality() {
+        for value in [
+            Value::Array(vec![]),
+            Value::Array(vec![Value::String("open".to_string()), Value::Int(1)]),
+            Value::Array(vec![Value::Bool(true)]),
+            Value::String("not-array".to_string()),
+        ] {
+            let conditions = vec![Condition {
+                left: Expr::Named("status".to_string()),
+                op: Operator::In,
+                value,
+                is_array_unnest: false,
+            }];
+
+            let err = validate_qdrant_read_filters(&conditions, &[]).unwrap_err();
+
+            assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(err.code, "INVALID_QDRANT_FILTER");
+        }
+
+        let conditions = vec![Condition {
+            left: Expr::Named("rank".to_string()),
+            op: Operator::Eq,
+            value: Value::Float(1.5),
+            is_array_unnest: false,
+        }];
+
+        let err = validate_qdrant_read_filters(&conditions, &[]).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "INVALID_QDRANT_FILTER");
+
+        let conditions = vec![Condition {
+            left: Expr::Named("id".to_string()),
+            op: Operator::In,
+            value: Value::Array(vec![]),
+            is_array_unnest: false,
+        }];
+
+        let err = validate_qdrant_read_filters(&conditions, &[]).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "INVALID_QDRANT_FILTER");
+    }
+
+    #[test]
+    fn qdrant_read_filters_reject_invalid_is_not_null_value() {
+        let conditions = vec![Condition {
+            left: Expr::Named("deleted_at".to_string()),
+            op: Operator::IsNotNull,
+            value: Value::String("bad".to_string()),
+            is_array_unnest: false,
+        }];
+
+        let err = validate_qdrant_read_filters(&conditions, &[]).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "INVALID_QDRANT_FILTER");
+    }
+
+    #[test]
+    fn extract_upsert_point_rejects_non_finite_numbers() {
+        let bad_vector = Qail::upsert("embeddings")
+            .set_value("id", 7)
+            .set_value("vector", Value::Vector(vec![0.1, f32::NAN]));
+        let err = extract_upsert_point(&bad_vector).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+
+        let bad_payload = Qail::upsert("embeddings")
+            .set_value("id", 7)
+            .set_value("vector", Value::Vector(vec![0.1, 0.2]))
+            .set_value("rank", Value::Float(f64::INFINITY));
+        let err = extract_upsert_point(&bad_payload).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn qdrant_payload_filter_matches_simple_equality() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "region".to_string(),
+            qail_qdrant::PayloadValue::String("west".to_string()),
+        );
+        let cages = vec![Cage {
+            kind: CageKind::Filter,
+            conditions: vec![cond("region", "west")],
+            logical_op: LogicalOp::And,
+        }];
+
+        assert!(qdrant_payload_matches_filter_cages(&payload, &cages).unwrap());
+    }
+
+    #[test]
+    fn qdrant_payload_filter_requires_each_or_cage_to_match() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "city".to_string(),
+            qail_qdrant::PayloadValue::String("London".to_string()),
+        );
+        payload.insert(
+            "country".to_string(),
+            qail_qdrant::PayloadValue::String("DE".to_string()),
+        );
+        let cages = vec![
+            Cage {
+                kind: CageKind::Filter,

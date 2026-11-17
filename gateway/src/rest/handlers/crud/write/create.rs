@@ -789,3 +789,116 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     fn test_column(name: &str, primary_key: bool) -> GatewayColumn {
+        GatewayColumn {
+            name: name.to_string(),
+            col_type: "text".to_string(),
+            pg_type: "text".to_string(),
+            nullable: false,
+            primary_key,
+            unique: false,
+            has_default: false,
+            foreign_key: None,
+        }
+    }
+
+    #[test]
+    fn normalize_create_object_injects_tenant_column() {
+        let mut obj = Map::new();
+        obj.insert("name".to_string(), json!("alice"));
+
+        let normalized =
+            normalize_create_object_for_tenant(obj, "tenant_id", Some("tenant_a")).unwrap();
+        assert_eq!(
+            normalized.get("tenant_id"),
+            Some(&Value::String("tenant_a".to_string()))
+        );
+    }
+
+    #[test]
+    fn normalize_create_object_rejects_mismatched_tenant_column() {
+        let mut obj = Map::new();
+        obj.insert("tenant_id".to_string(), json!("tenant_b"));
+
+        let err =
+            normalize_create_object_for_tenant(obj, "tenant_id", Some("tenant_a")).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn normalize_create_object_preserves_tenant_column_without_scope() {
+        let mut obj = Map::new();
+        obj.insert("tenant_id".to_string(), json!("tenant_b"));
+        obj.insert("name".to_string(), json!("shared-row"));
+
+        let normalized = normalize_create_object_for_tenant(obj, "tenant_id", None).unwrap();
+
+        assert_eq!(normalized.get("tenant_id"), Some(&json!("tenant_b")));
+        assert_eq!(normalized.get("name"), Some(&json!("shared-row")));
+    }
+
+    #[test]
+    fn normalize_create_object_rejects_case_variant_tenant_column() {
+        let mut obj = Map::new();
+        obj.insert("Tenant_ID".to_string(), json!("tenant_b"));
+
+        let err =
+            normalize_create_object_for_tenant(obj, "tenant_id", Some("tenant_a")).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn normalize_create_object_preserves_matching_tenant_column() {
+        let mut obj = Map::new();
+        obj.insert("tenant_id".to_string(), json!("tenant_a"));
+        obj.insert("name".to_string(), json!("alice"));
+
+        let normalized =
+            normalize_create_object_for_tenant(obj, "tenant_id", Some("tenant_a")).unwrap();
+        assert_eq!(normalized.get("tenant_id"), Some(&json!("tenant_a")));
+        assert_eq!(normalized.get("name"), Some(&json!("alice")));
+    }
+
+    #[test]
+    fn normalize_create_object_canonicalizes_case_variant_tenant_column() {
+        let mut obj = Map::new();
+        obj.insert("Tenant_ID".to_string(), json!("tenant_a"));
+        obj.insert("name".to_string(), json!("alice"));
+
+        let normalized =
+            normalize_create_object_for_tenant(obj, "tenant_id", Some("tenant_a")).unwrap();
+        assert_eq!(normalized.get("tenant_id"), Some(&json!("tenant_a")));
+        assert!(!normalized.contains_key("Tenant_ID"));
+    }
+
+    #[test]
+    fn pk_to_overlay_key_accepts_scalar_json() {
+        assert_eq!(
+            pk_to_overlay_key(&json!("user-1")),
+            Some("user-1".to_string())
+        );
+        assert_eq!(pk_to_overlay_key(&json!(42)), Some("42".to_string()));
+        assert_eq!(pk_to_overlay_key(&json!(true)), Some("true".to_string()));
+    }
+
+    #[test]
+    fn pk_to_overlay_key_rejects_non_scalar_json() {
+        assert_eq!(pk_to_overlay_key(&json!(null)), None);
+        assert_eq!(pk_to_overlay_key(&json!([1, 2, 3])), None);
+        assert_eq!(pk_to_overlay_key(&json!({"id": 1})), None);
+    }
+
+    #[test]
+    fn explicit_on_conflict_skips_create_required_validation() {
+        assert!(create_request_can_skip_required_validation(
+            false, false, true
+        ));
+        assert!(create_request_can_skip_required_validation(
+            true, false, false
+        ));
+        assert!(create_request_can_skip_required_validation(
+            false, true, false
+        ));
+        assert!(!create_request_can_skip_required_validation(
+            false, false, false
+        ));
+    }
