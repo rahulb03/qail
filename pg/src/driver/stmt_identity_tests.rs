@@ -984,3 +984,126 @@ async fn prepared_handle_identity_live_ast_recovers_disambiguated_name() -> PgRe
     let prepared = driver.prepare_ast_query(&cmd).await?;
     assert_eq!(prepared.statement_name(), format!("{root}_1"));
     let expected = vec![vec!["second".to_string(), "second".to_string()]];
+    assert_eq!(
+        text_cells(&driver.fetch_all_prepared_ast(&prepared).await?),
+        expected
+    );
+
+    driver
+        .connection
+        .execute_simple(&format!("DEALLOCATE {}", prepared.statement_name()))
+        .await?;
+    driver
+        .connection
+        .prepared_statements
+        .remove(prepared.statement_name());
+    driver.connection.stmt_cache.remove(&prepared.sql_hash);
+    parse_on_server(&mut driver.connection, prepared.statement_name(), &occupied).await;
+    driver
+        .connection
+        .prepared_statements
+        .insert(prepared.statement_name().to_string(), occupied);
+    for format in [super::ResultFormat::Text, super::ResultFormat::Binary] {
+        let rows = driver
+            .fetch_all_prepared_ast_with_format(&prepared, format)
+            .await?;
+        println!("AST after name reuse: {:?}", text_cells(&rows));
+        assert_eq!(text_cells(&rows), expected);
+    }
+
+    driver.connection.execute_simple("DEALLOCATE ALL").await?;
+    let rows = driver.fetch_all_prepared_ast(&prepared).await?;
+    println!("AST after server deallocation: {:?}", text_cells(&rows));
+    assert_eq!(text_cells(&rows), expected);
+    driver.connection.clear_prepared_statement_state();
+    assert_eq!(
+        text_cells(&driver.fetch_all_prepared_ast(&prepared).await?),
+        expected
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires QAIL_TEST_DB_URL"]
+async fn prepared_handle_identity_live_eviction_and_transaction_boundaries() -> PgResult<()> {
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    let table = temp_table(&mut driver.connection).await?;
+    let sql = format!("SELECT id, label, id, label FROM {table} WHERE id = $1");
+    let stmt = driver.connection.prepare(&sql).await?;
+    driver
+        .connection
+        .stmt_cache
+        .put(sql_bytes_hash(sql.as_bytes()), stmt.name().to_string());
+    for value in 0..PgConnection::MAX_PREPARED_PER_CONN {
+        driver
+            .connection
+            .prepare(&format!("SELECT {value}"))
+            .await?;
+    }
+    assert!(!driver.connection.records_prepared_statement(&stmt));
+    driver.connection.execute_simple("BEGIN").await?;
+    for path in HANDLE_PATHS {
+        let mut callbacks = 0;
+        let err = execute_handle_path(
+            &mut driver.connection,
+            &stmt,
+            &[Some(b"2".to_vec())],
+            path,
+            &mut callbacks,
+        )
+        .await
+        .expect_err("evicted handle must fail locally");
+        assert!(matches!(err, super::PgError::Query(_)), "{err}");
+        assert_eq!(callbacks, 0);
+    }
+    assert_eq!(
+        text_cells(
+            &driver
+                .simple_query(&format!("SELECT label FROM {table} WHERE id = 2"))
+                .await?
+        ),
+        owner_rows()
+    );
+    driver.connection.execute_simple("COMMIT").await?;
+    let stmt = driver.connection.prepare(&sql).await?;
+    driver
+        .connection
+        .query_prepared_single(&stmt, &[Some(b"2".to_vec())])
+        .await?;
+
+    let cmd = Qail::get(&table).columns(["label", "label"]).eq("id", 2);
+    let prepared = driver.prepare_ast_query(&cmd).await?;
+    for value in 1000..1000 + PgConnection::MAX_PREPARED_PER_CONN {
+        driver
+            .connection
+            .prepare(&format!("SELECT {value}"))
+            .await?;
+    }
+    assert!(!driver.connection.records_prepared_statement(&prepared.stmt));
+    driver.connection.execute_simple("BEGIN").await?;
+    let expected = vec![vec!["second".to_string(), "second".to_string()]];
+    assert_eq!(
+        text_cells(&driver.fetch_all_prepared_ast(&prepared).await?),
+        expected
+    );
+    driver.connection.execute_simple("COMMIT").await?;
+    println!("capacity eviction recovered; local rejection preserved transaction");
+
+    driver.connection.execute_simple("BEGIN").await?;
+    driver
+        .connection
+        .execute_simple(&format!(
+            "UPDATE {table} SET label = 'pending' WHERE id = 2"
+        ))
+        .await?;
+    driver.connection.execute_simple("DEALLOCATE ALL").await?;
+    let err = driver
+        .fetch_all_prepared_ast(&prepared)
+        .await
+        .map(|_| ())
+        .expect_err("server error in a transaction requires caller rollback");
+    assert_eq!(err.sqlstate(), Some("25P02"), "{err}");
+    driver.connection.execute_simple("ROLLBACK").await?;
+    assert_eq!(
+        text_cells(&driver.fetch_all_prepared_ast(&prepared).await?),
+        expected

@@ -1178,3 +1178,121 @@ mod tests {
             &params,
             PgEncoder::FORMAT_TEXT,
         )
+        .unwrap();
+        PgEncoder::encode_execute_to(&mut buf);
+        PgEncoder::encode_sync_to(&mut buf);
+
+        let expected = PgEncoder::bind_execute_sync_wire_len_with_formats(
+            "stmt",
+            &params,
+            PgEncoder::FORMAT_TEXT,
+            PgEncoder::FORMAT_TEXT,
+        )
+        .unwrap();
+        assert_eq!(buf.len(), expected);
+    }
+
+    #[test]
+    fn test_bind_execute_wire_len_matches_encoded_bytes_binary_formats() {
+        let params = vec![Some(vec![1, 2, 3, 4]), Some(vec![5, 6])];
+        let mut buf = BytesMut::new();
+        PgEncoder::encode_bind_to_with_formats(
+            &mut buf,
+            "stmt",
+            &params,
+            PgEncoder::FORMAT_BINARY,
+            PgEncoder::FORMAT_BINARY,
+        )
+        .unwrap();
+        PgEncoder::encode_execute_to(&mut buf);
+
+        let expected = PgEncoder::bind_execute_wire_len_with_formats(
+            "stmt",
+            &params,
+            PgEncoder::FORMAT_BINARY,
+            PgEncoder::FORMAT_BINARY,
+        )
+        .unwrap();
+        assert_eq!(buf.len(), expected);
+    }
+
+    #[test]
+    fn test_encode_bind_ultra_binary_result_format() {
+        let mut buf = BytesMut::new();
+        PgEncoder::encode_bind_ultra_with_result_format(
+            &mut buf,
+            "",
+            &[],
+            PgEncoder::FORMAT_BINARY,
+        )
+        .unwrap();
+
+        assert_eq!(&buf[11..15], &[0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn test_encode_bind_ultra_binary_param_and_result_format() {
+        let mut buf = BytesMut::new();
+        PgEncoder::encode_bind_ultra_with_formats(
+            &mut buf,
+            "",
+            &[],
+            PgEncoder::FORMAT_BINARY,
+            PgEncoder::FORMAT_BINARY,
+        )
+        .unwrap();
+
+        assert_eq!(&buf[7..11], &[0, 1, 0, 1]);
+        assert_eq!(&buf[11..13], &[0, 0]);
+        assert_eq!(&buf[13..17], &[0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn test_encode_bind_ultra_rejects_invalid_format_codes() {
+        let mut buf = BytesMut::new();
+        let err = PgEncoder::encode_bind_ultra_with_formats(&mut buf, "", &[], 2, 1)
+            .expect_err("invalid parameter format must fail");
+        assert!(
+            matches!(err, EncodeError::InvalidAst(ref message) if message.contains("format code 2")),
+            "{err}"
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_encode_query_string_with_nul_returns_empty() {
+        let err =
+            PgEncoder::try_encode_query_string("select 1\0select 2").expect_err("must reject NUL");
+        assert_eq!(err, EncodeError::NullByte);
+    }
+
+    #[test]
+    fn test_encode_parse_with_nul_returns_empty() {
+        let err = PgEncoder::try_encode_parse("s", "SELECT 1\0", &[]).expect_err("must reject");
+        assert_eq!(err, EncodeError::NullByte);
+    }
+
+    #[test]
+    fn test_encode_bind_with_nul_rejected() {
+        let err = PgEncoder::encode_bind_with_result_format("\0", "", &[], PgEncoder::FORMAT_TEXT)
+            .expect_err("bind with NUL portal must fail");
+        assert_eq!(err, EncodeError::NullByte);
+    }
+
+    #[test]
+    fn test_encode_extended_query_with_nul_rejected() {
+        let err = PgEncoder::encode_extended_query_with_result_format(
+            "SELECT 1\0UNION SELECT 2",
+            &[],
+            PgEncoder::FORMAT_TEXT,
+        )
+        .expect_err("extended query with NUL SQL must fail");
+        assert_eq!(err, EncodeError::NullByte);
+    }
+
+    #[test]
+    fn test_encode_copy_fail_with_nul_returns_empty() {
+        let err = PgEncoder::try_encode_copy_fail("bad\0data").expect_err("must reject");
+        assert_eq!(err, EncodeError::NullByte);
+    }
+}

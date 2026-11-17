@@ -1284,3 +1284,120 @@ fn literal_query_span<'a>(
     };
 
     let (start_line, start_col_byte) = literal_byte_offset_to_line_col(literal, start);
+    let (end_line, end_col_byte) = literal_byte_offset_to_line_col(literal, end);
+    let utf16 = Utf16Index::new(content);
+    let start_col = utf16
+        .one_based_byte_col_to_utf16(start_line, start_col_byte)
+        .map(|col| col.saturating_add(1))
+        .unwrap_or(start_col_byte);
+    let end_col = utf16
+        .one_based_byte_col_to_utf16(end_line, end_col_byte)
+        .map(|col| col.saturating_add(1))
+        .unwrap_or(end_col_byte);
+    Some((kind, query_text, start_line, start_col, end_line, end_col))
+}
+
+pub(crate) fn full_document_query_span(
+    content: &str,
+) -> Option<(EmbeddedQueryKind, &str, usize, usize, usize, usize)> {
+    let (start, end) = trim_query_bounds(content)?;
+    let query_text = content.get(start..end)?;
+    let kind = if looks_like_qail_query(query_text) {
+        EmbeddedQueryKind::Qail
+    } else if looks_like_sql_query(query_text) {
+        EmbeddedQueryKind::Sql
+    } else {
+        return None;
+    };
+
+    let utf16 = Utf16Index::new(content);
+    let start_pos = utf16.offset_to_position(start);
+    let end_pos = utf16.offset_to_position(end);
+    Some((
+        kind,
+        query_text,
+        start_pos.line as usize + 1,
+        start_pos.character as usize + 1,
+        end_pos.line as usize + 1,
+        end_pos.character as usize + 1,
+    ))
+}
+
+#[tower_lsp::async_trait]
+impl LanguageServer for QailLanguageServer {
+    async fn initialize(&self, _: InitializeParams) -> Result<InitializeResult> {
+        Ok(InitializeResult {
+            capabilities: ServerCapabilities {
+                text_document_sync: Some(TextDocumentSyncCapability::Options(
+                    TextDocumentSyncOptions {
+                        open_close: Some(true),
+                        change: Some(TextDocumentSyncKind::FULL),
+                        save: Some(TextDocumentSyncSaveOptions::Supported(true)),
+                        ..Default::default()
+                    },
+                )),
+                hover_provider: Some(HoverProviderCapability::Simple(true)),
+                completion_provider: Some(CompletionOptions {
+                    trigger_characters: Some(vec![
+                        ":".to_string(),
+                        ".".to_string(),
+                        "?".to_string(),
+                    ]),
+                    ..Default::default()
+                }),
+                code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
+                document_formatting_provider: Some(OneOf::Left(true)),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    async fn initialized(&self, _: InitializedParams) {
+        self.client
+            .log_message(MessageType::INFO, "QAIL LSP initialized")
+            .await;
+    }
+
+    async fn shutdown(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn did_open(&self, params: DidOpenTextDocumentParams) {
+        self.handle_did_open(params).await;
+    }
+
+    async fn did_change(&self, params: DidChangeTextDocumentParams) {
+        self.handle_did_change(params).await;
+    }
+
+    async fn did_close(&self, params: DidCloseTextDocumentParams) {
+        self.handle_did_close(params).await;
+    }
+
+    async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
+        self.handle_did_change_watched_files(params).await;
+    }
+
+    async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
+        self.handle_hover(params).await
+    }
+
+    async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
+        self.handle_completion(params).await
+    }
+
+    async fn code_action(
+        &self,
+        params: CodeActionParams,
+    ) -> Result<Option<Vec<CodeActionOrCommand>>> {
+        self.handle_code_action(params).await
+    }
+
+    async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
+        self.handle_formatting(params).await
+    }
+}
+
+#[cfg(test)]
+mod tests;

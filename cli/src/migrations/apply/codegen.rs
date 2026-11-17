@@ -1415,3 +1415,180 @@ fn parse_explicit_alter_line(line: &str) -> Result<Qail> {
 
     if let Some(add_tail) = strip_keyword(remainder, "add")
         && let Some(constraint_tail) = strip_keyword(add_tail, "constraint")
+    {
+        return parse_explicit_alter_add_check_constraint_line(table, constraint_tail);
+    }
+
+    parse_explicit_alter_add_column_line(line)
+}
+
+fn compile_non_explicit_apply_segment(segment: &str) -> Result<Vec<Qail>> {
+    let trimmed = segment.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if segment.lines().all(|line| {
+        let line = line.trim();
+        line.is_empty() || line.starts_with('#') || line.starts_with("--")
+    }) {
+        return Ok(Vec::new());
+    }
+
+    if let Ok(schema) = parse_qail(trimmed) {
+        return compile_migrate_schema_strict(&schema);
+    }
+
+    if let Ok(schema) = Schema::parse(trimmed) {
+        return compile_parser_schema_strict(&schema);
+    }
+
+    let first_line = trimmed.lines().next().unwrap_or("<empty>");
+    bail!(
+        "unsupported command block in explicit apply mode starting with '{}'",
+        first_line
+    )
+}
+
+fn strip_keyword<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
+    let trimmed = input.trim_start();
+    if trimmed.len() < keyword.len() {
+        return None;
+    }
+
+    let (head, tail) = trimmed.split_at(keyword.len());
+    if !head.eq_ignore_ascii_case(keyword) {
+        return None;
+    }
+    if tail.chars().next().is_some_and(|ch| !ch.is_whitespace()) {
+        return None;
+    }
+    Some(tail.trim_start())
+}
+
+fn strip_keyword_or_open_paren<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
+    let trimmed = input.trim_start();
+    if trimmed.len() < keyword.len() {
+        return None;
+    }
+
+    let (head, tail) = trimmed.split_at(keyword.len());
+    if !head.eq_ignore_ascii_case(keyword) {
+        return None;
+    }
+    if tail
+        .chars()
+        .next()
+        .is_some_and(|ch| !ch.is_whitespace() && ch != '(')
+    {
+        return None;
+    }
+    Some(tail.trim_start())
+}
+
+fn split_first_word(input: &str) -> Option<(&str, &str)> {
+    let input = input.trim();
+    if input.is_empty() {
+        return None;
+    }
+    let mut parts = input.splitn(2, char::is_whitespace);
+    let word = parts.next()?.trim();
+    if word.is_empty() {
+        return None;
+    }
+    Some((word, parts.next().unwrap_or("").trim_start()))
+}
+
+fn parse_explicit_alter_drop_constraint_line(table: &str, tail: &str) -> Result<Qail> {
+    let name = tail.trim();
+    if name.is_empty() {
+        bail!("expected constraint name after 'drop constraint'");
+    }
+    if name.split_whitespace().count() != 1 {
+        bail!(
+            "unexpected trailing content after constraint name: '{}'",
+            name
+        );
+    }
+
+    Ok(Qail {
+        action: Action::AlterDropConstraint,
+        table: table.to_string(),
+        channel: Some(name.to_string()),
+        ..Default::default()
+    })
+}
+
+fn parse_explicit_alter_add_check_constraint_line(table: &str, tail: &str) -> Result<Qail> {
+    let (name, remainder) = split_first_word(tail)
+        .ok_or_else(|| anyhow!("expected constraint name after 'add constraint'"))?;
+    let check_tail = strip_keyword_or_open_paren(remainder, "check")
+        .ok_or_else(|| anyhow!("expected 'check(<expr>)' after constraint name"))?;
+    let (expr, trailing) = parse_parenthesized_fragment(check_tail)
+        .ok_or_else(|| anyhow!("expected parenthesized check expression"))?;
+    if !trailing.trim().is_empty() {
+        bail!(
+            "unexpected trailing content after check expression: '{}'",
+            trailing.trim()
+        );
+    }
+    if expr.trim().is_empty() {
+        bail!("check expression cannot be empty");
+    }
+    if contains_statement_delimiter(expr) {
+        bail!("check expression cannot contain NUL, statement separators, or comments");
+    }
+
+    Ok(Qail {
+        action: Action::AlterAddConstraint,
+        table: table.to_string(),
+        channel: Some(name.to_string()),
+        payload: Some(expr.trim().to_string()),
+        ..Default::default()
+    })
+}
+
+fn contains_statement_delimiter(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0 {
+            return true;
+        }
+
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b';' => return true,
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => return true,
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => return true,
+            _ => {}
+        }
+        i += 1;

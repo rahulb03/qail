@@ -2186,3 +2186,246 @@ mod tests {
                 &[crate::Point::new(
                     crate::PointId::Uuid(" ".to_string()),
                     vec![1.0],
+                )],
+                true,
+            ),
+            "upsert",
+        );
+        assert_encode_error(
+            encode_upsert_proto(
+                &mut buf,
+                "products",
+                &[crate::Point::new_num(1, vec![])],
+                true,
+            ),
+            "upsert point 0 vector",
+        );
+        assert_encode_error(
+            encode_upsert_proto(
+                &mut buf,
+                "products",
+                &[crate::Point::new_num(1, vec![f32::INFINITY])],
+                true,
+            ),
+            "non-finite vector value",
+        );
+
+        let point_with_blank_key = crate::Point::new_num(1, vec![1.0])
+            .with_payload(" ", crate::point::PayloadValue::String("bad".to_string()));
+        assert_encode_error(
+            encode_upsert_proto(&mut buf, "products", &[point_with_blank_key], true),
+            "payload field name",
+        );
+
+        let mut nested = crate::point::Payload::new();
+        nested.insert(
+            "".to_string(),
+            crate::point::PayloadValue::String("bad".to_string()),
+        );
+        let point_with_nested_blank_key = crate::Point::new_num(1, vec![1.0])
+            .with_payload("meta", crate::point::PayloadValue::Object(nested));
+        assert_encode_error(
+            encode_upsert_proto(&mut buf, "products", &[point_with_nested_blank_key], true),
+            "payload field name",
+        );
+
+        let point_with_bad_float = crate::Point::new_num(1, vec![1.0]).with_payload(
+            "score",
+            crate::point::PayloadValue::List(vec![crate::point::PayloadValue::Float(f64::NAN)]),
+        );
+        assert_encode_error(
+            encode_upsert_proto(&mut buf, "products", &[point_with_bad_float], true),
+            "payload float",
+        );
+    }
+
+    #[test]
+    fn test_encode_get_points() {
+        let mut buf = BytesMut::with_capacity(1024);
+        let ids = vec![
+            crate::PointId::Num(42),
+            crate::PointId::Uuid("abc-123".to_string()),
+        ];
+
+        encode_get_points_proto(&mut buf, "my_collection", &ids, true)
+            .expect("get request should encode");
+
+        assert_eq!(buf[0], 0x0A); // collection name tag
+        assert!(buf.len() > 20);
+    }
+
+    #[test]
+    fn test_encode_point_selector_requests_reject_empty_or_blank_ids() {
+        let mut buf = BytesMut::with_capacity(1024);
+        let blank_id = vec![crate::PointId::Uuid(" ".to_string())];
+        let good_id = vec![crate::PointId::Num(1)];
+        let mut payload = crate::point::Payload::new();
+        payload.insert(
+            "name".to_string(),
+            crate::point::PayloadValue::String("x".to_string()),
+        );
+
+        assert_encode_error(
+            encode_get_points_proto(&mut buf, "products", &[], false),
+            "point id list",
+        );
+        assert_encode_error(
+            encode_get_points_proto(&mut buf, "products", &blank_id, false),
+            "get",
+        );
+        assert_encode_error(
+            encode_delete_points_mixed_proto(&mut buf, "products", &[]),
+            "point id list",
+        );
+        assert_encode_error(
+            encode_delete_points_mixed_proto(&mut buf, "products", &blank_id),
+            "delete",
+        );
+        assert_encode_error(
+            encode_set_payload_proto(&mut buf, "products", &[], &payload, true),
+            "point id list",
+        );
+        assert_encode_error(
+            encode_set_payload_proto(
+                &mut buf,
+                "products",
+                &good_id,
+                &crate::point::Payload::new(),
+                true,
+            ),
+            "payload update",
+        );
+        assert_encode_error(
+            encode_scroll_points_proto(&mut buf, "products", 0, None, false),
+            "scroll limit",
+        );
+        assert_encode_error(
+            encode_scroll_points_proto(&mut buf, "products", 10, Some(&blank_id[0]), false),
+            "scroll offset",
+        );
+    }
+
+    #[test]
+    fn test_encode_scroll_points() {
+        let mut buf = BytesMut::with_capacity(1024);
+
+        encode_scroll_points_proto(&mut buf, "my_collection", 100, None, false)
+            .expect("scroll request should encode");
+
+        assert_eq!(buf[0], 0x0A);
+        assert!(buf.len() > 10);
+    }
+
+    #[test]
+    fn test_encode_filtered_scroll_points() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let mut buf = BytesMut::with_capacity(1024);
+        let must = vec![Condition {
+            left: Expr::Named("tenant_id".to_string()),
+            op: Operator::Eq,
+            value: Value::String("tenant-1".to_string()),
+            is_array_unnest: false,
+        }];
+
+        encode_scroll_points_with_filter_grouped_cages_proto(
+            &mut buf,
+            "my_collection",
+            100,
+            None,
+            false,
+            &must,
+            &[],
+        )
+        .expect("filtered scroll should encode");
+
+        assert_eq!(buf[0], SCROLL_COLLECTION);
+        assert!(
+            buf.contains(&SCROLL_FILTER),
+            "filtered scroll should include filter field"
+        );
+    }
+
+    #[test]
+    fn test_encode_delete_points_uuid() {
+        let mut buf = BytesMut::with_capacity(1024);
+        let ids = vec![
+            crate::PointId::Uuid("test-uuid-1".to_string()),
+            crate::PointId::Num(99),
+        ];
+
+        encode_delete_points_mixed_proto(&mut buf, "products", &ids)
+            .expect("delete request should encode");
+
+        assert_eq!(buf[0], 0x0A); // collection name
+        assert!(buf.len() > 20);
+    }
+
+    #[test]
+    fn test_encode_set_payload() {
+        let mut buf = BytesMut::with_capacity(1024);
+        let ids = vec![crate::PointId::Num(1)];
+        let mut payload = crate::point::Payload::new();
+        payload.insert(
+            "name".to_string(),
+            crate::point::PayloadValue::String("updated".to_string()),
+        );
+
+        encode_set_payload_proto(&mut buf, "my_col", &ids, &payload, true)
+            .expect("set payload request should encode");
+
+        assert_eq!(buf[0], 0x0A);
+        assert!(buf.len() > 15);
+    }
+
+    #[test]
+    fn test_encode_search_with_filter_rejects_unsupported_operator() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let mut buf = BytesMut::with_capacity(512);
+        let vector = vec![0.1f32, 0.2];
+        let conditions = vec![Condition {
+            left: Expr::Named("status".to_string()),
+            op: Operator::NotILike,
+            value: Value::String("%inactive%".to_string()),
+            is_array_unnest: false,
+        }];
+
+        let err = encode_search_with_filter_proto(
+            &mut buf,
+            SearchRequest {
+                collection: "products",
+                vector: &vector,
+                limit: 5,
+                score_threshold: None,
+                vector_name: None,
+                with_vectors: false,
+            },
+            &conditions,
+            false,
+        )
+        .expect_err("unsupported operator must return an explicit error");
+
+        match err {
+            QdrantError::Encode(message) => {
+                assert!(message.contains("Unsupported Qdrant filter condition"));
+            }
+            other => panic!("expected encode error, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_encode_search_with_filter_supports_is_null() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        for value in [Value::Null, Value::NullUuid] {
+            let mut buf = BytesMut::with_capacity(512);
+            let vector = vec![0.1f32, 0.2];
+            let conditions = vec![Condition {
+                left: Expr::Named("tenant_id".to_string()),
+                op: Operator::IsNull,
+                value,
+                is_array_unnest: false,
+            }];
+
+            encode_search_with_filter_proto(
