@@ -670,3 +670,115 @@ mod tests {
         assert_eq!(
             stmts[4],
             "ALTER TABLE events ADD CONSTRAINT pattern_check CHECK (kind ~ '^[a-z'']+$')"
+        );
+    }
+
+    #[test]
+    fn test_alter_table_constraint_fragments_are_sanitized() {
+        use crate::migrate::alter::TableConstraint;
+
+        let alter = AlterTable::new("orders")
+            .add_constraint(
+                "pk_bad",
+                TableConstraint::PrimaryKey(vec!["id); DROP TABLE orders; --".to_string()]),
+            )
+            .add_constraint(
+                "uq_bad",
+                TableConstraint::Unique(vec!["email); DROP TABLE orders; --".to_string()]),
+            )
+            .add_constraint(
+                "fk_bad",
+                TableConstraint::ForeignKey {
+                    columns: vec!["user_id); DROP TABLE orders; --".to_string()],
+                    ref_table: "users; DROP TABLE orders; --".to_string(),
+                    ref_columns: vec!["id); DROP TABLE orders; --".to_string()],
+                },
+            )
+            .add_constraint(
+                "exclude_valid",
+                TableConstraint::Exclude {
+                    method: "gist".to_string(),
+                    elements: vec![
+                        "room_id WITH =".to_string(),
+                        "tsrange(start_at, end_at) WITH &&".to_string(),
+                    ],
+                },
+            )
+            .add_constraint(
+                "exclude_bad_method",
+                TableConstraint::Exclude {
+                    method: "gist; DROP TABLE orders; --".to_string(),
+                    elements: vec!["room_id WITH =; DROP TABLE orders; --".to_string()],
+                },
+            )
+            .add_constraint(
+                "exclude_bad_element",
+                TableConstraint::Exclude {
+                    method: "gist".to_string(),
+                    elements: vec!["room_id WITH =\0".to_string()],
+                },
+            );
+
+        let stmts = alter_table_sql(&alter);
+        assert_eq!(
+            stmts[0],
+            "ALTER TABLE orders ADD CONSTRAINT pk_bad PRIMARY KEY (\"id); DROP TABLE orders; --\")"
+        );
+        assert_eq!(
+            stmts[1],
+            "ALTER TABLE orders ADD CONSTRAINT uq_bad UNIQUE (\"email); DROP TABLE orders; --\")"
+        );
+        assert_eq!(
+            stmts[2],
+            "ALTER TABLE orders ADD CONSTRAINT fk_bad FOREIGN KEY (\"user_id); DROP TABLE orders; --\") REFERENCES \"users; DROP TABLE orders; --\"(\"id); DROP TABLE orders; --\")"
+        );
+        assert_eq!(
+            stmts[3],
+            "ALTER TABLE orders ADD CONSTRAINT exclude_valid EXCLUDE USING gist (room_id WITH =, tsrange(start_at, end_at) WITH &&)"
+        );
+        assert_eq!(stmts[4], "/* ERROR: Invalid exclude method */");
+        assert_eq!(stmts[5], "/* ERROR: Invalid exclude element */");
+    }
+
+    #[test]
+    fn test_rls_setup_sql() {
+        let policy = RlsPolicy::create("orders_tenant", "orders")
+            .for_all()
+            .using(tenant_check("tenant_id", "app.current_tenant_id", "uuid"))
+            .with_check(tenant_check("tenant_id", "app.current_tenant_id", "uuid"));
+
+        let stmts = rls_setup_sql("orders", &policy);
+        assert_eq!(stmts.len(), 3);
+        assert!(stmts[0].contains("ENABLE ROW LEVEL SECURITY"));
+        assert!(stmts[1].contains("FORCE ROW LEVEL SECURITY"));
+        assert!(stmts[2].contains("CREATE POLICY"));
+    }
+
+    #[test]
+    fn test_policy_target_variants() {
+        for (target, expected) in [
+            (PolicyTarget::All, "FOR ALL"),
+            (PolicyTarget::Select, "FOR SELECT"),
+            (PolicyTarget::Insert, "FOR INSERT"),
+            (PolicyTarget::Update, "FOR UPDATE"),
+            (PolicyTarget::Delete, "FOR DELETE"),
+        ] {
+            let policy = RlsPolicy::create("test", "t").using(tenant_check("id", "app.id", "uuid"));
+            // Apply target
+            let policy = match target {
+                PolicyTarget::All => policy.for_all(),
+                PolicyTarget::Select => policy.for_select(),
+                PolicyTarget::Insert => policy.for_insert(),
+                PolicyTarget::Update => policy.for_update(),
+                PolicyTarget::Delete => policy.for_delete(),
+            };
+            let sql = create_policy_sql(&policy);
+            assert!(
+                sql.contains(expected),
+                "Expected '{}' in '{}'",
+                expected,
+                sql
+            );
+        }
+    }
+}
