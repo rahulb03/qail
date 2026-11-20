@@ -1147,3 +1147,167 @@ mod tests {
         let mut buf: &[u8] = &data;
 
         let err = decode_varint(&mut buf).unwrap_err();
+        assert!(err.to_string().contains("Varint too long"));
+    }
+
+    #[test]
+    fn test_decode_tag() {
+        let mut buf: &[u8] = &[0x0A];
+        let (field, wire) = decode_tag(&mut buf).unwrap();
+        assert_eq!(field, 1);
+        assert_eq!(wire, WIRE_LEN);
+
+        let mut buf: &[u8] = &[0x1D];
+        let (field, wire) = decode_tag(&mut buf).unwrap();
+        assert_eq!(field, 3);
+        assert_eq!(wire, WIRE_FIXED32);
+    }
+
+    #[test]
+    fn test_decode_tag_rejects_zero_field_number() {
+        let mut buf: &[u8] = &[0x00];
+
+        let err = decode_tag(&mut buf).unwrap_err();
+        assert!(err.to_string().contains("Invalid protobuf field number"));
+    }
+
+    #[test]
+    fn test_decode_tag_rejects_oversized_field_number() {
+        let mut value = ((MAX_PROTO_FIELD_NUMBER + 1) << 3) | u64::from(WIRE_LEN);
+        let mut encoded = Vec::new();
+        while value >= 0x80 {
+            encoded.push(((value as u8) & 0x7F) | 0x80);
+            value >>= 7;
+        }
+        encoded.push(value as u8);
+
+        let mut buf: &[u8] = &encoded;
+        let err = decode_tag(&mut buf).unwrap_err();
+        assert!(err.to_string().contains("Invalid protobuf field number"));
+    }
+
+    #[test]
+    fn test_decode_point_id_num() {
+        let data = &[0x08, 0x2A];
+        let id = decode_point_id(data).unwrap();
+        assert_eq!(id, PointId::Num(42));
+    }
+
+    #[test]
+    fn test_decode_point_id_explicit_zero() {
+        let data = &[0x08, 0x00];
+        let id = decode_point_id(data).unwrap();
+        assert_eq!(id, PointId::Num(0));
+    }
+
+    #[test]
+    fn test_decode_point_id_rejects_empty_message() {
+        let err = decode_point_id(&[]).unwrap_err();
+        assert!(err.to_string().contains("Missing point id"));
+    }
+
+    #[test]
+    fn test_decode_point_id_uuid() {
+        let data = &[0x12, 0x03, b'a', b'b', b'c'];
+        let id = decode_point_id(data).unwrap();
+        assert_eq!(id, PointId::Uuid("abc".to_string()));
+    }
+
+    #[test]
+    fn test_decode_point_id_rejects_duplicate_fields() {
+        let duplicate_num = &[0x08, 0x01, 0x08, 0x02];
+        let err = decode_point_id(duplicate_num).unwrap_err();
+        assert!(err.to_string().contains("Duplicate point id"));
+
+        let conflicting_oneof = &[0x08, 0x01, 0x12, 0x03, b'a', b'b', b'c'];
+        let err = decode_point_id(conflicting_oneof).unwrap_err();
+        assert!(err.to_string().contains("Duplicate point id"));
+    }
+
+    #[test]
+    fn test_decode_point_id_rejects_empty_uuid() {
+        let empty = &[0x12, 0x00];
+        let err = decode_point_id(empty).unwrap_err();
+        assert!(err.to_string().contains("Point UUID"));
+
+        let blank = &[0x12, 0x01, b' '];
+        let err = decode_point_id(blank).unwrap_err();
+        assert!(err.to_string().contains("Point UUID"));
+    }
+
+    #[test]
+    fn test_decode_scored_point() {
+        let score_bytes = 0.5f32.to_le_bytes();
+        let data = &[
+            0x0A,
+            0x02,
+            0x08,
+            0x01, // id = PointId { num = 1 }
+            0x1D,
+            score_bytes[0],
+            score_bytes[1],
+            score_bytes[2],
+            score_bytes[3],
+        ];
+
+        let point = decode_scored_point(data).unwrap();
+        assert_eq!(point.id, PointId::Num(1));
+        assert!((point.score - 0.5).abs() < 0.0001);
+    }
+
+    fn push_len_field(out: &mut Vec<u8>, tag: u8, body: &[u8]) {
+        assert!(body.len() < 128, "test helper only handles short bodies");
+        out.push(tag);
+        out.push(body.len() as u8);
+        out.extend_from_slice(body);
+    }
+
+    fn packed_f32(values: &[f32]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn current_dense_vectors_output(values: &[f32]) -> Vec<u8> {
+        let floats = packed_f32(values);
+
+        let mut dense = Vec::new();
+        push_len_field(&mut dense, 0x0A, &floats);
+
+        let mut vector_output = Vec::new();
+        vector_output.extend_from_slice(&[0xAA, 0x06]);
+        vector_output.push(dense.len() as u8);
+        vector_output.extend_from_slice(&dense);
+
+        let mut vectors_output = Vec::new();
+        push_len_field(&mut vectors_output, 0x0A, &vector_output);
+        vectors_output
+    }
+
+    fn deprecated_dense_vectors_output(values: &[f32]) -> Vec<u8> {
+        let floats = packed_f32(values);
+
+        let mut vector_output = Vec::new();
+        push_len_field(&mut vector_output, 0x0A, &floats);
+
+        let mut vectors_output = Vec::new();
+        push_len_field(&mut vectors_output, 0x0A, &vector_output);
+        vectors_output
+    }
+
+    fn current_dense_vectors_output_unpacked(values: &[f32]) -> Vec<u8> {
+        let mut dense = Vec::new();
+        for value in values {
+            dense.push(0x0D);
+            dense.extend_from_slice(&value.to_le_bytes());
+        }
+
+        let mut vector_output = Vec::new();
+        vector_output.extend_from_slice(&[0xAA, 0x06]);
+        vector_output.push(dense.len() as u8);
+        vector_output.extend_from_slice(&dense);
+
+        let mut vectors_output = Vec::new();
+        push_len_field(&mut vectors_output, 0x0A, &vector_output);

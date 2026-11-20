@@ -2166,3 +2166,201 @@ mod tests {
         use std::collections::{HashMap, VecDeque};
         use std::num::NonZeroUsize;
         use tokio::net::UnixStream;
+
+        let (unix_stream, _peer) = UnixStream::pair().expect("unix stream pair");
+        let mut conn = PgConnection {
+            stream: PgStream::Unix(unix_stream),
+            buffer: BytesMut::with_capacity(1024),
+            write_buf: BytesMut::with_capacity(1024),
+            sql_buf: BytesMut::with_capacity(256),
+            params_buf: Vec::new(),
+            prepared_statements: HashMap::new(),
+            stmt_cache: StatementCache::new(NonZeroUsize::new(16).expect("non-zero")),
+            column_info_cache: HashMap::new(),
+            process_id: 0,
+            cancel_key_bytes: Vec::new(),
+            requested_protocol_minor: PgConnection::default_protocol_minor(),
+            negotiated_protocol_minor: PgConnection::default_protocol_minor(),
+            notifications: VecDeque::new(),
+            replication_stream_active: false,
+            replication_mode_enabled: false,
+            last_replication_wal_end: None,
+            io_desynced: false,
+            pending_statement_closes: Vec::new(),
+            draining_statement_closes: false,
+        };
+        conn.prepared_statements
+            .insert("s1".to_string(), "SELECT 1".to_string());
+        conn.stmt_cache.put(1, "s1".to_string());
+        conn
+    }
+
+    fn server_error(code: &str, message: &str) -> PgError {
+        PgError::QueryServer(super::super::PgServerError {
+            severity: "ERROR".to_string(),
+            code: code.to_string(),
+            message: message.to_string(),
+            detail: None,
+            hint: None,
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streaming_callback_error_marks_pipeline_connection_desynced() {
+        let mut conn = make_test_conn_with_prepared();
+
+        let err = return_callback_error_with_desync::<()>(
+            &mut conn,
+            PgError::Query("consumer stopped".to_string()),
+        )
+        .expect_err("callback error should be returned");
+
+        assert!(matches!(err, PgError::Query(msg) if msg == "consumer stopped"));
+        assert!(conn.is_io_desynced());
+    }
+
+    #[cfg(unix)]
+    fn insert_cached_stmt(conn: &mut PgConnection, sql_hash: u64) -> String {
+        let stmt_name = super::super::prepared::stmt_name_from_hash(sql_hash);
+        conn.stmt_cache.put(sql_hash, stmt_name.clone());
+        conn.prepared_statements
+            .insert(stmt_name.clone(), format!("SELECT {sql_hash}"));
+        stmt_name
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_query_server_error_clears_prepared_state_on_retryable_error() {
+        let mut conn = make_test_conn_with_prepared();
+        let mut slot = None;
+        let err = server_error("26000", "prepared statement \"s1\" does not exist");
+        capture_query_server_error(&mut conn, &mut slot, err);
+
+        assert!(slot.is_some());
+        assert!(conn.prepared_statements.is_empty());
+        assert_eq!(conn.stmt_cache.len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_query_server_error_preserves_prepared_state_on_non_retryable_error() {
+        let mut conn = make_test_conn_with_prepared();
+        let mut slot = None;
+        let err = server_error("23505", "duplicate key value violates unique constraint");
+        capture_query_server_error(&mut conn, &mut slot, err);
+
+        assert!(slot.is_some());
+        assert_eq!(conn.prepared_statements.len(), 1);
+        assert_eq!(conn.stmt_cache.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_query_server_error_does_not_override_existing_error() {
+        let mut conn = make_test_conn_with_prepared();
+        let mut slot = Some(server_error("23505", "duplicate key"));
+        let retryable = server_error("26000", "prepared statement \"s1\" does not exist");
+        capture_query_server_error(&mut conn, &mut slot, retryable);
+
+        assert_eq!(conn.prepared_statements.len(), 1);
+        assert_eq!(conn.stmt_cache.len(), 1);
+        assert_eq!(
+            slot.and_then(|e| e.sqlstate().map(str::to_string))
+                .as_deref(),
+            Some("23505")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipeline_ast_cached_rolls_back_new_state_on_encode_error() {
+        let mut conn = make_test_conn_with_prepared();
+        let baseline = conn.prepared_statements.len();
+        let baseline_stmt_cache = conn.stmt_cache.len();
+
+        let cmds = vec![
+            Qail::get("harbors").columns(["id", "name"]).limit(1),
+            Qail::get("bad\0table").columns(["id"]).limit(1),
+        ];
+
+        let err = conn
+            .pipeline_execute_count_ast_cached(&cmds)
+            .await
+            .expect_err("expected encode error for NUL byte in table name");
+
+        assert!(matches!(err, PgError::Encode(_)));
+        assert_eq!(conn.prepared_statements.len(), baseline);
+        assert_eq!(conn.stmt_cache.len(), baseline_stmt_cache);
+        assert!(conn.prepared_statements.contains_key("s1"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rollback_new_cached_statements_preserves_server_parsed_prefix() {
+        let mut conn = make_test_conn_with_prepared();
+        let parsed_1 = insert_cached_stmt(&mut conn, 10);
+        let parsed_2 = insert_cached_stmt(&mut conn, 11);
+        let unparsed = insert_cached_stmt(&mut conn, 12);
+
+        rollback_new_cached_statements_from(&mut conn, &[10, 11, 12], 2);
+
+        assert!(conn.prepared_statements.contains_key(&parsed_1));
+        assert!(conn.prepared_statements.contains_key(&parsed_2));
+        assert!(!conn.prepared_statements.contains_key(&unparsed));
+        assert!(conn.stmt_cache.contains(&10));
+        assert!(conn.stmt_cache.contains(&11));
+        assert!(!conn.stmt_cache.contains(&12));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rollback_new_cached_statements_removes_prepared_entry_after_lru_drop() {
+        let mut conn = make_test_conn_with_prepared();
+        let stmt_name = insert_cached_stmt(&mut conn, 99);
+        conn.stmt_cache.remove(&99);
+
+        rollback_new_cached_statements(&mut conn, &[99]);
+
+        assert!(!conn.prepared_statements.contains_key(&stmt_name));
+        assert!(!conn.stmt_cache.contains(&99));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cached_pipeline_capacity_enforcement_queues_closes_after_registration() {
+        use crate::driver::connection::StatementCache;
+        use std::num::NonZeroUsize;
+
+        let mut conn = make_test_conn_with_prepared();
+        conn.prepared_statements.clear();
+        conn.stmt_cache = StatementCache::new(
+            NonZeroUsize::new(PgConnection::MAX_PREPARED_PER_CONN).expect("non-zero"),
+        );
+
+        for hash in 0..(PgConnection::MAX_PREPARED_PER_CONN as u64 + 3) {
+            insert_cached_stmt(&mut conn, hash);
+        }
+        assert!(conn.pending_statement_closes.is_empty());
+
+        enforce_prepared_statement_cache_limit(&mut conn);
+
+        assert_eq!(
+            conn.prepared_statements.len(),
+            PgConnection::MAX_PREPARED_PER_CONN
+        );
+        assert_eq!(conn.pending_statement_closes.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipeline_simple_ast_empty_batch_returns_zero_without_io() {
+        let mut conn = make_test_conn_with_prepared();
+        let res = conn
+            .pipeline_execute_count_simple_ast(&[])
+            .await
+            .expect("empty batch should be a fast no-op");
+        assert_eq!(res, 0);
+        assert!(!conn.is_io_desynced());
+    }
+}

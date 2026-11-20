@@ -848,3 +848,125 @@ impl PgPool {
                     while let Some(joined) = tasks.join_next().await {
                         match joined {
                             Ok(Ok(count)) => {
+                                total += count;
+                            }
+                            Ok(Err(err)) => return Err(err),
+                            Err(err) => {
+                                return Err(PgError::Connection(format!(
+                                    "auto pool worker join failed: {err}"
+                                )));
+                            }
+                        }
+                    }
+                    total
+                }
+            }
+        };
+
+        Ok((completed, plan))
+    }
+
+    /// Execute commands with runtime auto strategy.
+    #[inline]
+    pub async fn execute_count_auto(&self, cmds: &[qail_core::ast::Qail]) -> PgResult<usize> {
+        let (completed, _plan) = self.execute_count_auto_with_plan(cmds).await?;
+        Ok(completed)
+    }
+
+    /// Get comprehensive pool statistics.
+    pub async fn stats(&self) -> PoolStats {
+        let idle = self.inner.connections.lock().await.len();
+        let active = self.inner.active_count.load(Ordering::Relaxed);
+        let used_slots = self
+            .inner
+            .config
+            .max_connections
+            .saturating_sub(self.inner.available_slots());
+        PoolStats {
+            active,
+            idle,
+            pending: used_slots.saturating_sub(active),
+            max_size: self.inner.config.max_connections,
+            total_created: self.inner.total_created.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Check if the pool is closed.
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Relaxed)
+    }
+
+    /// Close the pool gracefully.
+    ///
+    /// Rejects new acquires immediately, then waits up to `acquire_timeout`
+    /// for in-flight connections to be released before dropping idle
+    /// connections. Connections released after closure are destroyed by
+    /// `return_connection` and not returned to the idle queue.
+    pub async fn close(&self) {
+        self.close_graceful(self.inner.config.acquire_timeout).await;
+    }
+
+    /// Close the pool gracefully with an explicit drain timeout.
+    pub async fn close_graceful(&self, drain_timeout: Duration) {
+        self.inner.closed.store(true, Ordering::Relaxed);
+        // Wake blocked acquires immediately so shutdown doesn't wait on acquire_timeout.
+        self.inner.semaphore.close();
+        for reserve in &self.inner.nested_semaphores {
+            reserve.close();
+        }
+
+        let deadline = Instant::now() + drain_timeout;
+        loop {
+            let active = self.inner.active_count.load(Ordering::Relaxed);
+            if active == 0 {
+                break;
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    active_connections = active,
+                    timeout_ms = drain_timeout.as_millis() as u64,
+                    "pool_close_drain_timeout: forcing idle cleanup while active connections remain"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let mut connections = self.inner.connections.lock().await;
+        let dropped_idle = connections.len();
+        connections.clear();
+        tracing::info!(
+            dropped_idle_connections = dropped_idle,
+            active_connections = self.inner.active_count.load(Ordering::Relaxed),
+            "pool_closed"
+        );
+    }
+
+    /// Create a new connection using the pool configuration.
+    async fn create_connection(config: &PoolConfig) -> PgResult<PgConnection> {
+        if !config.auth_settings.has_any_password_method()
+            && config.mtls.is_none()
+            && config.password.is_some()
+        {
+            return Err(PgError::Auth(
+                "Invalid PoolConfig: all password auth methods are disabled".to_string(),
+            ));
+        }
+
+        let options = ConnectOptions {
+            tls_mode: config.tls_mode,
+            gss_enc_mode: config.gss_enc_mode,
+            tls_ca_cert_pem: config.tls_ca_cert_pem.clone(),
+            mtls: config.mtls.clone(),
+            gss_token_provider: config.gss_token_provider.clone(),
+            auth: config.auth_settings,
+            io_uring: config.io_uring,
+            startup_params: Vec::new(),
+        };
+
+        if let Some(remaining) = gss_circuit_remaining_open(config) {
+            metrics::counter!("qail_pg_gss_circuit_open_total").increment(1);
+            tracing::warn!(
+                host = %config.host,
+                port = config.port,
+                user = %config.user,

@@ -1107,3 +1107,127 @@ async fn prepared_handle_identity_live_eviction_and_transaction_boundaries() -> 
     assert_eq!(
         text_cells(&driver.fetch_all_prepared_ast(&prepared).await?),
         expected
+    );
+    println!("server error stayed aborted until rollback; TEMP update rolled back");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires QAIL_TEST_DB_URL"]
+async fn stmt_identity_live_pipeline_cached_forged_collision() -> PgResult<()> {
+    let mut driver = PgDriver::connect_url(&database_url()).await?;
+    let table = temp_table(&mut driver.connection).await?;
+    let owner = owner_cmd(&table);
+    driver.fetch_all_cached(&owner).await?;
+
+    // INSERT with one parameter, the same parameter shape as the owner SELECT.
+    let inserts: Vec<Qail> = (10..18)
+        .map(|id| Qail::add(&table).columns(["id"]).values([Value::Int(id)]))
+        .collect();
+    let owner_name = driver
+        .connection
+        .stmt_cache
+        .peek(&cmd_hash(&owner))
+        .expect("owner cached")
+        .to_string();
+    driver
+        .connection
+        .stmt_cache
+        .put(cmd_hash(&inserts[0]), owner_name);
+
+    let completed = driver
+        .connection
+        .pipeline_execute_count_ast_cached(&inserts)
+        .await?;
+    let inserted = driver
+        .connection
+        .simple_query(&format!("SELECT id FROM {table} WHERE id >= 10"))
+        .await?
+        .len();
+    println!("pipeline cached: completed={completed} inserted={inserted}");
+    assert_eq!(completed, inserts.len());
+    assert_eq!(inserted, inserts.len());
+    Ok(())
+}
+
+async fn live_pool() -> PgResult<PgPool> {
+    PgPool::connect(
+        PoolConfig::from_url(&database_url())?
+            .min_connections(0)
+            .max_connections(1),
+    )
+    .await
+}
+
+const RLS_SQL: &str = "BEGIN; SELECT set_config('app.qail_stmt_identity', 'on', true)";
+
+#[tokio::test]
+#[ignore = "Requires QAIL_TEST_DB_URL"]
+async fn stmt_identity_live_pool_forged_collision() -> PgResult<()> {
+    let pool = live_pool().await?;
+    let mut conn = pool.acquire_raw().await?;
+    let table = temp_table(conn.get_mut()?).await?;
+    let (owner, victim) = (owner_cmd(&table), victim_cmd(&table));
+
+    assert_eq!(
+        text_cells(&conn.fetch_all_cached(&owner).await?),
+        owner_rows()
+    );
+    forge_cache_collision(conn.get_mut()?, &owner, &victim);
+
+    let rows = text_cells(&conn.fetch_all_cached(&victim).await?);
+    println!("pool fetch_all_cached victim: {rows:?}");
+    assert_eq!(rows, victim_rows());
+    assert_eq!(
+        text_cells(&conn.fetch_all_cached(&owner).await?),
+        owner_rows()
+    );
+    conn.release_checked().await?;
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires QAIL_TEST_DB_URL"]
+async fn stmt_identity_live_pool_rls_forged_collision() -> PgResult<()> {
+    let pool = live_pool().await?;
+    let mut conn = pool.acquire_raw().await?;
+    let table = temp_table(conn.get_mut()?).await?;
+    let (owner, victim) = (owner_cmd(&table), victim_cmd(&table));
+
+    assert_eq!(
+        text_cells(&conn.fetch_all_cached(&owner).await?),
+        owner_rows()
+    );
+    forge_cache_collision(conn.get_mut()?, &owner, &victim);
+
+    let rows = text_cells(&conn.fetch_all_with_rls(&victim, RLS_SQL).await?);
+    println!("pool fetch_all_with_rls victim: {rows:?}");
+    assert_eq!(rows, victim_rows());
+    conn.release_checked().await?;
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires QAIL_TEST_DB_URL"]
+async fn stmt_identity_live_pool_rls_server_name_taken() -> PgResult<()> {
+    let pool = live_pool().await?;
+    let mut conn = pool.acquire_raw().await?;
+    let table = temp_table(conn.get_mut()?).await?;
+    let (owner, victim) = (owner_cmd(&table), victim_cmd(&table));
+
+    // 42P05 lands inside the BEGIN the RLS pipeline opened.
+    let name = ast_stmt_name(cmd_hash(&victim));
+    parse_on_server(conn.get_mut()?, &name, &encoded_sql(&owner)).await;
+    let rows = text_cells(&conn.fetch_all_with_rls(&victim, RLS_SQL).await?);
+    println!("pool fetch_all_with_rls with {name} taken on server: {rows:?}");
+    assert_eq!(rows, victim_rows());
+    assert_eq!(
+        text_cells(&conn.fetch_all_with_rls(&victim, RLS_SQL).await?),
+        victim_rows()
+    );
+    conn.release_checked().await?;
+    pool.close().await;
+    Ok(())
+}
