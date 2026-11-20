@@ -3589,3 +3589,330 @@ mod tests {
         let cages = vec![
             Cage {
                 kind: CageKind::Filter,
+                conditions: vec![cond("city", "London"), cond("city", "Paris")],
+                logical_op: LogicalOp::Or,
+            },
+            Cage {
+                kind: CageKind::Filter,
+                conditions: vec![cond("country", "UK"), cond("country", "FR")],
+                logical_op: LogicalOp::Or,
+            },
+        ];
+
+        let err = enforce_qdrant_upsert_payload_filters(&payload, &cages, "embeddings", "outgoing")
+            .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn qdrant_payload_filter_rejects_mismatch() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "region".to_string(),
+            qail_qdrant::PayloadValue::String("east".to_string()),
+        );
+        let cages = vec![Cage {
+            kind: CageKind::Filter,
+            conditions: vec![cond("region", "west")],
+            logical_op: LogicalOp::And,
+        }];
+
+        let err = enforce_qdrant_upsert_payload_filters(&payload, &cages, "embeddings", "existing")
+            .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn qdrant_payload_filter_fails_closed_on_unsupported_operator() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "region".to_string(),
+            qail_qdrant::PayloadValue::String("west".to_string()),
+        );
+        let cages = vec![Cage {
+            kind: CageKind::Filter,
+            conditions: vec![Condition {
+                left: Expr::Named("region".to_string()),
+                op: Operator::Ne,
+                value: Value::String("east".to_string()),
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::And,
+        }];
+
+        let err = qdrant_payload_matches_filter_cages(&payload, &cages).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn upsert_extraction_and_filter_enforcement_use_outgoing_payload() {
+        let cmd = Qail::upsert("embeddings")
+            .set_value("id", 7)
+            .set_value("vector", Value::Vector(vec![0.1, 0.2]))
+            .set_value("region", "west")
+            .filter("region", Operator::Eq, "west");
+        let point = extract_upsert_point(&cmd).unwrap();
+        let cages = qdrant_upsert_filter_cages(&cmd);
+
+        enforce_qdrant_upsert_payload_filters(&point.payload, &cages, "embeddings", "outgoing")
+            .unwrap();
+
+        let mismatched_cmd = Qail::upsert("embeddings")
+            .set_value("id", 7)
+            .set_value("vector", Value::Vector(vec![0.1, 0.2]))
+            .set_value("region", "east")
+            .filter("region", Operator::Eq, "west");
+        let mismatched_point = extract_upsert_point(&mismatched_cmd).unwrap();
+        let mismatched_cages = qdrant_upsert_filter_cages(&mismatched_cmd);
+
+        let err = enforce_qdrant_upsert_payload_filters(
+            &mismatched_point.payload,
+            &mismatched_cages,
+            "embeddings",
+            "outgoing",
+        )
+        .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn qdrant_upsert_create_rejects_outgoing_payload_that_violates_request_filter() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "region".to_string(),
+            qail_qdrant::PayloadValue::String("east".to_string()),
+        );
+        let point = qail_qdrant::Point {
+            id: qail_qdrant::PointId::Num(7),
+            vector: vec![0.1, 0.2],
+            payload,
+        };
+        let upsert_filters = vec![Cage {
+            kind: CageKind::Filter,
+            conditions: vec![cond("region", "west")],
+            logical_op: LogicalOp::And,
+        }];
+
+        let err = enforce_qdrant_upsert_outgoing_filters(
+            &point,
+            &upsert_filters,
+            &[],
+            &[],
+            "embeddings",
+            true,
+        )
+        .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn qdrant_upsert_create_rejects_outgoing_id_that_violates_request_filter() {
+        let point = qail_qdrant::Point::new_num(8, vec![0.1, 0.2]);
+        let upsert_filters = vec![Cage {
+            kind: CageKind::Filter,
+            conditions: vec![value_cond("id", Value::Int(7))],
+            logical_op: LogicalOp::And,
+        }];
+
+        let err = enforce_qdrant_upsert_outgoing_filters(
+            &point,
+            &upsert_filters,
+            &[],
+            &[],
+            "embeddings",
+            true,
+        )
+        .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn qdrant_upsert_id_filter_honors_tenant_original_point_id() {
+        let mut point = qail_qdrant::Point::new_num(7, vec![0.1, 0.2]);
+        prepare_tenant_scoped_qdrant_upsert_point(&mut point, "tenant-a", "tenant_id");
+        let upsert_filters = vec![Cage {
+            kind: CageKind::Filter,
+            conditions: vec![value_cond("id", Value::Int(7))],
+            logical_op: LogicalOp::And,
+        }];
+
+        enforce_qdrant_upsert_outgoing_filters(
+            &point,
+            &upsert_filters,
+            &[],
+            &[],
+            "embeddings",
+            true,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn qdrant_upsert_create_rejects_outgoing_vector_that_violates_policy_filter() {
+        let point = qail_qdrant::Point::new_num(7, vec![0.9, 0.8]);
+        let create_policy_filters = vec![Cage {
+            kind: CageKind::Filter,
+            conditions: vec![value_cond("vector", Value::Vector(vec![0.1, 0.2]))],
+            logical_op: LogicalOp::And,
+        }];
+
+        let err = enforce_qdrant_upsert_outgoing_filters(
+            &point,
+            &[],
+            &create_policy_filters,
+            &[],
+            "embeddings",
+            true,
+        )
+        .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn qdrant_upsert_update_rejects_outgoing_payload_that_violates_update_policy() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "operator_id".to_string(),
+            qail_qdrant::PayloadValue::String("operator-2".to_string()),
+        );
+        let point = qail_qdrant::Point {
+            id: qail_qdrant::PointId::Num(7),
+            vector: vec![0.1, 0.2],
+            payload,
+        };
+        let update_policy_filters = vec![Cage {
+            kind: CageKind::Filter,
+            conditions: vec![cond("operator_id", "operator-1")],
+            logical_op: LogicalOp::And,
+        }];
+
+        let err = enforce_qdrant_upsert_outgoing_filters(
+            &point,
+            &[],
+            &[],
+            &update_policy_filters,
+            "embeddings",
+            false,
+        )
+        .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn qdrant_request_filter_cages_exclude_policy_injected_update_filters() {
+        let user_filter = Cage {
+            kind: CageKind::Filter,
+            conditions: vec![cond("region", "west")],
+            logical_op: LogicalOp::And,
+        };
+        let update_policy_filter = Cage {
+            kind: CageKind::Filter,
+            conditions: vec![cond("operator_id", "operator-1")],
+            logical_op: LogicalOp::Or,
+        };
+        let all_filters = vec![user_filter.clone(), update_policy_filter.clone()];
+
+        let request_filters = qdrant_request_filter_cages(&all_filters, &[update_policy_filter]);
+
+        assert_eq!(request_filters, vec![user_filter]);
+    }
+
+    #[test]
+    fn qdrant_request_filter_cages_preserve_user_duplicate_of_policy_filter() {
+        let user_filter = Cage {
+            kind: CageKind::Filter,
+            conditions: vec![cond("operator_id", "operator-1")],
+            logical_op: LogicalOp::And,
+        };
+        let update_policy_filter = user_filter.clone();
+        let all_filters = vec![user_filter.clone(), update_policy_filter.clone()];
+
+        let request_filters = qdrant_request_filter_cages(&all_filters, &[update_policy_filter]);
+
+        assert_eq!(
+            request_filters,
+            vec![user_filter],
+            "subtract only the policy-injected copy, not every equal user filter"
+        );
+    }
+
+    #[test]
+    fn existing_qdrant_point_tenant_boundary_allows_owned_point() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "tenant_id".to_string(),
+            qail_qdrant::PayloadValue::String("tenant-a".to_string()),
+        );
+        let points = vec![qail_qdrant::ScoredPoint {
+            id: qail_qdrant::PointId::Num(7),
+            score: 0.0,
+            payload,
+            vector: None,
+        }];
+
+        verify_existing_qdrant_points_tenant_boundary(
+            &points,
+            "tenant-a",
+            "tenant_id",
+            "embeddings",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn existing_qdrant_point_tenant_boundary_rejects_foreign_point() {
+        let mut payload = qail_qdrant::Payload::new();
+        payload.insert(
+            "tenant_id".to_string(),
+            qail_qdrant::PayloadValue::String("tenant-b".to_string()),
+        );
+        let points = vec![qail_qdrant::ScoredPoint {
+            id: qail_qdrant::PointId::Num(7),
+            score: 0.0,
+            payload,
+            vector: None,
+        }];
+
+        let err = verify_existing_qdrant_points_tenant_boundary(
+            &points,
+            "tenant-a",
+            "tenant_id",
+            "embeddings",
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err.status_code(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(err.code, "TENANT_BOUNDARY_VIOLATION");
+    }
+
+    #[test]
+    fn existing_qdrant_point_tenant_boundary_rejects_missing_tenant() {
+        let points = vec![qail_qdrant::ScoredPoint {
+            id: qail_qdrant::PointId::Num(7),
+            score: 0.0,
+            payload: qail_qdrant::Payload::new(),
+            vector: None,
+        }];
+
+        let err = verify_existing_qdrant_points_tenant_boundary(
+            &points,
+            "tenant-a",
+            "tenant_id",
+            "embeddings",
+        )
+        .unwrap_err();
+
+        assert_eq!(err.code, "TENANT_BOUNDARY_VIOLATION");
+    }
+}

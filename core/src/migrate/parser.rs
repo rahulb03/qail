@@ -3048,3 +3048,613 @@ fn is_column_constraint_keyword(token: &str) -> bool {
         || token.starts_with("generated_virtual(")
         || token.starts_with("generated_identity(")
         || token.starts_with("generated_by_default_identity(")
+}
+
+/// Parse a QAIL check expression string into a CheckExpr.
+/// Supports:
+///   "col >= 0"           → GreaterOrEqual
+///   "col > 0"            → GreaterThan
+///   "col <= 100"         → LessOrEqual
+///   "col < 100"          → LessThan
+///   "col between 0 200"  → Between
+///   "col >= 0 and col <= 200" → And(GreaterOrEqual, LessOrEqual)
+pub fn parse_check_expr_fragment(s: &str) -> Option<CheckExpr> {
+    parse_check_expr_from_qail(s)
+}
+
+thread_local! {
+    static CHECK_PARSE_302: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with CHECK expressions read as qail 3.0.2 and earlier read them:
+/// leaf forms tried first, then a split on the first `and`, then on `or`.
+/// That reading is wrong (`a and b or c` became `a and (b or c)`, and a
+/// literal cast could swallow an arm), but migration receipts stored by those
+/// releases hold checksums of it. Only receipt checks use this, to recognise
+/// an unchanged file that was applied by them.
+pub fn with_qail_302_check_parse<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CHECK_PARSE_302.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(CHECK_PARSE_302.with(|flag| flag.replace(true)));
+    f()
+}
+
+fn check_parse_302() -> bool {
+    CHECK_PARSE_302.with(std::cell::Cell::get)
+}
+
+fn parse_check_expr_from_qail(s: &str) -> Option<CheckExpr> {
+    if check_parse_302() {
+        return parse_check_expr_from_qail_302(s);
+    }
+    let s = strip_wrapping_check_parens(s.trim()).trim();
+
+    // Boolean operators split before any leaf form is tried, loosest first
+    // (SQL: OR, then AND, then NOT). A leaf tried first can swallow the rest:
+    // `x <> 'a'::text or y IS NULL` read as a literal cast to a type named
+    // "text or y IS NULL", and the OR arm was gone from the built CHECK.
+    if let Some(or_pos) = find_top_level_operator(s, " or ") {
+        let left = parse_check_expr_from_qail(&s[..or_pos])?;
+        let right = parse_check_expr_from_qail(&s[or_pos + 4..])?;
+        return Some(CheckExpr::Or(Box::new(left), Box::new(right)));
+    }
+    if let Some(and_pos) = find_top_level_conjunction(s) {
+        let left = parse_check_expr_from_qail(&s[..and_pos])?;
+        let right = parse_check_expr_from_qail(&s[and_pos + 5..])?;
+        return Some(CheckExpr::And(Box::new(left), Box::new(right)));
+    }
+    if let Some(operand) = strip_not_prefix(s) {
+        let inner = parse_check_expr_from_qail(operand)?;
+        return Some(CheckExpr::Not(Box::new(inner)));
+    }
+    parse_check_leaf(s, None)
+}
+
+/// The qail 3.0.2 reading (see [`with_qail_302_check_parse`]). Frozen.
+fn parse_check_expr_from_qail_302(s: &str) -> Option<CheckExpr> {
+    let s = strip_wrapping_check_parens(s.trim()).trim();
+    parse_check_leaf(s, Some(split_check_302))
+}
+
+/// 3.0.2's boolean split, which it ran between its two groups of leaf forms.
+/// `Some(result)` when it split (`result` is `None` if an operand failed).
+fn split_check_302(s: &str) -> Option<Option<CheckExpr>> {
+    if let Some(and_pos) = find_top_level_operator(s, " and ") {
+        return Some((|| {
+            let left = parse_check_expr_from_qail_302(&s[..and_pos])?;
+            let right = parse_check_expr_from_qail_302(&s[and_pos + 5..])?;
+            Some(CheckExpr::And(Box::new(left), Box::new(right)))
+        })());
+    }
+    if let Some(or_pos) = find_top_level_operator(s, " or ") {
+        return Some((|| {
+            let left = parse_check_expr_from_qail_302(&s[..or_pos])?;
+            let right = parse_check_expr_from_qail_302(&s[or_pos + 4..])?;
+            Some(CheckExpr::Or(Box::new(left), Box::new(right)))
+        })());
+    }
+    None
+}
+
+type CheckSplit302 = fn(&str) -> Option<Option<CheckExpr>>;
+
+/// One CHECK operand with no top-level `and` / `or` left (or, for 3.0.2, the
+/// whole expression with its split run between the two groups of forms).
+fn parse_check_leaf(s: &str, split_302: Option<CheckSplit302>) -> Option<CheckExpr> {
+    // Try "col between low high"
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() == 4 && parts[1] == "between" {
+        let col = parts[0].to_string();
+        let low = parts[2].parse::<i64>().ok()?;
+        let high = parts[3].parse::<i64>().ok()?;
+        return Some(CheckExpr::Between {
+            column: col,
+            low,
+            high,
+        });
+    }
+
+    // Try "col in [a, b, \"c,d\"]"
+    if let Some(expr) = parse_check_in_expr(s) {
+        return Some(expr);
+    }
+
+    // Try Postgres introspection form:
+    //   (col)::text = ANY (ARRAY[('a'::varchar)::text, ('b'::varchar)::text])
+    if let Some(expr) = parse_postgres_any_array_check_expr(s) {
+        return Some(expr);
+    }
+
+    // Try Postgres regex check form: (col)::text ~ 'pattern'::text
+    if let Some(expr) = parse_postgres_regex_check_expr(s) {
+        return Some(expr);
+    }
+
+    // Try production-safe Postgres forms:
+    //   col <> 'literal'::text
+    //   col <= COALESCE(other_col, 'literal'::date)
+    //   (col)::text = lower(btrim((col)::text))
+    if let Some(expr) = parse_postgres_text_compare_check_expr(s) {
+        return Some(expr);
+    }
+    if let Some(expr) = parse_postgres_coalesce_compare_check_expr(s) {
+        return Some(expr);
+    }
+    if let Some(expr) = parse_postgres_lower_trim_check_expr(s) {
+        return Some(expr);
+    }
+
+    if let Some(split) = split_302
+        && let Some(result) = split(s)
+    {
+        return result;
+    }
+
+    // Try simple comparisons: "col >= val", "col > val", etc.
+    type CheckExprConstructor = fn(String, i64) -> CheckExpr;
+    let ops: &[(&str, CheckExprConstructor)] = &[
+        (">=", |col, val| CheckExpr::GreaterOrEqual {
+            column: col,
+            value: val,
+        }),
+        ("<=", |col, val| CheckExpr::LessOrEqual {
+            column: col,
+            value: val,
+        }),
+        (">", |col, val| CheckExpr::GreaterThan {
+            column: col,
+            value: val,
+        }),
+        ("<", |col, val| CheckExpr::LessThan {
+            column: col,
+            value: val,
+        }),
+    ];
+
+    for (op, constructor) in ops {
+        if let Some(pos) = s.find(op) {
+            let Some(col) = parse_postgres_any_check_column(&s[..pos]) else {
+                continue;
+            };
+            let Some(val) = parse_check_integer_literal(&s[pos + op.len()..]) else {
+                continue;
+            };
+            return Some(constructor(col, val));
+        }
+    }
+
+    // Try simple column-to-column comparisons:
+    //   origin_harbor_id <> destination_harbor_id
+    //   (start_time)::time without time zone < (end_time)::time without time zone
+    if let Some(expr) = parse_column_comparison_check_expr(s) {
+        return Some(expr);
+    }
+
+    // Try "length(col) >= min" / "length(col) <= max"
+    if s.starts_with("length(") {
+        let inner_end = s.find(')')?;
+        let col = s[7..inner_end].to_string();
+        let rest = s[inner_end + 1..].trim();
+        if let Some(val_str) = rest.strip_prefix(">=") {
+            let min = val_str.trim().parse::<usize>().ok()?;
+            return Some(CheckExpr::MinLength { column: col, min });
+        }
+        if let Some(val_str) = rest.strip_prefix("<=") {
+            let max = val_str.trim().parse::<usize>().ok()?;
+            return Some(CheckExpr::MaxLength { column: col, max });
+        }
+    }
+
+    // Try "col not_null"
+    if parts.len() == 2 && parts[1] == "not_null" {
+        return Some(CheckExpr::NotNull {
+            column: parts[0].to_string(),
+        });
+    }
+
+    if s.is_empty() {
+        None
+    } else {
+        Some(CheckExpr::Sql(s.to_string()))
+    }
+}
+
+fn strip_wrapping_check_parens(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        if !trimmed.starts_with('(') || !trimmed.ends_with(')') {
+            return trimmed;
+        }
+
+        let Some(close) = find_matching_paren(trimmed, 0) else {
+            return trimmed;
+        };
+        if close != trimmed.len() - 1 {
+            return trimmed;
+        }
+        s = &trimmed[1..close];
+    }
+}
+
+fn parse_check_integer_literal(raw: &str) -> Option<i64> {
+    let mut value = raw.trim();
+    if let Some(cast_pos) = find_top_level_type_cast(value) {
+        value = value[..cast_pos].trim();
+    }
+    value = strip_wrapping_check_parens(value).trim();
+    if let Some(cast_pos) = find_top_level_type_cast(value) {
+        value = value[..cast_pos].trim();
+        value = strip_wrapping_check_parens(value).trim();
+    }
+
+    value.parse::<i64>().ok().or_else(|| {
+        let parsed = value.parse::<f64>().ok()?;
+        if parsed.is_finite()
+            && parsed.fract() == 0.0
+            && parsed >= i64::MIN as f64
+            && parsed <= i64::MAX as f64
+        {
+            Some(parsed as i64)
+        } else {
+            None
+        }
+    })
+}
+
+fn find_top_level_type_cast(s: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut chars = s.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ':' if paren_depth == 0 && bracket_depth == 0 && s[idx..].starts_with("::") => {
+                return Some(idx);
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn parse_postgres_any_array_check_expr(s: &str) -> Option<CheckExpr> {
+    let eq_pos = find_top_level_equality(s)?;
+    let column = parse_postgres_any_check_column(&s[..eq_pos])?;
+    let raw_values = &s[eq_pos + 1..];
+
+    if let Some(values) = parse_postgres_any_text_array_values(raw_values)
+        && !values.is_empty()
+    {
+        return Some(CheckExpr::In { column, values });
+    }
+
+    if let Some(values) = parse_postgres_any_integer_array_values(raw_values)
+        && !values.is_empty()
+    {
+        return Some(CheckExpr::InIntegers { column, values });
+    }
+
+    None
+}
+
+fn parse_postgres_regex_check_expr(s: &str) -> Option<CheckExpr> {
+    let regex_pos = find_top_level_regex_operator(s)?;
+    let column = parse_postgres_any_check_column(&s[..regex_pos])?;
+    let pattern = parse_postgres_text_literal(&s[regex_pos + 1..])?;
+    Some(CheckExpr::Regex { column, pattern })
+}
+
+fn parse_postgres_text_compare_check_expr(s: &str) -> Option<CheckExpr> {
+    let (op_pos, op, op_len) = find_top_level_comparison_operator(s)?;
+    if !matches!(op, CheckComparisonOp::Equal | CheckComparisonOp::NotEqual) {
+        return None;
+    }
+    let column = parse_postgres_any_check_column(&s[..op_pos])?;
+    let value = parse_postgres_text_literal(&s[op_pos + op_len..])?;
+    Some(CheckExpr::TextCompare { column, op, value })
+}
+
+fn parse_postgres_coalesce_compare_check_expr(s: &str) -> Option<CheckExpr> {
+    let (op_pos, op, op_len) = find_top_level_comparison_operator(s)?;
+    let left_column = parse_postgres_any_check_column(&s[..op_pos])?;
+    let (coalesce_column, fallback, fallback_cast) =
+        parse_postgres_coalesce_check_rhs(&s[op_pos + op_len..])?;
+    Some(CheckExpr::CompareColumnToCoalesce {
+        left_column,
+        op,
+        coalesce_column,
+        fallback,
+        fallback_cast,
+    })
+}
+
+fn parse_postgres_lower_trim_check_expr(s: &str) -> Option<CheckExpr> {
+    let eq_pos = find_top_level_equality(s)?;
+    let column = parse_postgres_any_check_column(&s[..eq_pos])?;
+    let rhs_column = parse_lower_btrim_column(&s[eq_pos + 1..])?;
+    if rhs_column == column {
+        Some(CheckExpr::LowerTrimEquals { column })
+    } else {
+        None
+    }
+}
+
+fn find_top_level_equality(s: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut chars = s.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '=' if paren_depth == 0 && bracket_depth == 0 => {
+                let before = s[..idx].chars().next_back();
+                let after = s[idx + ch.len_utf8()..].chars().next();
+                if !matches!(before, Some('>' | '<' | '!' | '=')) && !matches!(after, Some('=')) {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn find_top_level_regex_operator(s: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut chars = s.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '~' if paren_depth == 0 && bracket_depth == 0 => {
+                let before = s[..idx].chars().next_back();
+                if !matches!(before, Some('!')) {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn parse_column_comparison_check_expr(s: &str) -> Option<CheckExpr> {
+    let (op_pos, op, op_len) = find_top_level_comparison_operator(s)?;
+    let left_column = parse_postgres_any_check_column(&s[..op_pos])?;
+    let right_column = parse_postgres_any_check_column(&s[op_pos + op_len..])?;
+    Some(CheckExpr::CompareColumns {
+        left_column,
+        op,
+        right_column,
+    })
+}
+
+fn find_top_level_comparison_operator(s: &str) -> Option<(usize, CheckComparisonOp, usize)> {
+    let mut quote: Option<char> = None;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut chars = s.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '<' if paren_depth == 0 && bracket_depth == 0 => {
+                if s[idx..].starts_with("<=") {
+                    return Some((idx, CheckComparisonOp::LessOrEqual, 2));
+                }
+                if s[idx..].starts_with("<>") {
+                    return Some((idx, CheckComparisonOp::NotEqual, 2));
+                }
+                return Some((idx, CheckComparisonOp::LessThan, 1));
+            }
+            '>' if paren_depth == 0 && bracket_depth == 0 => {
+                if s[idx..].starts_with(">=") {
+                    return Some((idx, CheckComparisonOp::GreaterOrEqual, 2));
+                }
+                return Some((idx, CheckComparisonOp::GreaterThan, 1));
+            }
+            '!' if paren_depth == 0 && bracket_depth == 0 && s[idx..].starts_with("!=") => {
+                return Some((idx, CheckComparisonOp::NotEqual, 2));
+            }
+            '=' if paren_depth == 0 && bracket_depth == 0 => {
+                return Some((idx, CheckComparisonOp::Equal, 1));
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn parse_postgres_any_check_column(raw: &str) -> Option<String> {
+    let column = strip_postgres_type_casts(raw);
+    if is_native_identifier(column) {
+        Some(column.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_postgres_coalesce_check_rhs(raw: &str) -> Option<(String, String, Option<String>)> {
+    let raw = strip_wrapping_check_parens(raw.trim()).trim();
+    let args = parse_single_function_call_args(raw, "COALESCE")?;
+    if args.len() != 2 {
+        return None;
+    }
+    let column = parse_postgres_any_check_column(&args[0])?;
+    let (fallback, fallback_cast) = parse_postgres_text_literal_with_cast(&args[1])?;
+    Some((column, fallback, fallback_cast))
+}
+
+fn parse_lower_btrim_column(raw: &str) -> Option<String> {
+    let lower_args = parse_single_function_call_args(raw, "lower")?;
+    if lower_args.len() != 1 {
+        return None;
+    }
+    let btrim_args = parse_single_function_call_args(&lower_args[0], "btrim")?;
+    if btrim_args.len() != 1 {
+        return None;
+    }
+    parse_postgres_any_check_column(&btrim_args[0])
+}
+
+fn parse_single_function_call_args(raw: &str, name: &str) -> Option<Vec<String>> {
+    let raw = strip_wrapping_check_parens(raw.trim()).trim();
+    let args = strip_case_insensitive_prefix(raw, name)?.trim_start();
+    if !args.starts_with('(') {
+        return None;
+    }
+    let close = find_matching_paren(args, 0)?;
+    if !args[close + 1..].trim().is_empty() {
+        return None;
+    }
+    split_function_args(&args[1..close]).ok()
+}
+
+fn strip_postgres_type_casts(mut value: &str) -> &str {
+    loop {
+        let trimmed = strip_wrapping_check_parens(value.trim()).trim();
+        let without_cast = find_top_level_type_cast(trimmed)
+            .map(|cast_pos| trimmed[..cast_pos].trim())
+            .unwrap_or(trimmed);
+        let unwrapped = strip_wrapping_check_parens(without_cast).trim();
+        if unwrapped.len() == value.trim().len() {
+            return unwrapped;
+        }
+        value = unwrapped;
+    }
+}
+
+fn parse_postgres_any_text_array_values(raw: &str) -> Option<Vec<String>> {
+    let raw = raw.trim();
+    let any_args = strip_case_insensitive_prefix(raw, "ANY")?.trim_start();
+    let open = any_args.find('(')?;
+    if !any_args[..open].trim().is_empty() {
+        return None;
+    }
+    let close = find_matching_paren(any_args, open)?;
+    if !any_args[close + 1..].trim().is_empty() {
+        return None;
+    }
+
+    let array_expr = strip_postgres_type_casts(&any_args[open + 1..close]);
+    let after_array = strip_case_insensitive_prefix(array_expr, "ARRAY")?.trim_start();
+    if !after_array.starts_with('[') {
+        return None;
+    }
+
+    let body = list_body_before_closing_bracket(&after_array[1..])?;
+    let mut values = Vec::new();
+    for item in split_top_level_csv(body).ok()? {
+        values.push(parse_postgres_text_array_item(&item)?);
+    }
+
+    let mut seen = HashSet::new();
+    if values.iter().any(|value| !seen.insert(value)) {
+        return None;
+    }
+
+    Some(values)
+}
+
+fn parse_postgres_any_integer_array_values(raw: &str) -> Option<Vec<i64>> {
+    let raw = raw.trim();
+    let any_args = strip_case_insensitive_prefix(raw, "ANY")?.trim_start();
+    let open = any_args.find('(')?;
+    if !any_args[..open].trim().is_empty() {
+        return None;
+    }
+    let close = find_matching_paren(any_args, open)?;
+    if !any_args[close + 1..].trim().is_empty() {
+        return None;
+    }
+
+    let array_expr = strip_postgres_type_casts(&any_args[open + 1..close]);
+    let after_array = strip_case_insensitive_prefix(array_expr, "ARRAY")?.trim_start();
+    if !after_array.starts_with('[') {
+        return None;
+    }
+
+    let body = list_body_before_closing_bracket(&after_array[1..])?;
+    let mut values = Vec::new();
+    for item in split_top_level_csv(body).ok()? {
+        values.push(parse_check_integer_literal(&item)?);
+    }
+
+    let mut seen = HashSet::new();
+    if values.iter().any(|value| !seen.insert(*value)) {
+        return None;
+    }

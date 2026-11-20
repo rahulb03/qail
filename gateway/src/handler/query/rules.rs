@@ -800,3 +800,118 @@ pub(crate) fn cache_tables_for_qail(cmd: &qail_core::ast::Qail) -> Vec<String> {
                 for_each_condition_subquery(condition, &mut |query| collect(query, tables));
             }
             for clause in &merge.clauses {
+                for condition in &clause.condition {
+                    for_each_condition_subquery(condition, &mut |query| collect(query, tables));
+                }
+                match &clause.action {
+                    MergeAction::Update { assignments } => {
+                        for (_, expr) in assignments {
+                            for_each_expr_subquery(expr, &mut |query| collect(query, tables));
+                        }
+                    }
+                    MergeAction::Insert { values, .. } => {
+                        for expr in values {
+                            for_each_expr_subquery(expr, &mut |query| collect(query, tables));
+                        }
+                    }
+                    MergeAction::Delete | MergeAction::DoNothing => {}
+                }
+            }
+        }
+    }
+
+    let mut tables = Vec::new();
+    collect(cmd, &mut tables);
+    tables
+}
+
+/// Common query execution logic
+pub(super) fn exact_cache_key(cmd: &qail_core::ast::Qail) -> String {
+    let mut digest = crate::cache::CacheKeyDigest::new("qail:query-cache:cmd:v2");
+    digest.qail(cmd);
+    format!("full:{}", digest.finish_hex())
+}
+
+pub(super) fn auth_scoped_cache_key(
+    auth: &crate::auth::AuthContext,
+    cmd: &qail_core::ast::Qail,
+) -> String {
+    let tenant = auth.tenant_id.as_deref().unwrap_or("_anon");
+    let mut digest = crate::cache::CacheKeyDigest::new("qail:query-cache:auth:v2");
+    // A tenant literally named "_anon" must not share the anonymous scope.
+    digest.field(auth.tenant_id.as_deref().map_or(&[0][..], |_| &[1][..]));
+    digest.field(tenant.as_bytes());
+    digest.field(auth.user_id.as_bytes());
+    digest.field(auth.role.as_bytes());
+    digest.field(&[
+        u8::from(auth.is_authenticated()),
+        u8::from(auth.is_denied()),
+        u8::from(auth.is_platform_admin()),
+    ]);
+
+    let mut claims: Vec<_> = auth.claims.iter().collect();
+    claims.sort_by_key(|(left, _)| *left);
+    digest.field(&(claims.len() as u64).to_le_bytes());
+    for (key, value) in claims {
+        digest.field(key.as_bytes());
+        digest.field(crate::auth::canonical_json_value(value).as_bytes());
+    }
+
+    format!(
+        "qail:{}:{}:{}:{}",
+        tenant,
+        auth.user_id,
+        digest.finish_hex(),
+        exact_cache_key(cmd)
+    )
+}
+
+/// Clamp the LIMIT on a Qail command to at most `max_rows`.
+///
+/// SECURITY: This must be called **before** execution so PostgreSQL's planner can
+/// use the LIMIT to cut off scanning. Post-fetch truncation does not prevent
+/// memory exhaustion because all rows are already materialized.
+///
+/// - If the AST has no LIMIT cage, one is injected.
+/// - If the existing LIMIT is higher than `max_rows`, it is lowered.
+/// - If the existing LIMIT is already ≤ `max_rows`, nothing changes.
+///
+/// Only applies to read queries (Get/With/Cnt) — mutations are left untouched.
+pub(crate) fn clamp_query_limit(cmd: &mut qail_core::ast::Qail, max_rows: usize) {
+    use qail_core::ast::{Action, Cage, CageKind, LogicalOp};
+
+    // Only clamp read actions — writes have RETURNING which is typically small.
+    if !matches!(cmd.action, Action::Get | Action::With | Action::Cnt) {
+        return;
+    }
+
+    // Find existing Limit cage
+    for cage in &mut cmd.cages {
+        if let CageKind::Limit(ref mut n) = cage.kind {
+            if *n > max_rows {
+                *n = max_rows;
+            }
+            return; // Already has a limit, clamped or already fine.
+        }
+    }
+
+    // No limit cage — inject one.
+    cmd.cages.push(Cage {
+        kind: CageKind::Limit(max_rows),
+        conditions: vec![],
+        logical_op: LogicalOp::And,
+    });
+}
+
+/// Admit `cmd` only if an allow-list entry parses to exactly this AST.
+///
+/// Matching the raw text, `cmd.to_string()` or `cmd.to_sql()` against the list
+/// admitted commands with more semantics than the listed one: both renderings
+/// drop clauses (INSERT values, UPDATE assignments, DISTINCT, set ops, row
+/// locks), and raw text says nothing about a command rewritten after parsing.
+pub(crate) fn is_query_allowed(
+    allow_list: &crate::middleware::QueryAllowList,
+    cmd: &qail_core::ast::Qail,
+) -> bool {
+    allow_list.allows_command(cmd)
+}

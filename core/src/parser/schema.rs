@@ -1951,3 +1951,181 @@ mod tests {
                 id uuid primary_key,
                 name text
             )
+
+            policy users_name on users
+                for select
+                using (name = 'Bob''s account')
+        "#;
+        let schema = Schema::parse(input).expect("escaped quote string should parse");
+        let Expr::Binary { right, .. } = schema.policies[0].using.as_ref().unwrap() else {
+            panic!("expected binary expression");
+        };
+        assert!(matches!(
+            right.as_ref(),
+            Expr::Literal(AstValue::String(value)) if value == "Bob's account"
+        ));
+
+        let input = r#"
+            table users (
+                id uuid primary_key,
+                name text
+            )
+
+            policy users_name on users
+                for select
+                using (name = 'unterminated)
+        "#;
+        Schema::parse(input).expect_err("unterminated policy string must fail");
+    }
+
+    #[test]
+    fn test_parse_policy_rejects_duplicate_clauses() {
+        for input in [
+            r#"
+            table orders (id uuid primary_key)
+            policy p on orders for select for update using (id = 1)
+            "#,
+            r#"
+            table orders (id uuid primary_key)
+            policy p on orders to app_user to app_admin using (id = 1)
+            "#,
+            r#"
+            table orders (id uuid primary_key)
+            policy p on orders restrictive restrictive using (id = 1)
+            "#,
+            r#"
+            table orders (id uuid primary_key)
+            policy p on orders using (id = 1) using (id = 2)
+            "#,
+            r#"
+            table orders (id uuid primary_key)
+            policy p on orders with check (id = 1) with check (id = 2)
+            "#,
+        ] {
+            Schema::parse(input).expect_err("duplicate policy clause must fail");
+        }
+    }
+
+    #[test]
+    fn test_parse_policy_and_has_higher_precedence_than_or() {
+        let input = r#"
+            table orders (
+                id uuid primary_key,
+                tenant_id uuid,
+                active bool,
+                public bool
+            )
+
+            policy mixed on orders
+                for select
+                using (public = true or tenant_id = 7 and active = true)
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        let Expr::Binary {
+            op: BinaryOp::Or,
+            right,
+            ..
+        } = schema.policies[0].using.as_ref().unwrap()
+        else {
+            panic!("expected top-level OR");
+        };
+        assert!(matches!(
+            right.as_ref(),
+            Expr::Binary {
+                op: BinaryOp::And,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_parse_policy_rejects_invalid_numeric_literals() {
+        let huge = "999999999999999999999999999999999999999999999999999999999999999999";
+        let input = format!(
+            r#"
+            table orders (
+                id uuid primary_key,
+                amount numeric
+            )
+
+            policy amount_guard on orders
+                for select
+                using (amount = {huge})
+        "#
+        );
+        assert!(Schema::parse(&input).is_err());
+
+        let input = r#"
+            table orders (
+                id uuid primary_key,
+                amount numeric
+            )
+
+            policy amount_guard on orders
+                for select
+                using (amount = 1.2.3)
+        "#;
+        assert!(Schema::parse(input).is_err());
+
+        let input = r#"
+            table orders (
+                id uuid primary_key,
+                amount numeric
+            )
+
+            policy amount_guard on orders
+                for select
+                using (amount = 9007199254740993.25)
+        "#;
+        assert!(Schema::parse(input).is_err());
+    }
+
+    #[test]
+    fn test_schema_to_sql() {
+        let input = r#"
+            table orders (
+                id uuid primary_key,
+                tenant_id uuid not null
+            ) enable_rls
+
+            policy orders_isolation on orders
+                for all
+                using (tenant_id = current_setting('app.current_tenant_id')::uuid)
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        let sql = schema.to_sql();
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS"));
+        assert!(sql.contains("ENABLE ROW LEVEL SECURITY"));
+        assert!(sql.contains("FORCE ROW LEVEL SECURITY"));
+        assert!(sql.contains("CREATE POLICY"));
+        assert!(sql.contains("orders_isolation"));
+        assert!(sql.contains("FOR ALL"));
+    }
+
+    #[test]
+    fn test_multiple_policies() {
+        let input = r#"
+            table orders (
+                id uuid primary_key,
+                tenant_id uuid not null
+            ) enable_rls
+
+            policy orders_read on orders
+                for select
+                using (tenant_id = current_setting('app.current_tenant_id')::uuid)
+
+            policy orders_write on orders
+                for insert
+                with check (tenant_id = current_setting('app.current_tenant_id')::uuid)
+        "#;
+
+        let schema = Schema::parse(input).expect("parse failed");
+        assert_eq!(schema.policies.len(), 2);
+        assert_eq!(schema.policies[0].name, "orders_read");
+        assert_eq!(schema.policies[0].target, PolicyTarget::Select);
+        assert_eq!(schema.policies[1].name, "orders_write");
+        assert_eq!(schema.policies[1].target, PolicyTarget::Insert);
+    }
+}

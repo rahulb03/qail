@@ -705,3 +705,121 @@ fn call_target_to_sql(target: &str) -> String {
 fn contains_unquoted_statement_delimiter(value: &str) -> bool {
     let bytes = value.as_bytes();
     let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0 {
+            return true;
+        }
+
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b';' => return true,
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => return true,
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    false
+}
+
+/// TRUNCATE and LOCK act on the whole relation; any other populated field
+/// (a filter above all) would be dropped from the rendered statement.
+fn is_table_only(cmd: &Qail) -> bool {
+    *cmd == Qail {
+        action: cmd.action,
+        table: cmd.table.clone(),
+        ..Default::default()
+    }
+}
+
+fn checked_sql_query_fragment(query: &str, context: &str) -> Result<String, String> {
+    let query = query.trim();
+    if query.is_empty() || query.contains('\0') || contains_unquoted_statement_delimiter(query) {
+        return Err(format!("/* ERROR: Invalid {context} */"));
+    }
+    Ok(query.to_string())
+}
+
+fn privilege_to_sql(privilege: &str) -> Option<&'static str> {
+    match privilege.trim().to_ascii_uppercase().as_str() {
+        "SELECT" => Some("SELECT"),
+        "INSERT" => Some("INSERT"),
+        "UPDATE" => Some("UPDATE"),
+        "DELETE" => Some("DELETE"),
+        "TRUNCATE" => Some("TRUNCATE"),
+        "REFERENCES" => Some("REFERENCES"),
+        "TRIGGER" => Some("TRIGGER"),
+        "USAGE" => Some("USAGE"),
+        "CREATE" => Some("CREATE"),
+        "CONNECT" => Some("CONNECT"),
+        "TEMP" | "TEMPORARY" => Some("TEMPORARY"),
+        "EXECUTE" => Some("EXECUTE"),
+        "ALL" | "ALL PRIVILEGES" => Some("ALL PRIVILEGES"),
+        _ => None,
+    }
+}
+
+fn privileges_to_sql(columns: &[Expr]) -> Option<String> {
+    if columns.is_empty() {
+        None
+    } else {
+        let mut privileges = Vec::with_capacity(columns.len());
+        for column in columns {
+            let Expr::Named(privilege) = column else {
+                return None;
+            };
+            let sql = privilege_to_sql(privilege)?;
+            privileges.push(sql);
+        }
+        Some(privileges.join(", "))
+    }
+}
+
+fn is_safe_sql_type_fragment(fragment: &str) -> bool {
+    let fragment = fragment.trim();
+    !fragment.is_empty()
+        && !fragment.contains('\0')
+        && !fragment.contains(';')
+        && !fragment.contains('\'')
+        && !fragment.contains('"')
+        && !fragment.contains("--")
+        && !fragment.contains("/*")
+        && !fragment.contains("*/")
+        && fragment.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'.' | b' ' | b'(' | b')' | b',' | b'[' | b']' | b'%' | b'+' | b'-'
+                )
+        })
+}
