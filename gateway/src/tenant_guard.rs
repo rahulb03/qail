@@ -898,3 +898,132 @@ fn prepare_embedded_subquery_guards(
         }
     }
     if let Some(merge) = &mut cmd.merge {
+        for condition in &mut merge.on {
+            prepare_condition_subquery_guards(state, auth, condition, plan)?;
+        }
+        for clause in &mut merge.clauses {
+            for condition in &mut clause.condition {
+                prepare_condition_subquery_guards(state, auth, condition, plan)?;
+            }
+            match &mut clause.action {
+                MergeAction::Update { assignments } => {
+                    for (_, expr) in assignments {
+                        prepare_expr_subquery_guards(state, auth, expr, plan)?;
+                    }
+                }
+                MergeAction::Insert { values, .. } => {
+                    for expr in values {
+                        prepare_expr_subquery_guards(state, auth, expr, plan)?;
+                    }
+                }
+                MergeAction::Delete | MergeAction::DoNothing => {}
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn expression_projects_tenant_column(expr: &Expr, tenant_column: &str) -> bool {
+    match expr {
+        Expr::Named(name) => projected_name_matches_tenant(name, tenant_column),
+        Expr::Aliased { alias, .. } => projected_name_matches_tenant(alias, tenant_column),
+        Expr::Window { name, .. } => projected_name_matches_tenant(name, tenant_column),
+        Expr::Aggregate {
+            alias: Some(alias), ..
+        }
+        | Expr::Cast {
+            alias: Some(alias), ..
+        }
+        | Expr::Case {
+            alias: Some(alias), ..
+        }
+        | Expr::JsonAccess {
+            alias: Some(alias), ..
+        }
+        | Expr::FunctionCall {
+            alias: Some(alias), ..
+        }
+        | Expr::SpecialFunction {
+            alias: Some(alias), ..
+        }
+        | Expr::Binary {
+            alias: Some(alias), ..
+        }
+        | Expr::ArrayConstructor {
+            alias: Some(alias), ..
+        }
+        | Expr::RowConstructor {
+            alias: Some(alias), ..
+        }
+        | Expr::Subscript {
+            alias: Some(alias), ..
+        }
+        | Expr::ArraySlice {
+            alias: Some(alias), ..
+        }
+        | Expr::Collate {
+            alias: Some(alias), ..
+        }
+        | Expr::FieldAccess {
+            alias: Some(alias), ..
+        }
+        | Expr::Subquery {
+            alias: Some(alias), ..
+        }
+        | Expr::Exists {
+            alias: Some(alias), ..
+        } => projected_name_matches_tenant(alias, tenant_column),
+        _ => false,
+    }
+}
+
+/// Returns true when the result row will expose the real tenant column rather
+/// than a user-controlled alias with the same output name.
+pub fn has_verifiable_tenant_projection(cmd: &Qail, tenant_column: &str) -> bool {
+    !action_returns_rows_for_guard(cmd.action)
+        || (cmd.joins.is_empty()
+            && (cmd.columns.is_empty() || cmd.columns.iter().any(projects_all_columns)))
+        || cmd
+            .columns
+            .iter()
+            .any(|expr| projects_base_tenant_column(cmd, expr, tenant_column))
+}
+
+/// Return the configured tenant guard column for a table when row-level
+/// verification applies.
+pub fn tenant_guard_column_for_table(
+    state: &crate::GatewayState,
+    table_name: &str,
+) -> Option<String> {
+    if state
+        .config
+        .tenant_guard_exempt_tables
+        .iter()
+        .any(|table| table == table_name)
+    {
+        return None;
+    }
+
+    let table = state.schema.table(table_name)?;
+    table
+        .columns
+        .iter()
+        .any(|column| column.name == state.config.tenant_column)
+        .then(|| state.config.tenant_column.clone())
+}
+
+pub fn prepare_tenant_guarded_query(
+    state: &crate::GatewayState,
+    auth: &crate::auth::AuthContext,
+    cmd: &mut Qail,
+) -> Result<Option<TenantGuardPlan>, TenantProjectionError> {
+    prepare_tenant_guarded_query_inner(state, auth, cmd, TenantGuardMode::ResponseRows)
+}
+
+fn prepare_tenant_guarded_query_inner(
+    state: &crate::GatewayState,
+    auth: &crate::auth::AuthContext,
+    cmd: &mut Qail,
+    mode: TenantGuardMode,
+) -> Result<Option<TenantGuardPlan>, TenantProjectionError> {

@@ -558,3 +558,115 @@ fn collate_identity_and_index_options_render_or_reject() {
     assert!(
         make(vec![Constraint::Collate("C".into())])
             .to_sql()
+            .contains("c TEXT COLLATE \"C\" NOT NULL")
+    );
+    assert!(
+        make(vec![Constraint::Collate("C\"; DROP".into())])
+            .to_sql()
+            .contains("ERROR")
+    );
+    assert!(
+        make(vec![
+            Constraint::Collate("C".into()),
+            Constraint::Collate("POSIX".into())
+        ])
+        .to_sql()
+        .contains("ERROR")
+    );
+    let identity = make(vec![Constraint::Generated(ColumnGeneration::Identity {
+        by_default: false,
+        options: IdentityOptions {
+            increment: Some(-1),
+            ..Default::default()
+        },
+    })]);
+    assert!(
+        identity
+            .to_sql()
+            .contains("GENERATED ALWAYS AS IDENTITY (INCREMENT BY -1)")
+    );
+
+    let index = |params: Vec<String>| Qail {
+        action: Action::Index,
+        index_def: Some(Box::new(IndexDef {
+            name: "i".into(),
+            table: "t".into(),
+            columns: vec!["c".into()],
+            storage_params: params,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    assert_eq!(
+        index(vec!["fillfactor=70".into(), "deduplicate_items=off".into()]).to_sql(),
+        "CREATE INDEX i ON t (c) WITH (fillfactor = '70', deduplicate_items = 'off')"
+    );
+    assert_eq!(
+        index(vec!["fillfactor=70'); DROP TABLE t; --".into()]).to_sql(),
+        "CREATE INDEX i ON t (c) WITH (fillfactor = '70''); DROP TABLE t; --')"
+    );
+    assert_eq!(
+        index(vec!["fill factor=70".into()]).to_sql(),
+        "/* ERROR: Invalid index storage parameter */"
+    );
+}
+
+#[test]
+fn alter_sequence_renders_owned_by() {
+    let cmd = Qail {
+        action: Action::AlterSequence,
+        table: "owner_seq".into(),
+        columns: vec![Expr::Named("OWNED BY owner_t.id".into())],
+        ..Default::default()
+    };
+    assert_eq!(cmd.to_sql(), "ALTER SEQUENCE owner_seq OWNED BY owner_t.id");
+}
+
+#[test]
+fn wire_payloads_without_new_fields_still_decode() {
+    let mut cmd = trigger_cmd(Some("new.a > 0"), None);
+    let encoded = qail_core::wire::encode_cmd_binary(&cmd).expect("encode");
+    assert_eq!(
+        qail_core::wire::decode_cmd_binary(&encoded).expect("decode"),
+        cmd
+    );
+
+    // A payload produced before these fields existed has no keys for them.
+    cmd = trigger_cmd(None, None);
+    let mut json: serde_json::Value = serde_json::to_value(&cmd).unwrap();
+    let def = json["trigger_def"].as_object_mut().unwrap();
+    assert!(!def.contains_key("condition"), "unset fields are skipped");
+    def.remove("old_table");
+    let decoded: Qail = serde_json::from_value(json).expect("decodes without new keys");
+    assert_eq!(decoded, cmd);
+
+    let func = function_cmd(FunctionOptions::default());
+    let json = serde_json::to_value(&func).unwrap();
+    assert!(json["function_def"].get("options").is_none());
+    let decoded: Qail = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded, func);
+}
+
+#[test]
+fn build_schema_parser_accepts_pulled_column_options() {
+    let schema = qail_core::build::Schema::parse(
+        r#"table ident_t {
+  id BIGINT primary_key generated_by_default_identity(start 100 increment 5 cycle) references users(id)
+  name TEXT collate "C" not_null
+  v INT generated_virtual((id * 2))
+  j JSON
+}
+"#,
+    )
+    .expect("build parser accepts pulled options");
+    let table = schema.table("ident_t").expect("table");
+    assert_eq!(
+        table.columns.get("j"),
+        Some(&ColumnType::Range("JSON".into()))
+    );
+    assert_eq!(
+        table.foreign_keys.len(),
+        1,
+        "FK after identity options is kept"
+    );
+}
