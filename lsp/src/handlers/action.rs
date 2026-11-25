@@ -965,3 +965,124 @@ mod tests {
     }
 
     #[test]
+    fn rls_quickfix_inserts_before_semicolon() {
+        let src = r#"let cmd = Qail::get("orders");"#;
+        let diag = Diagnostic {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 0,
+                    character: src.len() as u32,
+                },
+            },
+            code: Some(NumberOrString::String("QAIL-RLS".to_string())),
+            message: "⚠️ RLS AUDIT: Qail::get(\"orders\") has no .with_rls()".to_string(),
+            ..Default::default()
+        };
+
+        let edit = with_rls_edit_for_diagnostic(src, &diag).expect("rls edit expected");
+        let rewritten = apply_edit(src, &edit);
+        assert_eq!(
+            rewritten,
+            r#"let cmd = Qail::get("orders").with_rls(&ctx)?;"#
+        );
+    }
+
+    #[test]
+    fn rls_quickfix_inserts_before_build_call() {
+        let src = r#"let cmd = Qail::typed(Orders).build();"#;
+        let diag = Diagnostic {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 0,
+                    character: src.len() as u32,
+                },
+            },
+            code: Some(NumberOrString::String("QAIL-RLS".to_string())),
+            message: "⚠️ RLS AUDIT: Qail::get(\"orders\") has no .with_rls()".to_string(),
+            ..Default::default()
+        };
+
+        let edit = with_rls_edit_for_diagnostic(src, &diag).expect("rls edit expected");
+        let rewritten = apply_edit(src, &edit);
+        assert_eq!(
+            rewritten,
+            r#"let cmd = Qail::typed(Orders).with_rls(&ctx)?.build();"#
+        );
+    }
+
+    #[test]
+    fn rls_quickfix_ignores_build_marker_inside_string() {
+        let src = r#"let cmd = Qail::get("orders").eq("note", ".build(");"#;
+        let diag = Diagnostic {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 0,
+                    character: src.len() as u32,
+                },
+            },
+            code: Some(NumberOrString::String("QAIL-RLS".to_string())),
+            message: "⚠️ RLS AUDIT: Qail::get(\"orders\") has no .with_rls()".to_string(),
+            ..Default::default()
+        };
+
+        let edit = with_rls_edit_for_diagnostic(src, &diag).expect("rls edit expected");
+        let rewritten = apply_edit(src, &edit);
+        assert_eq!(
+            rewritten,
+            r#"let cmd = Qail::get("orders").eq("note", ".build(").with_rls(&ctx)?;"#
+        );
+    }
+
+    #[test]
+    fn rls_quickfix_ignores_with_rls_marker_inside_string() {
+        let src = r#"let cmd = Qail::get("orders").eq("note", ".with_rls(");"#;
+        let diag = Diagnostic {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 0,
+                    character: src.len() as u32,
+                },
+            },
+            code: Some(NumberOrString::String("QAIL-RLS".to_string())),
+            message: "⚠️ RLS AUDIT: Qail::get(\"orders\") has no .with_rls()".to_string(),
+            ..Default::default()
+        };
+
+        let edit = with_rls_edit_for_diagnostic(src, &diag).expect("rls edit expected");
+        let rewritten = apply_edit(src, &edit);
+        assert_eq!(
+            rewritten,
+            r#"let cmd = Qail::get("orders").eq("note", ".with_rls(").with_rls(&ctx)?;"#
+        );
+    }
+
+    #[test]
+    fn rls_quickfix_requires_real_qail_constructor() {
+        let src = r#"let msg = "Qail::get(\"orders\")";"#;
+        let diag = Diagnostic {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 0,
+                    character: src.len() as u32,
+                },
+            },

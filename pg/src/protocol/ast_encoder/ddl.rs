@@ -2548,3 +2548,235 @@ mod tests {
                 columns: vec!["route_id".to_string(), "schedule_id".to_string()],
                 ref_table: "schedules".to_string(),
                 ref_columns: vec!["route_id".to_string(), "schedule_id".to_string()],
+                period: false,
+                on_delete: Some("CASCADE".to_string()),
+                on_update: Some("RESTRICT".to_string()),
+                deferrable: Some("DEFERRABLE INITIALLY DEFERRED".to_string()),
+                options: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let mut buf = BytesMut::new();
+
+        encode_alter_add_column(&cmd, &mut buf).unwrap();
+
+        let sql = String::from_utf8(buf.to_vec()).expect("encoded SQL should be UTF-8");
+        assert!(
+            sql.contains("ADD CONSTRAINT fk_trips_schedule FOREIGN KEY (route_id, schedule_id) REFERENCES schedules(route_id, schedule_id) ON DELETE CASCADE ON UPDATE RESTRICT DEFERRABLE INITIALLY DEFERRED"),
+            "composite FK SQL should preserve options, got: {sql}"
+        );
+    }
+
+    fn alter_with(constraint: TableConstraint) -> Qail {
+        Qail {
+            action: Action::Alter,
+            table: "bookings".to_string(),
+            table_constraints: vec![constraint],
+            ..Default::default()
+        }
+    }
+
+    fn make_with(constraint: TableConstraint) -> Qail {
+        Qail {
+            action: Action::Make,
+            table: "bookings".to_string(),
+            columns: vec![Expr::Def {
+                name: "id".to_string(),
+                data_type: "int".to_string(),
+                constraints: vec![Constraint::PrimaryKey],
+            }],
+            table_constraints: vec![constraint],
+            ..Default::default()
+        }
+    }
+
+    fn encoded(cmd: &Qail) -> Result<String, crate::protocol::EncodeError> {
+        crate::protocol::AstEncoder::encode_cmd_sql(cmd).map(|(sql, _)| sql)
+    }
+
+    #[test]
+    fn not_valid_constraints_are_alter_only() {
+        let fk = TableConstraint::ForeignKey {
+            name: None,
+            columns: vec!["room_id".to_string()],
+            ref_table: "rooms".to_string(),
+            ref_columns: vec!["id".to_string()],
+            period: false,
+            on_delete: Some("SET NULL".to_string()),
+            on_update: None,
+            deferrable: None,
+            options: qail_core::ast::ForeignKeyOptions {
+                match_full: true,
+                on_delete_columns: vec!["room_id".to_string()],
+                not_valid: true,
+                not_enforced: false,
+            },
+        };
+        assert_eq!(
+            encoded(&alter_with(fk.clone())).unwrap(),
+            "ALTER TABLE bookings ADD FOREIGN KEY (room_id) REFERENCES rooms(id) MATCH FULL ON DELETE SET NULL (room_id) NOT VALID"
+        );
+        // CREATE TABLE would silently validate it.
+        assert!(encoded(&make_with(fk)).is_err());
+
+        let check = TableConstraint::Check {
+            name: Some("bookings_id_positive".to_string()),
+            expr: "id > 0".to_string(),
+            not_valid: true,
+            not_enforced: false,
+        };
+        assert_eq!(
+            encoded(&alter_with(check.clone())).unwrap(),
+            "ALTER TABLE bookings ADD CONSTRAINT bookings_id_positive CHECK (id > 0) NOT VALID"
+        );
+        assert!(encoded(&make_with(check)).is_err());
+
+        let not_enforced = TableConstraint::Check {
+            name: None,
+            expr: "id < 10".to_string(),
+            not_valid: false,
+            not_enforced: true,
+        };
+        assert!(
+            encoded(&make_with(not_enforced))
+                .unwrap()
+                .contains("CHECK (id < 10) NOT ENFORCED")
+        );
+    }
+
+    #[test]
+    fn foreign_key_on_delete_columns_require_set_action() {
+        let fk = TableConstraint::ForeignKey {
+            name: None,
+            columns: vec!["room_id".to_string()],
+            ref_table: "rooms".to_string(),
+            ref_columns: vec!["id".to_string()],
+            period: false,
+            on_delete: Some("CASCADE".to_string()),
+            on_update: None,
+            deferrable: None,
+            options: qail_core::ast::ForeignKeyOptions {
+                on_delete_columns: vec!["room_id".to_string()],
+                ..Default::default()
+            },
+        };
+        assert!(encoded(&alter_with(fk)).is_err());
+    }
+
+    #[test]
+    fn exclude_constraint_definition_is_one_fragment() {
+        let ok = TableConstraint::Exclude {
+            name: "no_overlap".to_string(),
+            definition: "EXCLUDE USING gist (room_id WITH =, during WITH &&) WHERE (active)"
+                .to_string(),
+        };
+        assert_eq!(
+            encoded(&alter_with(ok)).unwrap(),
+            "ALTER TABLE bookings ADD CONSTRAINT no_overlap EXCLUDE USING gist (room_id WITH =, during WITH &&) WHERE (active)"
+        );
+        for definition in [
+            "EXCLUDE USING gist (a WITH =); DROP TABLE rooms",
+            "EXCLUDE USING gist (a WITH =) -- tail",
+            "CHECK (true)",
+            "EXCLUDEUSING gist (a WITH =)",
+        ] {
+            let bad = TableConstraint::Exclude {
+                name: "x".to_string(),
+                definition: definition.to_string(),
+            };
+            assert!(encoded(&alter_with(bad)).is_err(), "{definition}");
+        }
+    }
+
+    #[test]
+    fn view_options_and_policy_roles_encode_or_fail_closed() {
+        let view = Qail {
+            action: Action::CreateView,
+            table: "v".to_string(),
+            payload: Some("SELECT id FROM t WHERE id > 0".to_string()),
+            view_security_invoker: true,
+            view_security_barrier: true,
+            view_check_option: Some(qail_core::ast::ViewCheckOption::Local),
+            ..Default::default()
+        };
+        assert_eq!(
+            encoded(&view).unwrap(),
+            "CREATE VIEW v WITH (security_invoker = true, security_barrier = true) AS SELECT id FROM t WHERE id > 0 WITH LOCAL CHECK OPTION"
+        );
+        let matview = Qail {
+            action: Action::CreateMaterializedView,
+            view_security_barrier: true,
+            ..view
+        };
+        assert!(encoded(&matview).is_err());
+
+        let policy = qail_core::migrate::policy::RlsPolicy::create("p", "t")
+            .for_select()
+            .to_roles(["app_user", "audit user"]);
+        let cmd = Qail {
+            action: Action::CreatePolicy,
+            policy_def: Some(Box::new(policy)),
+            ..Default::default()
+        };
+        assert_eq!(
+            encoded(&cmd).unwrap(),
+            "CREATE POLICY p ON t FOR SELECT TO app_user, \"audit user\""
+        );
+        let public_mix = Qail {
+            action: Action::CreatePolicy,
+            policy_def: Some(Box::new(
+                qail_core::migrate::policy::RlsPolicy::create("p", "t")
+                    .to_roles(["public", "app_user"]),
+            )),
+            ..Default::default()
+        };
+        assert!(encoded(&public_mix).is_err());
+    }
+
+    #[test]
+    fn nulls_not_distinct_requires_unique_index() {
+        let mut index = Qail {
+            action: Action::Index,
+            index_def: Some(Box::new(qail_core::ast::IndexDef {
+                name: "handles_handle_key".to_string(),
+                table: "handles".to_string(),
+                columns: vec!["handle".to_string()],
+                unique: true,
+                nulls_not_distinct: true,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            encoded(&index).unwrap(),
+            "CREATE UNIQUE INDEX handles_handle_key ON handles (handle) NULLS NOT DISTINCT"
+        );
+        index.index_def.as_mut().unwrap().unique = false;
+        assert!(encoded(&index).is_err());
+    }
+
+    #[test]
+    fn encode_alter_add_column_renders_generated_constraint() {
+        let cmd = Qail {
+            action: Action::Alter,
+            table: "people".to_string(),
+            columns: vec![Expr::Def {
+                name: "full_name".to_string(),
+                data_type: "text".to_string(),
+                constraints: vec![Constraint::Generated(ColumnGeneration::Stored(
+                    "first_name || ' ' || last_name".to_string(),
+                ))],
+            }],
+            ..Default::default()
+        };
+        let mut buf = BytesMut::new();
+
+        encode_alter_add_column(&cmd, &mut buf).unwrap();
+
+        let sql = String::from_utf8(buf.to_vec()).expect("encoded SQL should be UTF-8");
+        assert!(
+            sql.contains("GENERATED ALWAYS AS (first_name || ' ' || last_name) STORED"),
+            "add-column SQL should preserve GENERATED constraint, got: {sql}"
+        );
+    }
+}
