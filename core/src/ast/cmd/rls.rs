@@ -3549,3 +3549,326 @@ mod tests {
         // A later set_value must NOT silently override the injected scope —
         // the conflicting duplicate survives so the encoder's
         // assigns-column-more-than-once error stays fail-closed.
+        seal_tenant_table("_rls_dup_orders_b", "tenant_id");
+        let ctx = RlsContext::tenant("t-real");
+        let cmd = Qail::add("_rls_dup_orders_b")
+            .with_rls(&ctx)
+            .expect("with_rls")
+            .set_value("tenant_id", "t-spoof");
+        let n = cmd
+            .cages
+            .iter()
+            .filter(|c| matches!(c.kind, CageKind::Payload))
+            .flat_map(|c| c.conditions.iter())
+            .filter(|cond| matches!(&cond.left, Expr::Named(n) if n == "tenant_id"))
+            .count();
+        assert_eq!(n, 2, "conflicting duplicate must be preserved");
+    }
+
+    #[test]
+    fn owner_scope_stamp_follows_the_same_idempotence_rules() {
+        seal_owner_table("_rls_dup_owner", "user_id");
+        let ctx = RlsContext::user("u-1");
+        let same = Qail::add("_rls_dup_owner")
+            .with_rls(&ctx)
+            .expect("with_rls")
+            .set_value("user_id", "u-1");
+        let count = |cmd: &Qail| {
+            cmd.cages
+                .iter()
+                .filter(|c| matches!(c.kind, CageKind::Payload))
+                .flat_map(|c| c.conditions.iter())
+                .filter(|cond| matches!(&cond.left, Expr::Named(n) if n == "user_id"))
+                .count()
+        };
+        assert_eq!(count(&same), 1);
+        let conflicting = Qail::add("_rls_dup_owner")
+            .with_rls(&ctx)
+            .expect("with_rls")
+            .set_value("user_id", "u-2");
+        assert_eq!(count(&conflicting), 2);
+    }
+
+    #[test]
+    fn conflicting_set_coalesce_after_injection_remains_fail_closed() {
+        // set_coalesce wraps the value (COALESCE expression), so against the
+        // injected plain tenant value it is a CONFLICTING duplicate — both
+        // entries must survive for the encoder error to fire.
+        seal_tenant_table("_rls_dup_coalesce", "tenant_id");
+        let ctx = RlsContext::tenant("t-c");
+        let cmd = Qail::add("_rls_dup_coalesce")
+            .with_rls(&ctx)
+            .expect("with_rls")
+            .set_coalesce("tenant_id", "t-c");
+        let n = cmd
+            .cages
+            .iter()
+            .filter(|c| matches!(c.kind, CageKind::Payload))
+            .flat_map(|c| c.conditions.iter())
+            .filter(|cond| matches!(&cond.left, Expr::Named(n) if n == "tenant_id"))
+            .count();
+        assert_eq!(
+            n,
+            2,
+            "conflicting set_coalesce must be preserved: {}",
+            cmd.to_sql()
+        );
+    }
+
+    fn merge_insert_shape_base(target: &str, source: &str) -> Qail {
+        seal_tenant_table(target, "tenant_id");
+        seal_tenant_table(source, "tenant_id");
+        Qail::merge_into(target)
+            .target_alias("t")
+            .using_table_as(source, "s")
+            .merge_on_column("t.id", Operator::Eq, "s.id")
+    }
+
+    #[test]
+    fn merge_insert_default_values_is_stamped_with_tenant() {
+        let query = merge_insert_shape_base("_rls_merge_dv_target", "_rls_merge_dv_source")
+            .when_not_matched_insert_default_values()
+            .with_rls(&RlsContext::tenant("tenant-dv"))
+            .expect("DEFAULT VALUES arm should be stamped");
+
+        let sql = query.to_sql();
+        assert!(
+            sql.ends_with(
+                "WHEN NOT MATCHED BY TARGET AND s.tenant_id = 'tenant-dv' \
+                 THEN INSERT (tenant_id) VALUES ('tenant-dv')"
+            ),
+            "DEFAULT VALUES must become an explicit tenant stamp: {sql}"
+        );
+        assert!(!sql.contains("DEFAULT VALUES"), "{sql}");
+    }
+
+    #[test]
+    fn merge_insert_default_values_global_stamps_null_tenant() {
+        let query = merge_insert_shape_base("_rls_merge_dv_g_target", "_rls_merge_dv_g_source")
+            .when_not_matched_insert_default_values()
+            .with_rls(&RlsContext::global())
+            .expect("global DEFAULT VALUES arm should be stamped");
+
+        let sql = query.to_sql();
+        assert!(
+            sql.ends_with("THEN INSERT (tenant_id) VALUES (NULL)"),
+            "global DEFAULT VALUES must stamp NULL tenant: {sql}"
+        );
+    }
+
+    #[test]
+    fn merge_insert_overriding_system_value_is_stamped_with_tenant() {
+        let query = merge_insert_shape_base("_rls_merge_osv_target", "_rls_merge_osv_source")
+            .when_not_matched_insert_overriding(
+                crate::ast::OverridingKind::SystemValue,
+                &["id", "tenant_id"],
+                &[
+                    Expr::Named("s.id".to_string()),
+                    Expr::Literal(Value::String("forged".to_string())),
+                ],
+            )
+            .with_rls(&RlsContext::tenant("tenant-osv"))
+            .expect("OVERRIDING SYSTEM VALUE arm should be stamped");
+
+        let sql = query.to_sql();
+        assert!(
+            sql.ends_with(
+                "THEN INSERT (id, tenant_id) OVERRIDING SYSTEM VALUE VALUES (s.id, 'tenant-osv')"
+            ),
+            "OVERRIDING SYSTEM VALUE must keep the tenant stamp: {sql}"
+        );
+        assert!(!sql.contains("forged"), "{sql}");
+    }
+
+    #[test]
+    fn merge_insert_overriding_user_value_fails_closed() {
+        let err = merge_insert_shape_base("_rls_merge_ouv_target", "_rls_merge_ouv_source")
+            .when_not_matched_insert_overriding(
+                crate::ast::OverridingKind::UserValue,
+                &["id"],
+                &[Expr::Named("s.id".to_string())],
+            )
+            .with_rls(&RlsContext::tenant("tenant-ouv"))
+            .expect_err("OVERRIDING USER VALUE must fail closed");
+
+        assert_eq!(
+            err,
+            QailBuildError::RlsMergeOverridingUserValueDenied {
+                table: "_rls_merge_ouv_target".to_string(),
+                tenant_column: "tenant_id".to_string(),
+            }
+        );
+    }
+
+    // ── INSERT OVERRIDING ────────────────────────────────────────────
+    // PostgreSQL discards supplied values for identity columns under
+    // OVERRIDING USER VALUE (PG 17.6: `(tenant_id) OVERRIDING USER VALUE
+    // VALUES (42)` stored 1), so the injected stamp is not guaranteed.
+
+    fn assert_overriding_user_value_denied(err: QailBuildError, table: &str, column: &str) {
+        let text = err.to_string();
+        assert!(
+            text.contains("OVERRIDING USER VALUE") && text.contains(table) && text.contains(column),
+            "{text}"
+        );
+        assert_eq!(
+            err,
+            QailBuildError::RlsInsertOverridingUserValueDenied {
+                table: table.to_string(),
+                column: column.to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn merge_insert_default_in_tenant_position_is_stamped() {
+        let query = merge_insert_shape_base("_rls_merge_dt_target", "_rls_merge_dt_source")
+            .when_not_matched_insert(
+                &["id", "tenant_id"],
+                &[Expr::Named("s.id".to_string()), Expr::Default],
+            )
+            .with_rls(&RlsContext::tenant("tenant-dt"))
+            .expect("DEFAULT tenant value should be replaced");
+
+        let sql = query.to_sql();
+        assert!(
+            sql.ends_with("THEN INSERT (id, tenant_id) VALUES (s.id, 'tenant-dt')"),
+            "a DEFAULT tenant value must be replaced by the stamp: {sql}"
+        );
+    }
+
+    #[test]
+    fn merge_update_tenant_to_default_fails_closed() {
+        let err = merge_insert_shape_base("_rls_merge_ud_target", "_rls_merge_ud_source")
+            .when_matched_update(&[("tenant_id", Expr::Default)])
+            .with_rls(&RlsContext::tenant("tenant-ud"))
+            .expect_err("tenant column reset must fail closed");
+
+        assert!(
+            matches!(err, QailBuildError::RlsTenantColumnMutationDenied { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn merge_malformed_default_values_arm_is_not_repaired() {
+        let mut query = merge_insert_shape_base("_rls_merge_bad_target", "_rls_merge_bad_source")
+            .when_not_matched_insert_default_values();
+        if let Some(MergeAction::Insert { columns, .. }) = query
+            .merge
+            .as_mut()
+            .and_then(|merge| merge.clauses.first_mut())
+            .map(|clause| &mut clause.action)
+        {
+            columns.push("id".to_string());
+        }
+
+        let sql = query
+            .with_rls(&RlsContext::tenant("tenant-bad"))
+            .expect("scoping leaves the malformed arm for the emitters")
+            .to_sql();
+        assert!(
+            sql.starts_with("/* ERROR: MERGE INSERT DEFAULT VALUES cannot have columns"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn insert_overriding_user_value_on_tenant_table_fails_closed() {
+        seal_tenant_table("_rls_ouv_orders", "tenant_id");
+        let err = Qail::add("_rls_ouv_orders")
+            .set_value("total", 100)
+            .overriding_user_value()
+            .with_rls(&RlsContext::tenant("t-ouv"))
+            .expect_err("OVERRIDING USER VALUE must fail closed");
+        assert_overriding_user_value_denied(err, "_rls_ouv_orders", "tenant_id");
+    }
+
+    #[test]
+    fn insert_overriding_user_value_under_global_fails_closed() {
+        seal_tenant_table("_rls_ouv_global", "tenant_id");
+        let err = Qail::add("_rls_ouv_global")
+            .set_value("total", 100)
+            .overriding_user_value()
+            .with_rls(&RlsContext::global())
+            .expect_err("a NULL stamp is not guaranteed either");
+        assert_overriding_user_value_denied(err, "_rls_ouv_global", "tenant_id");
+    }
+
+    #[test]
+    fn insert_select_overriding_user_value_fails_closed() {
+        seal_tenant_table("_rls_ouv_sel_target", "tenant_id");
+        let mut cmd = Qail::add("_rls_ouv_sel_target")
+            .columns(["id", "tenant_id"])
+            .overriding_user_value();
+        cmd.source_query = Some(Box::new(
+            Qail::get("_rls_ouv_sel_unregistered").columns(["id", "tenant_id"]),
+        ));
+        let err = cmd
+            .with_rls(&RlsContext::tenant("t-ouv"))
+            .expect_err("INSERT ... SELECT OVERRIDING USER VALUE must fail closed");
+        assert_overriding_user_value_denied(err, "_rls_ouv_sel_target", "tenant_id");
+    }
+
+    #[test]
+    fn insert_overriding_user_value_on_owner_table_fails_closed() {
+        seal_owner_table("_rls_ouv_owner_posts", "author_id");
+        let err = Qail::add("_rls_ouv_owner_posts")
+            .set_value("title", "hi")
+            .overriding_user_value()
+            .with_rls(&RlsContext::user("u-ouv"))
+            .expect_err("owner stamp is not guaranteed either");
+        assert_overriding_user_value_denied(err, "_rls_ouv_owner_posts", "author_id");
+    }
+
+    #[test]
+    fn insert_overriding_system_value_keeps_tenant_stamp() {
+        seal_tenant_table("_rls_osv_orders", "tenant_id");
+        let query = Qail::add("_rls_osv_orders")
+            .set_value("id", 7)
+            .set_value("tenant_id", "forged")
+            .overriding_system_value()
+            .with_rls(&RlsContext::tenant("t-osv"))
+            .expect("OVERRIDING SYSTEM VALUE keeps the stamp");
+        let payload: Vec<_> = query
+            .cages
+            .iter()
+            .filter(|c| matches!(c.kind, CageKind::Payload))
+            .flat_map(|c| c.conditions.iter())
+            .collect();
+        assert!(payload.iter().any(|c| {
+            matches!(&c.left, Expr::Named(n) if n == "tenant_id")
+                && matches!(&c.value, Value::String(v) if v == "t-osv")
+        }));
+        // The preview omits named payload columns (audit E5); assert the clause and values only.
+        let sql = query.to_sql();
+        assert!(
+            sql.contains("OVERRIDING SYSTEM VALUE VALUES (7, 't-osv')"),
+            "{sql}"
+        );
+        assert!(!sql.contains("forged"), "{sql}");
+    }
+
+    #[test]
+    fn insert_overriding_user_value_bypass_and_unregistered_are_untouched() {
+        seal_tenant_table("_rls_ouv_admin", "tenant_id");
+        let token = crate::rls::SuperAdminToken::for_system_process("ouv_bypass_test");
+        let admin = Qail::add("_rls_ouv_admin")
+            .set_value("total", 1)
+            .overriding_user_value()
+            .with_rls(&RlsContext::super_admin(token))
+            .expect("bypass is a no-op");
+        assert_eq!(
+            admin.overriding,
+            Some(crate::ast::OverridingKind::UserValue)
+        );
+
+        ensure_initialized();
+        let plain = Qail::add("_rls_ouv_unregistered")
+            .set_value("total", 1)
+            .overriding_user_value()
+            .with_rls(&RlsContext::tenant("t-ouv"))
+            .expect("unregistered table is not scoped");
+        assert!(plain.to_sql().contains("OVERRIDING USER VALUE"));
+    }
+}

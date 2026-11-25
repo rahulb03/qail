@@ -852,3 +852,125 @@ mod tests {
 
         let orders = refs
             .iter()
+            .find(|reference| reference.table == "orders")
+            .expect("orders reference");
+        assert_eq!(orders.columns, vec!["user_id", "total"]);
+    }
+
+    #[test]
+    fn test_command_references_track_join_tables_by_scope() {
+        let cmd = parse(
+            "get users join posts on users.id = posts.user_id fields users.id, posts.title where posts.status = $1",
+        )
+        .expect("get parse");
+        let refs = command_to_references(Path::new("src/users.ts"), 1, &cmd);
+
+        assert_eq!(refs.len(), 2, "{refs:?}");
+
+        let users = refs
+            .iter()
+            .find(|reference| reference.table == "users")
+            .expect("users reference");
+        assert_eq!(users.columns, vec!["id"]);
+
+        let posts = refs
+            .iter()
+            .find(|reference| reference.table == "posts")
+            .expect("posts reference");
+        assert_eq!(posts.columns, vec!["title", "status", "user_id"]);
+    }
+
+    #[test]
+    fn test_command_references_normalize_related_table_aliases() {
+        let cmd = Qail::get("users u").left_join_conds(
+            "posts p",
+            vec![Condition {
+                left: Expr::Named("u.id".to_string()),
+                op: Operator::Eq,
+                value: Value::Column("p.user_id".to_string()),
+                is_array_unnest: false,
+            }],
+        );
+        let refs = command_to_references(Path::new("src/users.ts"), 1, &cmd);
+
+        let users = refs
+            .iter()
+            .find(|reference| reference.table == "users")
+            .expect("users reference");
+        assert_eq!(users.columns, vec!["id"]);
+
+        let posts = refs
+            .iter()
+            .find(|reference| reference.table == "posts")
+            .expect("posts reference");
+        assert_eq!(posts.columns, vec!["user_id"]);
+    }
+
+    #[test]
+    fn test_command_references_track_merge_target_and_source_by_scope() {
+        let cmd = parse(
+            "merge users as u using staging_users as s on u.id = s.id \
+             when matched and u.name != s.name then update set name = s.name, email = s.email \
+             when not matched then insert (id, name, email) values (s.id, s.name, s.email)",
+        )
+        .expect("merge parse");
+        let refs = command_to_references(Path::new("src/users.ts"), 1, &cmd);
+
+        assert_eq!(refs.len(), 2, "{refs:?}");
+
+        let users = refs
+            .iter()
+            .find(|reference| reference.table == "users")
+            .expect("users reference");
+        assert_eq!(users.columns, vec!["id", "name", "email"]);
+
+        let staging_users = refs
+            .iter()
+            .find(|reference| reference.table == "staging_users")
+            .expect("staging users reference");
+        assert_eq!(staging_users.columns, vec!["id", "name", "email"]);
+    }
+
+    #[test]
+    fn test_command_references_normalize_merge_inline_source_alias() {
+        let cmd = Qail::merge_into("orders")
+            .target_alias("o")
+            .using_table("stage_orders s")
+            .merge_on_column("o.id", Operator::Eq, "s.order_id")
+            .when_matched_update(&[("status", Expr::Named("s.status".to_string()))]);
+        let refs = command_to_references(Path::new("src/orders.ts"), 1, &cmd);
+
+        let orders = refs
+            .iter()
+            .find(|reference| reference.table == "orders")
+            .expect("orders reference");
+        assert_eq!(orders.columns, vec!["id", "status"]);
+
+        let stage_orders = refs
+            .iter()
+            .find(|reference| reference.table == "stage_orders")
+            .expect("stage orders reference");
+        assert_eq!(stage_orders.columns, vec!["order_id", "status"]);
+    }
+
+    #[test]
+    fn test_command_references_keep_schema_qualified_table_scopes_distinct() {
+        let cmd = Qail::merge_into("public.orders")
+            .target_alias("o")
+            .using_table_as("staging.orders", "s")
+            .merge_on_column("public.orders.id", Operator::Eq, "staging.orders.source_id")
+            .when_matched_update_if(
+                vec![Condition {
+                    left: Expr::Named("staging.orders.source_updated_at".to_string()),
+                    op: Operator::Gt,
+                    value: Value::Column("public.orders.target_updated_at".to_string()),
+                    is_array_unnest: false,
+                }],
+                &[(
+                    "status",
+                    Expr::Named("staging.orders.source_status".to_string()),
+                )],
+            );
+        let refs = command_to_references(Path::new("src/orders.ts"), 1, &cmd);
+
+        let orders = refs

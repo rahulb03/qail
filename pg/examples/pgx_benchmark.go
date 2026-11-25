@@ -1259,3 +1259,118 @@ func printModeResult(label string, result benchmarkResult, plain bool, mode resu
 }
 
 func mixHash(seed uint64, bytes []byte) uint64 {
+	hash := seed
+	for _, b := range bytes {
+		hash ^= uint64(b)
+		hash *= fnvPrime
+	}
+	return hash
+}
+
+func main() {
+	mode := flag.String("mode", "strict", "benchmark mode: strict, once, single, pipeline, pool10, or latency")
+	workload := flag.String("workload", "", "workload name: strict/once use literal|param; single/pipeline/pool10/latency use point|wide_rows|large_rows|many_params|aggregate")
+	stmtModeName := flag.String("stmt-mode", "prepared", "statement mode for single/pipeline/pool10/latency: prepared or unprepared")
+	plain := flag.Bool("plain", false, "print only numeric q/s in single-run modes")
+	flag.Usage = usage
+	flag.Parse()
+
+	switch *mode {
+	case "single", "pipeline", "pool10", "latency":
+		stmtMode, err := parseStatementMode(*stmtModeName)
+		if err != nil {
+			panic(err)
+		}
+		workloadName := *workload
+		if workloadName == "" {
+			workloadName = "point"
+		}
+
+		spec, err := modeWorkloadFromName(workloadName)
+		if err != nil {
+			panic(err)
+		}
+
+		if *mode == "latency" {
+			result, err := runLatencyMode(spec, stmtMode)
+			if err != nil {
+				panic(err)
+			}
+			if *plain {
+				fmt.Printf("%.6f,%.6f,%.6f,%.6f\n", result.p50Ms, result.p95Ms, result.p99Ms, result.avgMs)
+			} else {
+				fmt.Printf("%s/%s/%s: p50=%.3f ms | p95=%.3f ms | p99=%.3f ms | avg=%.3f ms\n", *mode, stmtMode.String(), spec.name, result.p50Ms, result.p95Ms, result.p99Ms, result.avgMs)
+			}
+			return
+		}
+
+		var result benchmarkResult
+		switch *mode {
+		case "single":
+			result, err = runSingleMode(spec, stmtMode)
+		case "pipeline":
+			result, err = runPipelineMode(spec, stmtMode)
+		case "pool10":
+			result, err = runPool10Mode(spec, stmtMode)
+		}
+		if err != nil {
+			panic(err)
+		}
+
+		printModeResult(fmt.Sprintf("%s/%s/%s", *mode, stmtMode.String(), spec.name), result, *plain, spec.mode)
+		return
+	case "once":
+		workloadName := *workload
+		if workloadName == "" {
+			workloadName = "literal"
+		}
+		calls, templates, ordered, title, err := workloadFromName(workloadName)
+		if err != nil {
+			panic(err)
+		}
+		qps, err := runPreparedPipelineBenchmark(calls, templates, ordered)
+		if err != nil {
+			panic(err)
+		}
+		if *plain {
+			fmt.Printf("%.3f\n", qps)
+		} else {
+			fmt.Printf("%s: %.0f q/s\n", title, qps)
+		}
+		return
+	case "strict":
+	default:
+		panic(fmt.Errorf("unknown mode %q (expected strict, once, single, pipeline, pool10, or latency)", *mode))
+	}
+
+	fmt.Println("🏁 PGX STRICT BENCHMARK (pipeline + prepared)")
+	fmt.Println("============================================")
+	fmt.Printf("batch=%d iterations=%d (per round)\n\n", pointBatchSize, 5)
+
+	litCalls, litTemplates, litOrdered := buildLiteralWorkload()
+	paramCalls, paramTemplates, paramOrdered := buildParameterizedWorkload()
+
+	litMedian, litP95, err := runStrict(
+		"Workload A: template-cached literal LIMIT (0 bind params)",
+		litCalls,
+		litTemplates,
+		litOrdered,
+	)
+	if err != nil {
+		panic(err)
+	}
+
+	paramMedian, paramP95, err := runStrict(
+		"Workload B: template-cached parameterized filter (1 bind param)",
+		paramCalls,
+		paramTemplates,
+		paramOrdered,
+	)
+	if err != nil {
+		panic(err)
+	}
+
+	fmt.Println("\n=== PGX SUMMARY ===")
+	fmt.Printf("  literal median/p95:       %8.0f / %8.0f q/s\n", litMedian, litP95)
+	fmt.Printf("  parameterized median/p95: %8.0f / %8.0f q/s\n", paramMedian, paramP95)
+}
