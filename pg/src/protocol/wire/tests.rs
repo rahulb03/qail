@@ -901,3 +901,116 @@ fn decode_copy_out_response_empty_payload() {
     );
 }
 
+#[test]
+fn decode_copy_in_response_text_format() {
+    let mut payload = vec![0u8]; // text format
+    payload.extend_from_slice(&1i16.to_be_bytes()); // 1 column
+    payload.extend_from_slice(&0i16.to_be_bytes()); // column format: text
+    let buf = wire_msg(b'G', &payload);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    match msg {
+        BackendMessage::CopyInResponse {
+            format,
+            column_formats,
+        } => {
+            assert_eq!(format, 0);
+            assert_eq!(column_formats, vec![0]);
+        }
+        _ => panic!("Expected CopyInResponse"),
+    }
+}
+
+#[test]
+fn decode_copy_in_response_truncated_column_formats_returns_error() {
+    let mut payload = vec![0u8]; // text format
+    payload.extend_from_slice(&1i16.to_be_bytes()); // claims 1 column
+    payload.push(0u8); // only half of i16 format code
+    let buf = wire_msg(b'G', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("truncated column format")
+    );
+}
+
+#[test]
+fn decode_copy_in_response_invalid_overall_format_returns_error() {
+    let mut payload = vec![2u8]; // invalid overall format (must be 0 or 1)
+    payload.extend_from_slice(&0i16.to_be_bytes());
+    let buf = wire_msg(b'G', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("invalid overall format")
+    );
+}
+
+#[test]
+fn decode_copy_in_response_invalid_column_format_returns_error() {
+    let mut payload = vec![0u8];
+    payload.extend_from_slice(&1i16.to_be_bytes());
+    payload.extend_from_slice(&2i16.to_be_bytes()); // invalid per-column format
+    let buf = wire_msg(b'G', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("invalid format code")
+    );
+}
+
+#[test]
+fn decode_copy_out_response_trailing_bytes_returns_error() {
+    let mut payload = vec![0u8];
+    payload.extend_from_slice(&0i16.to_be_bytes());
+    payload.push(0xAA); // trailing garbage
+    let buf = wire_msg(b'H', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("trailing")
+    );
+}
+
+#[test]
+fn decode_copy_both_response_binary_format() {
+    let mut payload = vec![1u8]; // binary format
+    payload.extend_from_slice(&2i16.to_be_bytes()); // 2 columns
+    payload.extend_from_slice(&1i16.to_be_bytes()); // column 1 binary
+    payload.extend_from_slice(&0i16.to_be_bytes()); // column 2 text
+    let buf = wire_msg(b'W', &payload);
+    let (msg, _) = BackendMessage::decode(&buf).unwrap();
+    match msg {
+        BackendMessage::CopyBothResponse {
+            format,
+            column_formats,
+        } => {
+            assert_eq!(format, 1);
+            assert_eq!(column_formats, vec![1, 0]);
+        }
+        _ => panic!("Expected CopyBothResponse"),
+    }
+}
+
+#[test]
+fn decode_copy_both_response_invalid_column_format_returns_error() {
+    let mut payload = vec![0u8];
+    payload.extend_from_slice(&1i16.to_be_bytes());
+    payload.extend_from_slice(&2i16.to_be_bytes()); // invalid per-column format
+    let buf = wire_msg(b'W', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("CopyBothResponse invalid format code")
+    );
+}
+
+#[test]
+fn decode_copy_done_with_payload_returns_error() {
+    let buf = wire_msg(b'c', &[0xAA]);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("CopyDone")
+    );
+}
+

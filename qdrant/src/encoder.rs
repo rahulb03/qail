@@ -2429,3 +2429,246 @@ mod tests {
             }];
 
             encode_search_with_filter_proto(
+                &mut buf,
+                SearchRequest {
+                    collection: "products",
+                    vector: &vector,
+                    limit: 5,
+                    score_threshold: None,
+                    vector_name: None,
+                    with_vectors: false,
+                },
+                &conditions,
+                false,
+            )
+            .expect("IS NULL filters should encode as Qdrant IsNullCondition");
+
+            assert!(
+                buf.contains(&CONDITION_IS_NULL),
+                "encoded request should contain an IsNullCondition"
+            );
+        }
+    }
+
+    #[test]
+    fn test_encode_search_with_filter_uses_has_id_for_point_id() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let condition = Condition {
+            left: Expr::Named("ID".to_string()),
+            op: Operator::Eq,
+            value: Value::Int(42),
+            is_array_unnest: false,
+        };
+
+        let encoded = encode_condition_message(&condition).expect("id filter should encode");
+
+        assert_eq!(encoded[0], CONDITION_HAS_ID);
+        assert!(
+            encoded
+                .windows(2)
+                .any(|window| window == [POINT_ID_NUM, 42]),
+            "encoded HasIdCondition should contain numeric PointId"
+        );
+
+        let condition = Condition {
+            left: Expr::Named("id".to_string()),
+            op: Operator::In,
+            value: Value::Array(vec![
+                Value::Int(42),
+                Value::String("uuid-like-id".to_string()),
+            ]),
+            is_array_unnest: false,
+        };
+
+        let encoded = encode_condition_message(&condition).expect("id IN filter should encode");
+
+        assert_eq!(encoded[0], CONDITION_HAS_ID);
+        assert!(
+            encoded
+                .windows(2)
+                .any(|window| window == [POINT_ID_NUM, 42])
+        );
+        assert!(
+            encoded
+                .windows("uuid-like-id".len())
+                .any(|window| window == b"uuid-like-id")
+        );
+    }
+
+    #[test]
+    fn test_encode_search_with_filter_rejects_invalid_point_id_filter() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let condition = Condition {
+            left: Expr::Named("id".to_string()),
+            op: Operator::Eq,
+            value: Value::Float(1.5),
+            is_array_unnest: false,
+        };
+
+        let err = encode_condition_message(&condition)
+            .expect_err("float id filters must not encode as payload filters");
+
+        match err {
+            QdrantError::Encode(message) => {
+                assert!(message.contains("id filters support only"));
+            }
+            other => panic!("expected encode error, got {:?}", other),
+        }
+
+        let condition = Condition {
+            left: Expr::Named("id".to_string()),
+            op: Operator::In,
+            value: Value::Array(vec![]),
+            is_array_unnest: false,
+        };
+        assert_encode_error(encode_condition_message(&condition), "id IN filters");
+    }
+
+    #[test]
+    fn test_encode_search_with_filter_rejects_invalid_values() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let mut buf = BytesMut::with_capacity(512);
+        let vector = vec![0.1f32, 0.2];
+
+        let unsupported_float_match = vec![Condition {
+            left: Expr::Named("score".to_string()),
+            op: Operator::Eq,
+            value: Value::Float(1.5),
+            is_array_unnest: false,
+        }];
+        assert_encode_error(
+            encode_search_with_filter_proto(
+                &mut buf,
+                SearchRequest {
+                    collection: "products",
+                    vector: &vector,
+                    limit: 5,
+                    score_threshold: None,
+                    vector_name: None,
+                    with_vectors: false,
+                },
+                &unsupported_float_match,
+                false,
+            ),
+            "Unsupported Qdrant filter condition",
+        );
+
+        let non_finite_range = vec![Condition {
+            left: Expr::Named("score".to_string()),
+            op: Operator::Gt,
+            value: Value::Float(f64::INFINITY),
+            is_array_unnest: false,
+        }];
+        assert_encode_error(
+            encode_search_with_filter_proto(
+                &mut buf,
+                SearchRequest {
+                    collection: "products",
+                    vector: &vector,
+                    limit: 5,
+                    score_threshold: None,
+                    vector_name: None,
+                    with_vectors: false,
+                },
+                &non_finite_range,
+                false,
+            ),
+            "filter range float",
+        );
+
+        let empty_text = vec![Condition {
+            left: Expr::Named("description".to_string()),
+            op: Operator::Contains,
+            value: Value::String("".to_string()),
+            is_array_unnest: false,
+        }];
+        assert_encode_error(
+            encode_search_with_filter_proto(
+                &mut buf,
+                SearchRequest {
+                    collection: "products",
+                    vector: &vector,
+                    limit: 5,
+                    score_threshold: None,
+                    vector_name: None,
+                    with_vectors: false,
+                },
+                &empty_text,
+                false,
+            ),
+            "text filter value",
+        );
+
+        let empty_id = Condition {
+            left: Expr::Named("id".to_string()),
+            op: Operator::Eq,
+            value: Value::String(" ".to_string()),
+            is_array_unnest: false,
+        };
+        assert_encode_error(encode_condition_message(&empty_id), "id filter");
+    }
+
+    #[test]
+    fn test_encode_search_with_filter_uses_current_match_wire_tags() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let bool_condition = Condition {
+            left: Expr::Named("archived".to_string()),
+            op: Operator::Eq,
+            value: Value::Bool(false),
+            is_array_unnest: false,
+        };
+        let encoded = encode_condition_message(&bool_condition).expect("bool match should encode");
+        assert!(
+            encoded.windows(2).any(|window| window == [0x18, 0x00]),
+            "bool match should use Match.boolean field 3"
+        );
+
+        let text_condition = Condition {
+            left: Expr::Named("summary".to_string()),
+            op: Operator::Contains,
+            value: Value::String("refund".to_string()),
+            is_array_unnest: false,
+        };
+        let encoded = encode_condition_message(&text_condition).expect("text match should encode");
+        assert!(
+            encoded
+                .windows(8)
+                .any(|window| window == [0x22, 0x06, b'r', b'e', b'f', b'u', b'n', b'd']),
+            "text match should use Match.text field 4"
+        );
+    }
+
+    #[test]
+    fn test_encode_search_with_filter_supports_uuid_payload_keywords() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let owner_id = uuid::Uuid::parse_str("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa").unwrap();
+        let owner_condition = Condition {
+            left: Expr::Named("owner_id".to_string()),
+            op: Operator::Eq,
+            value: Value::Uuid(owner_id),
+            is_array_unnest: false,
+        };
+        let encoded =
+            encode_condition_message(&owner_condition).expect("uuid payload match should encode");
+        let owner_id = owner_id.to_string();
+        assert!(
+            encoded
+                .windows(36)
+                .any(|window| window == owner_id.as_bytes()),
+            "uuid equality should encode as a keyword string"
+        );
+
+        let reviewer_id = uuid::Uuid::parse_str("bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb").unwrap();
+        let reviewer_condition = Condition {
+            left: Expr::Named("reviewer_id".to_string()),
+            op: Operator::In,
+            value: Value::Array(vec![
+                Value::Uuid(reviewer_id),
+                Value::String("external-reviewer".to_string()),
+            ]),
+            is_array_unnest: false,
