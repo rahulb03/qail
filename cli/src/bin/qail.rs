@@ -1002,3 +1002,129 @@ fn parse_schema_diff_with_old(
             .map_err(|e| anyhow::anyhow!("Failed to parse old schema: {}", e))?;
         let new_schema = parse_qail_file(new_path)
             .map_err(|e| anyhow::anyhow!("Failed to parse new schema: {}", e))?;
+
+        let old_cmds = schema_to_commands(&old_schema);
+        let diff_cmds = diff_schemas_checked(&old_schema, &new_schema)
+            .map_err(|e| anyhow::anyhow!("State-based diff unsupported for shadow input: {}", e))?;
+
+        Ok((
+            old_cmds,
+            diff_cmds,
+            old_path.to_string(),
+            new_path.to_string(),
+        ))
+    } else {
+        Err(anyhow::anyhow!(
+            "Please provide two .qail files: old.qail:new.qail"
+        ))
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    match &cli.command {
+        Some(Commands::Init {
+            name,
+            mode,
+            url,
+            deployment,
+        }) => {
+            qail::init::run_init(name.clone(), mode.clone(), url.clone(), deployment.clone())?;
+        }
+        Some(Commands::Explain { query }) => explain_query(query),
+        #[cfg(feature = "repl")]
+        Some(Commands::Repl) => run_repl(),
+
+        Some(Commands::Mig { query, name }) => {
+            generate_migration(query, name.clone())?;
+        }
+        Some(Commands::Pull { url, ssh: _ssh }) => {
+            let db_url = resolve_db_url(url.as_deref())?;
+            introspection::pull_schema(&db_url, introspection::SchemaOutputFormat::Qail).await?;
+        }
+        Some(Commands::Fmt { input }) => {
+            format_input(input)?;
+        }
+        Some(Commands::Check {
+            schema,
+            src,
+            migrations,
+            nplus1_deny,
+        }) => {
+            check_schema(schema, src.as_deref(), migrations, *nplus1_deny)?;
+        }
+        Some(Commands::Diff {
+            old,
+            new,
+            format,
+            live,
+            url,
+        }) => {
+            let schema_fmt = match format {
+                OutputFormat::Sql => SchemaOutputFormat::Sql,
+                OutputFormat::Json => SchemaOutputFormat::Json,
+                OutputFormat::Pretty => SchemaOutputFormat::Pretty,
+            };
+            let dialect: Dialect = cli.dialect.clone().into();
+            if *live {
+                // Live drift detection: introspect DB as "old", compare with file as "new"
+                let db_url = resolve_db_url(url.as_deref())?;
+                qail::schema::diff_live(&db_url, new, schema_fmt, dialect).await?;
+            } else {
+                diff_schemas_cmd(old, new, schema_fmt, dialect)?;
+            }
+        }
+        Some(Commands::Lint { schema, strict }) => {
+            lint_schema(schema, *strict)?;
+        }
+        #[cfg(feature = "watch")]
+        Some(Commands::Watch {
+            schema,
+            url,
+            auto_apply,
+        }) => {
+            watch_schema(schema, url.as_deref(), *auto_apply).await?;
+        }
+        Some(Commands::Migrate { action }) => match action {
+            MigrateAction::Status { url } => {
+                let db_url = resolve_db_url(url.as_deref())?;
+                migrate_status(&db_url).await?;
+            }
+            MigrateAction::Analyze {
+                schema_diff,
+                codebase,
+                ci,
+                json,
+            } => migrate_analyze(schema_diff, codebase, *ci, *json)?,
+            MigrateAction::Plan {
+                schema_diff,
+                output,
+            } => migrate_plan(schema_diff, output.as_deref())?,
+            MigrateAction::Up {
+                schema_diff,
+                url,
+                codebase,
+                force,
+                allow_destructive,
+                allow_no_shadow_receipt,
+                allow_lock_risk,
+                wait_for_lock,
+                lock_timeout_secs,
+            } => {
+                let db_url = resolve_db_url(url.as_deref())?;
+                migrate_up(
+                    schema_diff,
+                    &db_url,
+                    MigrateUpOptions {
+                        codebase: codebase.as_deref(),
+                        force: *force,
+                        allow_destructive: *allow_destructive,
+                        allow_no_shadow_receipt: *allow_no_shadow_receipt,
+                        allow_lock_risk: *allow_lock_risk,
+                        wait_for_lock: *wait_for_lock,
+                        lock_timeout_secs: *lock_timeout_secs,
+                    },
+                )
+                .await?;

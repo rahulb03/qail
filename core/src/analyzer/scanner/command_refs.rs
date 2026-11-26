@@ -974,3 +974,126 @@ mod tests {
         let refs = command_to_references(Path::new("src/orders.ts"), 1, &cmd);
 
         let orders = refs
+            .iter()
+            .find(|reference| reference.table == "public.orders")
+            .expect("orders reference");
+        assert_eq!(orders.columns, vec!["id", "target_updated_at", "status"]);
+
+        let staging_orders = refs
+            .iter()
+            .find(|reference| reference.table == "staging.orders")
+            .expect("staging orders reference");
+        assert_eq!(
+            staging_orders.columns,
+            vec!["source_id", "source_updated_at", "source_status"]
+        );
+    }
+
+    #[test]
+    fn test_command_references_skip_native_qail_cte_aliases() {
+        let cmd = Qail {
+            table: "summary".to_string(),
+            columns: vec![Expr::Named("id".to_string())],
+            ctes: vec![CTEDef {
+                name: "summary".to_string(),
+                recursive: false,
+                columns: vec![],
+                base_query: Box::new(Qail {
+                    table: "orders".to_string(),
+                    columns: vec![
+                        Expr::Named("id".to_string()),
+                        Expr::Named("total".to_string()),
+                    ],
+                    ..Default::default()
+                }),
+                recursive_query: None,
+                source_table: None,
+                materialization: None,
+                search: None,
+                cycle: None,
+            }],
+            ..Default::default()
+        };
+
+        let refs = command_to_references(Path::new("src/reporting.ts"), 1, &cmd);
+
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(refs[0].table, "orders");
+        assert_eq!(refs[0].columns, vec!["id", "total"]);
+    }
+
+    #[test]
+    fn test_command_references_skip_recursive_cte_self_join_alias() {
+        let cmd = Qail {
+            table: "tree".to_string(),
+            ctes: vec![CTEDef {
+                name: "tree".to_string(),
+                recursive: true,
+                columns: vec![],
+                base_query: Box::new(Qail {
+                    table: "nodes".to_string(),
+                    columns: vec![Expr::Named("id".to_string())],
+                    ..Default::default()
+                }),
+                recursive_query: Some(Box::new(Qail {
+                    table: "nodes".to_string(),
+                    columns: vec![Expr::Named("id".to_string())],
+                    joins: vec![Join {
+                        table: "tree".to_string(),
+                        kind: JoinKind::Left,
+                        on: None,
+                        on_true: true,
+                    }],
+                    ..Default::default()
+                })),
+                source_table: None,
+                materialization: None,
+                search: None,
+                cycle: None,
+            }],
+            ..Default::default()
+        };
+
+        let refs = command_to_references(Path::new("src/tree.ts"), 1, &cmd);
+
+        assert_eq!(refs.len(), 2, "{refs:?}");
+        assert!(refs.iter().all(|reference| reference.table == "nodes"));
+    }
+
+    #[test]
+    fn test_command_reference_skips_aggregate_constant_columns() {
+        let cmd = Qail {
+            action: Action::Get,
+            table: "users".to_string(),
+            columns: vec![
+                Expr::Aggregate {
+                    col: "*".to_string(),
+                    func: AggregateFunc::Count,
+                    distinct: false,
+                    filter: None,
+                    alias: Some("total".to_string()),
+                    args: vec![],
+                    order_by: vec![],
+                    within_group: vec![],
+                },
+                Expr::Aggregate {
+                    col: "1".to_string(),
+                    func: AggregateFunc::Count,
+                    distinct: false,
+                    filter: None,
+                    alias: Some("total_one".to_string()),
+                    args: vec![],
+                    order_by: vec![],
+                    within_group: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let reference =
+            command_to_reference(Path::new("src/users.ts"), 1, &cmd).expect("reference");
+
+        assert_eq!(reference.table, "users");
+        assert!(reference.columns.is_empty(), "{reference:?}");
+    }
+}
