@@ -1069,3 +1069,123 @@ mod tests {
         assert_eq!(opts.cache, Some(10));
         assert!(opts.cycle);
         assert!(!custom.is_plain_serial_for("integer"));
+
+        let renamed = SequenceCatalog {
+            name: "owner_seq".to_string(),
+            ..seq
+        };
+        assert!(!renamed.is_plain_serial_for("integer"));
+    }
+
+    #[test]
+    fn function_set_clauses_stop_at_body() {
+        let def = "CREATE OR REPLACE FUNCTION public.f()\n RETURNS integer\n LANGUAGE plpgsql\n STABLE SECURITY DEFINER\n SET search_path TO 'public', 'pg_temp'\n SET work_mem TO '64MB'\nAS $function$\n SET x = 1;\n$function$\n";
+        assert_eq!(
+            function_set_clauses(def),
+            vec![
+                "search_path TO 'public', 'pg_temp'".to_string(),
+                "work_mem TO '64MB'".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn text_array_parsing_handles_quotes() {
+        assert_eq!(parse_text_array("{fillfactor=70}"), vec!["fillfactor=70"]);
+        assert_eq!(parse_text_array("{i,o,\"a,b\"}"), vec!["i", "o", "a,b"]);
+        assert!(parse_text_array("{}").is_empty());
+    }
+
+    #[test]
+    fn nextval_default_names_are_unquoted() {
+        assert_eq!(
+            nextval_sequence_name("nextval('owner_seq'::regclass)").as_deref(),
+            Some("owner_seq")
+        );
+        assert_eq!(
+            nextval_sequence_name("nextval('\"Odd\"\"Seq\"'::regclass)").as_deref(),
+            Some("Odd\"Seq")
+        );
+        assert_eq!(nextval_sequence_name("now()"), None);
+    }
+
+    fn truncate_catalog(tgtype: u16, definition: &str) -> TriggerCatalog {
+        TriggerCatalog {
+            constraint: false,
+            tgtype,
+            definition: definition.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_truncate_only_trigger_reads_timing_and_action_from_the_catalog() {
+        // BEFORE | TRUNCATE, as production's purser_events_no_truncate.
+        let before = truncate_catalog(
+            34,
+            "CREATE TRIGGER ledger_no_truncate BEFORE TRUNCATE ON public.ledger \
+             FOR EACH STATEMENT EXECUTE FUNCTION refuse_rewrite()",
+        );
+        assert!(before.fires_on_truncate());
+        assert_eq!(
+            truncate_only_trigger(&before),
+            Ok((
+                "BEFORE".to_string(),
+                "EXECUTE FUNCTION refuse_rewrite()".to_string()
+            ))
+        );
+        let after = truncate_catalog(
+            32,
+            "CREATE TRIGGER ledger_audit AFTER TRUNCATE ON public.ledger \
+             FOR EACH STATEMENT EXECUTE PROCEDURE audit('truncate', 2)",
+        );
+        assert_eq!(
+            truncate_only_trigger(&after),
+            Ok((
+                "AFTER".to_string(),
+                "EXECUTE PROCEDURE audit('truncate', 2)".to_string()
+            ))
+        );
+        assert!(!truncate_catalog(4 | 1, "").fires_on_truncate());
+    }
+
+    #[test]
+    fn a_truncate_trigger_it_cannot_write_is_refused_with_a_reason() {
+        let with_when = truncate_catalog(
+            34,
+            "CREATE TRIGGER t BEFORE TRUNCATE ON public.ledger FOR EACH STATEMENT \
+             WHEN (pg_trigger_depth() < 1) EXECUTE FUNCTION f()",
+        );
+        assert!(truncate_only_trigger(&with_when).is_err());
+        assert!(truncate_only_trigger(&truncate_catalog(34, "")).is_err());
+    }
+
+    #[test]
+    fn a_truncate_trigger_round_trips_through_schema_qail() {
+        use qail_core::migrate::{Column, Schema, SchemaTriggerDef, Table, to_qail_string};
+
+        let mut schema = Schema::new();
+        schema.add_table(
+            Table::new("ledger").column(Column::new("id", ColumnType::Serial).primary_key()),
+        );
+        let mut trigger = SchemaTriggerDef::new("ledger_no_truncate", "ledger", "refuse_rewrite");
+        trigger.timing = "BEFORE".to_string();
+        trigger.events = vec!["TRUNCATE".to_string()];
+        trigger.for_each_row = false;
+        schema.triggers.push(trigger);
+
+        let text = to_qail_string(&schema);
+        assert!(
+            text.contains(
+                "trigger ledger_no_truncate on ledger before truncate for_each_statement execute refuse_rewrite"
+            ),
+            "{text}"
+        );
+        let parsed = qail_core::migrate::parse_qail(&text).expect("pulled text parses");
+        let back = &parsed.triggers[0];
+        assert_eq!(back.timing.to_ascii_uppercase(), "BEFORE");
+        assert_eq!(back.events.len(), 1);
+        assert!(back.events[0].eq_ignore_ascii_case("TRUNCATE"));
+        assert!(!back.for_each_row);
+        assert_eq!(back.execute_function, "refuse_rewrite");
+    }
+}

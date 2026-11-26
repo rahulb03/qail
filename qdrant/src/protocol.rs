@@ -1068,3 +1068,136 @@ mod tests {
     #[test]
     fn encode_create_collection_request_validates_distance_json() {
         let json_bytes = encode_create_collection_request(32, "cosine");
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(json["vectors"]["distance"], "Cosine");
+
+        let json_bytes = encode_create_collection_request(32, "bad-distance");
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+        assert!(json["error"].as_str().unwrap().contains("distance"));
+    }
+
+    #[test]
+    fn test_encode_delete_request() {
+        let ids = vec![PointId::Uuid("id1".to_string()), PointId::Num(42)];
+        let json_bytes = encode_delete_request(&ids);
+        let json_str = String::from_utf8(json_bytes).unwrap();
+
+        assert!(json_str.contains("\"id1\""));
+        assert!(json_str.contains("42"));
+    }
+
+    #[test]
+    fn encode_delete_request_rejects_empty_id_list_json() {
+        let json_bytes = encode_delete_request(&[]);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+
+        assert!(json["error"].as_str().unwrap().contains("point id list"));
+
+        let json_bytes = encode_delete_request(&[PointId::Uuid("  ".to_string())]);
+        let json: JsonValue = serde_json::from_slice(&json_bytes).unwrap();
+        assert!(json["error"].as_str().unwrap().contains("point id"));
+    }
+
+    #[test]
+    fn test_decode_search_response() {
+        let response = r#"{
+            "result": [
+                {"id": "abc", "score": 0.95, "payload": {"name": "test"}},
+                {"id": 123, "score": 0.80, "payload": {}, "vector": [0.1, 0.2]}
+            ]
+        }"#;
+
+        let results = decode_search_response(response.as_bytes()).unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].score, 0.95);
+        assert_eq!(results[1].score, 0.80);
+        assert_eq!(results[1].vector.as_deref(), Some(&[0.1, 0.2][..]));
+    }
+
+    #[test]
+    fn decode_search_response_accepts_single_named_vector_json() {
+        let response = r#"{
+            "result": [
+                {"id": "abc", "score": 0.95, "payload": {}, "vector": {"image": [0.1, 0.2]}}
+            ]
+        }"#;
+
+        let results = decode_search_response(response.as_bytes()).unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].vector.as_deref(), Some(&[0.1, 0.2][..]));
+    }
+
+    #[test]
+    fn decode_search_response_rejects_ambiguous_named_vectors_json() {
+        let response = r#"{
+            "result": [
+                {"id": "abc", "score": 0.95, "payload": {}, "vector": {"image": [0.1, 0.2], "text": [0.3, 0.4]}}
+            ]
+        }"#;
+
+        let err = decode_search_response(response.as_bytes())
+            .expect_err("multiple named vectors should fail closed");
+
+        assert!(err.to_string().contains("Multiple named vectors"));
+    }
+
+    #[test]
+    fn decode_search_response_rejects_malformed_results() {
+        let missing_id = r#"{
+            "result": [
+                {"score": 0.95, "payload": {"name": "test"}}
+            ]
+        }"#;
+        let err = decode_search_response(missing_id.as_bytes())
+            .expect_err("missing id should fail closed");
+        assert!(err.to_string().contains("Missing point id"));
+
+        let bad_vector = r#"{
+            "result": [
+                {"id": "abc", "score": 0.95, "payload": {}, "vector": [0.1, "oops"]}
+            ]
+        }"#;
+        let err = decode_search_response(bad_vector.as_bytes())
+            .expect_err("bad vector should fail closed");
+        assert!(err.to_string().contains("Invalid vector value"));
+
+        let empty_vector = r#"{
+            "result": [
+                {"id": "abc", "score": 0.95, "payload": {}, "vector": []}
+            ]
+        }"#;
+        let err = decode_search_response(empty_vector.as_bytes())
+            .expect_err("empty vector should fail closed");
+        assert!(err.to_string().contains("Empty vector"));
+
+        let empty_id = r#"{
+            "result": [
+                {"id": "", "score": 0.95, "payload": {}}
+            ]
+        }"#;
+        let err =
+            decode_search_response(empty_id.as_bytes()).expect_err("empty id should fail closed");
+        assert!(err.to_string().contains("Missing point id"));
+
+        let huge_score = r#"{
+            "result": [
+                {"id": "abc", "score": 1e100, "payload": {}}
+            ]
+        }"#;
+        let err = decode_search_response(huge_score.as_bytes())
+            .expect_err("score that overflows f32 should fail closed");
+        assert!(err.to_string().contains("Invalid score"));
+    }
+
+    #[test]
+    fn decode_search_response_rejects_malformed_payload() {
+        let payload_array = r#"{
+            "result": [
+                {"id": "abc", "score": 0.95, "payload": ["not", "an", "object"]}
+            ]
+        }"#;
+        let err = decode_search_response(payload_array.as_bytes())
+            .expect_err("payload array should fail closed");
+        assert!(err.to_string().contains("Invalid payload object"));
+
