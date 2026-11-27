@@ -1592,3 +1592,180 @@ fn contains_statement_delimiter(value: &str) -> bool {
             _ => {}
         }
         i += 1;
+    }
+
+    false
+}
+
+fn parse_parenthesized_fragment(input: &str) -> Option<(&str, &str)> {
+    let input = input.trim_start();
+    if !input.starts_with('(') {
+        return None;
+    }
+
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some((&input[1..i], &input[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    None
+}
+
+fn parse_explicit_alter_add_column_line(line: &str) -> Result<Qail> {
+    let rest = strip_keyword(line, "alter")
+        .ok_or_else(|| anyhow!("expected 'alter <table> add <column:type[:constraints]>'"))?;
+    let (table, remainder) =
+        split_first_word(rest).ok_or_else(|| anyhow!("expected table name after 'alter'"))?;
+    let column_def = strip_keyword(remainder, "add")
+        .ok_or_else(|| anyhow!("expected 'add <column:type[:constraints]>' after table name"))?
+        .trim();
+
+    if column_def.is_empty() {
+        bail!("expected column definition after 'add'");
+    }
+
+    let (remaining, column_expr) = parse_column_definition(column_def)
+        .map_err(|_| anyhow!("invalid column definition '{}'", column_def))?;
+
+    if !remaining.trim().is_empty() {
+        bail!(
+            "unexpected trailing content after column definition: '{}'",
+            remaining.trim()
+        );
+    }
+
+    Ok(Qail {
+        action: Action::Alter,
+        table: table.to_string(),
+        columns: vec![column_expr],
+        ..Default::default()
+    })
+}
+
+/// Generate SQL DDL from a fully-parsed migrate Schema.
+#[cfg(test)]
+fn migrate_schema_to_sql(schema: &qail_core::migrate::schema::Schema) -> String {
+    let mut parts: Vec<String> = Vec::new();
+
+    // Extensions first
+    for ext in &schema.extensions {
+        parts.push(format!("CREATE EXTENSION IF NOT EXISTS \"{}\";", ext.name));
+    }
+
+    // Enum types
+    for en in &schema.enums {
+        let values: Vec<String> = en.values.iter().map(|v| format!("'{}'", v)).collect();
+        parts.push(format!(
+            "DO $$ BEGIN CREATE TYPE {} AS ENUM ({}); EXCEPTION WHEN duplicate_object THEN null; END $$;",
+            en.name, values.join(", ")
+        ));
+    }
+
+    // Sequences
+    for seq in &schema.sequences {
+        parts.push(format!("CREATE SEQUENCE IF NOT EXISTS {};", seq.name));
+    }
+
+    // Tables: CREATE without FK references (avoids dependency ordering issues)
+    // FK constraints are added separately via ALTER TABLE afterward.
+    let mut fk_alters: Vec<String> = Vec::new();
+    let mut table_names: Vec<&String> = schema.tables.keys().collect();
+    table_names.sort();
+    for name in &table_names {
+        let table = &schema.tables[*name];
+        let mut col_defs = Vec::new();
+        for col in &table.columns {
+            let mut line = format!("    {} {}", col.name, col.data_type);
+            if col.primary_key {
+                line.push_str(" PRIMARY KEY");
+            }
+            if !col.nullable && !col.primary_key {
+                line.push_str(" NOT NULL");
+            }
+            if col.unique && !col.primary_key {
+                line.push_str(" UNIQUE");
+            }
+            if let Some(ref default) = col.default {
+                line.push_str(&format!(" DEFAULT {}", default));
+            }
+            // Collect FK constraints for deferred ALTER TABLE
+            if let Some(ref fk) = col.foreign_key {
+                let mut alter = format!(
+                    "ALTER TABLE {} ADD CONSTRAINT fk_{}_{} FOREIGN KEY ({}) REFERENCES {}({})",
+                    name, name, col.name, col.name, fk.table, fk.column
+                );
+                if fk.on_delete != FkAction::NoAction {
+                    alter.push_str(&format!(" ON DELETE {}", fk_action_sql(&fk.on_delete)));
+                }
+                alter.push(';');
+                fk_alters.push(alter);
+            }
+            col_defs.push(line);
+        }
+        parts.push(format!(
+            "CREATE TABLE IF NOT EXISTS {} (\n{}\n);",
+            name,
+            col_defs.join(",\n")
+        ));
+
+        // RLS: ENABLE and FORCE row-level security
+        if table.enable_rls {
+            parts.push(format!("ALTER TABLE {} ENABLE ROW LEVEL SECURITY;", name));
+        }
+        if table.force_rls {
+            parts.push(format!("ALTER TABLE {} FORCE ROW LEVEL SECURITY;", name));
+        }
+    }
+
+    // Deferred FK constraints (after all tables exist)
+    parts.extend(fk_alters);
+
+    // Indexes
+    for idx in &schema.indexes {
+        let unique = if idx.unique { " UNIQUE" } else { "" };
+        parts.push(format!(
+            "CREATE{} INDEX IF NOT EXISTS {} ON {} ({});",
+            unique,
+            idx.name,
+            idx.table,
+            idx.columns.join(", ")

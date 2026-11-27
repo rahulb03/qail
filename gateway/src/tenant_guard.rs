@@ -1156,3 +1156,131 @@ fn prepare_tenant_guarded_query_inner(
                 inject_tenant_payload(cmd, tenant_column, tenant_id)?;
             }
             merge_tenant_guard_plan(
+                &mut plan,
+                TenantGuardPlan::filter_guard(tenant_column.clone()),
+            );
+        } else if cmd.action == Action::Merge {
+            scope_merge_target(cmd, tenant_column, tenant_id, merge_source_condition)?;
+            merge_tenant_guard_plan(
+                &mut plan,
+                TenantGuardPlan::filter_guard(tenant_column.clone()),
+            );
+        }
+    }
+
+    if plan.is_none()
+        && let Some((_, cte_plan)) = cte_plans.iter().find(|(name, _)| name == &cmd.table)
+    {
+        if mode == TenantGuardMode::InsertSource
+            && action_returns_rows_for_guard(cmd.action)
+            && cte_plan.verify_rows
+        {
+            inject_tenant_filter(cmd, &cte_plan.column, tenant_id);
+            plan = Some(TenantGuardPlan::filter_guard(cte_plan.column.clone()));
+        } else if mode == TenantGuardMode::InsertSource && action_returns_rows_for_guard(cmd.action)
+        {
+            plan = Some(cte_plan.clone());
+        } else if action_returns_rows_for_guard(cmd.action) {
+            let strip_output_column = ensure_tenant_column_projected(cmd, &cte_plan.column)?
+                || cte_plan.strip_output_column;
+            plan = Some(TenantGuardPlan::row_guard(
+                cte_plan.column.clone(),
+                strip_output_column,
+            ));
+        } else if action_needs_tenant_filter_guard(cmd.action) {
+            inject_tenant_filter(cmd, &cte_plan.column, tenant_id);
+            plan = Some(TenantGuardPlan::filter_guard(cte_plan.column.clone()));
+        } else if action_needs_tenant_payload_guard(cmd.action) {
+            inject_tenant_payload(cmd, &cte_plan.column, tenant_id)?;
+            plan = Some(TenantGuardPlan::filter_guard(cte_plan.column.clone()));
+        }
+    }
+
+    let cte_names: Vec<String> = cte_plans.iter().map(|(name, _)| name.clone()).collect();
+    let mut rewritten_joins = Vec::with_capacity(cmd.joins.len());
+    for mut join in std::mem::take(&mut cmd.joins) {
+        let (join_table, qualifier) = table_ref_name_and_qualifier(&join.table);
+        if !join_table.is_empty()
+            && !cte_names
+                .iter()
+                .any(|name| same_identifier(name, &join_table))
+            && let Some(join_tenant_column) = tenant_guard_column_for_table(state, &join_table)
+        {
+            inject_join_tenant_filter(cmd, &mut join, &qualifier, &join_tenant_column, tenant_id)?;
+            let join_plan = TenantGuardPlan::filter_guard(join_tenant_column);
+            plan = Some(match plan {
+                Some(existing) => existing.merge(join_plan),
+                None => join_plan,
+            });
+        }
+        rewritten_joins.push(join);
+    }
+    cmd.joins = rewritten_joins;
+
+    for (_, set_query) in &mut cmd.set_ops {
+        let set_plan = prepare_tenant_guarded_query_inner(state, auth, set_query, mode)?;
+        if let Some(set_plan) = set_plan {
+            merge_tenant_guard_plan(&mut plan, set_plan);
+        }
+    }
+
+    Ok(plan)
+}
+
+pub fn ensure_verifiable_tenant_projection(
+    cmd: &Qail,
+    tenant_column: &str,
+) -> Result<(), TenantProjectionError> {
+    if !has_verifiable_tenant_projection(cmd, tenant_column) {
+        return Err(TenantProjectionError {
+            column: tenant_column.to_string(),
+            reason: None,
+        });
+    }
+
+    for cte in &cmd.ctes {
+        ensure_verifiable_tenant_projection(&cte.base_query, tenant_column)?;
+        if let Some(ref recursive_query) = cte.recursive_query {
+            ensure_verifiable_tenant_projection(recursive_query, tenant_column)?;
+        }
+    }
+    for (_, set_query) in &cmd.set_ops {
+        ensure_verifiable_tenant_projection(set_query, tenant_column)?;
+    }
+    if let Some(ref source_query) = cmd.source_query {
+        ensure_verifiable_tenant_projection(source_query, tenant_column)?;
+    }
+
+    Ok(())
+}
+
+/// Ensure an explicitly projected SELECT still carries the tenant column needed
+/// by `verify_tenant_boundary`.
+///
+/// Empty projections and `*` already include the column. For joined queries we
+/// project the base table column to avoid ambiguity.
+pub fn ensure_tenant_column_projected(
+    cmd: &mut Qail,
+    tenant_column: &str,
+) -> Result<bool, TenantProjectionError> {
+    if !action_returns_rows_for_guard(cmd.action) {
+        return Ok(false);
+    }
+
+    if cmd.columns.iter().any(|expr| {
+        expression_projects_tenant_column(expr, tenant_column)
+            && !projects_base_tenant_column(cmd, expr, tenant_column)
+    }) {
+        return Err(TenantProjectionError {
+            column: tenant_column.to_string(),
+            reason: None,
+        });
+    }
+
+    if has_joined_wildcard_projection(cmd) {
+        return Err(tenant_projection_error(
+            tenant_column,
+            format!(
+                "Tenant-scoped joined {:?} requires explicit base-table projections",
+                cmd.action
+            ),

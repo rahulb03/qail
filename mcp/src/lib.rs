@@ -1060,3 +1060,135 @@ fn schema_summary(schema: &Schema) -> Value {
                 "table": policy.table,
                 "role": policy.role
             })
+        }).collect::<Vec<_>>()
+    })
+}
+
+fn cookbook(topic: &str) -> &'static str {
+    match topic {
+        "all" => BUILDER_COOKBOOK_ALL,
+        "select" => BUILDER_COOKBOOK_SELECT,
+        "insert" => BUILDER_COOKBOOK_INSERT,
+        "update" => BUILDER_COOKBOOK_UPDATE,
+        "delete" => BUILDER_COOKBOOK_DELETE,
+        "joins" => BUILDER_COOKBOOK_JOINS,
+        "rls" => BUILDER_COOKBOOK_RLS,
+        "expressions" => BUILDER_COOKBOOK_EXPRESSIONS,
+        "schema" => BUILDER_COOKBOOK_SCHEMA,
+        _ => "",
+    }
+}
+
+const AST_KERNEL_GUIDE: &str = r#"# QAIL AST Kernel
+
+QAIL's kernel lives in `qail-core`. Application code should build database
+intent as typed AST values, then let drivers, gateways, validators, and tooling
+inspect or encode that structure.
+
+Core pieces:
+
+- `Qail`: command root for get, add, set, del, put, merge, CTEs, DDL, and utility commands.
+- `Expr`: expression tree for columns, literals, functions, casts, aggregates, JSON, CASE, and subqueries.
+- `Condition`: left expression, operator, value tuple used in filters, joins, payloads, and grouping cages.
+- `Cage`: structural clause bucket such as filter, payload, sort, limit, offset, partition, and qualify.
+- `RlsContext`: tenant/user/super-admin execution witness used by `.with_rls(&ctx)`.
+- `access`: table, operation, and column policy checks before execution.
+
+Use `qail_parse_query` when an LLM sees textual QAIL syntax and needs AST/SQL.
+Use `qail_builder_cookbook` when writing Rust builder code.
+"#;
+
+const QUERY_SYNTAX_GUIDE: &str = r#"# QAIL Query Syntax
+
+Canonical 1.x application code should prefer Rust builders, but QAIL v2 text is
+useful for CLI, tests, examples, and LLM inspection.
+
+Examples:
+
+```qail
+get users fields id, email where active = true order by created_at desc limit 10
+```
+
+```qail
+add users fields email, name values 'alice@example.com', 'Alice'
+```
+
+```qail
+set users where id = $1 fields name = $2
+```
+
+```qail
+del sessions where expires_at < now
+```
+
+Use `qail_parse_query` to check whether a snippet parses and to see the exact
+AST shape that qail-core produced.
+"#;
+
+const SCHEMA_GUIDE: &str = r#"# schema.qail Guide
+
+`schema.qail` describes database shape for validation, migration planning, typed
+code generation, and relation-aware helpers.
+
+Schemas use **brace** syntax. Columns are newline-separated with no commas, and
+table-level flags such as `enable_rls` sit inside the braces:
+
+```qail
+extension "pgcrypto"
+
+table users {
+  id uuid primary_key default gen_random_uuid()
+  tenant_id uuid not_null
+  email text unique not_null
+  active bool not_null default true
+  created_at timestamptz not_null default now()
+  enable_rls
+}
+
+table posts {
+  id uuid primary_key default gen_random_uuid()
+  tenant_id uuid not_null
+  user_id uuid not_null references users(id) on_delete cascade
+  title text not_null
+  owner user_id
+  enable_rls
+}
+
+index posts_user_id on posts (user_id)
+```
+
+Note `not_null` (underscore), not `not null`. `owner <column>` is an explicit
+user-scope declaration; a column named `user_id` or `seller_id` is not inferred
+as an isolation boundary.
+
+An older **paren** dialect (`table users ( id uuid primary_key, ... )`, with
+commas and trailing `) enable_rls`) still appears in some CLI paths. It is
+legacy — do not write it, and do not mix the two. `qail_schema_summary` accepts
+only the brace form and will tell you if it detects paren input.
+
+Use `qail_schema_summary` to turn a schema source string into structured tables,
+columns, indexes, and policy metadata.
+"#;
+
+const LLM_USAGE_GUIDE: &str = r#"# LLM Usage Guide
+
+Recommended flow for agents:
+
+1. Read `qail://guide/ast-kernel` and `qail://guide/query-syntax`.
+2. For textual QAIL, call `qail_parse_query` before explaining or rewriting it.
+3. For Rust code, call `qail_builder_cookbook` for examples, then use `qail_core::prelude::*`.
+4. Avoid inventing old symbolic syntax such as `get::users@id`; current QAIL 1.x code uses builders or v2 keyword syntax.
+5. Do not connect to databases through this MCP server. It is intentionally read-only and local.
+
+When tenant isolation matters, prefer:
+
+```rust
+use qail_core::prelude::*;
+use qail_core::rls::RlsContext;
+
+let ctx = RlsContext::tenant(tenant_id);
+qail_core::rls::init_scope_registries_from_tables(&[("orders", "tenant_id")], &[])?;
+let query = Qail::get("orders").columns(["id", "status"]).with_rls(&ctx)?;
+```
+"#;
+

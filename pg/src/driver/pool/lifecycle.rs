@@ -970,3 +970,124 @@ impl PgPool {
                 host = %config.host,
                 port = config.port,
                 user = %config.user,
+                db = %config.database,
+                remaining_ms = remaining.as_millis() as u64,
+                "gss_connect_circuit_open"
+            );
+            return Err(PgError::Connection(format!(
+                "GSS connection circuit is open; retry after {:?}",
+                remaining
+            )));
+        }
+
+        let mut attempt = 0usize;
+        loop {
+            let connect_result = tokio::time::timeout(
+                config.connect_timeout,
+                PgConnection::connect_with_options(
+                    &config.host,
+                    config.port,
+                    &config.user,
+                    &config.database,
+                    config.password.as_deref(),
+                    options.clone(),
+                ),
+            )
+            .await;
+
+            let connect_result = match connect_result {
+                Ok(result) => result,
+                Err(_) => Err(PgError::Timeout(format!(
+                    "connect timeout after {:?} (pool config connect_timeout)",
+                    config.connect_timeout
+                ))),
+            };
+
+            match connect_result {
+                Ok(conn) => {
+                    metrics::counter!("qail_pg_pool_connect_success_total").increment(1);
+                    gss_circuit_record_success(config);
+                    return Ok(conn);
+                }
+                Err(err) if should_retry_gss_connect_error(config, attempt, &err) => {
+                    metrics::counter!("qail_pg_gss_connect_retries_total").increment(1);
+                    gss_circuit_record_failure(config);
+                    let delay = gss_retry_delay(config.gss_retry_base_delay, attempt);
+                    tracing::warn!(
+                        host = %config.host,
+                        port = config.port,
+                        user = %config.user,
+                        db = %config.database,
+                        attempt = attempt + 1,
+                        delay_ms = delay.as_millis() as u64,
+                        error = %err,
+                        "gss_connect_retry"
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                }
+                Err(err) => {
+                    metrics::counter!("qail_pg_pool_connect_failures_total").increment(1);
+                    if should_track_gss_circuit_error(config, &err) {
+                        metrics::counter!("qail_pg_gss_connect_failures_total").increment(1);
+                        gss_circuit_record_failure(config);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    /// Run one maintenance cycle: evict stale idle connections and backfill
+    /// to `min_connections`. Called periodically by `spawn_pool_maintenance`.
+    pub async fn maintain(&self) {
+        if self.inner.closed.load(Ordering::Relaxed) {
+            return;
+        }
+
+        // Phase 1: Evict idle and expired connections from the pool.
+        let evicted = {
+            let mut connections = self.inner.connections.lock().await;
+            let before = connections.len();
+            connections.retain(|pooled| {
+                if pooled.last_used.elapsed() > self.inner.config.idle_timeout {
+                    record_pool_connection_destroy("idle_sweep_evict");
+                    return false;
+                }
+                if let Some(max_life) = self.inner.config.max_lifetime
+                    && pooled.created_at.elapsed() > max_life
+                {
+                    record_pool_connection_destroy("lifetime_sweep_evict");
+                    return false;
+                }
+                true
+            });
+            before - connections.len()
+        };
+
+        if evicted > 0 {
+            tracing::debug!(evicted, "pool_maintenance: evicted stale idle connections");
+        }
+
+        // Phase 2: Backfill to min_connections if below threshold.
+        let min = self.inner.config.min_connections;
+        if min == 0 {
+            return;
+        }
+
+        let idle_count = self.inner.connections.lock().await.len();
+        let checked_out_slots = self
+            .inner
+            .config
+            .max_connections
+            .saturating_sub(self.inner.available_slots());
+        let deficit = maintenance_backfill_deficit(
+            self.inner.config.max_connections,
+            min,
+            idle_count,
+            checked_out_slots,
+        );
+        if deficit == 0 {
+            return;
+        }
+        let mut created = 0usize;

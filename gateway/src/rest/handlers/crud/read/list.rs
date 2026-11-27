@@ -1281,3 +1281,216 @@ fn compare_json_number_to_i64(
     number: &serde_json::Number,
     expected: i64,
 ) -> Option<std::cmp::Ordering> {
+    if let Some(actual) = json_integer(number) {
+        return Some(compare_json_integers(actual, JsonInteger::Signed(expected)));
+    }
+    number.as_f64()?.partial_cmp(&(expected as f64))
+}
+
+fn json_number_equals_i64(value: &Value, expected: i64) -> bool {
+    match value {
+        Value::Number(number) => {
+            compare_json_number_to_i64(number, expected) == Some(std::cmp::Ordering::Equal)
+        }
+        _ => false,
+    }
+}
+
+fn compare_json_to_i64(value: &Value, expected: i64) -> Option<std::cmp::Ordering> {
+    match value {
+        Value::Number(number) => compare_json_number_to_i64(number, expected),
+        Value::String(value) => value
+            .parse::<i64>()
+            .ok()
+            .map(|actual| actual.cmp(&expected))
+            .or_else(|| value.parse::<f64>().ok()?.partial_cmp(&(expected as f64))),
+        _ => None,
+    }
+}
+
+fn sql_like_pattern_matches(actual: &str, pattern: &str, case_insensitive: bool) -> bool {
+    let actual = if case_insensitive {
+        actual.to_ascii_lowercase()
+    } else {
+        actual.to_string()
+    };
+    let pattern = if case_insensitive {
+        pattern.to_ascii_lowercase()
+    } else {
+        pattern.to_string()
+    };
+    let actual: Vec<char> = actual.chars().collect();
+    let pattern: Vec<char> = pattern.chars().collect();
+    let mut dp = vec![vec![false; actual.len() + 1]; pattern.len() + 1];
+    dp[0][0] = true;
+
+    for p_idx in 0..pattern.len() {
+        if pattern[p_idx] == '%' {
+            dp[p_idx + 1][0] = dp[p_idx][0];
+        }
+        for a_idx in 0..actual.len() {
+            dp[p_idx + 1][a_idx + 1] = match pattern[p_idx] {
+                '%' => dp[p_idx][a_idx + 1] || dp[p_idx + 1][a_idx],
+                '_' => dp[p_idx][a_idx],
+                ch => dp[p_idx][a_idx] && ch == actual[a_idx],
+            };
+        }
+    }
+
+    dp[pattern.len()][actual.len()]
+}
+
+fn string_like(value: &Value, pattern: &QailValue, case_insensitive: bool) -> bool {
+    let Some(actual) = value.as_str() else {
+        return false;
+    };
+    let expected = match pattern {
+        QailValue::String(s) => s.as_str(),
+        _ => return false,
+    };
+    sql_like_pattern_matches(actual, expected, case_insensitive)
+}
+
+fn string_fuzzy(value: &Value, pattern: &QailValue) -> bool {
+    let expected = match pattern {
+        QailValue::String(s) => format!("%{}%", s),
+        _ => return false,
+    };
+    string_like(value, &QailValue::String(expected), true)
+}
+
+fn string_contains(value: &Value, pattern: &QailValue) -> bool {
+    let Some(actual) = value.as_str() else {
+        return false;
+    };
+    let expected = match pattern {
+        QailValue::String(s) => s.as_str(),
+        _ => return false,
+    };
+    actual.contains(expected)
+}
+
+fn json_contains_json(actual: &Value, expected: &Value) -> bool {
+    match (actual, expected) {
+        (Value::Object(actual), Value::Object(expected)) => {
+            expected.iter().all(|(key, expected_value)| {
+                actual
+                    .get(key)
+                    .is_some_and(|actual_value| json_contains_json(actual_value, expected_value))
+            })
+        }
+        (Value::Array(actual), Value::Array(expected)) => expected.iter().all(|expected_value| {
+            actual
+                .iter()
+                .any(|actual_value| json_contains_json(actual_value, expected_value))
+        }),
+        _ => actual == expected,
+    }
+}
+
+fn json_contains_qail(value: &Value, expected: &QailValue) -> bool {
+    match value {
+        Value::Array(actual) => match expected {
+            QailValue::Array(items) => items.iter().all(|item| {
+                actual
+                    .iter()
+                    .any(|actual_value| qail_value_matches_json(item, actual_value))
+            }),
+            item => actual
+                .iter()
+                .any(|actual_value| qail_value_matches_json(item, actual_value)),
+        },
+        Value::Object(_) => match expected {
+            QailValue::Json(raw) | QailValue::String(raw) => serde_json::from_str::<Value>(raw)
+                .is_ok_and(|expected_json| json_contains_json(value, &expected_json)),
+            _ => false,
+        },
+        Value::String(_) => string_contains(value, expected),
+        _ => false,
+    }
+}
+
+fn present_non_null_json(value: Option<&Value>) -> Option<&Value> {
+    value.filter(|value| !value.is_null())
+}
+
+fn qail_value_is_sql_null(value: &QailValue) -> bool {
+    matches!(value, QailValue::Null | QailValue::NullUuid)
+}
+
+fn row_matches_filter(row: &Value, column: &str, op: Operator, expected: &QailValue) -> bool {
+    let value = row_field(row, column);
+    match op {
+        Operator::Eq => value.is_some_and(|value| qail_value_matches_json(expected, value)),
+        Operator::Ne => {
+            !qail_value_is_sql_null(expected)
+                && present_non_null_json(value)
+                    .is_some_and(|value| !qail_value_matches_json(expected, value))
+        }
+        Operator::IsNull => value.is_none_or(Value::is_null),
+        Operator::IsNotNull => value.is_some_and(|value| !value.is_null()),
+        Operator::In => match expected {
+            QailValue::Array(items) => value.is_some_and(|value| {
+                items
+                    .iter()
+                    .any(|item| qail_value_matches_json(item, value))
+            }),
+            _ => false,
+        },
+        Operator::NotIn => match expected {
+            QailValue::Array(items) => {
+                !items.iter().any(qail_value_is_sql_null)
+                    && present_non_null_json(value).is_some_and(|value| {
+                        !items
+                            .iter()
+                            .any(|item| qail_value_matches_json(item, value))
+                    })
+            }
+            _ => false,
+        },
+        Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte => value
+            .and_then(|value| compare_json_to_qail(value, expected))
+            .is_some_and(|ordering| match op {
+                Operator::Gt => ordering.is_gt(),
+                Operator::Gte => ordering.is_gt() || ordering.is_eq(),
+                Operator::Lt => ordering.is_lt(),
+                Operator::Lte => ordering.is_lt() || ordering.is_eq(),
+                _ => false,
+            }),
+        Operator::Like => value.is_some_and(|value| string_like(value, expected, false)),
+        Operator::Contains => value.is_some_and(|value| json_contains_qail(value, expected)),
+        Operator::ILike => value.is_some_and(|value| string_like(value, expected, true)),
+        Operator::Fuzzy => value.is_some_and(|value| string_fuzzy(value, expected)),
+        Operator::NotLike => {
+            present_non_null_json(value).is_some_and(|value| !string_like(value, expected, false))
+        }
+        Operator::NotILike => {
+            present_non_null_json(value).is_some_and(|value| !string_like(value, expected, true))
+        }
+        _ => false,
+    }
+}
+
+fn branch_base_fetch_limit(
+    offset: i64,
+    requested_limit: i64,
+    materialization_cap: usize,
+) -> Result<i64, ApiError> {
+    let offset = offset.max(0);
+    let requested_limit = requested_limit.max(1);
+    let materialization_cap = i64::try_from(materialization_cap.max(1)).unwrap_or(i64::MAX);
+    let required_window = offset.saturating_add(requested_limit);
+    if required_window > materialization_cap {
+        return Err(ApiError::bad_request(
+            "BRANCH_PAGE_WINDOW_TOO_LARGE",
+            format!(
+                "Branch page offset + limit exceeds configured max_result_rows ({materialization_cap})"
+            ),
+        ));
+    }
+
+    Ok(materialization_cap.saturating_add(1))
+}
+
+fn row_matches_filters(row: &Value, filters: &[(String, Operator, QailValue)]) -> bool {
+    filters
