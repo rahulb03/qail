@@ -1042,3 +1042,119 @@ async fn query_pipeline_rejects_bind_before_parse() {
 
     let server = tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let seq = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(seq.first().copied(), Some(b'P'));
+        assert!(seq.contains(&b'B'));
+        assert!(seq.contains(&b'E'));
+
+        sock.write_all(&bind_complete()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn =
+        PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+            .await
+            .unwrap();
+    let query_params: &[Option<Vec<u8>>] = &[];
+    let err = conn
+        .query_pipeline(&[("SELECT 1", query_params)])
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("BindComplete before ParseComplete"),
+        "unexpected error message: {msg}"
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn pipeline_simple_fast_rejects_data_before_row_description() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let (msg_type, payload) = read_frontend_frame(&mut sock).await;
+        assert_eq!(msg_type, b'Q');
+        assert!(
+            payload.ends_with(&[0]),
+            "simple query payload must be NUL-terminated"
+        );
+
+        // Out-of-order: DataRow before RowDescription.
+        sock.write_all(&data_row_zero_cols()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn =
+        PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+            .await
+            .unwrap();
+
+    let err = conn
+        .pipeline_execute_count_simple_ast(&[Qail::get("qail_test_subq")])
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("DataRow before RowDescription"),
+        "unexpected error message: {msg}"
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn pipeline_prepared_fast_rejects_command_before_bind() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        // prepare(): Parse + Sync
+        let prep_seq = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(prep_seq.first().copied(), Some(b'P'));
+        sock.write_all(&parse_complete()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        // pipeline_execute_prepared_count(): Bind + Execute + Sync
+        let seq = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(seq.first().copied(), Some(b'B'));
+        // Out-of-order: completion before BindComplete.
+        sock.write_all(&command_complete("SELECT 1")).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn =
+        PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+            .await
+            .unwrap();
+    let stmt = conn.prepare("SELECT 1").await.unwrap();
+    let err = conn
+        .pipeline_execute_prepared_count(&stmt, &[Vec::new()])
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("CommandComplete before BindComplete"),
+        "unexpected error message: {msg}"
+    );
+
+    server.await.unwrap();
+}

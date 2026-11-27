@@ -1128,3 +1128,128 @@ async fn main() -> Result<()> {
                     },
                 )
                 .await?;
+            }
+            MigrateAction::Down {
+                schema_diff,
+                url,
+                force,
+                wait_for_lock,
+                lock_timeout_secs,
+            } => {
+                let db_url = resolve_db_url(url.as_deref())?;
+                migrate_down(
+                    schema_diff,
+                    &db_url,
+                    *force,
+                    *wait_for_lock,
+                    *lock_timeout_secs,
+                )
+                .await?;
+            }
+            MigrateAction::Rollback {
+                to,
+                url,
+                wait_for_lock,
+                lock_timeout_secs,
+            } => {
+                let db_url = resolve_db_url(url.as_deref())?;
+                migrate_rollback(to, &db_url, *wait_for_lock, *lock_timeout_secs).await?;
+            }
+            MigrateAction::Reset {
+                schema,
+                url,
+                wait_for_lock,
+                lock_timeout_secs,
+            } => {
+                let db_url = resolve_db_url(url.as_deref())?;
+                migrate_reset(schema, &db_url, *wait_for_lock, *lock_timeout_secs).await?;
+            }
+            MigrateAction::Apply {
+                url,
+                direction,
+                phase,
+                codebase,
+                allow_contract_with_references,
+                allow_destructive,
+                allow_no_shadow_receipt,
+                allow_lock_risk,
+                adopt_existing,
+                backfill_chunk_size,
+                wait_for_lock,
+                lock_timeout_secs,
+            } => {
+                let db_url = resolve_db_url(url.as_deref())?;
+                migrate_apply(
+                    &db_url,
+                    MigrateApplyOptions {
+                        direction: (*direction).into(),
+                        phase_filter: phase.clone().into(),
+                        codebase: codebase.as_deref(),
+                        allow_contract_with_references: *allow_contract_with_references,
+                        allow_destructive: *allow_destructive,
+                        allow_no_shadow_receipt: *allow_no_shadow_receipt,
+                        allow_lock_risk: *allow_lock_risk,
+                        adopt_existing: *adopt_existing,
+                        backfill_chunk_size: *backfill_chunk_size,
+                        wait_for_lock: *wait_for_lock,
+                        lock_timeout_secs: *lock_timeout_secs,
+                    },
+                )
+                .await?;
+            }
+            MigrateAction::Create {
+                name,
+                depends,
+                author,
+            } => {
+                qail::migrations::migrate_create(name, depends.as_deref(), author.as_deref())?;
+            }
+            MigrateAction::Shadow {
+                schema_diff,
+                url,
+                live,
+            } => {
+                let db_url = resolve_db_url(url.as_deref())?;
+                if *live {
+                    qail::shadow::run_shadow_migration_live(&db_url, schema_diff).await?;
+                } else {
+                    let (old_cmds, diff_cmds, old_path, new_path) =
+                        parse_schema_diff_with_old(schema_diff)?;
+                    qail::shadow::run_shadow_migration(
+                        &db_url, &old_cmds, &diff_cmds, &old_path, &new_path,
+                    )
+                    .await?;
+                }
+            }
+            MigrateAction::Promote { url } => {
+                let db_url = resolve_db_url(url.as_deref())?;
+                qail::shadow::promote_shadow(&db_url).await?;
+            }
+            MigrateAction::Abort { url } => {
+                let db_url = resolve_db_url(url.as_deref())?;
+                qail::shadow::abort_shadow(&db_url).await?;
+            }
+        },
+        #[cfg(feature = "vector")]
+        Some(Commands::Vector { action }) => match action {
+            VectorAction::Create {
+                collection,
+                size,
+                distance,
+                url,
+            } => {
+                qail::vector::vector_create(collection, *size, distance, url).await?;
+            }
+            VectorAction::Drop { collection, url } => {
+                qail::vector::vector_drop(collection, url).await?;
+            }
+            VectorAction::Backup {
+                collection,
+                output,
+                url,
+            } => {
+                let snapshot = qail::snapshot::snapshot_create(collection, url).await?;
+                if let Some(out_path) = output {
+                    qail::snapshot::snapshot_download(collection, &snapshot.name, out_path, url)
+                        .await?;
+                }

@@ -1027,3 +1027,132 @@ fn prepare_tenant_guarded_query_inner(
     cmd: &mut Qail,
     mode: TenantGuardMode,
 ) -> Result<Option<TenantGuardPlan>, TenantProjectionError> {
+    let Some(tenant_id) = auth.tenant_id.as_deref() else {
+        return Ok(None);
+    };
+
+    let mut cte_plans: Vec<(String, TenantGuardPlan)> = Vec::new();
+    for cte in &mut cmd.ctes {
+        let base_plan = prepare_tenant_guarded_query_inner(state, auth, &mut cte.base_query, mode)?;
+        let recursive_plan = if let Some(ref mut recursive_query) = cte.recursive_query {
+            prepare_tenant_guarded_query_inner(state, auth, recursive_query, mode)?
+        } else {
+            None
+        };
+
+        let cte_plan = match (base_plan, recursive_plan) {
+            (Some(left), Some(right)) => Some(left.merge(right)),
+            (Some(plan), None) | (None, Some(plan)) => Some(plan),
+            (None, None) => None,
+        };
+
+        if let Some(plan) = cte_plan {
+            if plan.verify_rows
+                && !cte.columns.is_empty()
+                && !cte
+                    .columns
+                    .iter()
+                    .any(|col| same_identifier(col, &plan.column))
+            {
+                cte.columns.push(plan.column.clone());
+            }
+            cte_plans.push((cte.name.clone(), plan));
+        }
+    }
+
+    let mut plan = None;
+
+    if let Some(ref mut source_query) = cmd.source_query {
+        let source_plan = prepare_tenant_guarded_query_inner(
+            state,
+            auth,
+            source_query,
+            TenantGuardMode::InsertSource,
+        )?;
+        if let Some(source_plan) = source_plan {
+            merge_tenant_guard_plan(&mut plan, source_plan);
+        }
+    }
+
+    // FROM (subquery) AS alias: the inner query reads the tenant tables, so it
+    // gets the tenant filter the way an embedded subquery does.
+    match &mut cmd.from_source {
+        Some(FromSource::Subquery { query, .. }) => {
+            if let Some(source_plan) = prepare_tenant_guarded_query_inner(
+                state,
+                auth,
+                query,
+                TenantGuardMode::InsertSource,
+            )? {
+                merge_tenant_guard_plan(&mut plan, source_plan);
+            }
+        }
+        Some(FromSource::Function { args, .. }) => {
+            for arg in args {
+                prepare_expr_subquery_guards(state, auth, arg, &mut plan)?;
+            }
+        }
+        None => {}
+    }
+
+    let mut merge_source_condition = None;
+    if let Some(merge) = &mut cmd.merge {
+        match &mut merge.source {
+            MergeSource::Query { query, .. } => {
+                let source_plan = prepare_tenant_guarded_query_inner(
+                    state,
+                    auth,
+                    query,
+                    TenantGuardMode::InsertSource,
+                )?;
+                if let Some(source_plan) = source_plan {
+                    merge_tenant_guard_plan(&mut plan, source_plan);
+                }
+            }
+            MergeSource::Table { name, alias, .. } => {
+                let (source_table, source_qualifier) = table_ref_name_and_qualifier(name);
+                if let Some(source_tenant_column) =
+                    tenant_guard_column_for_table(state, &source_table)
+                {
+                    let qualifier = alias.as_deref().unwrap_or(&source_qualifier);
+                    merge_source_condition = Some(tenant_filter_condition(
+                        format!("{}.{}", qualifier, source_tenant_column),
+                        tenant_id,
+                    ));
+                }
+            }
+        }
+    }
+
+    prepare_embedded_subquery_guards(state, auth, cmd, &mut plan)?;
+
+    let tenant_guard_column = auth.tenant_id.as_ref().and_then(|_| {
+        tenant_guard_column_for_table(state, &table_ref_name_and_qualifier(&cmd.table).0)
+    });
+
+    if let Some(ref tenant_column) = tenant_guard_column {
+        if mode == TenantGuardMode::InsertSource && action_returns_rows_for_guard(cmd.action) {
+            inject_tenant_filter(cmd, tenant_column, tenant_id);
+            merge_tenant_guard_plan(
+                &mut plan,
+                TenantGuardPlan::filter_guard(tenant_column.clone()),
+            );
+        } else if action_returns_rows_for_guard(cmd.action) {
+            let strip_output_column = ensure_tenant_column_projected(cmd, tenant_column)?;
+            merge_tenant_guard_plan(
+                &mut plan,
+                TenantGuardPlan::row_guard(tenant_column.clone(), strip_output_column),
+            );
+        } else if action_needs_tenant_filter_guard(cmd.action) {
+            inject_tenant_filter(cmd, tenant_column, tenant_id);
+            merge_tenant_guard_plan(
+                &mut plan,
+                TenantGuardPlan::filter_guard(tenant_column.clone()),
+            );
+        } else if action_needs_tenant_payload_guard(cmd.action) {
+            if cmd.source_query.is_some() {
+                inject_tenant_payload_from_source_query(cmd, tenant_column, tenant_id)?;
+            } else {
+                inject_tenant_payload(cmd, tenant_column, tenant_id)?;
+            }
+            merge_tenant_guard_plan(

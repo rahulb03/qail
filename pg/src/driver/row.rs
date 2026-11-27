@@ -663,3 +663,114 @@ mod tests {
 
         let value: Option<i64> = row.try_get_opt(0).unwrap();
         assert_eq!(value, None);
+    }
+
+    #[test]
+    fn test_try_get_unexpected_null() {
+        let row = PgRow {
+            columns: vec![None],
+            column_info: Some(single_col_info("required_count", oid::INT8, 1)),
+        };
+
+        assert!(matches!(
+            row.try_get::<i64>(0),
+            Err(TypeError::UnexpectedNull)
+        ));
+    }
+
+    #[test]
+    fn test_try_get_uuid_binary() {
+        let uuid_bytes: [u8; 16] = [
+            0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
+            0x00, 0x00,
+        ];
+        let row = PgRow {
+            columns: vec![Some(uuid_bytes.to_vec())],
+            column_info: Some(single_col_info("id", oid::UUID, 1)),
+        };
+
+        let value: Uuid = row.try_get(0).unwrap();
+        assert_eq!(value.0, "550e8400-e29b-41d4-a716-446655440000");
+    }
+
+    #[test]
+    fn test_try_get_jsonb_binary() {
+        let mut bytes = vec![1u8];
+        bytes.extend_from_slice(br#"{"ok":true}"#);
+        let row = PgRow {
+            columns: vec![Some(bytes)],
+            column_info: Some(single_col_info("meta", oid::JSONB, 1)),
+        };
+
+        let value: Json = row.try_get(0).unwrap();
+        assert_eq!(value.0, r#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn test_try_get_requires_column_metadata() {
+        let row = PgRow {
+            columns: vec![Some(b"42".to_vec())],
+            column_info: None,
+        };
+
+        assert!(matches!(
+            row.try_get::<i64>(0),
+            Err(TypeError::InvalidData(msg)) if msg.contains("metadata")
+        ));
+    }
+
+    #[test]
+    fn test_get_i64_uses_metadata_binary() {
+        let row = PgRow {
+            columns: vec![Some(777i64.to_be_bytes().to_vec())],
+            column_info: Some(single_col_info("v", oid::INT8, 1)),
+        };
+        assert_eq!(row.get_i64(0), Some(777));
+    }
+
+    #[test]
+    fn test_get_bool_uses_metadata_binary() {
+        let row = PgRow {
+            columns: vec![Some(vec![1u8])],
+            column_info: Some(single_col_info("flag", oid::BOOL, 1)),
+        };
+        assert_eq!(row.get_bool(0), Some(true));
+    }
+
+    #[test]
+    fn test_pg_bytes_row_get_bytes() {
+        let row = PgBytesRow {
+            payload: bytes::Bytes::from_static(b"abcdef"),
+            spans: vec![Some((1, 3)), None],
+            column_info: None,
+        };
+
+        assert_eq!(row.get_bytes(0), Some(&b"bcd"[..]));
+        assert_eq!(row.get_bytes(1), None);
+        assert!(row.is_null(1));
+    }
+
+    #[test]
+    fn test_pg_bytes_row_try_get_i64_binary() {
+        let row = PgBytesRow {
+            payload: bytes::Bytes::from(42i64.to_be_bytes().to_vec()),
+            spans: vec![Some((0, 8))],
+            column_info: Some(single_col_info("count", oid::INT8, 1)),
+        };
+
+        let value: i64 = row.try_get(0).unwrap();
+        assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn test_pg_bytes_row_get_bool_fallback_matches_text_decoder() {
+        let row = PgBytesRow {
+            payload: bytes::Bytes::from_static(b"TRUEFALSE"),
+            spans: vec![Some((0, 4)), Some((4, 5))],
+            column_info: None,
+        };
+
+        assert_eq!(row.get_bool(0), Some(true));
+        assert_eq!(row.get_bool(1), Some(false));
+    }
+}
