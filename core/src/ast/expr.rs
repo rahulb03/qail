@@ -1463,3 +1463,137 @@ pub enum TableConstraint {
     Exclude {
         /// Constraint name.
         name: String,
+        /// `EXCLUDE USING ... (...) [INCLUDE ...] [WHERE (...)] [DEFERRABLE ...]`.
+        definition: String,
+    },
+}
+
+// ==================== From Implementations for Ergonomic API ====================
+
+impl From<&str> for Expr {
+    /// Convert a string reference to a Named expression.
+    /// Enables: `.select(["id", "name"])` instead of `.select([col("id"), col("name")])`
+    fn from(s: &str) -> Self {
+        Expr::Named(s.to_string())
+    }
+}
+
+impl From<String> for Expr {
+    fn from(s: String) -> Self {
+        Expr::Named(s)
+    }
+}
+
+impl From<&String> for Expr {
+    fn from(s: &String) -> Self {
+        Expr::Named(s.clone())
+    }
+}
+
+// ==================== Function and Trigger Definitions ====================
+
+/// PostgreSQL function definition
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FunctionDef {
+    /// Function name.
+    pub name: String,
+    /// Function arguments (e.g., "v int", "tenant uuid").
+    pub args: Vec<String>,
+    /// Return type (e.g., "trigger", "integer", "void").
+    pub returns: String,
+    /// Function body (PL/pgSQL code).
+    pub body: String,
+    /// Language (default: plpgsql).
+    pub language: Option<String>,
+    /// Volatility modifier (IMMUTABLE/STABLE/VOLATILE), if specified.
+    pub volatility: Option<String>,
+    /// Execution properties beyond volatility (STRICT, SECURITY DEFINER, SET, ...).
+    #[serde(default, skip_serializing_if = "FunctionOptions::is_empty")]
+    pub options: FunctionOptions,
+}
+
+/// Function execution properties. Unset fields keep PostgreSQL defaults
+/// (CALLED ON NULL INPUT, SECURITY INVOKER, NOT LEAKPROOF, PARALLEL UNSAFE).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FunctionOptions {
+    /// STRICT (RETURNS NULL ON NULL INPUT).
+    #[serde(default)]
+    pub strict: bool,
+    /// SECURITY DEFINER.
+    #[serde(default)]
+    pub security_definer: bool,
+    /// LEAKPROOF.
+    #[serde(default)]
+    pub leakproof: bool,
+    /// PARALLEL SAFE / RESTRICTED / UNSAFE.
+    #[serde(default)]
+    pub parallel: Option<String>,
+    /// COST planner estimate (decimal text).
+    #[serde(default)]
+    pub cost: Option<String>,
+    /// ROWS planner estimate for set-returning functions (decimal text).
+    #[serde(default)]
+    pub rows: Option<String>,
+    /// SET clauses, each `name TO value` with the value already in SQL form.
+    #[serde(default)]
+    pub config: Vec<String>,
+}
+
+impl FunctionOptions {
+    /// True when every property is at its PostgreSQL default.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Trigger timing (BEFORE or AFTER)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TriggerTiming {
+    /// BEFORE.
+    Before,
+    /// AFTER.
+    After,
+    /// INSTEAD OF.
+    InsteadOf,
+}
+
+/// Trigger event types
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TriggerEvent {
+    /// INSERT.
+    Insert,
+    /// UPDATE.
+    Update,
+    /// DELETE.
+    Delete,
+    /// TRUNCATE.
+    Truncate,
+}
+
+/// PostgreSQL trigger definition
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TriggerDef {
+    /// Trigger name.
+    pub name: String,
+    /// Target table.
+    pub table: String,
+    /// Timing (BEFORE, AFTER, INSTEAD OF).
+    pub timing: TriggerTiming,
+    /// Events that fire the trigger.
+    pub events: Vec<TriggerEvent>,
+    /// Optional column list for `UPDATE OF` triggers.
+    pub update_columns: Vec<String>,
+    /// Whether the trigger fires FOR EACH ROW.
+    pub for_each_row: bool,
+    /// Function to execute.
+    pub execute_function: String,
+    /// WHEN condition (expression without the surrounding parentheses).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+    /// REFERENCING OLD TABLE AS name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_table: Option<String>,
+    /// REFERENCING NEW TABLE AS name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_table: Option<String>,
+}

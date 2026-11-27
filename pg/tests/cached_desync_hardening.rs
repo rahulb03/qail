@@ -926,3 +926,119 @@ async fn query_count_fast_rejects_malformed_data_row_payload() {
         let (mut sock, _) = listener.accept().await.unwrap();
         read_startup_message(&mut sock).await;
         sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let seq = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(seq.first().copied(), Some(b'P'));
+        assert!(seq.contains(&b'B'));
+        assert!(seq.contains(&b'E'));
+
+        sock.write_all(&parse_complete()).await.unwrap();
+        sock.write_all(&bind_complete()).await.unwrap();
+        sock.write_all(&malformed_data_row_missing_column_length())
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn =
+        PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+            .await
+            .unwrap();
+
+    let err = conn.query_count("SELECT 1", &[]).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("DataRow truncated"),
+        "unexpected error message: {msg}"
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn pipeline_ast_fast_rejects_data_before_bind() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let seq = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(seq.first().copied(), Some(b'P'));
+        assert!(seq.contains(&b'B'));
+        assert!(seq.contains(&b'E'));
+
+        sock.write_all(&parse_complete()).await.unwrap();
+        // Out-of-order: DataRow before BindComplete.
+        sock.write_all(&data_row_zero_cols()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn =
+        PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+            .await
+            .unwrap();
+
+    let err = conn
+        .pipeline_execute_count_ast_oneshot(&[Qail::get("qail_test_subq")])
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("DataRow before BindComplete"),
+        "unexpected error message: {msg}"
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn pipeline_ast_rejects_data_before_bind() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup_message(&mut sock).await;
+        sock.write_all(&auth_ok()).await.unwrap();
+        sock.write_all(&ready_idle()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let seq = read_frontend_msg_types_until_sync(&mut sock).await;
+        assert_eq!(seq.first().copied(), Some(b'P'));
+        assert!(seq.contains(&b'B'));
+        assert!(seq.contains(&b'E'));
+
+        sock.write_all(&parse_complete()).await.unwrap();
+        sock.write_all(&data_row_zero_cols()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let mut conn =
+        PgConnection::connect_with_password("127.0.0.1", port, "test_user", "test_db", None)
+            .await
+            .unwrap();
+
+    let err = conn
+        .pipeline_execute_rows_ast(&[Qail::get("qail_test_subq")])
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("DataRow before BindComplete"),
+        "unexpected error message: {msg}"
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn query_pipeline_rejects_bind_before_parse() {
+    let (listener, port) = mock_listener().await;
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();

@@ -902,3 +902,116 @@ mod tests {
             false, false, false
         ));
     }
+
+    #[test]
+    fn validate_create_batch_size_rejects_oversized_batches() {
+        let err = validate_create_batch_size(101, 100).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn validate_create_batch_size_accepts_limit_boundary() {
+        validate_create_batch_size(100, 100).unwrap();
+    }
+
+    #[test]
+    fn prefer_conflict_resolution_uses_primary_key_when_available() {
+        assert_eq!(
+            resolve_prefer_conflict_column(true, false, false, Some("id")).unwrap(),
+            Some("id".to_string())
+        );
+        assert_eq!(
+            resolve_prefer_conflict_column(false, true, false, Some("uuid")).unwrap(),
+            Some("uuid".to_string())
+        );
+    }
+
+    #[test]
+    fn prefer_conflict_resolution_requires_pk_without_explicit_conflict_target() {
+        let err = resolve_prefer_conflict_column(true, false, false, None).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            err.message
+                .contains("requires a primary key or explicit on_conflict")
+        );
+    }
+
+    #[test]
+    fn prefer_conflict_resolution_allows_explicit_conflict_without_primary_key() {
+        assert_eq!(
+            resolve_prefer_conflict_column(true, false, true, None).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn branch_insert_overlay_key_requires_explicit_scalar_pk() {
+        let mut obj = Map::new();
+
+        let missing = branch_insert_overlay_key(&obj, "id").unwrap_err();
+        assert_eq!(missing.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(missing.message.contains("requires primary key column 'id'"));
+
+        obj.insert("id".to_string(), json!({"nested": true}));
+        let nonscalar = branch_insert_overlay_key(&obj, "id").unwrap_err();
+        assert_eq!(nonscalar.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            nonscalar
+                .message
+                .contains("must be a non-null scalar value")
+        );
+
+        obj.insert("id".to_string(), json!("order-1"));
+        assert_eq!(
+            branch_insert_overlay_key(&obj, "id").unwrap(),
+            "order-1".to_string()
+        );
+    }
+
+    #[test]
+    fn implicit_merge_with_no_updatable_columns_uses_do_nothing() {
+        let mut obj = Map::new();
+        obj.insert("id".to_string(), json!("order-1"));
+        obj.insert("tenant_id".to_string(), json!("tenant-a"));
+        let conflict_cols = vec!["id"];
+        let updates = upsert_update_assignments(&obj, &conflict_cols, true, "tenant_id");
+        assert!(updates.is_empty());
+
+        let cmd = apply_on_conflict_update_or_noop(
+            qail_core::ast::Qail::add("orders"),
+            &conflict_cols,
+            &updates,
+            UpsertConflictMode::ImplicitMerge,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            cmd.on_conflict.expect("on conflict").action,
+            ConflictAction::DoNothing
+        ));
+    }
+
+    #[test]
+    fn upsert_update_assignments_exclude_case_variant_tenant_column() {
+        let mut obj = Map::new();
+        obj.insert("id".to_string(), json!("order-1"));
+        obj.insert("Tenant_ID".to_string(), json!("tenant-b"));
+        obj.insert("status".to_string(), json!("paid"));
+        let conflict_cols = vec!["id"];
+
+        let updates = upsert_update_assignments(&obj, &conflict_cols, true, "tenant_id");
+
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0, "status");
+    }
+
+    #[test]
+    fn upsert_update_assignments_exclude_case_variant_conflict_column() {
+        let mut obj = Map::new();
+        obj.insert("ID".to_string(), json!("order-1"));
+        obj.insert("status".to_string(), json!("paid"));
+        let conflict_cols = vec!["id"];
+
+        let updates = upsert_update_assignments(&obj, &conflict_cols, false, "tenant_id");

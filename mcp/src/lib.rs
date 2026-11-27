@@ -927,3 +927,136 @@ fn condition_text(condition: &Condition) -> String {
         format!("{} {}", condition.left, condition.op.sql_symbol())
     }
 }
+
+fn action_notes(cmd: &Qail) -> Vec<&'static str> {
+    let mut notes = Vec::new();
+
+    match cmd.action.to_string().as_str() {
+        "GET" | "CNT" => notes.push("Read path: drivers can validate, rewrite, and encode this AST before execution."),
+        "ADD" | "SET" | "DEL" | "PUT" | "UPSERT" | "MERGE" => {
+            notes.push("Write path: use explicit columns and RLS context in application code when tenant isolation is required.");
+        }
+        _ => notes.push("Administrative or DDL path: inspect SQL output before executing in migration workflows."),
+    }
+
+    if !cmd.joins.is_empty() {
+        notes.push("Join path: relation-safe builders are preferred when generated schema modules are available.");
+    }
+    if cmd
+        .cages
+        .iter()
+        .any(|cage| matches!(cage.kind, CageKind::Limit(_)))
+    {
+        notes.push("Bounded result: the AST includes an explicit limit.");
+    }
+
+    notes
+}
+
+/// Detect the legacy paren schema dialect so a parse failure teaches the caller
+/// the canonical form instead of just reporting a syntax error.
+///
+/// `table users ( ... )` is the legacy dialect still accepted by parts of the
+/// CLI. QAIL schemas use brace syntax, which is what `examples/schema/` and the
+/// documentation use, and what `parse_qail` accepts.
+fn paren_dialect_hint(source: &str, err: &str) -> String {
+    let looks_paren = source
+        .lines()
+        .map(str::trim)
+        .any(|line| line.starts_with("table ") && line.ends_with('(') || line.ends_with(") ("));
+
+    if looks_paren {
+        format!(
+            "{err}\n\nThis looks like the legacy paren schema dialect \
+             (`table users ( ... )`). QAIL schemas use brace syntax:\n\n\
+             table users {{\n  id uuid primary_key\n  email text unique\n}}\n\n\
+             See the qail://guide/schema resource for the canonical form."
+        )
+    } else {
+        err.to_string()
+    }
+}
+
+fn index_method(method: &IndexMethod) -> &'static str {
+    match method {
+        IndexMethod::BTree => "btree",
+        IndexMethod::Hash => "hash",
+        IndexMethod::Gin => "gin",
+        IndexMethod::Gist => "gist",
+        IndexMethod::Brin => "brin",
+        IndexMethod::SpGist => "spgist",
+        IndexMethod::Hnsw => "hnsw",
+        IndexMethod::IvfFlat => "ivfflat",
+    }
+}
+
+fn fk_action(action: &FkAction) -> &'static str {
+    match action {
+        FkAction::NoAction => "no_action",
+        FkAction::Restrict => "restrict",
+        FkAction::Cascade => "cascade",
+        FkAction::SetNull => "set_null",
+        FkAction::SetDefault => "set_default",
+    }
+}
+
+fn schema_summary(schema: &Schema) -> Value {
+    // `Schema.tables` is a HashMap; sort so the summary is deterministic.
+    let mut table_names: Vec<&String> = schema.tables.keys().collect();
+    table_names.sort();
+
+    let tables: Vec<Value> = table_names
+        .iter()
+        .filter_map(|name| schema.tables.get(*name))
+        .map(|table| {
+            json!({
+                "name": table.name,
+                "enableRls": table.enable_rls,
+                "forceRls": table.force_rls,
+                "ownerColumn": table.owner_column,
+                "columns": table.columns.iter().map(|column| {
+                    json!({
+                        "name": column.name,
+                        "type": column.data_type.to_string(),
+                        "nullable": column.nullable,
+                        "primaryKey": column.primary_key,
+                        "unique": column.unique,
+                        "default": column.default,
+                        "references": column.foreign_key.as_ref().map(|fk| json!({
+                            "table": fk.table,
+                            "column": fk.column,
+                            "onDelete": fk_action(&fk.on_delete),
+                            "onUpdate": fk_action(&fk.on_update)
+                        })),
+                        "check": column.check.as_ref().map(|c| {
+                            c.name.clone().unwrap_or_else(|| "unnamed".to_string())
+                        })
+                    })
+                }).collect::<Vec<_>>()
+            })
+        })
+        .collect();
+
+    json!({
+        "ok": true,
+        "dialect": "brace",
+        "tableCount": schema.tables.len(),
+        "policyCount": schema.policies.len(),
+        "indexCount": schema.indexes.len(),
+        "tables": tables,
+        "extensions": schema.extensions.iter().map(|ext| ext.name.clone()).collect::<Vec<_>>(),
+        "indexes": schema.indexes.iter().map(|index| {
+            json!({
+                "name": index.name,
+                "table": index.table,
+                "columns": index.columns,
+                "unique": index.unique,
+                "method": index_method(&index.method)
+            })
+        }).collect::<Vec<_>>(),
+        "policies": schema.policies.iter().map(|policy| {
+            json!({
+                "name": policy.name,
+                "table": policy.table,
+                "role": policy.role
+            })

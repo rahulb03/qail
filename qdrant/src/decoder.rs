@@ -1311,3 +1311,167 @@ mod tests {
 
         let mut vectors_output = Vec::new();
         push_len_field(&mut vectors_output, 0x0A, &vector_output);
+        vectors_output
+    }
+
+    fn deprecated_dense_vectors_output_unpacked(values: &[f32]) -> Vec<u8> {
+        let mut vector_output = Vec::new();
+        for value in values {
+            vector_output.push(0x0D);
+            vector_output.extend_from_slice(&value.to_le_bytes());
+        }
+
+        let mut vectors_output = Vec::new();
+        push_len_field(&mut vectors_output, 0x0A, &vector_output);
+        vectors_output
+    }
+
+    fn named_dense_vectors_output(name: &str, values: &[f32]) -> Vec<u8> {
+        let vectors_output = current_dense_vectors_output(values);
+        let vector_output = &vectors_output[2..];
+
+        let mut entry = Vec::new();
+        push_len_field(&mut entry, 0x0A, name.as_bytes());
+        push_len_field(&mut entry, 0x12, vector_output);
+
+        let mut named = Vec::new();
+        push_len_field(&mut named, 0x0A, &entry);
+
+        let mut output = Vec::new();
+        push_len_field(&mut output, 0x12, &named);
+        output
+    }
+
+    fn scored_point_with_vectors(vectors_output: &[u8]) -> Vec<u8> {
+        let score_bytes = 0.5f32.to_le_bytes();
+        let mut data = vec![
+            0x0A,
+            0x02,
+            0x08,
+            0x01, // id = PointId { num = 1 }
+            0x1D,
+            score_bytes[0],
+            score_bytes[1],
+            score_bytes[2],
+            score_bytes[3],
+        ];
+        push_len_field(&mut data, 0x32, vectors_output);
+        data
+    }
+
+    fn payload_string_entry(key: &str, value: &str) -> Vec<u8> {
+        let mut value_message = Vec::new();
+        push_len_field(&mut value_message, 0x22, value.as_bytes());
+
+        let mut entry = Vec::new();
+        push_len_field(&mut entry, 0x0A, key.as_bytes());
+        push_len_field(&mut entry, 0x12, &value_message);
+        entry
+    }
+
+    #[test]
+    fn test_decode_search_response_accepts_current_dense_vector_output() {
+        let scored_point = scored_point_with_vectors(&current_dense_vectors_output(&[0.25, 0.75]));
+        let mut data = Vec::new();
+        push_len_field(&mut data, 0x0A, &scored_point);
+
+        let points = decode_search_response(&data).unwrap();
+
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].vector, Some(vec![0.25, 0.75]));
+    }
+
+    #[test]
+    fn test_decode_search_response_accepts_unpacked_current_dense_vector_output() {
+        let scored_point =
+            scored_point_with_vectors(&current_dense_vectors_output_unpacked(&[0.25, 0.75]));
+        let mut data = Vec::new();
+        push_len_field(&mut data, 0x0A, &scored_point);
+
+        let points = decode_search_response(&data).unwrap();
+
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].vector, Some(vec![0.25, 0.75]));
+    }
+
+    #[test]
+    fn test_decode_scored_point_accepts_deprecated_dense_vector_output() {
+        let data = scored_point_with_vectors(&deprecated_dense_vectors_output(&[0.25, 0.75]));
+
+        let point = decode_scored_point(&data).unwrap();
+
+        assert_eq!(point.vector, Some(vec![0.25, 0.75]));
+    }
+
+    #[test]
+    fn test_decode_scored_point_accepts_unpacked_deprecated_dense_vector_output() {
+        let data =
+            scored_point_with_vectors(&deprecated_dense_vectors_output_unpacked(&[0.25, 0.75]));
+
+        let point = decode_scored_point(&data).unwrap();
+
+        assert_eq!(point.vector, Some(vec![0.25, 0.75]));
+    }
+
+    #[test]
+    fn test_decode_scored_point_accepts_split_packed_dense_vector_chunks() {
+        let mut dense = Vec::new();
+        push_len_field(&mut dense, 0x0A, &packed_f32(&[0.25]));
+        push_len_field(&mut dense, 0x0A, &packed_f32(&[0.75]));
+
+        let mut vector_output = Vec::new();
+        vector_output.extend_from_slice(&[0xAA, 0x06]);
+        vector_output.push(dense.len() as u8);
+        vector_output.extend_from_slice(&dense);
+
+        let mut vectors_output = Vec::new();
+        push_len_field(&mut vectors_output, 0x0A, &vector_output);
+        let data = scored_point_with_vectors(&vectors_output);
+
+        let point = decode_scored_point(&data).unwrap();
+
+        assert_eq!(point.vector, Some(vec![0.25, 0.75]));
+    }
+
+    #[test]
+    fn test_decode_scored_point_accepts_single_named_dense_vector_output() {
+        let data = scored_point_with_vectors(&named_dense_vectors_output("image", &[0.25, 0.75]));
+
+        let point = decode_scored_point(&data).unwrap();
+
+        assert_eq!(point.vector, Some(vec![0.25, 0.75]));
+    }
+
+    #[test]
+    fn test_decode_scored_point_rejects_multiple_named_vectors() {
+        let mut first = named_dense_vectors_output("image", &[0.25, 0.75]);
+        let second = named_dense_vectors_output("text", &[0.5, 0.5]);
+        let second_named_body = &second[2..];
+        let mut named_body = first.split_off(2);
+        named_body.extend_from_slice(second_named_body);
+        let mut output = Vec::new();
+        push_len_field(&mut output, 0x12, &named_body);
+        let data = scored_point_with_vectors(&output);
+
+        let err = decode_scored_point(&data).unwrap_err();
+
+        assert!(err.to_string().contains("Multiple named vectors"));
+    }
+
+    #[test]
+    fn test_decode_named_vector_entry_rejects_duplicate_key_fields() {
+        let vector_output = current_dense_vectors_output(&[0.25, 0.75]);
+        let vector_output = &vector_output[2..];
+
+        let mut entry = Vec::new();
+        push_len_field(&mut entry, 0x0A, b"image");
+        push_len_field(&mut entry, 0x0A, b"text");
+        push_len_field(&mut entry, 0x12, vector_output);
+
+        let err = decode_named_vector_output_entry(&entry).unwrap_err();
+
+        assert!(err.to_string().contains("Duplicate named vector key"));
+    }
+
+    #[test]
+    fn test_decode_named_vector_entry_rejects_conflicting_value_fields() {
