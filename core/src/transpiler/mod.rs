@@ -941,3 +941,121 @@ fn function_signature_to_sql(signature: &str) -> String {
         }
         None => escape_identifier(signature),
         _ => escape_identifier(signature),
+    }
+}
+
+fn is_valid_session_setting_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('.').all(|part| {
+            let mut chars = part.chars();
+            matches!(chars.next(), Some(ch) if ch.is_ascii_alphabetic() || ch == '_')
+                && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        })
+}
+
+impl ToSqlParameterized for Qail {
+    fn to_sql_parameterized_with_dialect(&self, dialect: Dialect) -> TranspileResult {
+        // Use the full ToSql implementation which handles CTEs, JOINs, etc.
+        // Then post-process to extract named parameters for binding
+        let full_sql = self.to_sql_with_dialect(dialect);
+        let (sql, named_params) = replace_named_params_outside_sql_literals(&full_sql);
+
+        TranspileResult {
+            sql,
+            params: Vec::new(), // Positional params not used, named_params provides mapping
+            named_params,
+        }
+    }
+}
+
+fn replace_named_params_outside_sql_literals(sql: &str) -> (String, Vec<String>) {
+    let mut named_params: Vec<String> = Vec::new();
+    let mut seen_params: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut result = String::with_capacity(sql.len());
+    let mut param_index = 1;
+    let mut i = 0;
+    let mut state = SqlScanState::Normal;
+
+    while i < sql.len() {
+        match &state {
+            SqlScanState::Normal => {
+                if sql[i..].starts_with("--") {
+                    result.push_str("--");
+                    i += 2;
+                    state = SqlScanState::LineComment;
+                    continue;
+                }
+                if sql[i..].starts_with("/*") {
+                    result.push_str("/*");
+                    i += 2;
+                    state = SqlScanState::BlockComment;
+                    continue;
+                }
+                if sql[i..].starts_with("::") {
+                    result.push_str("::");
+                    i += 2;
+                    continue;
+                }
+                if let Some(delimiter) = sql_dollar_quote_delimiter_at(sql, i) {
+                    result.push_str(&delimiter);
+                    i += delimiter.len();
+                    state = SqlScanState::DollarQuoted(delimiter);
+                    continue;
+                }
+
+                let Some((ch, next_i)) = next_sql_char(sql, i) else {
+                    break;
+                };
+                match ch {
+                    '\'' => {
+                        result.push(ch);
+                        i = next_i;
+                        state = SqlScanState::SingleQuoted;
+                    }
+                    '"' => {
+                        result.push(ch);
+                        i = next_i;
+                        state = SqlScanState::DoubleQuoted;
+                    }
+                    ':' => {
+                        let Some((next, mut cursor)) = next_sql_char(sql, next_i) else {
+                            result.push(ch);
+                            i = next_i;
+                            continue;
+                        };
+                        if is_named_param_start(next) {
+                            let mut param_name = String::new();
+                            param_name.push(next);
+                            while let Some((candidate, candidate_next)) = next_sql_char(sql, cursor)
+                            {
+                                if is_named_param_continue(candidate) {
+                                    param_name.push(candidate);
+                                    cursor = candidate_next;
+                                } else {
+                                    break;
+                                }
+                            }
+
+                            let idx = if let Some(&existing) = seen_params.get(&param_name) {
+                                existing
+                            } else {
+                                let idx = param_index;
+                                seen_params.insert(param_name.clone(), idx);
+                                named_params.push(param_name);
+                                param_index += 1;
+                                idx
+                            };
+                            result.push('$');
+                            result.push_str(&idx.to_string());
+                            i = cursor;
+                        } else {
+                            result.push(ch);
+                            i = next_i;
+                        }
+                    }
+                    _ => {
+                        result.push(ch);
+                        i = next_i;
+                    }
+                }

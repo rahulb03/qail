@@ -1014,3 +1014,116 @@ fn decode_copy_done_with_payload_returns_error() {
     );
 }
 
+#[test]
+fn decode_parameter_status_missing_terminator_returns_error() {
+    let buf = wire_msg(b'S', b"client_encoding");
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("missing name terminator")
+    );
+}
+
+#[test]
+fn decode_parameter_status_empty_name_returns_error() {
+    let buf = wire_msg(b'S', b"\0UTF8\0");
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("name is empty")
+    );
+}
+
+#[test]
+fn decode_parameter_status_trailing_bytes_returns_error() {
+    let payload = b"client_encoding\0UTF8\0X";
+    let buf = wire_msg(b'S', payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("trailing")
+    );
+}
+
+#[test]
+fn decode_parameter_description_short_payload_returns_error() {
+    let buf = wire_msg(b't', &[0u8]);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("payload too short")
+    );
+}
+
+#[test]
+fn decode_parameter_description_truncated_returns_error() {
+    let mut payload = 2i16.to_be_bytes().to_vec(); // claims 2 params => needs 8 bytes
+    payload.extend_from_slice(&23u32.to_be_bytes()); // only 1 OID provided
+    let buf = wire_msg(b't', &payload);
+    assert!(
+        BackendMessage::decode(&buf)
+            .unwrap_err()
+            .contains("ParameterDescription truncated")
+    );
+}
+
+// ========== Message consumed length test ==========
+
+#[test]
+fn decode_consumed_length_is_correct() {
+    let buf = wire_msg(b'Z', b"I");
+    let (_, consumed) = BackendMessage::decode(&buf).unwrap();
+    assert_eq!(consumed, buf.len());
+}
+
+#[test]
+fn decode_with_trailing_data_only_consumes_one_message() {
+    let mut buf = wire_msg(b'Z', b"I");
+    buf.extend_from_slice(&wire_msg(b'Z', b"T")); // second message appended
+    let (msg, consumed) = BackendMessage::decode(&buf).unwrap();
+    assert!(matches!(
+        msg,
+        BackendMessage::ReadyForQuery(TransactionStatus::Idle)
+    ));
+    // Should only consume the first message
+    assert_eq!(consumed, 6); // 1 type + 4 length + 1 payload
+}
+
+// ========== FrontendMessage encode roundtrip tests ==========
+
+#[test]
+fn encode_sync() {
+    let msg = FrontendMessage::Sync;
+    let encoded = msg.encode_checked().unwrap();
+    assert_eq!(encoded, vec![b'S', 0, 0, 0, 4]);
+}
+
+#[test]
+fn encode_gss_response() {
+    let msg = FrontendMessage::GSSResponse(vec![1, 2, 3, 4]);
+    let encoded = msg.encode_checked().unwrap();
+    assert_eq!(encoded[0], b'p');
+    let len = i32::from_be_bytes([encoded[1], encoded[2], encoded[3], encoded[4]]);
+    assert_eq!(len, 8);
+    assert_eq!(&encoded[5..], &[1, 2, 3, 4]);
+}
+
+#[test]
+fn encode_query_with_interior_nul_returns_error() {
+    let msg = FrontendMessage::Query("select 1\0drop table x".to_string());
+    assert!(msg.encode_checked().is_err());
+}
+
+#[test]
+fn encode_parse_too_many_param_types_returns_error() {
+    let msg = FrontendMessage::Parse {
+        name: "".to_string(),
+        query: "select 1".to_string(),
+        param_types: vec![0u32; 32768],
+    };
+    assert!(msg.encode_checked().is_err());
+}
+
+#[test]
+fn encode_bind_too_many_params_returns_error() {
+    let msg = FrontendMessage::Bind {

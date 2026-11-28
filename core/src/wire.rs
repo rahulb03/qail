@@ -789,3 +789,134 @@ fn validate_expr_limits(
             if let Some(filters) = filter {
                 ensure_len(
                     "expr.aggregate.filter",
+                    filters.len(),
+                    MAX_AST_COLLECTION_LEN,
+                )?;
+                for cond in filters {
+                    validate_condition_limits(cond, depth + 1, state)?;
+                }
+            }
+            ensure_len(
+                "expr.aggregate.order_by",
+                order_by.len(),
+                MAX_AST_COLLECTION_LEN,
+            )?;
+            ensure_len(
+                "expr.aggregate.within_group",
+                within_group.len(),
+                MAX_AST_COLLECTION_LEN,
+            )?;
+            for cage in order_by.iter().chain(within_group) {
+                validate_cage_limits(cage, depth + 1, state)?;
+            }
+            if let Some(alias) = alias {
+                ensure_str("expr.aggregate.alias", alias)?;
+            }
+        }
+        Expr::Cast {
+            expr,
+            target_type,
+            alias,
+        } => {
+            validate_expr_limits(expr, depth + 1, state)?;
+            ensure_str("expr.cast.target_type", target_type)?;
+            if let Some(alias) = alias {
+                ensure_str("expr.cast.alias", alias)?;
+            }
+        }
+        Expr::Def {
+            name,
+            data_type,
+            constraints,
+        } => {
+            ensure_str("expr.def.name", name)?;
+            ensure_str("expr.def.data_type", data_type)?;
+            ensure_len(
+                "expr.def.constraints",
+                constraints.len(),
+                MAX_AST_COLLECTION_LEN,
+            )?;
+            for constraint in constraints {
+                match constraint {
+                    Constraint::PrimaryKey | Constraint::Unique | Constraint::Nullable => {}
+                    Constraint::Default(v) => ensure_str("expr.def.default", v)?,
+                    Constraint::Check(values) => {
+                        ensure_len("expr.def.check", values.len(), MAX_AST_COLLECTION_LEN)?;
+                        for value in values {
+                            ensure_str("expr.def.check.value", value)?;
+                        }
+                    }
+                    Constraint::Comment(v) | Constraint::References(v) => {
+                        ensure_str("expr.def.constraint", v)?;
+                    }
+                    Constraint::Generated(ColumnGeneration::Stored(v))
+                    | Constraint::Generated(ColumnGeneration::Virtual(v)) => {
+                        ensure_str("expr.def.generated", v)?;
+                    }
+                    Constraint::Generated(ColumnGeneration::Identity { .. }) => {}
+                    Constraint::Collate(v) => ensure_str("expr.def.collate", v)?,
+                }
+            }
+        }
+        Expr::Mod { col, .. } => validate_expr_limits(col, depth + 1, state)?,
+        Expr::Window {
+            name,
+            func,
+            params,
+            filter,
+            partition,
+            order,
+            frame,
+        } => {
+            ensure_str("expr.window.name", name)?;
+            ensure_str("expr.window.func", func)?;
+            ensure_len("expr.window.params", params.len(), MAX_AST_COLLECTION_LEN)?;
+            for param in params {
+                validate_expr_limits(param, depth + 1, state)?;
+            }
+            if let Some(filters) = filter {
+                ensure_len("expr.window.filter", filters.len(), MAX_AST_COLLECTION_LEN)?;
+                for cond in filters {
+                    validate_condition_limits(cond, depth + 1, state)?;
+                }
+            }
+            ensure_len(
+                "expr.window.partition",
+                partition.len(),
+                MAX_AST_COLLECTION_LEN,
+            )?;
+            for col in partition {
+                ensure_str("expr.window.partition.column", col)?;
+            }
+            ensure_len("expr.window.order", order.len(), MAX_AST_COLLECTION_LEN)?;
+            for cage in order {
+                validate_cage_limits(cage, depth + 1, state)?;
+            }
+            if let Some(frame) = frame {
+                match frame {
+                    WindowFrame::Rows { .. }
+                    | WindowFrame::Range { .. }
+                    | WindowFrame::Groups { .. } => {}
+                }
+            }
+        }
+        Expr::Case {
+            when_clauses,
+            else_value,
+            alias,
+        } => {
+            ensure_len("expr.case.when", when_clauses.len(), MAX_AST_COLLECTION_LEN)?;
+            for (cond, then_expr) in when_clauses {
+                validate_condition_limits(cond, depth + 1, state)?;
+                validate_expr_limits(then_expr, depth + 1, state)?;
+            }
+            if let Some(else_expr) = else_value {
+                validate_expr_limits(else_expr, depth + 1, state)?;
+            }
+            if let Some(alias) = alias {
+                ensure_str("expr.case.alias", alias)?;
+            }
+        }
+        Expr::JsonAccess {
+            column,
+            path_segments,

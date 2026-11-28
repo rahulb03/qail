@@ -1091,3 +1091,125 @@ impl PgPool {
             return;
         }
         let mut created = 0usize;
+        for _ in 0..deficit {
+            match Self::create_connection(&self.inner.config).await {
+                Ok(conn) => {
+                    self.inner.total_created.fetch_add(1, Ordering::Relaxed);
+                    let mut connections = self.inner.connections.lock().await;
+                    if connections.len() < self.inner.config.max_connections {
+                        connections.push(PooledConn {
+                            conn,
+                            created_at: Instant::now(),
+                            last_used: Instant::now(),
+                        });
+                        created += 1;
+                    } else {
+                        // Pool filled by concurrent acquires; stop backfill.
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "pool_maintenance: backfill connection failed");
+                    break; // Transient failure — retry next cycle.
+                }
+            }
+        }
+
+        if created > 0 {
+            tracing::debug!(
+                created,
+                min_connections = min,
+                "pool_maintenance: backfilled idle connections"
+            );
+        }
+    }
+}
+
+/// Spawn a background task that periodically maintains pool health.
+///
+/// Runs every `idle_timeout / 2` (min 5s): evicts stale idle connections and
+/// backfills to `min_connections`. Call once after `PgPool::connect`.
+pub fn spawn_pool_maintenance(pool: PgPool) {
+    let interval_secs = std::cmp::max(pool.inner.config.idle_timeout.as_secs() / 2, 5);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
+        loop {
+            interval.tick().await;
+            if pool.is_closed() {
+                break;
+            }
+            pool.maintain().await;
+        }
+    });
+}
+
+pub(super) fn maintenance_backfill_deficit(
+    max_connections: usize,
+    min_connections: usize,
+    idle_count: usize,
+    checked_out_slots: usize,
+) -> usize {
+    let target_idle = min_connections.min(max_connections);
+    if idle_count >= target_idle {
+        return 0;
+    }
+
+    let needed_idle = target_idle - idle_count;
+    let available_slots =
+        max_connections.saturating_sub(idle_count.saturating_add(checked_out_slots));
+    needed_idle.min(available_slots)
+}
+
+pub(super) fn validate_pool_config(config: &PoolConfig) -> PgResult<()> {
+    if config.max_connections == 0 {
+        return Err(PgError::Connection(
+            "Invalid PoolConfig: max_connections must be >= 1".to_string(),
+        ));
+    }
+    if config.min_connections > config.max_connections {
+        return Err(PgError::Connection(format!(
+            "Invalid PoolConfig: min_connections ({}) must be <= max_connections ({})",
+            config.min_connections, config.max_connections
+        )));
+    }
+    if config.acquire_timeout.is_zero() {
+        return Err(PgError::Connection(
+            "Invalid PoolConfig: acquire_timeout must be > 0".to_string(),
+        ));
+    }
+    if config.connect_timeout.is_zero() {
+        return Err(PgError::Connection(
+            "Invalid PoolConfig: connect_timeout must be > 0".to_string(),
+        ));
+    }
+    if config.nested_reserve.contains(&0) {
+        return Err(PgError::Connection(
+            "Invalid PoolConfig: every nested_reserve level needs at least one slot".to_string(),
+        ));
+    }
+    let reserved: usize = config.nested_reserve.iter().sum();
+    if reserved >= config.max_connections {
+        return Err(PgError::Connection(format!(
+            "Invalid PoolConfig: nested_reserve ({reserved} slots) must leave shared slots \
+             under max_connections ({})",
+            config.max_connections
+        )));
+    }
+    if config.leaked_cleanup_queue == 0 {
+        return Err(PgError::Connection(
+            "Invalid PoolConfig: leaked_cleanup_queue must be >= 1".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Run simple SQL under `timeout`; returns each statement's CommandComplete
+/// tag, in order.
+pub(super) async fn execute_simple_with_timeout(
+    conn: &mut PgConnection,
+    sql: &str,
+    timeout: Duration,
+    operation: &str,
+) -> PgResult<Vec<String>> {
+    match tokio::time::timeout(timeout, conn.execute_simple_tags(sql)).await {
+        Ok(result) => result,
