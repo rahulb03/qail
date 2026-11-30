@@ -1127,3 +1127,116 @@ fn encode_parse_too_many_param_types_returns_error() {
 #[test]
 fn encode_bind_too_many_params_returns_error() {
     let msg = FrontendMessage::Bind {
+        portal: "".to_string(),
+        statement: "".to_string(),
+        params: vec![None; 32768],
+    };
+    assert!(msg.encode_checked().is_err());
+}
+
+#[test]
+fn encode_execute_negative_max_rows_returns_error() {
+    let msg = FrontendMessage::Execute {
+        portal: "".to_string(),
+        max_rows: -1,
+    };
+    assert!(msg.encode_checked().is_err());
+}
+
+#[test]
+fn encode_startup_with_interior_nul_returns_error() {
+    let msg = FrontendMessage::Startup {
+        user: "user\0x".to_string(),
+        database: "db".to_string(),
+        protocol_version: PROTOCOL_VERSION_3_2,
+        startup_params: Vec::new(),
+    };
+    assert!(msg.encode_checked().is_err());
+}
+
+#[test]
+fn encode_startup_with_extra_params() {
+    let msg = FrontendMessage::Startup {
+        user: "alice".to_string(),
+        database: "app".to_string(),
+        protocol_version: PROTOCOL_VERSION_3_2,
+        startup_params: vec![("replication".to_string(), "database".to_string())],
+    };
+    let encoded = msg.encode_checked().unwrap();
+    assert_eq!(&encoded[4..8], &PROTOCOL_VERSION_3_2.to_be_bytes());
+    assert!(
+        encoded
+            .windows("user\0alice\0".len())
+            .any(|w| w == b"user\0alice\0")
+    );
+    assert!(
+        encoded
+            .windows("database\0app\0".len())
+            .any(|w| w == b"database\0app\0")
+    );
+    assert!(
+        encoded
+            .windows("replication\0database\0".len())
+            .any(|w| w == b"replication\0database\0")
+    );
+    assert_eq!(encoded.last().copied(), Some(0));
+}
+
+#[test]
+fn encode_startup_with_protocol_3_0_compat() {
+    let msg = FrontendMessage::Startup {
+        user: "alice".to_string(),
+        database: "app".to_string(),
+        protocol_version: PROTOCOL_VERSION_3_0,
+        startup_params: Vec::new(),
+    };
+    let encoded = msg.encode_checked().expect("encode startup");
+    assert_eq!(&encoded[4..8], &PROTOCOL_VERSION_3_0.to_be_bytes());
+}
+
+#[test]
+fn encode_startup_with_reserved_param_key_returns_error() {
+    let msg = FrontendMessage::Startup {
+        user: "alice".to_string(),
+        database: "app".to_string(),
+        protocol_version: PROTOCOL_VERSION_3_2,
+        startup_params: vec![("user".to_string(), "mallory".to_string())],
+    };
+    assert!(msg.encode_checked().is_err());
+}
+
+#[test]
+fn encode_startup_with_duplicate_param_keys_returns_error() {
+    let msg = FrontendMessage::Startup {
+        user: "alice".to_string(),
+        database: "app".to_string(),
+        protocol_version: PROTOCOL_VERSION_3_2,
+        startup_params: vec![
+            ("application_name".to_string(), "a".to_string()),
+            ("APPLICATION_NAME".to_string(), "b".to_string()),
+        ],
+    };
+    assert!(msg.encode_checked().is_err());
+}
+
+#[test]
+fn encode_startup_with_whitespace_param_key_returns_error() {
+    let msg = FrontendMessage::Startup {
+        user: "alice".to_string(),
+        database: "app".to_string(),
+        protocol_version: PROTOCOL_VERSION_3_2,
+        startup_params: vec![(" application_name ".to_string(), "qail".to_string())],
+    };
+    let err = msg.encode_checked().unwrap_err();
+    assert!(
+        matches!(err, FrontendEncodeError::InvalidStartupParam(ref message) if message.contains("whitespace")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn encode_terminate() {
+    let msg = FrontendMessage::Terminate;
+    let encoded = msg.encode_checked().unwrap();
+    assert_eq!(encoded, vec![b'X', 0, 0, 0, 4]);
+}

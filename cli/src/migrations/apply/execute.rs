@@ -2746,3 +2746,346 @@ mod tests {
                 .unwrap();
         assert_ne!(
             expected.current, QAIL_302_RECEIPT,
+            "the CHECK parse changed"
+        );
+        assert_eq!(
+            ensure_applied_checksum_matches(
+                "t/expand.qail",
+                QAIL_302_RECEIPT,
+                &expected.current,
+                expected.legacy.as_deref(),
+                || qail_302_migration_checksums(QAIL_302_APPLIED, MigrationPhase::Expand, 5000),
+            )
+            .unwrap(),
+            ReceiptMatch::Qail302
+        );
+
+        // An edited file matches neither reading.
+        let edited = QAIL_302_APPLIED.replace("[a, b]", "[a, b, c]");
+        let expected =
+            compute_expected_migration_checksums(&edited, MigrationPhase::Expand, 5000).unwrap();
+        assert!(
+            ensure_applied_checksum_matches(
+                "t/expand.qail",
+                QAIL_302_RECEIPT,
+                &expected.current,
+                expected.legacy.as_deref(),
+                || qail_302_migration_checksums(&edited, MigrationPhase::Expand, 5000),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn active_contract_baseline_group_uses_latest_applied_baseline() {
+        let mut applied = HashMap::<String, String>::new();
+        applied.insert(
+            "202606010000_contract_baseline/expand.qail".to_string(),
+            "old".to_string(),
+        );
+        applied.insert(
+            "202606090000_contract_baseline/expand.qail".to_string(),
+            "new".to_string(),
+        );
+        applied.insert(
+            "202606090001_future_contract/contract.qail".to_string(),
+            "future".to_string(),
+        );
+
+        assert_eq!(
+            active_contract_baseline_group(&applied).as_deref(),
+            Some("202606090000_contract_baseline")
+        );
+    }
+
+    #[test]
+    fn split_schema_ident_defaults_to_public() {
+        let (schema, name) = split_schema_ident("users");
+        assert_eq!(schema, "public");
+        assert_eq!(name, "users");
+    }
+
+    #[test]
+    fn split_schema_ident_handles_qualified_name() {
+        let (schema, name) = split_schema_ident("analytics.users");
+        assert_eq!(schema, "analytics");
+        assert_eq!(name, "users");
+    }
+
+    #[test]
+    fn strip_optional_if_exists_prefix_normalizes_name() {
+        assert_eq!(
+            strip_optional_if_exists_prefix("if exists idx_users_email"),
+            "idx_users_email"
+        );
+        assert_eq!(
+            strip_optional_if_exists_prefix("IDX_USERS_EMAIL"),
+            "IDX_USERS_EMAIL"
+        );
+    }
+
+    #[test]
+    fn parse_rename_expr_extracts_column_pair() {
+        assert_eq!(
+            parse_rename_expr("old_name -> new_name"),
+            Some(("old_name", "new_name"))
+        );
+        assert_eq!(parse_rename_expr("  a->b "), Some(("a", "b")));
+        assert_eq!(parse_rename_expr("old_name"), None);
+    }
+
+    #[test]
+    fn adopt_existing_accepts_duplicate_relation_errors_for_create_actions() {
+        assert!(should_adopt_existing_error(
+            Action::CreateSequence,
+            "Query error [42P07]: relation \"booking_number_seq\" already exists"
+        ));
+        assert!(should_adopt_existing_error(
+            Action::Make,
+            "relation \"users\" already exists"
+        ));
+    }
+
+    #[test]
+    fn adopt_existing_rejects_non_create_actions_and_other_errors() {
+        assert!(!should_adopt_existing_error(
+            Action::Add,
+            "Query error [42P07]: relation \"booking_number_seq\" already exists"
+        ));
+        assert!(!should_adopt_existing_error(
+            Action::CreateSequence,
+            "Query error [42501]: permission denied for schema public"
+        ));
+    }
+
+    #[test]
+    fn adopt_existing_column_type_normalization_handles_postgres_aliases() {
+        assert_eq!(normalize_column_type("serial"), "integer");
+        assert_eq!(normalize_column_type("int4"), "integer");
+        assert_eq!(normalize_column_type("varchar(255)"), "character varying");
+        assert_eq!(normalize_column_type("char(2)"), "character");
+        assert_eq!(
+            normalize_column_type("timestamptz"),
+            "timestamp with time zone"
+        );
+    }
+
+    fn live_column(
+        data_type: &str,
+        character_maximum_length: Option<i32>,
+        numeric_precision: Option<i32>,
+        numeric_scale: Option<i32>,
+        datetime_precision: Option<i32>,
+    ) -> LiveColumnDefinition {
+        LiveColumnDefinition {
+            data_type: data_type.to_string(),
+            udt_name: None,
+            character_maximum_length,
+            numeric_precision,
+            numeric_scale,
+            datetime_precision,
+            interval_type: None,
+            nullable: false,
+        }
+    }
+
+    #[test]
+    fn column_type_matching_checks_bit_and_interval_modifiers() {
+        let bit_8 = live_column("bit", Some(8), None, None, None);
+        assert!(column_type_matches("BIT(8)", &bit_8));
+        assert!(!column_type_matches("BIT", &bit_8));
+        let varbit_16 = live_column("bit varying", Some(16), None, None, None);
+        assert!(column_type_matches("VARBIT(16)", &varbit_16));
+        assert!(!column_type_matches("VARBIT", &varbit_16));
+
+        let day_to_second_3 = LiveColumnDefinition {
+            interval_type: Some("DAY TO SECOND(3)".to_string()),
+            ..live_column("interval", None, None, None, Some(3))
+        };
+        assert!(column_type_matches(
+            "INTERVAL DAY TO SECOND(3)",
+            &day_to_second_3
+        ));
+        assert!(!column_type_matches("INTERVAL", &day_to_second_3));
+        assert!(!column_type_matches(
+            "INTERVAL DAY TO SECOND(6)",
+            &day_to_second_3
+        ));
+        let plain = live_column("interval", None, None, None, Some(6));
+        assert!(column_type_matches("INTERVAL", &plain));
+        assert!(!column_type_matches("INTERVAL YEAR", &plain));
+    }
+
+    #[test]
+    fn column_type_matching_checks_type_modifiers() {
+        let varchar_32 = live_column("character varying", Some(32), None, None, None);
+        assert!(column_type_matches("varchar(32)", &varchar_32));
+        assert!(!column_type_matches("varchar(255)", &varchar_32));
+        assert!(!column_type_matches("varchar", &varchar_32));
+        let varchar_unbounded = live_column("character varying", None, None, None, None);
+        assert!(column_type_matches("varchar", &varchar_unbounded));
+
+        let numeric_10_2 = live_column("numeric", None, Some(10), Some(2), None);
+        assert!(column_type_matches("numeric(10,2)", &numeric_10_2));
+        assert!(!column_type_matches("numeric(12,2)", &numeric_10_2));
+        assert!(!column_type_matches("numeric(10,4)", &numeric_10_2));
+        assert!(!column_type_matches("numeric", &numeric_10_2));
+        let numeric_unbounded = live_column("numeric", None, None, None, None);
+        assert!(column_type_matches("numeric", &numeric_unbounded));
+        assert!(!column_type_matches("numeric(10,nope)", &numeric_10_2));
+
+        let timestamp_3 = live_column("timestamp without time zone", None, None, None, Some(3));
+        assert!(column_type_matches("timestamp(3)", &timestamp_3));
+        assert!(!column_type_matches("timestamp(6)", &timestamp_3));
+        assert!(!column_type_matches("timestamp", &timestamp_3));
+        let timestamp_default =
+            live_column("timestamp without time zone", None, None, None, Some(6));
+        assert!(column_type_matches("timestamp", &timestamp_default));
+    }
+
+    fn live_array_column(udt_name: Option<&str>) -> LiveColumnDefinition {
+        LiveColumnDefinition {
+            udt_name: udt_name.map(str::to_string),
+            ..live_column("ARRAY", None, None, None, None)
+        }
+    }
+
+    #[test]
+    fn column_type_matching_reads_array_element_from_udt_name() {
+        assert!(column_type_matches(
+            "UUID[]",
+            &live_array_column(Some("_uuid"))
+        ));
+        assert!(column_type_matches(
+            "TEXT[]",
+            &live_array_column(Some("_text"))
+        ));
+        assert!(column_type_matches(
+            "INT[]",
+            &live_array_column(Some("_int4"))
+        ));
+        assert!(column_type_matches(
+            "BIGINT[]",
+            &live_array_column(Some("_int8"))
+        ));
+        assert!(column_type_matches(
+            "BOOLEAN[]",
+            &live_array_column(Some("_bool"))
+        ));
+        assert!(column_type_matches(
+            "TIMESTAMPTZ[]",
+            &live_array_column(Some("_timestamptz"))
+        ));
+        assert!(column_type_matches(
+            "DOUBLE PRECISION[]",
+            &live_array_column(Some("_float8"))
+        ));
+        assert!(column_type_matches(
+            "VARCHAR(20)[]",
+            &live_array_column(Some("_varchar"))
+        ));
+        assert!(column_type_matches(
+            "uuid[][]",
+            &live_array_column(Some("_uuid"))
+        ));
+    }
+
+    #[test]
+    fn column_type_matching_rejects_array_mismatches() {
+        // Expected array, live scalar.
+        let live_uuid = live_column("uuid", None, None, None, None);
+        assert!(!column_type_matches("UUID[]", &live_uuid));
+        // Expected scalar, live array.
+        assert!(!column_type_matches(
+            "UUID",
+            &live_array_column(Some("_uuid"))
+        ));
+        // Element type differs.
+        assert!(!column_type_matches(
+            "UUID[]",
+            &live_array_column(Some("_text"))
+        ));
+        assert!(!column_type_matches(
+            "INT[]",
+            &live_array_column(Some("_int8"))
+        ));
+        // A live ARRAY without a usable udt_name never matches.
+        assert!(!column_type_matches("UUID[]", &live_array_column(None)));
+        assert!(!column_type_matches(
+            "UUID[]",
+            &live_array_column(Some("uuid"))
+        ));
+        assert!(!column_type_matches("[]", &live_array_column(Some("_"))));
+        assert!(!column_type_matches(
+            "NUMERIC(10,nope)[]",
+            &live_array_column(Some("_numeric"))
+        ));
+    }
+
+    #[test]
+    fn live_type_label_names_array_and_user_defined_types() {
+        assert_eq!(live_type_label(&live_array_column(Some("_uuid"))), "uuid[]");
+        assert_eq!(live_type_label(&live_array_column(None)), "ARRAY");
+        let user_defined = LiveColumnDefinition {
+            udt_name: Some("order_status".to_string()),
+            ..live_column("USER-DEFINED", None, None, None, None)
+        };
+        assert_eq!(live_type_label(&user_defined), "order_status");
+        assert_eq!(
+            live_type_label(&live_column("uuid", None, None, None, None)),
+            "uuid"
+        );
+    }
+
+    #[test]
+    fn table_constraint_column_matching_is_ordered_and_normalized() {
+        assert!(constraint_columns_match(
+            &["\"Tenant_ID\"".to_string(), "Order_ID".to_string()],
+            &["tenant_id".to_string(), "order_id".to_string()]
+        ));
+        assert!(!constraint_columns_match(
+            &["order_id".to_string(), "tenant_id".to_string()],
+            &["tenant_id".to_string(), "order_id".to_string()]
+        ));
+    }
+
+    #[test]
+    fn foreign_key_rule_and_deferrable_matching_normalize_pg_variants() {
+        assert!(fk_rule_matches("SET NULL", Some("set_null")));
+        assert!(fk_rule_matches("NO ACTION", None));
+        assert!(deferrable_matches(
+            true,
+            true,
+            Some("DEFERRABLE INITIALLY DEFERRED")
+        ));
+        assert!(deferrable_matches(
+            true,
+            false,
+            Some("DEFERRABLE INITIALLY IMMEDIATE")
+        ));
+        assert!(deferrable_matches(false, false, None));
+        assert!(!deferrable_matches(false, false, Some("DEFERRABLE")));
+    }
+
+    #[test]
+    fn foreign_key_constraint_matching_checks_columns_reference_and_options() {
+        let live = LiveForeignKeyConstraint {
+            columns: vec![
+                (2, "schedule_id".to_string(), "schedule_id".to_string()),
+                (1, "route_id".to_string(), "route_id".to_string()),
+            ],
+            ref_schema: "public".to_string(),
+            ref_table: "schedules".to_string(),
+            delete_rule: "CASCADE".to_string(),
+            update_rule: "RESTRICT".to_string(),
+            is_deferrable: true,
+            initially_deferred: true,
+            options: Default::default(),
+        };
+        let expected = ExpectedForeignKeyConstraint {
+            name: Some("fk_trips_schedule"),
+            columns: &["route_id".to_string(), "schedule_id".to_string()],
+            ref_table: "schedules",
+            ref_columns: &["route_id".to_string(), "schedule_id".to_string()],
+            on_delete: Some("cascade"),
+            on_update: Some("restrict"),
