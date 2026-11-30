@@ -1059,3 +1059,121 @@ fn replace_named_params_outside_sql_literals(sql: &str) -> (String, Vec<String>)
                         i = next_i;
                     }
                 }
+            }
+            SqlScanState::SingleQuoted => {
+                let Some((ch, next_i)) = next_sql_char(sql, i) else {
+                    break;
+                };
+                result.push(ch);
+                i = next_i;
+                if ch == '\'' {
+                    if sql[i..].starts_with('\'') {
+                        result.push('\'');
+                        i += 1;
+                    } else {
+                        state = SqlScanState::Normal;
+                    }
+                }
+            }
+            SqlScanState::DoubleQuoted => {
+                let Some((ch, next_i)) = next_sql_char(sql, i) else {
+                    break;
+                };
+                result.push(ch);
+                i = next_i;
+                if ch == '"' {
+                    if sql[i..].starts_with('"') {
+                        result.push('"');
+                        i += 1;
+                    } else {
+                        state = SqlScanState::Normal;
+                    }
+                }
+            }
+            SqlScanState::LineComment => {
+                let Some((ch, next_i)) = next_sql_char(sql, i) else {
+                    break;
+                };
+                result.push(ch);
+                i = next_i;
+                if ch == '\n' {
+                    state = SqlScanState::Normal;
+                }
+            }
+            SqlScanState::BlockComment => {
+                if sql[i..].starts_with("*/") {
+                    result.push_str("*/");
+                    i += 2;
+                    state = SqlScanState::Normal;
+                    continue;
+                }
+                let Some((ch, next_i)) = next_sql_char(sql, i) else {
+                    break;
+                };
+                result.push(ch);
+                i = next_i;
+            }
+            SqlScanState::DollarQuoted(delimiter) => {
+                if sql[i..].starts_with(delimiter) {
+                    result.push_str(delimiter);
+                    i += delimiter.len();
+                    state = SqlScanState::Normal;
+                    continue;
+                }
+                let Some((ch, next_i)) = next_sql_char(sql, i) else {
+                    break;
+                };
+                result.push(ch);
+                i = next_i;
+            }
+        }
+    }
+
+    (result, named_params)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SqlScanState {
+    Normal,
+    SingleQuoted,
+    DoubleQuoted,
+    LineComment,
+    BlockComment,
+    DollarQuoted(String),
+}
+
+fn next_sql_char(sql: &str, idx: usize) -> Option<(char, usize)> {
+    let ch = sql.get(idx..)?.chars().next()?;
+    Some((ch, idx + ch.len_utf8()))
+}
+
+fn is_named_param_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_'
+}
+
+fn is_named_param_continue(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn sql_dollar_quote_delimiter_at(sql: &str, idx: usize) -> Option<String> {
+    if !sql.get(idx..)?.starts_with('$') {
+        return None;
+    }
+    let rest = sql.get(idx + 1..)?;
+    for (offset, ch) in rest.char_indices() {
+        if ch == '$' {
+            let tag = &rest[..offset];
+            if tag.is_empty()
+                || (is_named_param_start(tag.chars().next()?)
+                    && tag.chars().all(is_named_param_continue))
+            {
+                return Some(sql[idx..idx + offset + 2].to_string());
+            }
+            return None;
+        }
+        if !is_named_param_continue(ch) {
+            return None;
+        }
+    }
+    None
+}

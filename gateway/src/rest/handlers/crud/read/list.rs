@@ -1494,3 +1494,217 @@ fn branch_base_fetch_limit(
 
 fn row_matches_filters(row: &Value, filters: &[(String, Operator, QailValue)]) -> bool {
     filters
+        .iter()
+        .all(|(column, op, value)| row_matches_filter(row, column, *op, value))
+}
+
+fn row_matches_search(row: &Value, search: Option<&str>, search_columns: Option<&str>) -> bool {
+    let Some(term) = search else {
+        return true;
+    };
+    let needle = term.to_ascii_lowercase();
+    let columns = search_columns.unwrap_or("name");
+    columns
+        .split(',')
+        .map(str::trim)
+        .filter(|column| !column.is_empty())
+        .any(|column| {
+            row_field(row, column)
+                .and_then(Value::as_str)
+                .is_some_and(|value| value.to_ascii_lowercase().contains(&needle))
+        })
+}
+
+fn compare_json_field(left: &Value, right: &Value, column: &str, desc: bool) -> std::cmp::Ordering {
+    let left = present_non_null_json(row_field(left, column));
+    let right = present_non_null_json(row_field(right, column));
+    let ordering = match (left, right) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(Value::Number(left)), Some(Value::Number(right))) => {
+            compare_json_numbers(left, right).unwrap_or(std::cmp::Ordering::Equal)
+        }
+        (Some(Value::String(left)), Some(Value::String(right))) => left.cmp(right),
+        (Some(Value::Bool(left)), Some(Value::Bool(right))) => left.cmp(right),
+        _ => std::cmp::Ordering::Equal,
+    };
+    if desc { ordering.reverse() } else { ordering }
+}
+
+fn compare_json_sort_keys(
+    left: &Value,
+    right: &Value,
+    sort_keys: &[BranchSortKey],
+) -> std::cmp::Ordering {
+    for sort_key in sort_keys {
+        let ordering = compare_json_field(left, right, &sort_key.column, sort_key.desc);
+        if ordering != std::cmp::Ordering::Equal {
+            return ordering;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn branch_distinct_value(row: &Value, column: &str) -> String {
+    match row_field(row, column) {
+        Some(value) => serde_json::to_string(value).unwrap_or_else(|_| "null".to_string()),
+        None => "null".to_string(),
+    }
+}
+
+fn apply_branch_distinct(data: &mut Vec<Value>, distinct_columns: &[String]) {
+    if distinct_columns.is_empty() {
+        return;
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    data.retain(|row| {
+        let key: Vec<String> = distinct_columns
+            .iter()
+            .map(|column| branch_distinct_value(row, column))
+            .collect();
+        seen.insert(key)
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BranchReadConstraintInput, BranchReplayProjectionInput, apply_branch_distinct,
+        apply_branch_read_constraints, apply_list_distinct, attach_rest_list_debug_headers,
+        branch_base_fetch_limit, branch_projection_columns_from_cmd, branch_sort_keys,
+        encode_ndjson_rows, ensure_branch_replay_columns_projected,
+        ensure_nested_parent_key_columns_projected, project_rows_to_selected_columns,
+        rest_explain_cache_shape_hash, rest_list_cache_key, row_matches_policy_filter_cages,
+        split_expand_relations,
+    };
+    use crate::auth::AuthContext;
+    use crate::policy::{OperationType, PolicyDef, PolicyEngine};
+    use crate::schema::SchemaRegistry;
+    use axum::{body::Body, http::StatusCode};
+    use qail_core::ast::{
+        Cage, CageKind, Condition, Expr, LogicalOp, Operator, Value as QailValue,
+    };
+    use serde_json::json;
+
+    fn policy_cage(column: &str, op: Operator, value: QailValue) -> Cage {
+        Cage {
+            kind: CageKind::Filter,
+            conditions: vec![Condition {
+                left: Expr::Named(column.to_string()),
+                op,
+                value,
+                is_array_unnest: false,
+            }],
+            logical_op: LogicalOp::Or,
+        }
+    }
+
+    fn branch_constraint_input<'a>() -> BranchReadConstraintInput<'a> {
+        BranchReadConstraintInput {
+            filters: &[],
+            policy_filter_cages: &[],
+            search: None,
+            search_columns: None,
+            cursor: None,
+            sort: None,
+            default_sort_column: "id",
+            offset: 0,
+            limit: 50,
+            base_has_more: false,
+            materialization_cap: 10_000,
+            distinct_columns: &[],
+        }
+    }
+
+    #[test]
+    fn branch_sort_keys_rejects_oversized_sort_lists() {
+        let sort = (0..33)
+            .map(|i| format!("col_{i}:asc"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let err = branch_sort_keys(Some(&sort), "id").unwrap_err();
+
+        assert!(
+            err.details
+                .as_deref()
+                .is_some_and(|details| details.contains("more than 32 columns"))
+        );
+    }
+
+    #[test]
+    fn branch_sort_keys_accepts_sort_list_limit_boundary() {
+        let sort = (0..32)
+            .map(|i| format!("col_{i}:asc"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let keys = branch_sort_keys(Some(&sort), "id").unwrap();
+
+        assert_eq!(keys.len(), 32);
+    }
+
+    #[test]
+    fn branch_read_constraints_apply_policy_equality_to_overlay_rows() {
+        let mut rows = vec![
+            json!({"id": 1, "region": "west"}),
+            json!({"id": 2, "region": "east"}),
+        ];
+        let cages = vec![policy_cage(
+            "region",
+            Operator::Eq,
+            QailValue::String("west".to_string()),
+        )];
+
+        apply_branch_read_constraints(
+            &mut rows,
+            BranchReadConstraintInput {
+                policy_filter_cages: &cages,
+                ..branch_constraint_input()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rows, vec![json!({"id": 1, "region": "west"})]);
+    }
+
+    #[test]
+    fn branch_list_distinct_defers_sql_distinct_to_replay() {
+        let cmd = qail_core::ast::Qail::get("orders");
+
+        let (branch_cmd, branch_distinct_columns) =
+            apply_list_distinct(cmd.clone(), Some("status,region"), true).unwrap();
+        assert!(
+            branch_cmd.distinct_on.is_empty(),
+            "branch replay must not let SQL DISTINCT discard runner-up rows before overlay replay"
+        );
+        assert_eq!(branch_distinct_columns, vec!["status", "region"]);
+
+        let (normal_cmd, normal_distinct_columns) =
+            apply_list_distinct(cmd, Some("status,region"), false).unwrap();
+        assert_eq!(
+            normal_cmd.distinct_on,
+            vec![Expr::Named("status".into()), Expr::Named("region".into())]
+        );
+        assert!(normal_distinct_columns.is_empty());
+    }
+
+    #[test]
+    fn encode_ndjson_rows_serializes_each_row_on_its_own_line() {
+        let rows = vec![
+            json!({"id": 1, "status": "ready"}),
+            json!({"id": 2, "status": "queued"}),
+        ];
+
+        let body = encode_ndjson_rows(&rows).expect("valid JSON values should serialize");
+
+        assert_eq!(
+            body,
+            "{\"id\":1,\"status\":\"ready\"}\n{\"id\":2,\"status\":\"queued\"}\n"
+        );
+    }
+
+    #[test]
+    fn debug_headers_attach_to_cached_and_uncached_rest_list_responses() {
+        let cmd = qail_core::ast::Qail::get("orders").columns(["id"]);
+        let mut response = axum::response::Response::new(Body::empty());

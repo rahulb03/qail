@@ -2672,3 +2672,247 @@ mod tests {
                 Value::String("external-reviewer".to_string()),
             ]),
             is_array_unnest: false,
+        };
+        let encoded =
+            encode_condition_message(&reviewer_condition).expect("uuid IN match should encode");
+        let reviewer_id = reviewer_id.to_string();
+        assert!(
+            encoded.contains(&0x2A),
+            "uuid IN should use Match.keywords field 5"
+        );
+        assert!(
+            encoded
+                .windows(36)
+                .any(|window| window == reviewer_id.as_bytes()),
+            "uuid IN should include the UUID keyword"
+        );
+        assert!(
+            encoded
+                .windows("external-reviewer".len())
+                .any(|window| window == b"external-reviewer"),
+            "uuid IN should allow mixed keyword strings"
+        );
+    }
+
+    #[test]
+    fn test_encode_search_with_filter_supports_native_in() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let string_condition = Condition {
+            left: Expr::Named("status".to_string()),
+            op: Operator::In,
+            value: Value::Array(vec![
+                Value::String("open".to_string()),
+                Value::String("closed".to_string()),
+            ]),
+            is_array_unnest: false,
+        };
+        let encoded =
+            encode_condition_message(&string_condition).expect("string IN match should encode");
+        assert!(
+            encoded.contains(&0x2A),
+            "string IN should use Match.keywords field 5"
+        );
+        assert!(
+            encoded.windows(4).any(|window| window == b"open"),
+            "string IN should contain first keyword"
+        );
+
+        let int_condition = Condition {
+            left: Expr::Named("priority".to_string()),
+            op: Operator::In,
+            value: Value::Array(vec![Value::Int(1), Value::Int(2)]),
+            is_array_unnest: false,
+        };
+        let encoded = encode_condition_message(&int_condition).expect("int IN match should encode");
+        assert!(
+            encoded.contains(&0x32),
+            "integer IN should use Match.integers field 6"
+        );
+
+        for bad in [
+            Value::Array(vec![]),
+            Value::Array(vec![Value::String("open".to_string()), Value::Int(1)]),
+            Value::Array(vec![Value::Bool(true)]),
+        ] {
+            let condition = Condition {
+                left: Expr::Named("status".to_string()),
+                op: Operator::In,
+                value: bad,
+                is_array_unnest: false,
+            };
+            assert_encode_error(encode_condition_message(&condition), "IN filters");
+        }
+    }
+
+    #[test]
+    fn test_encode_search_with_filter_supports_native_negative_filters() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        for condition in [
+            Condition {
+                left: Expr::Named("status".to_string()),
+                op: Operator::Ne,
+                value: Value::String("deleted".to_string()),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("priority".to_string()),
+                op: Operator::NotIn,
+                value: Value::Array(vec![Value::Int(1), Value::Int(2)]),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("deleted_at".to_string()),
+                op: Operator::IsNotNull,
+                value: Value::Null,
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("summary".to_string()),
+                op: Operator::NotLike,
+                value: Value::String("refund".to_string()),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("id".to_string()),
+                op: Operator::NotIn,
+                value: Value::Array(vec![
+                    Value::Int(42),
+                    Value::String("uuid-like-id".to_string()),
+                ]),
+                is_array_unnest: false,
+            },
+        ] {
+            let encoded =
+                encode_condition_message(&condition).expect("negative filter should encode");
+
+            assert_eq!(encoded[0], CONDITION_FILTER);
+            assert!(
+                encoded.contains(&FILTER_MUST_NOT),
+                "negative filter must use Filter.must_not"
+            );
+        }
+    }
+
+    #[test]
+    fn test_encode_search_with_filter_grouped_cages_includes_nested_filter_conditions() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let mut buf = BytesMut::with_capacity(1024);
+        let vector = vec![0.1f32, 0.2, 0.3];
+        let must_conditions = vec![Condition {
+            left: Expr::Named("tenant_id".to_string()),
+            op: Operator::Eq,
+            value: Value::String("t1".to_string()),
+            is_array_unnest: false,
+        }];
+        let should_groups = vec![
+            vec![
+                Condition {
+                    left: Expr::Named("city".to_string()),
+                    op: Operator::Eq,
+                    value: Value::String("London".to_string()),
+                    is_array_unnest: false,
+                },
+                Condition {
+                    left: Expr::Named("city".to_string()),
+                    op: Operator::Eq,
+                    value: Value::String("Paris".to_string()),
+                    is_array_unnest: false,
+                },
+            ],
+            vec![
+                Condition {
+                    left: Expr::Named("country".to_string()),
+                    op: Operator::Eq,
+                    value: Value::String("UK".to_string()),
+                    is_array_unnest: false,
+                },
+                Condition {
+                    left: Expr::Named("country".to_string()),
+                    op: Operator::Eq,
+                    value: Value::String("FR".to_string()),
+                    is_array_unnest: false,
+                },
+            ],
+        ];
+
+        encode_search_with_filter_grouped_cages_proto(
+            &mut buf,
+            SearchRequest {
+                collection: "products",
+                vector: &vector,
+                limit: 10,
+                score_threshold: None,
+                vector_name: None,
+                with_vectors: false,
+            },
+            &must_conditions,
+            &should_groups,
+        )
+        .expect("grouped-cage filter encoding should succeed");
+
+        assert!(buf.contains(&SEARCH_FILTER));
+        assert!(
+            buf.contains(&CONDITION_FILTER),
+            "expected nested filter condition tag for OR groups"
+        );
+    }
+
+    #[test]
+    fn test_encode_create_field_index() {
+        let mut buf = BytesMut::with_capacity(256);
+
+        encode_create_field_index_proto(&mut buf, "products", "category", FieldType::Keyword, true)
+            .expect("field index request should encode");
+
+        assert_eq!(buf[0], 0x0A);
+        assert!(buf.len() > 10);
+    }
+
+    #[test]
+    fn test_encode_collection_and_index_requests_reject_invalid_shape() {
+        let mut buf = BytesMut::with_capacity(256);
+
+        assert_encode_error(
+            encode_create_collection_proto(&mut buf, "", 128, crate::Distance::Cosine, false),
+            "collection name",
+        );
+        assert_encode_error(
+            encode_create_collection_proto(&mut buf, "products", 0, crate::Distance::Cosine, false),
+            "vector_size",
+        );
+        assert_encode_error(
+            encode_delete_collection_proto(&mut buf, " "),
+            "collection name",
+        );
+        assert_encode_error(
+            encode_collection_info_proto(&mut buf, ""),
+            "collection name",
+        );
+        assert_encode_error(
+            encode_create_field_index_proto(&mut buf, "products", "", FieldType::Keyword, true),
+            "payload field name",
+        );
+    }
+
+    #[test]
+    fn test_encode_payload_value_string() {
+        let val = crate::point::PayloadValue::String("hello".to_string());
+        let buf = encode_payload_value(&val).expect("payload value should encode");
+
+        // field 4 tag (0x22) + length + "hello"
+        assert_eq!(buf[0], 0x22);
+        assert!(buf.len() > 5);
+    }
+
+    #[test]
+    fn test_encode_payload_value_integer() {
+        let val = crate::point::PayloadValue::Integer(42);
+        let buf = encode_payload_value(&val).expect("payload value should encode");
+
+        // field 3 tag (0x18) + varint(42)
+        assert_eq!(buf[0], 0x18);
+    }
+}
