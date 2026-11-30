@@ -1015,3 +1015,116 @@ mod tests {
         let conflict_cols = vec!["id"];
 
         let updates = upsert_update_assignments(&obj, &conflict_cols, false, "tenant_id");
+
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0, "status");
+    }
+
+    #[test]
+    fn object_value_for_column_matches_case_and_qualified_variants() {
+        let mut obj = Map::new();
+        obj.insert("Orders.ID".to_string(), json!("order-1"));
+
+        assert_eq!(object_value_for_column(&obj, "id"), Some(&json!("order-1")));
+    }
+
+    #[test]
+    fn upsert_update_assignments_allow_tenant_column_without_scope_enforcement() {
+        let mut obj = Map::new();
+        obj.insert("id".to_string(), json!("order-1"));
+        obj.insert("tenant_id".to_string(), json!("tenant-b"));
+        let conflict_cols = vec!["id"];
+
+        let updates = upsert_update_assignments(&obj, &conflict_cols, false, "tenant_id");
+
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0, "tenant_id");
+    }
+
+    #[test]
+    fn explicit_update_with_no_updatable_columns_is_400() {
+        let mut obj = Map::new();
+        obj.insert("id".to_string(), json!("order-1"));
+        obj.insert("tenant_id".to_string(), json!("tenant-a"));
+        let conflict_cols = vec!["id"];
+        let updates = upsert_update_assignments(&obj, &conflict_cols, true, "tenant_id");
+
+        let err = apply_on_conflict_update_or_noop(
+            qail_core::ast::Qail::add("orders"),
+            &conflict_cols,
+            &updates,
+            UpsertConflictMode::ExplicitUpdate,
+        )
+        .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("at least one"));
+    }
+
+    #[test]
+    fn conflict_update_gets_tenant_where_guard() {
+        let cmd = qail_core::ast::Qail::add("orders")
+            .set_value("id", "order-1")
+            .set_value("status", "paid")
+            .on_conflict_update(
+                &["id"],
+                &[("status", Expr::Named("EXCLUDED.status".to_string()))],
+            );
+
+        let guarded = guard_upsert_conflict_update_tenant(cmd, Some(("tenant_id", "tenant-a")));
+
+        assert!(guarded.cages.iter().any(|cage| {
+            matches!(cage.kind, CageKind::Filter)
+                && cage.conditions.iter().any(|condition| {
+                    condition.left == Expr::Named("tenant_id".to_string())
+                        && condition.op == Operator::Eq
+                        && condition.value == QailValue::String("tenant-a".to_string())
+                })
+        }));
+    }
+
+    #[test]
+    fn conflict_do_nothing_does_not_add_tenant_where_guard() {
+        let cmd = qail_core::ast::Qail::add("orders")
+            .set_value("id", "order-1")
+            .on_conflict_nothing(&["id"]);
+
+        let guarded = guard_upsert_conflict_update_tenant(cmd, Some(("tenant_id", "tenant-a")));
+
+        assert!(!guarded.cages.iter().any(|cage| {
+            matches!(cage.kind, CageKind::Filter)
+                && cage
+                    .conditions
+                    .iter()
+                    .any(|condition| condition.left == Expr::Named("tenant_id".to_string()))
+        }));
+    }
+
+    #[test]
+    fn zero_row_conflict_disposition_rejects_guarded_updates() {
+        let update = qail_core::ast::Qail::add("orders").on_conflict_update(
+            &["id"],
+            &[("status", Expr::Named("EXCLUDED.status".into()))],
+        );
+        let nothing = qail_core::ast::Qail::add("orders").on_conflict_nothing(&["id"]);
+        let plain = qail_core::ast::Qail::add("orders");
+
+        assert_eq!(
+            zero_row_conflict_disposition(&update),
+            Some(ZeroRowConflictDisposition::RejectAsConflict)
+        );
+        assert_eq!(
+            zero_row_conflict_disposition(&nothing),
+            Some(ZeroRowConflictDisposition::AcceptAsNoop)
+        );
+        assert_eq!(zero_row_conflict_disposition(&plain), None);
+    }
+
+    #[test]
+    fn create_probe_returning_uses_primary_key_sentinel() {
+        let table = GatewayTable {
+            name: "orders".to_string(),
+            columns: vec![test_column("id", true), test_column("status", false)],
+            primary_key: Some("id".to_string()),
+        };
+

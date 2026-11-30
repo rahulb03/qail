@@ -1284,3 +1284,132 @@ pub fn ensure_tenant_column_projected(
                 "Tenant-scoped joined {:?} requires explicit base-table projections",
                 cmd.action
             ),
+        ));
+    }
+
+    if has_verifiable_tenant_projection(cmd, tenant_column) {
+        return Ok(false);
+    }
+
+    let column = if cmd.joins.is_empty() {
+        tenant_column.to_string()
+    } else {
+        format!(
+            "{}.{}",
+            table_ref_name_and_qualifier(&cmd.table).1,
+            tenant_column
+        )
+    };
+    cmd.columns.push(Expr::Named(column));
+    Ok(true)
+}
+
+fn inject_filter_condition(cmd: &mut Qail, condition: Condition) {
+    if let Some(cage) = cmd
+        .cages
+        .iter_mut()
+        .find(|cage| matches!(cage.kind, CageKind::Filter) && cage.logical_op == LogicalOp::And)
+    {
+        cage.conditions.push(condition);
+    } else {
+        cmd.cages.push(Cage {
+            kind: CageKind::Filter,
+            conditions: vec![condition],
+            logical_op: LogicalOp::And,
+        });
+    }
+}
+
+fn inject_tenant_filter(cmd: &mut Qail, tenant_column: &str, tenant_id: &str) {
+    let filter_column = if cmd.joins.is_empty() {
+        tenant_column.to_string()
+    } else {
+        format!(
+            "{}.{}",
+            table_ref_name_and_qualifier(&cmd.table).1,
+            tenant_column
+        )
+    };
+    inject_filter_condition(cmd, tenant_filter_condition(filter_column, tenant_id));
+}
+
+pub fn strip_tenant_column_from_json_rows(rows: &mut [JsonValue], tenant_column: &str) {
+    for row in rows {
+        if let JsonValue::Object(obj) = row {
+            obj.remove(tenant_column);
+        }
+    }
+}
+
+pub fn tenant_column_index(row: &qail_pg::PgRow, tenant_column: &str) -> Option<usize> {
+    let info = row.column_info.as_ref()?;
+    info.name_to_index.get(tenant_column).copied().or_else(|| {
+        info.name_to_index
+            .iter()
+            .find_map(|(name, idx)| same_identifier(name, tenant_column).then_some(*idx))
+    })
+}
+
+/// Global counters for tenant boundary violations.
+///
+/// These are designed for external monitoring (Prometheus, health endpoint).
+pub struct TenantGuardMetrics {
+    /// Total rows checked across all requests
+    pub rows_checked: AtomicU64,
+    /// Total requests where at least one violation was found
+    pub violation_requests: AtomicU64,
+    /// Total individual row violations (rows with wrong tenant column value)
+    pub violation_rows: AtomicU64,
+}
+
+impl TenantGuardMetrics {
+    /// Create a new, zeroed metrics instance.
+    pub const fn new() -> Self {
+        Self {
+            rows_checked: AtomicU64::new(0),
+            violation_requests: AtomicU64::new(0),
+            violation_rows: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Default for TenantGuardMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Global singleton for metrics collection.
+pub static TENANT_GUARD: TenantGuardMetrics = TenantGuardMetrics::new();
+
+/// Verify that all rows in a query response belong to the expected tenant.
+///
+/// Returns `Ok(TenantVerified)` if all rows pass, or `Err(TenantViolation)`
+/// if any row has a mismatched tenant column value. On violation, the caller
+/// MUST abort the response — never send leaked rows to the client.
+///
+/// # Arguments
+///
+/// * `rows` - The JSON rows from the query response
+/// * `expected_tenant_id` - The authenticated tenant's ID
+/// * `tenant_column` - Column name to check (e.g. "tenant_id")
+/// * `table` - Table name for logging context
+/// * `endpoint` - Endpoint name for logging context
+pub fn verify_tenant_boundary(
+    rows: &[JsonValue],
+    expected_tenant_id: &str,
+    tenant_column: &str,
+    table: &str,
+    endpoint: &str,
+) -> Result<TenantVerified, TenantViolation> {
+    if rows.is_empty() || expected_tenant_id.is_empty() {
+        return Ok(TenantVerified(()));
+    }
+
+    let mut violations = 0u64;
+    let mut checked = 0u64;
+
+    for (i, row) in rows.iter().enumerate() {
+        let Some(obj) = row.as_object() else {
+            checked += 1;
+            violations += 1;

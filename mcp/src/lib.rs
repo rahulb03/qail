@@ -1192,3 +1192,136 @@ let query = Qail::get("orders").columns(["id", "status"]).with_rls(&ctx)?;
 ```
 "#;
 
+const BUILDER_COOKBOOK_ALL: &str = r#"# QAIL Builder Cookbook
+
+Read a focused topic when possible: select, insert, update, delete, joins, rls,
+expressions, or schema.
+
+```rust
+use qail_core::prelude::*;
+
+let query = Qail::get("users")
+    .columns(["id", "email"])
+    .eq("active", true)
+    .order_desc("created_at")
+    .limit(10);
+```
+"#;
+
+const BUILDER_COOKBOOK_SELECT: &str = r#"# Select
+
+```rust
+use qail_core::prelude::*;
+
+let query = Qail::get("orders")
+    .columns(["id", "total", "status"])
+    .eq("status", "paid")
+    .order_desc("created_at")
+    .limit(25);
+```
+"#;
+
+const BUILDER_COOKBOOK_INSERT: &str = r#"# Insert
+
+```rust
+use qail_core::prelude::*;
+
+let query = Qail::add("users")
+    .columns(["email", "name", "active"])
+    .values(vec![
+        Value::from("alice@example.com"),
+        Value::from("Alice"),
+        Value::from(true),
+    ])
+    .returning(["id", "email"]);
+```
+"#;
+
+const BUILDER_COOKBOOK_UPDATE: &str = r#"# Update
+
+```rust
+use qail_core::prelude::*;
+
+let query = Qail::set("users")
+    .set_value("name", "Alice Smith")
+    .set_value("updated_at", Value::Function("now()".into()))
+    .eq("id", Value::Param(1))
+    .returning(["id", "name"]);
+```
+"#;
+
+const BUILDER_COOKBOOK_DELETE: &str = r#"# Delete
+
+```rust
+use qail_core::prelude::*;
+
+let query = Qail::del("sessions")
+    .lt("expires_at", Value::Function("now()".into()));
+```
+"#;
+
+const BUILDER_COOKBOOK_JOINS: &str = r#"# Joins
+
+```rust
+use qail_core::prelude::*;
+
+let query = Qail::get("orders")
+    .columns(["orders.id", "orders.total", "users.email"])
+    .left_join("users", "orders.user_id", "users.id")
+    .eq("orders.status", "paid");
+```
+
+When generated schema relation metadata is available, prefer relation-aware
+helpers such as `join_on("users")?`.
+"#;
+
+const BUILDER_COOKBOOK_RLS: &str = r#"# RLS
+
+```rust
+use qail_core::prelude::*;
+use qail_core::rls::RlsContext;
+
+qail_core::rls::init_scope_registries_from_tables(&[("bookings", "tenant_id")], &[])?;
+let ctx = RlsContext::tenant(tenant_id);
+
+let query = Qail::get("bookings")
+    .columns(["id", "status", "total"])
+    .eq("status", "confirmed")
+    .with_rls(&ctx)?;
+```
+
+`with_rls()` refuses to run until the process declares its isolation mode.
+Prefer `init_scope_registries(&schema)` when a canonical schema is available;
+use `init_scope_registries_from_tables` for embedded/programmatic applications.
+`declare_policy_only_isolation(reason)` and `declare_no_scoped_tables(reason)`
+are the explicit no-injection alternatives.
+
+Use `RlsContext::global()` only for shared data and `RlsContext::super_admin`
+only for internal privileged flows. Owner-scoped tables require a user context.
+"#;
+
+const BUILDER_COOKBOOK_EXPRESSIONS: &str = r#"# Expressions
+
+```rust
+use qail_core::prelude::*;
+
+let query = Qail::get("users")
+    .select_expr(count().alias("total_users"))
+    .select_expr(count_filter(vec![eq("active", true)]).alias("active_users"))
+    .select_expr(now_minus("24 hours").alias("since"));
+```
+"#;
+
+const BUILDER_COOKBOOK_SCHEMA: &str = r#"# Schema
+
+```qail
+table users {
+  id uuid primary_key default gen_random_uuid()
+  tenant_id uuid not_null
+  email text unique not_null
+  owner id
+  enable_rls
+}
+
+unique index users_email on users (email)
+```

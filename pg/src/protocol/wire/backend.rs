@@ -635,3 +635,110 @@ impl BackendMessage {
             raw as usize
         } else {
             0
+        };
+        let mut column_formats = Vec::with_capacity(num_columns);
+        let mut pos = 3usize;
+        for _ in 0..num_columns {
+            if pos + 2 > payload.len() {
+                return Err("CopyOutResponse truncated column format list".to_string());
+            }
+            let raw = i16::from_be_bytes([payload[pos], payload[pos + 1]]);
+            if !(0..=1).contains(&raw) {
+                return Err(format!("CopyOutResponse invalid format code: {}", raw));
+            }
+            column_formats.push(raw as u8);
+            pos += 2;
+        }
+        if pos != payload.len() {
+            return Err("CopyOutResponse has trailing bytes".to_string());
+        }
+        Ok(BackendMessage::CopyOutResponse {
+            format,
+            column_formats,
+        })
+    }
+
+    fn decode_copy_both_response(payload: &[u8]) -> Result<Self, String> {
+        if payload.len() < 3 {
+            return Err("CopyBothResponse payload too short".to_string());
+        }
+        let format = payload[0];
+        if format > 1 {
+            return Err(format!(
+                "CopyBothResponse invalid overall format code: {}",
+                format
+            ));
+        }
+        let num_columns = if payload.len() >= 3 {
+            let raw = i16::from_be_bytes([payload[1], payload[2]]);
+            if raw < 0 {
+                return Err(format!(
+                    "CopyBothResponse invalid negative column count: {}",
+                    raw
+                ));
+            }
+            raw as usize
+        } else {
+            0
+        };
+        let mut column_formats = Vec::with_capacity(num_columns);
+        let mut pos = 3usize;
+        for _ in 0..num_columns {
+            if pos + 2 > payload.len() {
+                return Err("CopyBothResponse truncated column format list".to_string());
+            }
+            let raw = i16::from_be_bytes([payload[pos], payload[pos + 1]]);
+            if !(0..=1).contains(&raw) {
+                return Err(format!("CopyBothResponse invalid format code: {}", raw));
+            }
+            column_formats.push(raw as u8);
+            pos += 2;
+        }
+        if pos != payload.len() {
+            return Err("CopyBothResponse has trailing bytes".to_string());
+        }
+        Ok(BackendMessage::CopyBothResponse {
+            format,
+            column_formats,
+        })
+    }
+
+    fn decode_notification_response(payload: &[u8]) -> Result<Self, String> {
+        if payload.len() < 6 {
+            // Minimum: 4 (process_id) + 1 (channel NUL) + 1 (payload NUL)
+            return Err("NotificationResponse too short".to_string());
+        }
+        let process_id = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+
+        // Channel name (null-terminated)
+        let mut i = 4;
+        let remaining = payload.get(i..).unwrap_or(&[]);
+        let channel_end = remaining
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or("NotificationResponse: missing channel null terminator")?;
+        if channel_end == 0 {
+            return Err("NotificationResponse channel is empty".to_string());
+        }
+        let channel = decode_utf8(&remaining[..channel_end], "NotificationResponse channel")?;
+        i += channel_end + 1;
+
+        // Payload (null-terminated)
+        let remaining = payload.get(i..).unwrap_or(&[]);
+        let payload_end = remaining
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or("NotificationResponse: missing payload null terminator")?;
+        let notification_payload =
+            decode_utf8(&remaining[..payload_end], "NotificationResponse payload")?;
+        if i + payload_end + 1 != payload.len() {
+            return Err("NotificationResponse has trailing bytes".to_string());
+        }
+
+        Ok(BackendMessage::NotificationResponse {
+            process_id,
+            channel,
+            payload: notification_payload,
+        })
+    }
+}
