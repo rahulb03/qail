@@ -913,3 +913,117 @@ mod runtime_backfill_tests {
             let insert = Qail::add(table.as_str())
                 .set_value("id", *id)
                 .set_value("name", *name);
+            pg.execute(&insert).await.expect("insert test row");
+        }
+
+        let spec = BackfillSpec {
+            table: table.clone(),
+            pk_column: "id".to_string(),
+            set_column: "name_ci".to_string(),
+            source_column: "name".to_string(),
+            transform: BackfillTransform::Pipeline(vec![
+                BackfillTransformOp::Lower,
+                BackfillTransformOp::Trim,
+            ]),
+            where_null_column: Some("name_ci".to_string()),
+            chunk_size: 2,
+        };
+
+        let run = run_chunked_backfill(&mut pg, &migration_version, &spec)
+            .await
+            .expect("run uuid backfill");
+        assert_eq!(run.rows_updated, 3);
+        assert!(
+            run.chunks >= 2,
+            "chunk size=2 with 3 rows should use >=2 chunks"
+        );
+
+        let verify_rows = pg
+            .fetch_all(
+                &Qail::get(table.as_str())
+                    .columns(["id", "name_ci"])
+                    .order_asc("id"),
+            )
+            .await
+            .expect("query updated rows");
+        assert_eq!(verify_rows.len(), rows.len());
+        for (idx, row) in verify_rows.iter().enumerate() {
+            assert_eq!(
+                row.get_string(1).as_deref(),
+                Some(rows[idx].2),
+                "row {} should be normalized into name_ci",
+                idx
+            );
+        }
+
+        let checkpoint = pg
+            .fetch_all(
+                &Qail::get("_qail_backfill_checkpoints")
+                    .columns(["last_pk", "last_pk_text", "rows_processed", "finished_at"])
+                    .where_eq("migration_version", migration_version.as_str())
+                    .limit(1),
+            )
+            .await
+            .expect("query checkpoint");
+        assert_eq!(checkpoint.len(), 1, "checkpoint row should exist");
+        let cp = &checkpoint[0];
+        assert_eq!(cp.get_i64(0), Some(0), "uuid cursor uses text checkpoint");
+        assert_eq!(
+            cp.get_i64(2),
+            Some(3),
+            "rows_processed should match updated rows"
+        );
+        assert!(
+            cp.get_string(1).is_some(),
+            "last_pk_text should be set for uuid/text PK backfill"
+        );
+        assert!(
+            cp.get_string(3).is_some(),
+            "finished_at should be set after successful backfill"
+        );
+
+        let _ = pg.execute(&Qail::del(table.as_str())).await;
+        let _ = pg
+            .execute(
+                &Qail::del("_qail_backfill_checkpoints")
+                    .where_eq("migration_version", migration_version.as_str()),
+            )
+            .await;
+        let _ = pg
+            .execute(&Qail {
+                action: Action::Drop,
+                table,
+                ..Default::default()
+            })
+            .await;
+    }
+}
+
+pub(super) fn enforce_contract_safety(
+    migration_name: &str,
+    sql: &str,
+    codebase: Option<&str>,
+    allow_contract_with_references: bool,
+) -> Result<()> {
+    let (drop_tables, drop_columns) = parse_drop_targets(sql);
+    if drop_tables.is_empty() && drop_columns.is_empty() {
+        return Ok(());
+    }
+
+    let Some(codebase_path) = codebase else {
+        if allow_contract_with_references {
+            println!(
+                "{}",
+                "⚠️  Skipping contract reference guard (no --codebase provided) due to --allow-contract-with-references".yellow()
+            );
+            return Ok(());
+        }
+        bail!(
+            "Contract migration '{}' requires code reference checks.\n\
+             Re-run with --codebase <path> or explicitly override with --allow-contract-with-references.",
+            migration_name
+        );
+    };
+
+    let code_path = Path::new(codebase_path);
+    if !code_path.exists() {

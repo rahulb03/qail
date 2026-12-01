@@ -1086,3 +1086,124 @@ mod tests {
                     character: src.len() as u32,
                 },
             },
+            code: Some(NumberOrString::String("QAIL-RLS".to_string())),
+            message: "⚠️ RLS AUDIT: Qail::get(\"orders\") has no .with_rls()".to_string(),
+            ..Default::default()
+        };
+
+        assert!(
+            with_rls_edit_for_diagnostic(src, &diag).is_none(),
+            "Qail:: inside a string literal must not enable the RLS quickfix"
+        );
+    }
+
+    #[test]
+    fn rls_quickfix_adds_tenant_scope_eq_scaffold() {
+        let src = r#"let _q = Qail::get("orders").columns(["id"]);"#;
+        let diag = Diagnostic {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 0,
+                    character: src.len() as u32,
+                },
+            },
+            code: Some(NumberOrString::String("QAIL-RLS".to_string())),
+            message: "⚠️ RLS AUDIT: no explicit tenant scope".to_string(),
+            ..Default::default()
+        };
+
+        let edit = missing_tenant_scope_edit(src, &diag, ".eq(\"tenant_id\", tenant_id)")
+            .expect("tenant scope edit expected");
+        let rewritten = apply_edit(src, &edit);
+        assert_eq!(
+            rewritten,
+            r#"let _q = Qail::get("orders").columns(["id"]).eq("tenant_id", tenant_id);"#
+        );
+    }
+
+    #[test]
+    fn rls_quickfix_adds_tenant_scope_is_null_scaffold() {
+        let src = r#"let _q = Qail::typed(Orders).build();"#;
+        let diag = Diagnostic {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 0,
+                    character: src.len() as u32,
+                },
+            },
+            code: Some(NumberOrString::String("QAIL-RLS".to_string())),
+            message: "⚠️ RLS AUDIT: no explicit tenant scope".to_string(),
+            ..Default::default()
+        };
+
+        let edit = missing_tenant_scope_edit(src, &diag, ".is_null(\"tenant_id\")")
+            .expect("tenant scope edit expected");
+        let rewritten = apply_edit(src, &edit);
+        assert_eq!(
+            rewritten,
+            r#"let _q = Qail::typed(Orders).is_null("tenant_id").build();"#
+        );
+    }
+
+    #[test]
+    fn rls_tenant_quickfix_ignores_tenant_marker_inside_string() {
+        let src = r#"let _q = Qail::get("orders").eq("note", ".eq(\"tenant_id\"");"#;
+        let diag = Diagnostic {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 0,
+                    character: src.len() as u32,
+                },
+            },
+            code: Some(NumberOrString::String("QAIL-RLS".to_string())),
+            message: "⚠️ RLS AUDIT: no explicit tenant scope".to_string(),
+            ..Default::default()
+        };
+
+        let edit = missing_tenant_scope_edit(src, &diag, ".eq(\"tenant_id\", tenant_id)")
+            .expect("tenant scope edit expected");
+        let rewritten = apply_edit(src, &edit);
+        assert_eq!(
+            rewritten,
+            r#"let _q = Qail::get("orders").eq("note", ".eq(\"tenant_id\"").eq("tenant_id", tenant_id);"#
+        );
+    }
+
+    #[test]
+    fn rls_tenant_quickfix_requires_real_qail_constructor() {
+        let src = r#"// Qail::get("orders")
+let msg = "no query";"#;
+        let diag = Diagnostic {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 1,
+                    character: "let msg = \"no query\";".len() as u32,
+                },
+            },
+            code: Some(NumberOrString::String("QAIL-RLS".to_string())),
+            message: "⚠️ RLS AUDIT: no explicit tenant scope".to_string(),
+            ..Default::default()
+        };
+
+        assert!(
+            missing_tenant_scope_edit(src, &diag, ".eq(\"tenant_id\", tenant_id)").is_none(),
+            "Qail:: inside a comment must not enable tenant-scope quickfixes"
+        );
+    }
+}

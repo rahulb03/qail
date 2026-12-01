@@ -1191,3 +1191,122 @@ Detailed changelog: [QAIL.rs v1.3.0: Native Vertical Policy and the Audit Pass B
 - **Worker Skip Locked:** Upgraded `qail worker` to use atomic `FOR UPDATE SKIP LOCKED` pattern
 
 ### Fixed
+
+- All encoder methods (`encode_bind`, `encode_extended_query`, etc.) now return `Result`
+- Refactored `EncodeError` to shared `pg/src/protocol/error.rs`
+
+## [0.14.13] - 2024-09-28
+
+### New Crate: qail-redis — Unified Qail AST
+
+**"Postgres stores facts, Qdrant stores meaning, Redis stores time — QAIL decides."**
+
+- **Unified Qail API:** Redis commands use the same `Qail` AST
+  - `Qail::redis_get("key")`, `Qail::redis_set("key", value)`
+  - `Qail::redis_incr("key")`, `Qail::redis_del("key")`
+  - `Qail::redis_ttl("key")`, `Qail::redis_expire("key", 60)`
+- **RedisExt Trait:** Fluent methods for Redis-specific options
+  - `.redis_ex(seconds)` - SET with TTL
+  - `.redis_nx()` / `.redis_xx()` - SET conditions
+- **Redis Actions in Core:** Added to `Action` enum for consistency
+  - `Action::RedisGet`, `Action::RedisSet`, `Action::RedisDel`
+  - `Action::RedisIncr`, `Action::RedisDecr`, `Action::RedisTtl`
+- **Native RESP3 Protocol:** Direct wire encoding (no string parsing)
+- **Connection Pooling:** `RedisPool` with semaphore concurrency
+- **Full Test Suite:** 16 unit tests passing
+
+## [0.14.12] - 2024-09-27
+
+### Hybrid Architecture (PostgreSQL ↔ Qdrant)
+- **`qail worker` daemon:** Polls `_qail_queue` outbox table and syncs to Qdrant
+  - Connection retry with exponential backoff (500ms → 30s, 10 attempts)
+  - Circuit breaker: 5 consecutive errors trigger auto-reconnect
+  - Per-item error handling: never crashes, marks failed items with `retry_count`
+- **`qail migrate apply` command:** Applies `.qail` files from migrations/ folder
+  - Reads from `qail.toml` postgres.url automatically
+  - Parses Schema syntax (`table name (...)`) and generates DDL
+  - Supports function/trigger translation from QAIL to PL/pgSQL
+- **`qail sync generate` command:** Generates trigger migrations from `[[sync]]` rules
+- **`qail init` hybrid mode:** Creates `_qail_queue` table migration
+
+### Qdrant Proto Fixes (4 critical encoding bugs)
+- **Distance enum:** Fixed values (Cosine=1, Euclid=2, Dot=3 per Qdrant proto)
+- **CreateCollection:** Fixed `vectors_config` field from 2 to 10 (0x52)
+- **PointStruct:** Fixed `vectors` field from 3 to 4 (0x22)
+- **Vector encoding:** Simplified to use deprecated packed floats (works correctly)
+
+### Fixed
+- Clippy warnings: `derivable_impls`, `sort_by_key`, `collapsible_if`, deref
+- Init generates Schema-compatible `.qail` syntax (parentheses + commas)
+
+## [0.14.11] - 2024-09-24
+
+### Qdrant Performance (4x Speedup)
+- **HTTP/2 Batch Pipelining:** `search_batch()` multiplexes requests over single connection (4.00x faster than sequential)
+- **Connection Pooling:** `QdrantPool` with semaphore concurrency (1.46x faster)
+- **Zero-Allocation Buffer:** Removed `BytesMut::clone()` in favor of `split()` for true zero-copy
+- **Documentation:** Added `PERFORMANCE.md` Qdrant section and new benchmark web page
+
+## [0.14.10] - 2024-09-23
+
+### New Crate: qail-qdrant
+- **Zero-Copy gRPC Driver:** High-performance Qdrant client
+  - `proto_encoder.rs`: Direct protobuf wire encoding with memcpy for vectors
+  - `proto_decoder.rs`: Zero-copy response parsing (SearchResponse, ScoredPoint)
+  - `grpc_transport.rs`: Raw HTTP/2 gRPC using h2 crate
+  - `GrpcDriver`: Combines encoder + transport for 13% faster than official client
+- **REST Driver:** `QdrantDriver` with HTTP client (reqwest)
+  - Search, upsert, delete, collection management
+  - `Point`, `PointId`, `Payload`, `ScoredPoint` types
+- **Benchmark:** QAIL 1.13x faster than official qdrant-client (199µs vs 225µs)
+  - Encoding overhead: only 133ns (0.1% of latency)
+
+### Core AST Extensions
+- `Action::Search`, `Action::Upsert`, `Action::Scroll` for vector operations
+- `Value::Vector(Vec<f32>)` for embeddings
+
+## [0.14.9] - 2024-09-22
+
+### Security
+- **PG:** Reject literal NULL bytes (0x00) in `execute_raw()` - prevents connection state pollution
+- **PG:** `encode_value()` returns `Result<(), EncodeError>` for proper error handling
+- **PG:** New `EncodeError` type in `ast_encoder::error` module
+
+### Refactored
+- DML encoders (`encode_select`, `encode_insert`, `encode_update`, `encode_delete`, `encode_export`) now return `Result`
+- Clippy-clean: all `unit_arg` warnings fixed in match blocks
+
+## [0.14.8] - 2024-09-19
+
+### Production Hardening
+- **PG:** `close()` async method sends Terminate packet ('X') for graceful shutdown
+- **PG:** `Drop` impl sends Terminate via `try_write()` for TCP/Unix sockets
+- **CLI:** Identity column support (GENERATED ALWAYS AS IDENTITY) in introspection
+- **Core:** SERIAL→INTEGER conversion for ALTER TABLE commands
+
+### Verified
+- Pool overhead: **9.5μs/checkout** (excellent - microseconds, not milliseconds)
+- 3D/4D arrays: Work correctly (not a bug)
+- All chaos tests passed: Type Torture, Pool Starvation, Zombie Client
+
+## [0.14.7] - 2024-09-19
+
+### Enterprise Shadow Migrations
+- **COPY Streaming:** Zero-dependency data sync via COPY TO/FROM protocol
+- **State Persistence:** `_qail_shadow_state` table stores diff commands for recovery
+- **Safe Promote (Option B):** Apply migration to primary, don't swap databases
+- **Column Intersection:** Sync handles ADD/DROP COLUMN scenarios correctly
+- **Data Drift Warning:** Promote warns about changes since shadow sync
+
+### Stress Tested
+- Promote without shadow → proper error message
+- Double abort → idempotent
+- ADD COLUMN migration → fixed column intersection bug
+- Full promote workflow → verified migration applied to primary
+
+## [0.14.6] - 2024-09-18
+
+### Fixed
+- **CLI:** Shadow migration bug - now applies base schema (CREATE TABLEs) before diff commands
+- **Core:** Added `schema_to_commands()` function for AST-native schema conversion
+- **Docs:** Updated Migration Impact Analyzer documentation with real test output

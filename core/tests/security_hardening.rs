@@ -1384,3 +1384,142 @@ fn condition_left_function_name_rejects_raw_sql_fragment() {
     );
 }
 
+#[test]
+fn condition_left_collate_escapes_identifier_fragment_parameterized() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        cages: vec![filter_cage(vec![Condition {
+            left: Expr::Collate {
+                expr: Box::new(Expr::Named("name".to_string())),
+                collation: "C\"; DROP TABLE users; --".to_string(),
+                alias: None,
+            },
+            op: Operator::Eq,
+            value: Value::String("Ada".to_string()),
+            is_array_unnest: false,
+        }])],
+        ..Default::default()
+    };
+    let result = cmd.to_sql_parameterized();
+
+    assert!(
+        result
+            .sql
+            .contains("COLLATE \"C\"\"; DROP TABLE users; --\""),
+        "condition collation identifier was not escaped: {}",
+        result.sql
+    );
+    assert!(
+        !result.sql.contains("COLLATE \"C\"; DROP"),
+        "condition collation identifier broke out of quotes: {}",
+        result.sql
+    );
+}
+
+#[test]
+fn condition_value_expr_rejects_unsafe_cast_target() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        cages: vec![filter_cage(vec![Condition {
+            left: Expr::Named("name".to_string()),
+            op: Operator::Eq,
+            value: Value::Expr(Box::new(Expr::Cast {
+                expr: Box::new(Expr::Named("display_name".to_string())),
+                target_type: "text); DROP TABLE users; --".to_string(),
+                alias: None,
+            })),
+            is_array_unnest: false,
+        }])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("/* ERROR: Invalid cast target type */"),
+        "unsafe condition value expression cast target must fail closed: {}",
+        sql
+    );
+    assert!(
+        !sql.contains("DROP TABLE"),
+        "unsafe condition value expression cast target leaked into SQL: {}",
+        sql
+    );
+}
+
+#[test]
+fn operator_is_null_no_value_leak() {
+    let cmd = select_where("users", "deleted_at", Operator::IsNull, Value::Null);
+    let sql = cmd.to_sql();
+    assert!(sql.contains("IS NULL"), "Must contain IS NULL: {}", sql);
+    assert!(
+        !sql.contains("IS NULL NULL"),
+        "Value leaked into IS NULL: {}",
+        sql
+    );
+}
+
+#[test]
+fn operator_not_in_with_empty_array() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        cages: vec![filter_cage(vec![Condition {
+            left: Expr::Named("role".to_string()),
+            op: Operator::NotIn,
+            value: Value::Array(vec![]),
+            is_array_unnest: false,
+        }])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains(
+            "FALSE /* ERROR: IN condition requires a non-empty array, subquery, or array parameter */"
+        ),
+        "empty NOT IN must fail closed: {}",
+        sql
+    );
+}
+
+#[test]
+fn raw_sql_escape_hatch_documented() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        cages: vec![filter_cage(vec![Condition {
+            left: Expr::Named("{age > 18 AND verified = true}".to_string()),
+            op: Operator::Eq,
+            value: Value::Null,
+            is_array_unnest: false,
+        }])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.contains("age > 18"), "Raw SQL included: {}", sql);
+}
+
+// ============================================================================
+// 6. CROSS-SITE VIA SQL
+// ============================================================================
+
+#[test]
+fn xss_script_tag_in_value() {
+    let cmd = select_where(
+        "users",
+        "name",
+        Operator::Eq,
+        Value::String("<script>alert('xss')</script>".into()),
+    );
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("alert(''xss'')"),
+        "XSS quotes not escaped: {}",
+        sql
+    );
+}
+
+#[test]
+fn xss_html_entities_in_identifier() {
+    let cmd = select_from("users&amp;admin");

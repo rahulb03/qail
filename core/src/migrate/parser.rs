@@ -3658,3 +3658,613 @@ fn parse_postgres_any_integer_array_values(raw: &str) -> Option<Vec<i64>> {
     if values.iter().any(|value| !seen.insert(*value)) {
         return None;
     }
+
+    Some(values)
+}
+
+fn parse_postgres_text_array_item(raw: &str) -> Option<String> {
+    parse_postgres_text_literal(raw)
+}
+
+fn parse_postgres_text_literal(raw: &str) -> Option<String> {
+    parse_postgres_text_literal_with_cast(raw).map(|(value, _)| value)
+}
+
+fn parse_postgres_text_literal_with_cast(raw: &str) -> Option<(String, Option<String>)> {
+    let raw = raw.trim();
+    let (value, cast) = if let Some(cast_pos) = find_top_level_type_cast(raw) {
+        let value = strip_wrapping_check_parens(raw[..cast_pos].trim()).trim();
+        let cast = raw[cast_pos + 2..].trim();
+        if cast.is_empty() || !is_safe_postgres_type_cast(cast) {
+            return None;
+        }
+        (value, Some(cast.to_string()))
+    } else {
+        (raw, None)
+    };
+
+    let value = strip_postgres_type_casts(value);
+    if !value.starts_with('\'') {
+        return None;
+    }
+    let parsed = parse_enum_value(value).ok()?;
+    Some((parsed, cast))
+}
+
+fn is_safe_postgres_type_cast(cast: &str) -> bool {
+    if check_parse_302() {
+        return !cast.is_empty()
+            && cast
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ' '));
+    }
+    // Words of PostgreSQL's multi-word type names. Anything else after the
+    // first word is SQL that follows the cast (`::text IS NOT TRUE`).
+    const TYPE_NAME_WORDS: &[&str] = &[
+        "bit",
+        "char",
+        "character",
+        "day",
+        "double",
+        "hour",
+        "interval",
+        "minute",
+        "month",
+        "national",
+        "precision",
+        "second",
+        "time",
+        "timestamp",
+        "to",
+        "varying",
+        "with",
+        "without",
+        "year",
+        "zone",
+    ];
+    let mut words = cast.split(' ').filter(|word| !word.is_empty());
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let mut rest = words.peekable();
+    let is_ident = |word: &str| {
+        word.chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.'))
+    };
+    if rest.peek().is_none() {
+        return is_ident(first);
+    }
+    std::iter::once(first).chain(rest).all(|word| {
+        TYPE_NAME_WORDS
+            .iter()
+            .any(|known| word.eq_ignore_ascii_case(known))
+    })
+}
+
+fn strip_case_insensitive_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = value.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then_some(&value[prefix.len()..])
+}
+
+fn find_top_level_operator(s: &str, operator: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut chars = s.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ => {
+                if paren_depth == 0
+                    && bracket_depth == 0
+                    && s.get(idx..idx + operator.len())
+                        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(operator))
+                {
+                    return Some(idx);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Top-level ` and ` joining two conditions. The ` and ` of `x BETWEEN a AND b`
+/// is part of that operand, not a conjunction.
+fn find_top_level_conjunction(s: &str) -> Option<usize> {
+    let mut from = 0usize;
+    let mut open_betweens = 0usize;
+    loop {
+        // `from` is always just past a top-level ` and `: depth 0, outside quotes.
+        let at = from + find_top_level_operator(&s[from..], " and ")?;
+        open_betweens += count_top_level_operator(&s[from..at], " between ");
+        if open_betweens == 0 {
+            return Some(at);
+        }
+        open_betweens -= 1;
+        from = at + 5;
+    }
+}
+
+fn count_top_level_operator(s: &str, operator: &str) -> usize {
+    let mut count = 0usize;
+    let mut from = 0usize;
+    while let Some(at) = find_top_level_operator(&s[from..], operator) {
+        count += 1;
+        from += at + operator.len();
+    }
+    count
+}
+
+/// The operand of a leading `not` (`not x`, `NOT (x)`).
+fn strip_not_prefix(s: &str) -> Option<&str> {
+    let rest = strip_case_insensitive_prefix(s, "not")?;
+    if !rest.starts_with(|ch: char| ch.is_whitespace() || ch == '(') {
+        return None;
+    }
+    let operand = rest.trim();
+    (!operand.is_empty()).then_some(operand)
+}
+
+/// Whether raw CHECK SQL has an `and` / `or` outside parentheses, brackets
+/// and literals, so it must be grouped when it is one operand of another.
+pub(crate) fn has_top_level_bool_operator(s: &str) -> bool {
+    find_top_level_operator(s, " and ").is_some() || find_top_level_operator(s, " or ").is_some()
+}
+
+fn parse_check_in_expr(s: &str) -> Option<CheckExpr> {
+    let marker = " in [";
+    let pos = s.find(marker)?;
+    let column = s[..pos].trim();
+    if column.is_empty() {
+        return None;
+    }
+
+    let values_start = pos + marker.len();
+    let values_raw = list_body_before_closing_bracket(&s[values_start..])?;
+    let values = parse_enum_values(values_raw).ok()?;
+    if values.is_empty() {
+        return None;
+    }
+
+    Some(CheckExpr::In {
+        column: column.to_string(),
+        values,
+    })
+}
+
+fn list_body_before_closing_bracket(raw: &str) -> Option<&str> {
+    let mut quote: Option<char> = None;
+    let mut chars = raw.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            ']' => {
+                if raw[idx + ch.len_utf8()..].trim().is_empty() {
+                    return Some(&raw[..idx]);
+                }
+                return None;
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+/// Parse an infrastructure resource declaration.
+/// Supports single-line: `bucket avatars`
+/// and multi-line block: `bucket avatars { provider s3 region "ap-southeast-1" }`
+fn parse_resource<'a, I: Iterator<Item = &'a str>>(
+    first_line: &str,
+    lines: &mut std::iter::Peekable<I>,
+    kind: ResourceKind,
+) -> Result<ResourceDef, String> {
+    let keyword = kind.to_string();
+    let after_keyword = first_line
+        .strip_prefix(&keyword)
+        .ok_or_else(|| format!("Expected '{}' keyword", keyword))?
+        .trim();
+
+    // Extract name (first word after the keyword)
+    let (name, rest) = match after_keyword.split_once(|c: char| c.is_whitespace() || c == '{') {
+        Some((n, r)) => (n.trim(), r.trim()),
+        None => (after_keyword.trim_end_matches('{'), ""),
+    };
+
+    if name.is_empty() {
+        return Err(format!("Missing name for {} declaration", keyword));
+    }
+
+    let mut provider = None;
+    let mut properties = HashMap::new();
+
+    // Check if block is on the same line: `bucket avatars { provider s3 }`
+    let has_block = first_line.contains('{');
+    if !has_block && !rest.is_empty() {
+        return Err(format!("Trailing content after {} resource name", keyword));
+    }
+
+    if has_block {
+        // Collect content until closing brace
+        let mut block_content = rest.trim_start_matches('{').to_string();
+        let mut found_closing_brace = false;
+        let mut content = String::new();
+
+        // If no closing brace on same line, read until we find it
+        if let Some(closed_content) = resource_block_content_before_closing(&block_content)? {
+            found_closing_brace = true;
+            content = closed_content;
+        } else {
+            for next_line in lines.by_ref() {
+                let next_line = next_line.trim();
+                if is_blank_or_qail_comment(next_line) {
+                    continue;
+                }
+                block_content.push(' ');
+                block_content.push_str(next_line);
+                if let Some(closed_content) = resource_block_content_before_closing(&block_content)?
+                {
+                    found_closing_brace = true;
+                    content = closed_content;
+                    break;
+                }
+            }
+        }
+        if !found_closing_brace {
+            return Err(format!("Unclosed {} resource block '{}'", keyword, name));
+        }
+
+        // Parse key-value pairs from block content
+        let content = content.trim();
+        let tokens = split_resource_tokens(content)?;
+        let mut tokens = tokens.iter();
+        let mut seen_keys = HashSet::new();
+
+        while let Some(key) = tokens.next() {
+            if key.is_empty() || key == "}" {
+                continue;
+            }
+            if !seen_keys.insert(key) {
+                return Err(format!(
+                    "Duplicate resource property '{}' in '{}'",
+                    key, name
+                ));
+            }
+            if let Some(value) = tokens.next() {
+                if key == "provider" {
+                    provider = Some(value.to_string());
+                } else {
+                    properties.insert(key.to_string(), value.to_string());
+                }
+            } else {
+                return Err(format!(
+                    "Resource property '{}' in '{}' requires a value",
+                    key, name
+                ));
+            }
+        }
+    }
+
+    Ok(ResourceDef {
+        name: name.to_string(),
+        kind,
+        provider,
+        properties,
+    })
+}
+
+fn resource_block_content_before_closing(content: &str) -> Result<Option<String>, String> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for (idx, ch) in content.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+
+        match quote {
+            Some(q) => match ch {
+                '\\' => escaped = true,
+                c if c == q => quote = None,
+                _ => {}
+            },
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '}' => {
+                    let rest = &content[idx + ch.len_utf8()..];
+                    if !rest.trim().is_empty() {
+                        return Err("Trailing content after resource block".to_string());
+                    }
+                    return Ok(Some(content[..idx].trim().to_string()));
+                }
+                _ => {}
+            },
+        }
+    }
+
+    Ok(None)
+}
+
+fn split_resource_tokens(content: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for ch in content.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+
+        match quote {
+            Some(q) => match ch {
+                '\\' => escaped = true,
+                c if c == q => quote = None,
+                c => current.push(c),
+            },
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                c if c.is_whitespace() => {
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                }
+                c => current.push(c),
+            },
+        }
+    }
+
+    if escaped {
+        current.push('\\');
+    }
+    if quote.is_some() {
+        return Err("Unterminated quoted resource value".to_string());
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+
+    Ok(tokens)
+}
+
+/// Parse an RLS policy definition.
+///
+/// Syntax:
+/// ```text
+/// policy NAME on TABLE [for TARGET] [to ROLE] [restrictive|permissive]
+///   using $$ EXPR $$
+///   with_check $$ EXPR $$
+/// ```
+///
+/// Both `using` and `with_check` are optional. The `$$` delimiters may span
+/// multiple lines (same pattern as views / functions).
+fn parse_policy<'a, I: Iterator<Item = &'a str>>(
+    first_line: &str,
+    lines: &mut std::iter::Peekable<I>,
+) -> Result<RlsPolicy, String> {
+    // Parse header: "policy NAME on TABLE [for TARGET] [to ROLE] [restrictive|permissive]"
+    let rest = first_line
+        .strip_prefix("policy ")
+        .ok_or("Expected 'policy' prefix")?
+        .trim();
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+
+    // Minimum: NAME on TABLE
+    if parts.len() < 3 {
+        return Err(format!("Invalid policy: {}", first_line));
+    }
+
+    let name = parts[0];
+
+    let on_idx = parts
+        .iter()
+        .position(|&p| p == "on")
+        .ok_or_else(|| format!("policy missing 'on' keyword: {}", first_line))?;
+    let table = parts
+        .get(on_idx + 1)
+        .ok_or_else(|| format!("policy missing table name: {}", first_line))?;
+
+    let mut policy = RlsPolicy::create(name, *table);
+    parse_policy_clause_tokens(&parts[on_idx + 2..], &mut policy, first_line)?;
+
+    // Consume indented continuation lines (using / with_check)
+    while let Some(&next_line) = lines.peek() {
+        let trimmed = next_line.trim();
+        if is_blank_or_qail_comment(trimmed) {
+            lines.next();
+            continue;
+        }
+        // Only continue if the line is indented (part of this policy block)
+        if !next_line.starts_with("  ") && !next_line.starts_with('\t') {
+            break;
+        }
+
+        // Consume the peeked line before processing it
+        lines.next();
+
+        if is_policy_header_clause(trimmed) {
+            let clause_parts: Vec<&str> = trimmed.split_whitespace().collect();
+            parse_policy_clause_tokens(&clause_parts, &mut policy, trimmed)?;
+        } else if trimmed.starts_with("using ") || trimmed.starts_with("with_check ") {
+            let is_using = trimmed.starts_with("using ");
+            let keyword = if is_using { "using " } else { "with_check " };
+            let after_keyword = trimmed.strip_prefix(keyword).unwrap_or("").trim();
+
+            let body = extract_dollar_body(after_keyword, lines)?;
+            // Preserve policy predicate text as-is. Parsing/re-serialization can
+            // alter semantics for complex predicates.
+            let expr = Expr::Named(body);
+
+            if is_using {
+                policy.using = Some(expr);
+            } else {
+                policy.with_check = Some(expr);
+            }
+        } else {
+            return Err(format!("Unknown policy continuation line: {}", trimmed));
+        }
+    }
+
+    Ok(policy)
+}
+
+fn is_policy_header_clause(trimmed: &str) -> bool {
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    matches!(
+        first.to_ascii_lowercase().as_str(),
+        "for" | "to" | "restrictive" | "permissive"
+    )
+}
+
+fn parse_policy_clause_tokens(
+    parts: &[&str],
+    policy: &mut RlsPolicy,
+    source: &str,
+) -> Result<(), String> {
+    let mut idx = 0;
+    while idx < parts.len() {
+        match parts[idx].to_ascii_lowercase().as_str() {
+            "for" => {
+                idx += 1;
+                let target_str = parts
+                    .get(idx)
+                    .ok_or_else(|| format!("policy missing target: {}", source))?;
+                policy.target = parse_policy_target(target_str)?;
+                idx += 1;
+            }
+            "to" => {
+                idx += 1;
+                let (roles, next) = parse_policy_role_list(parts, idx, source)?;
+                let mut roles = roles.into_iter();
+                policy.role = roles.next();
+                policy.additional_roles = roles.collect();
+                policy.validate_roles()?;
+                idx = next;
+            }
+            "restrictive" => {
+                policy.permissiveness = PolicyPermissiveness::Restrictive;
+                idx += 1;
+            }
+            "permissive" => {
+                policy.permissiveness = PolicyPermissiveness::Permissive;
+                idx += 1;
+            }
+            _ => {
+                return Err(format!(
+                    "Unknown policy clause '{}': {}",
+                    parts[idx], source
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// `to a, b` / `to "space role", b`: a comma-separated role list. Unquoted
+/// tokens are split on `,` so `to a,b` reads as two roles; a role whose name
+/// contains `,` or spaces must be double-quoted (`""` escapes a quote).
+fn parse_policy_role_list(
+    parts: &[&str],
+    start: usize,
+    source: &str,
+) -> Result<(Vec<String>, usize), String> {
+    let mut roles = Vec::new();
+    let mut idx = start;
+    let mut expect_role = true;
+    while expect_role {
+        let Some(first) = parts.get(idx) else {
+            return Err(format!("policy missing role after 'to': {}", source));
+        };
+        let mut token = (*first).to_string();
+        idx += 1;
+        if token.starts_with('"') {
+            while !quoted_role_closed(token.trim_end_matches(',')) {
+                let Some(next) = parts.get(idx) else {
+                    return Err(format!("unterminated quoted policy role: {}", source));
+                };
+                token.push(' ');
+                token.push_str(next);
+                idx += 1;
+            }
+            expect_role = token.ends_with(',');
+            let quoted = token.trim_end_matches(',');
+            roles.push(quoted[1..quoted.len() - 1].replace("\"\"", "\""));
+        } else {
+            expect_role = token.ends_with(',');
+            for role in token.split(',').filter(|role| !role.is_empty()) {
+                roles.push(role.to_string());
+            }
+        }
+        if !expect_role && parts.get(idx).is_some_and(|next| next.starts_with(',')) {
+            return Err(format!("misplaced ',' in policy role list: {}", source));
+        }
+    }
+    if roles.is_empty() {
+        return Err(format!("policy missing role after 'to': {}", source));
+    }
+    Ok((roles, idx))
+}
+
+fn quoted_role_closed(token: &str) -> bool {
+    if token.len() < 2 || !token.ends_with('"') {
+        return false;
+    }
+    // Inner quotes come in `""` pairs in a closed token.
+    token[1..token.len() - 1]
+        .replace("\"\"", "")
+        .chars()
+        .all(|c| c != '"')
+}
+
+fn parse_policy_target(target_str: &str) -> Result<PolicyTarget, String> {
+    match target_str.to_lowercase().as_str() {
+        "all" => Ok(PolicyTarget::All),
+        "select" => Ok(PolicyTarget::Select),
+        "insert" => Ok(PolicyTarget::Insert),
+        "update" => Ok(PolicyTarget::Update),
+        "delete" => Ok(PolicyTarget::Delete),
+        _ => Err(format!("Unknown policy target: {}", target_str)),
+    }
+}
+
+/// Extract text between `$$` markers, consuming continuation lines if needed.
+fn extract_dollar_body<'a, I: Iterator<Item = &'a str>>(
+    first_part: &str,
+    lines: &mut std::iter::Peekable<I>,
+) -> Result<String, String> {
+    // Strip leading $$
+    let after_open = first_part
