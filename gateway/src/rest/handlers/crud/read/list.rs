@@ -1708,3 +1708,217 @@ mod tests {
     fn debug_headers_attach_to_cached_and_uncached_rest_list_responses() {
         let cmd = qail_core::ast::Qail::get("orders").columns(["id"]);
         let mut response = axum::response::Response::new(Body::empty());
+        *response.status_mut() = StatusCode::OK;
+
+        attach_rest_list_debug_headers(&mut response, true, "orders", &cmd);
+
+        assert_eq!(
+            response
+                .headers()
+                .get("x-qail-table")
+                .and_then(|value| value.to_str().ok()),
+            Some("orders")
+        );
+        assert!(
+            response
+                .headers()
+                .get("x-qail-sql")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|sql| sql.contains("orders"))
+        );
+    }
+
+    #[test]
+    fn explain_cache_shape_hash_includes_auth_scope() {
+        let cmd = qail_core::ast::Qail::get("orders").eq("tenant_id", "tenant-a");
+        let operator = AuthContext {
+            user_id: "user-1".to_string(),
+            role: "operator".to_string(),
+            tenant_id: Some("tenant-a".to_string()),
+            claims: std::collections::HashMap::new(),
+        };
+        let mut viewer = operator.clone();
+        viewer.role = "viewer".to_string();
+        let mut other_tenant = operator.clone();
+        other_tenant.tenant_id = Some("tenant-b".to_string());
+
+        assert_ne!(
+            rest_explain_cache_shape_hash(&cmd, &operator),
+            rest_explain_cache_shape_hash(&cmd, &viewer)
+        );
+        assert_ne!(
+            rest_explain_cache_shape_hash(&cmd, &operator),
+            rest_explain_cache_shape_hash(&cmd, &other_tenant)
+        );
+    }
+
+    #[test]
+    fn rest_list_cache_key_canonicalizes_nested_claim_objects() {
+        let uri: axum::http::Uri = "/api/orders?select=id".parse().unwrap();
+        let cmd = qail_core::ast::Qail::get("orders").columns(["id"]);
+        let mut left_claims = std::collections::HashMap::new();
+        left_claims.insert(
+            "scope".to_string(),
+            serde_json::json!({"b": 2, "a": {"z": true, "m": [1, 2]}}),
+        );
+        let mut right_claims = std::collections::HashMap::new();
+        right_claims.insert(
+            "scope".to_string(),
+            serde_json::json!({"a": {"m": [1, 2], "z": true}, "b": 2}),
+        );
+        let left = AuthContext {
+            user_id: "user-1".to_string(),
+            role: "operator".to_string(),
+            tenant_id: Some("tenant-a".to_string()),
+            claims: left_claims,
+        };
+        let right = AuthContext {
+            user_id: "user-1".to_string(),
+            role: "operator".to_string(),
+            tenant_id: Some("tenant-a".to_string()),
+            claims: right_claims,
+        };
+
+        assert_eq!(
+            rest_list_cache_key("tenant-a", "orders", &left, &uri, &cmd),
+            rest_list_cache_key("tenant-a", "orders", &right, &uri, &cmd)
+        );
+    }
+
+    #[test]
+    fn branch_read_constraints_not_like_honors_sql_wildcards() {
+        let mut rows = vec![json!({"id": 1, "name": "acb"})];
+        let filters = vec![(
+            "name".to_string(),
+            Operator::NotLike,
+            QailValue::String("a_b".to_string()),
+        )];
+
+        apply_branch_read_constraints(
+            &mut rows,
+            BranchReadConstraintInput {
+                filters: &filters,
+                ..branch_constraint_input()
+            },
+        )
+        .unwrap();
+
+        assert!(
+            rows.is_empty(),
+            "branch replay must treat '_' as a SQL LIKE wildcard"
+        );
+    }
+
+    #[test]
+    fn branch_read_constraints_negative_filters_exclude_null_and_missing_rows() {
+        let filters = vec![(
+            "status".to_string(),
+            Operator::Ne,
+            QailValue::String("archived".to_string()),
+        )];
+        let mut rows = vec![
+            json!({"id": 1, "status": "open"}),
+            json!({"id": 2, "status": "archived"}),
+            json!({"id": 3, "status": null}),
+            json!({"id": 4}),
+        ];
+
+        apply_branch_read_constraints(
+            &mut rows,
+            BranchReadConstraintInput {
+                filters: &filters,
+                ..branch_constraint_input()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rows, vec![json!({"id": 1, "status": "open"})]);
+    }
+
+    #[test]
+    fn branch_read_constraints_not_in_excludes_null_missing_and_null_rhs() {
+        let mut rows = vec![
+            json!({"id": 1, "status": "open"}),
+            json!({"id": 2, "status": "archived"}),
+            json!({"id": 3, "status": null}),
+            json!({"id": 4}),
+        ];
+        let filters = vec![(
+            "status".to_string(),
+            Operator::NotIn,
+            QailValue::Array(vec![QailValue::String("archived".to_string())]),
+        )];
+
+        apply_branch_read_constraints(
+            &mut rows,
+            BranchReadConstraintInput {
+                filters: &filters,
+                ..branch_constraint_input()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rows, vec![json!({"id": 1, "status": "open"})]);
+
+        let mut rows = vec![json!({"id": 1, "status": "open"})];
+        let filters = vec![(
+            "status".to_string(),
+            Operator::NotIn,
+            QailValue::Array(vec![QailValue::Null]),
+        )];
+
+        apply_branch_read_constraints(
+            &mut rows,
+            BranchReadConstraintInput {
+                filters: &filters,
+                ..branch_constraint_input()
+            },
+        )
+        .unwrap();
+
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn branch_read_constraints_not_like_excludes_null_and_missing_rows() {
+        let filters = vec![(
+            "name".to_string(),
+            Operator::NotLike,
+            QailValue::String("A%".to_string()),
+        )];
+        let mut rows = vec![
+            json!({"id": 1, "name": "Beta"}),
+            json!({"id": 2, "name": "Alice"}),
+            json!({"id": 3, "name": null}),
+            json!({"id": 4}),
+        ];
+
+        apply_branch_read_constraints(
+            &mut rows,
+            BranchReadConstraintInput {
+                filters: &filters,
+                ..branch_constraint_input()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rows, vec![json!({"id": 1, "name": "Beta"})]);
+    }
+
+    #[test]
+    fn branch_read_constraints_contains_matches_array_members() {
+        let filters = vec![(
+            "tags".to_string(),
+            Operator::Contains,
+            QailValue::String("premium".to_string()),
+        )];
+        let mut rows = vec![
+            json!({"id": 1, "tags": ["premium", "vip"]}),
+            json!({"id": 2, "tags": ["standard"]}),
+            json!({"id": 3, "tags": null}),
+        ];
+
+        apply_branch_read_constraints(
+            &mut rows,
+            BranchReadConstraintInput {
+                filters: &filters,
