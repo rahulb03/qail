@@ -1413,3 +1413,132 @@ pub fn verify_tenant_boundary(
         let Some(obj) = row.as_object() else {
             checked += 1;
             violations += 1;
+            tracing::error!(
+                table = table,
+                endpoint = endpoint,
+                row = i,
+                column = tenant_column,
+                expected = expected_tenant_id,
+                "TENANT_BOUNDARY_VIOLATION — row is not an object"
+            );
+            continue;
+        };
+
+        let Some(op_val) = obj.get(tenant_column) else {
+            checked += 1;
+            violations += 1;
+            tracing::error!(
+                table = table,
+                endpoint = endpoint,
+                row = i,
+                column = tenant_column,
+                expected = expected_tenant_id,
+                "TENANT_BOUNDARY_VIOLATION — tenant column missing from projection"
+            );
+            continue;
+        };
+
+        checked += 1;
+
+        let row_tenant_id = match op_val {
+            JsonValue::String(s) => s.as_str(),
+            JsonValue::Number(n) => {
+                let n_str = n.to_string();
+                if n_str != expected_tenant_id {
+                    violations += 1;
+                    tracing::error!(
+                        table = table,
+                        endpoint = endpoint,
+                        row = i,
+                        column = tenant_column,
+                        expected = expected_tenant_id,
+                        actual = %n_str,
+                        "TENANT_BOUNDARY_VIOLATION — RLS MAY BE COMPROMISED"
+                    );
+                }
+                continue;
+            }
+            JsonValue::Null => {
+                violations += 1;
+                tracing::error!(
+                    table = table,
+                    endpoint = endpoint,
+                    row = i,
+                    column = tenant_column,
+                    expected = expected_tenant_id,
+                    "TENANT_BOUNDARY_VIOLATION — tenant column is NULL in tenant-scoped response"
+                );
+                continue;
+            }
+            other => {
+                violations += 1;
+                tracing::error!(
+                    table = table,
+                    endpoint = endpoint,
+                    row = i,
+                    column = tenant_column,
+                    expected = expected_tenant_id,
+                    actual = %other,
+                    "TENANT_BOUNDARY_VIOLATION — tenant column has unsupported type"
+                );
+                continue;
+            }
+        };
+
+        if row_tenant_id != expected_tenant_id {
+            violations += 1;
+            tracing::error!(
+                table = table,
+                endpoint = endpoint,
+                row = i,
+                column = tenant_column,
+                expected = expected_tenant_id,
+                actual = row_tenant_id,
+                "TENANT_BOUNDARY_VIOLATION — RLS MAY BE COMPROMISED"
+            );
+        }
+    }
+
+    // Update global counters
+    TENANT_GUARD
+        .rows_checked
+        .fetch_add(checked, Ordering::Relaxed);
+    if violations > 0 {
+        TENANT_GUARD
+            .violation_requests
+            .fetch_add(1, Ordering::Relaxed);
+        TENANT_GUARD
+            .violation_rows
+            .fetch_add(violations, Ordering::Relaxed);
+        Err(TenantViolation {
+            violation_count: violations,
+            table: table.to_string(),
+            endpoint: endpoint.to_string(),
+        })
+    } else {
+        Ok(TenantVerified(()))
+    }
+}
+
+/// Get current tenant guard metrics as a JSON-serializable snapshot.
+pub fn metrics_snapshot() -> TenantGuardSnapshot {
+    TenantGuardSnapshot {
+        rows_checked: TENANT_GUARD.rows_checked.load(Ordering::Relaxed),
+        violation_requests: TENANT_GUARD.violation_requests.load(Ordering::Relaxed),
+        violation_rows: TENANT_GUARD.violation_rows.load(Ordering::Relaxed),
+    }
+}
+
+/// Serializable snapshot of tenant guard metrics.
+#[derive(Debug, serde::Serialize)]
+pub struct TenantGuardSnapshot {
+    /// Total rows checked across all requests.
+    pub rows_checked: u64,
+    /// Total requests where at least one violation was found.
+    pub violation_requests: u64,
+    /// Total individual row violations.
+    pub violation_rows: u64,
+}
+
+#[cfg(test)]
+mod tests;

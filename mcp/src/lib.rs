@@ -1325,3 +1325,136 @@ table users {
 
 unique index users_email on users (email)
 ```
+
+Note `not_null` (underscore) and that table-level declarations such as
+`owner <column>` and `enable_rls` live inside the braces. Owner scope is
+explicit, never inferred. The older paren form is legacy — do not write it.
+
+Call `qail_schema_summary` with the schema source to inspect what qail-core
+parses.
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initialize_advertises_core_capabilities() {
+        let response = handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "test",
+                    "version": "0.0.0"
+                }
+            }
+        }))
+        .expect("response");
+
+        assert_eq!(response["result"]["protocolVersion"], PROTOCOL_VERSION);
+        assert!(response["result"]["capabilities"]["tools"].is_object());
+        assert!(response["result"]["capabilities"]["resources"].is_object());
+        assert!(response["result"]["capabilities"]["prompts"].is_object());
+    }
+
+    #[test]
+    fn parse_tool_returns_ast_and_sql() {
+        let response = handle_tool_call(&json!({
+            "name": "qail_parse_query",
+            "arguments": {
+                "query": "get users fields id, email where active = true limit 10"
+            }
+        }))
+        .expect("tool response");
+
+        assert_eq!(response["isError"], false);
+        assert_eq!(response["structuredContent"]["ok"], true);
+        assert_eq!(response["structuredContent"]["ast"]["table"], "users");
+        assert!(
+            response["structuredContent"]["sql"]
+                .as_str()
+                .unwrap()
+                .contains("SELECT")
+        );
+    }
+
+    #[test]
+    fn schema_summary_counts_tables() {
+        let response = schema_summary_tool(&json!({
+            "schema": "table users {\n  id uuid primary_key\n  email text unique not_null\n}\n"
+        }));
+
+        assert_eq!(response["isError"], false);
+        assert_eq!(response["structuredContent"]["dialect"], "brace");
+        assert_eq!(response["structuredContent"]["tableCount"], 1);
+        assert_eq!(response["structuredContent"]["tables"][0]["name"], "users");
+    }
+
+    #[test]
+    fn schema_summary_reads_brace_features() {
+        let response = schema_summary_tool(&json!({
+            "schema": concat!(
+                "extension \"pgcrypto\"\n\n",
+                "table tenants {\n  id uuid primary_key\n}\n\n",
+                "table users {\n",
+                "  id uuid primary_key default gen_random_uuid()\n",
+                "  tenant_id uuid not_null references tenants(id) on_delete cascade\n",
+                "  owner id\n  enable_rls\n  force_rls\n",
+                "}\n"
+            )
+        }));
+
+        assert_eq!(response["isError"], false);
+        let out = &response["structuredContent"];
+        assert_eq!(out["tableCount"], 2);
+        assert_eq!(out["extensions"][0], "pgcrypto");
+
+        // tables are sorted by name, so `users` follows `tenants`
+        let users = &out["tables"][1];
+        assert_eq!(users["name"], "users");
+        assert_eq!(users["enableRls"], true);
+        assert_eq!(users["forceRls"], true);
+        assert_eq!(users["ownerColumn"], "id");
+
+        let tenant_fk = &users["columns"][1]["references"];
+        assert_eq!(tenant_fk["table"], "tenants");
+        assert_eq!(tenant_fk["onDelete"], "cascade");
+    }
+
+    #[test]
+    fn schema_summary_rejects_paren_dialect_with_guidance() {
+        // The legacy paren dialect must not silently parse, and the error must
+        // teach the canonical brace form rather than just reporting a syntax error.
+        let response = schema_summary_tool(&json!({
+            "schema": "table users (\n  id uuid primary_key,\n  email text not null\n)\n"
+        }));
+
+        assert_eq!(response["isError"], true);
+        let text = response["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("legacy paren schema dialect"),
+            "paren input should be diagnosed, got: {text}"
+        );
+        assert!(text.contains("table users {"), "should show brace form");
+    }
+
+    /// Every ```qail block this server hands to an agent must parse. Checking
+    /// SCHEMA_GUIDE alone was not enough: the paren dialect survived in
+    /// BUILDER_COOKBOOK_SCHEMA and shipped, so this sweeps all of them.
+    #[test]
+    fn every_embedded_schema_example_parses() {
+        let sources: [(&str, &str); 3] = [
+            ("SCHEMA_GUIDE", SCHEMA_GUIDE),
+            ("BUILDER_COOKBOOK_SCHEMA", BUILDER_COOKBOOK_SCHEMA),
+            ("BUILDER_COOKBOOK_ALL", BUILDER_COOKBOOK_ALL),
+        ];
+
+        for (name, text) in sources {
+            for (index, block) in text.split("```qail").skip(1).enumerate() {
+                let Some(body) = block.split("```").next() else {
+                    continue;
+                };
