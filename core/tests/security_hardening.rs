@@ -1246,3 +1246,141 @@ fn window_function_name_rejects_raw_sql_fragment() {
 }
 
 #[test]
+fn window_param_rejects_unsafe_cast_target() {
+    let cmd = Qail {
+        action: Action::Over,
+        table: "users".to_string(),
+        columns: vec![Expr::Window {
+            name: "total".to_string(),
+            func: "sum".to_string(),
+            params: vec![Expr::Cast {
+                expr: Box::new(Expr::Named("amount".to_string())),
+                target_type: "numeric); DROP TABLE users; --".to_string(),
+                alias: None,
+            }],
+            filter: None,
+            partition: vec![],
+            order: vec![],
+            frame: None,
+        }],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("/* ERROR: Invalid cast target type */"),
+        "unsafe standalone window parameter cast target must fail closed: {}",
+        sql
+    );
+    assert!(
+        !sql.contains("DROP TABLE"),
+        "unsafe standalone window parameter cast target leaked into SQL: {}",
+        sql
+    );
+}
+
+#[test]
+fn select_window_order_escapes_collation_fragment() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        columns: vec![Expr::Window {
+            name: "rn".to_string(),
+            func: "row_number".to_string(),
+            params: vec![],
+            filter: None,
+            partition: vec![],
+            order: vec![Cage {
+                kind: CageKind::Sort(SortOrder::Asc),
+                conditions: vec![Condition {
+                    left: Expr::Collate {
+                        expr: Box::new(Expr::Named("name".to_string())),
+                        collation: "C\"; DROP TABLE users; --".to_string(),
+                        alias: None,
+                    },
+                    op: Operator::Eq,
+                    value: Value::Null,
+                    is_array_unnest: false,
+                }],
+                logical_op: LogicalOp::And,
+            }],
+            frame: None,
+        }],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("COLLATE \"C\"\"; DROP TABLE users; --\""),
+        "window ORDER BY collation identifier was not escaped: {}",
+        sql
+    );
+    assert!(
+        !sql.contains("COLLATE \"C\"; DROP"),
+        "window ORDER BY collation identifier broke out of quotes: {}",
+        sql
+    );
+}
+
+#[test]
+fn condition_left_cast_rejects_unsafe_target_type() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        cages: vec![filter_cage(vec![Condition {
+            left: Expr::Cast {
+                expr: Box::new(Expr::Named("name".to_string())),
+                target_type: "text); DROP TABLE users; --".to_string(),
+                alias: None,
+            },
+            op: Operator::Eq,
+            value: Value::String("Ada".to_string()),
+            is_array_unnest: false,
+        }])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("/* ERROR: Invalid cast target type */"),
+        "unsafe condition cast target must fail closed: {}",
+        sql
+    );
+    assert!(
+        !sql.contains("DROP TABLE"),
+        "unsafe condition cast target leaked into SQL: {}",
+        sql
+    );
+}
+
+#[test]
+fn condition_left_function_name_rejects_raw_sql_fragment() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "users".to_string(),
+        cages: vec![filter_cage(vec![Condition {
+            left: Expr::FunctionCall {
+                name: "lower); DROP TABLE users; --".to_string(),
+                args: vec![Expr::Named("name".to_string())],
+                alias: None,
+            },
+            op: Operator::Eq,
+            value: Value::String("ada".to_string()),
+            is_array_unnest: false,
+        }])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+
+    assert!(
+        sql.contains("/* ERROR: Invalid function name */"),
+        "unsafe condition function name must fail closed: {}",
+        sql
+    );
+    assert!(
+        !sql.contains("DROP TABLE"),
+        "unsafe condition function name leaked into SQL: {}",
+        sql
+    );
+}
+

@@ -1922,3 +1922,217 @@ mod tests {
             &mut rows,
             BranchReadConstraintInput {
                 filters: &filters,
+                ..branch_constraint_input()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rows, vec![json!({"id": 1, "tags": ["premium", "vip"]})]);
+    }
+
+    #[test]
+    fn branch_read_constraints_contains_matches_json_subset() {
+        let filters = vec![(
+            "metadata".to_string(),
+            Operator::Contains,
+            QailValue::String(r#"{"theme":"dark","flags":["beta"]}"#.to_string()),
+        )];
+        let mut rows = vec![
+            json!({"id": 1, "metadata": {"theme": "dark", "flags": ["alpha", "beta"], "extra": true}}),
+            json!({"id": 2, "metadata": {"theme": "light", "flags": ["beta"]}}),
+        ];
+
+        apply_branch_read_constraints(
+            &mut rows,
+            BranchReadConstraintInput {
+                filters: &filters,
+                ..branch_constraint_input()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            rows,
+            vec![
+                json!({"id": 1, "metadata": {"theme": "dark", "flags": ["alpha", "beta"], "extra": true}})
+            ]
+        );
+    }
+
+    #[test]
+    fn branch_read_constraints_applies_all_sort_keys_before_limit() {
+        let mut rows = vec![
+            json!({"id": 1, "status": "open"}),
+            json!({"id": 2, "status": "open"}),
+            json!({"id": 3, "status": "open"}),
+        ];
+
+        apply_branch_read_constraints(
+            &mut rows,
+            BranchReadConstraintInput {
+                sort: Some("status:asc,id:desc"),
+                limit: 2,
+                ..branch_constraint_input()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            rows,
+            vec![
+                json!({"id": 3, "status": "open"}),
+                json!({"id": 2, "status": "open"})
+            ]
+        );
+    }
+
+    #[test]
+    fn branch_read_constraints_compare_large_integer_filters_exactly() {
+        let pivot = 9_007_199_254_740_992_i64;
+        let filters = vec![("id".to_string(), Operator::Gt, QailValue::Int(pivot))];
+        let mut rows = vec![json!({"id": pivot as u64}), json!({"id": pivot as u64 + 1})];
+
+        apply_branch_read_constraints(
+            &mut rows,
+            BranchReadConstraintInput {
+                filters: &filters,
+                ..branch_constraint_input()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rows, vec![json!({"id": pivot as u64 + 1})]);
+    }
+
+    #[test]
+    fn branch_read_constraints_sort_large_integer_json_exactly() {
+        let low = 9_007_199_254_740_992_u64;
+        let high = low + 1;
+        let mut rows = vec![json!({"id": high}), json!({"id": low})];
+
+        apply_branch_read_constraints(
+            &mut rows,
+            BranchReadConstraintInput {
+                sort: Some("id:asc"),
+                ..branch_constraint_input()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rows, vec![json!({"id": low}), json!({"id": high})]);
+    }
+
+    #[test]
+    fn branch_read_constraints_sorts_nulls_like_postgres_defaults() {
+        let mut asc_rows = vec![
+            json!({"id": 1, "score": null}),
+            json!({"id": 2, "score": 10}),
+            json!({"id": 3}),
+            json!({"id": 4, "score": 5}),
+        ];
+
+        apply_branch_read_constraints(
+            &mut asc_rows,
+            BranchReadConstraintInput {
+                sort: Some("score:asc,id:asc"),
+                ..branch_constraint_input()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            asc_rows,
+            vec![
+                json!({"id": 4, "score": 5}),
+                json!({"id": 2, "score": 10}),
+                json!({"id": 1, "score": null}),
+                json!({"id": 3}),
+            ]
+        );
+
+        let mut desc_rows = vec![
+            json!({"id": 2, "score": 10}),
+            json!({"id": 4, "score": 5}),
+            json!({"id": 1, "score": null}),
+            json!({"id": 3}),
+        ];
+
+        apply_branch_read_constraints(
+            &mut desc_rows,
+            BranchReadConstraintInput {
+                sort: Some("score:desc,id:asc"),
+                ..branch_constraint_input()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            desc_rows,
+            vec![
+                json!({"id": 1, "score": null}),
+                json!({"id": 3}),
+                json!({"id": 2, "score": 10}),
+                json!({"id": 4, "score": 5}),
+            ]
+        );
+    }
+
+    #[test]
+    fn branch_read_constraints_applies_distinct_after_overlay_sort() {
+        let distinct_columns = vec!["status".to_string()];
+        let mut rows = vec![
+            json!({"id": 1, "status": "open", "priority": 10}),
+            json!({"id": 2, "status": "open", "priority": 1}),
+            json!({"id": 3, "status": "closed", "priority": 5}),
+        ];
+
+        apply_branch_read_constraints(
+            &mut rows,
+            BranchReadConstraintInput {
+                sort: Some("status:asc,priority:asc"),
+                distinct_columns: &distinct_columns,
+                ..branch_constraint_input()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            rows,
+            vec![
+                json!({"id": 3, "status": "closed", "priority": 5}),
+                json!({"id": 2, "status": "open", "priority": 1}),
+            ]
+        );
+    }
+
+    #[test]
+    fn branch_distinct_treats_missing_and_null_as_same_key() {
+        let distinct_columns = vec!["status".to_string()];
+        let mut rows = vec![
+            json!({"id": 1, "status": null}),
+            json!({"id": 2}),
+            json!({"id": 3, "status": "open"}),
+        ];
+
+        apply_branch_distinct(&mut rows, &distinct_columns);
+
+        assert_eq!(
+            rows,
+            vec![
+                json!({"id": 1, "status": null}),
+                json!({"id": 3, "status": "open"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn branch_base_fetch_limit_fetches_full_window_with_sentinel() {
+        let fetch_limit = branch_base_fetch_limit(1_500, 50, 10_000).expect("window fits cap");
+
+        assert_eq!(fetch_limit, 10_001);
+    }
+
+    #[test]
+    fn branch_read_constraints_rejects_truncated_replay_window() {
+        let mut rows = vec![json!({"id": 2})];
+

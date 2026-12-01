@@ -3089,3 +3089,347 @@ mod tests {
             ref_columns: &["route_id".to_string(), "schedule_id".to_string()],
             on_delete: Some("cascade"),
             on_update: Some("restrict"),
+            deferrable: Some("deferrable initially deferred"),
+            options: &qail_core::ast::ForeignKeyOptions::default(),
+        };
+
+        assert!(foreign_key_constraint_matches(live, &expected));
+    }
+
+    #[test]
+    fn foreign_key_constraint_matching_checks_match_mode_and_validation_state() {
+        let live = || LiveForeignKeyConstraint {
+            columns: vec![(1, "room_id".to_string(), "id".to_string())],
+            ref_schema: "public".to_string(),
+            ref_table: "rooms".to_string(),
+            delete_rule: "SET NULL".to_string(),
+            update_rule: "NO ACTION".to_string(),
+            options: qail_core::ast::ForeignKeyOptions {
+                match_full: true,
+                on_delete_columns: vec!["room_id".to_string()],
+                not_valid: true,
+                not_enforced: false,
+            },
+            ..Default::default()
+        };
+        let declared = qail_core::ast::ForeignKeyOptions {
+            match_full: true,
+            on_delete_columns: vec!["room_id".to_string()],
+            not_valid: true,
+            not_enforced: false,
+        };
+        // A server that silently validated, dropped MATCH FULL, or nulled
+        // every column must fail verification.
+        let validated = qail_core::ast::ForeignKeyOptions {
+            not_valid: false,
+            ..declared.clone()
+        };
+        let match_simple = qail_core::ast::ForeignKeyOptions {
+            match_full: false,
+            ..declared.clone()
+        };
+        let all_columns = qail_core::ast::ForeignKeyOptions {
+            on_delete_columns: Vec::new(),
+            ..declared
+        };
+        let columns = ["room_id".to_string()];
+        let ref_columns = ["id".to_string()];
+        for (options, matches) in [
+            (&declared, true),
+            (&validated, false),
+            (&match_simple, false),
+            (&all_columns, false),
+        ] {
+            let expected = ExpectedForeignKeyConstraint {
+                name: None,
+                columns: &columns,
+                ref_table: "rooms",
+                ref_columns: &ref_columns,
+                on_delete: Some("SET NULL"),
+                on_update: None,
+                deferrable: None,
+                options,
+            };
+            assert_eq!(
+                foreign_key_constraint_matches(live(), &expected),
+                matches,
+                "{options:?}"
+            );
+        }
+    }
+
+    /// A policy someone actually declared, with the given destructive mode.
+    ///
+    /// Resolution and the undeclared case are covered in `migrations::policy`;
+    /// these cases exercise the modes themselves.
+    fn declared(destructive: EnforcementMode) -> MigrationPolicy {
+        MigrationPolicy {
+            destructive,
+            declared: true,
+            source: Some(PathBuf::from("/test/qail.toml")),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn destructive_policy_passes_when_no_destructive_ops() {
+        let result = enforce_apply_destructive_policy(
+            "001_init.up.qail",
+            &[],
+            &declared(EnforcementMode::Deny),
+            false,
+        );
+        assert!(result.is_ok(), "no-op should pass regardless of policy");
+    }
+
+    #[test]
+    fn destructive_policy_undeclared_blocks_even_with_flag() {
+        let err = enforce_apply_destructive_policy(
+            "002_drop_users.up.qail",
+            &[String::from("DROP TABLE users")],
+            &MigrationPolicy::default(),
+            true,
+        )
+        .expect_err("an undeclared policy must not be satisfied by the flag");
+        assert!(
+            err.to_string().contains("[migrations.policy]"),
+            "error should say what to declare, got: {err}"
+        );
+    }
+
+    #[test]
+    fn destructive_policy_require_flag_blocks_without_flag() {
+        let err = enforce_apply_destructive_policy(
+            "002_drop_users.up.qail",
+            &[String::from("DROP TABLE users")],
+            &declared(EnforcementMode::RequireFlag),
+            false,
+        )
+        .expect_err("require-flag should block without --allow-destructive");
+        assert!(
+            err.to_string().contains("--allow-destructive"),
+            "error should mention allow-destructive override"
+        );
+    }
+
+    #[test]
+    fn destructive_policy_require_flag_passes_with_flag() {
+        let result = enforce_apply_destructive_policy(
+            "002_drop_users.up.qail",
+            &[String::from("DROP TABLE users")],
+            &declared(EnforcementMode::RequireFlag),
+            true,
+        );
+        assert!(
+            result.is_ok(),
+            "require-flag policy should pass when allow flag is set"
+        );
+    }
+
+    #[test]
+    fn destructive_policy_deny_blocks_even_with_flag() {
+        let err = enforce_apply_destructive_policy(
+            "002_drop_users.up.qail",
+            &[String::from("DROP TABLE users")],
+            &declared(EnforcementMode::Deny),
+            true,
+        )
+        .expect_err("deny mode must always block destructive migrations");
+        assert!(
+            err.to_string().contains("destructive=deny"),
+            "error should mention deny policy"
+        );
+    }
+
+    #[test]
+    fn down_destructive_policy_deny_blocks_compiled_drop() {
+        let cmds = parse_qail_to_commands_strict("drop table demo")
+            .expect("drop table should compile to AST command");
+        assert!(
+            cmds.iter()
+                .any(|cmd| matches!(cmd.action, Action::Drop) && cmd.table == "demo"),
+            "test fixture must compile to Action::Drop"
+        );
+
+        let err = enforce_apply_down_destructive_policy(
+            "001_demo.down.qail",
+            &cmds,
+            &declared(EnforcementMode::Deny),
+            false,
+        )
+        .expect_err("deny policy should block destructive down migration before execution");
+
+        let msg = err.to_string();
+        assert!(msg.contains("destructive=deny"), "got: {msg}");
+        assert!(msg.contains("DROP TABLE demo"), "got: {msg}");
+    }
+
+    #[test]
+    fn down_destructive_policy_require_flag_blocks_without_allow_flag() {
+        let cmds = parse_qail_to_commands_strict("drop table demo")
+            .expect("drop table should compile to AST command");
+        assert!(
+            cmds.iter()
+                .any(|cmd| matches!(cmd.action, Action::Drop) && cmd.table == "demo"),
+            "test fixture must compile to Action::Drop"
+        );
+
+        let err = enforce_apply_down_destructive_policy(
+            "001_demo.down.qail",
+            &cmds,
+            &declared(EnforcementMode::RequireFlag),
+            false,
+        )
+        .expect_err("require-flag policy should block destructive down migration without flag");
+
+        let msg = err.to_string();
+        assert!(msg.contains("--allow-destructive"), "got: {msg}");
+        assert!(msg.contains("DROP TABLE demo"), "got: {msg}");
+    }
+
+    #[test]
+    fn lock_risk_preflight_runs_for_down_commands() {
+        let cmds = parse_qail_to_commands_strict("drop table demo")
+            .expect("drop table should compile to AST command");
+        assert!(
+            cmds.iter()
+                .any(|cmd| matches!(cmd.action, Action::Drop) && cmd.table == "demo"),
+            "test fixture must compile to Action::Drop"
+        );
+
+        assert!(should_run_apply_lock_risk_preflight(
+            MigrateDirection::Down,
+            &cmds
+        ));
+        assert!(should_run_apply_lock_risk_preflight(
+            MigrateDirection::Up,
+            &cmds
+        ));
+        assert!(!should_run_apply_lock_risk_preflight(
+            MigrateDirection::Down,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn up_down_pairing_passes_for_flat_pair() {
+        let up = vec![mig("001_add_users", "001_add_users.up.qail")];
+        let down = vec![mig("001_add_users", "001_add_users.down.qail")];
+        assert!(ensure_up_down_pairing(&up, &down).is_ok());
+    }
+
+    #[test]
+    fn up_down_pairing_fails_when_missing_group_down() {
+        let up = vec![mig("001_add_users", "001_add_users.up.qail")];
+        let err = ensure_up_down_pairing(&up, &[]).expect_err("missing down must fail");
+        assert!(
+            err.to_string().contains("Missing rollback migrations"),
+            "error should mention missing rollback migration"
+        );
+    }
+
+    #[test]
+    fn up_down_pairing_fails_when_ambiguous_group() {
+        let up = vec![mig("001_add_users", "001_add_users.up.qail")];
+        let down = vec![
+            mig("001_add_users", "001_add_users.down.qail"),
+            mig("001_add_users", "001_add_users_v2.down.qail"),
+        ];
+        let err = ensure_up_down_pairing(&up, &down).expect_err("ambiguous down must fail");
+        assert!(
+            err.to_string().contains("Ambiguous rollback mapping"),
+            "error should mention ambiguous rollback mapping"
+        );
+    }
+
+    #[test]
+    fn receipt_validation_warns_on_missing_local_file() {
+        let migrations = vec![mig("001_add_users", "001_add_users.up.qail")];
+        let mut applied = HashMap::new();
+        applied.insert("999_missing.up.qail".to_string(), "abc".to_string());
+        let applied_receipts = HashMap::new();
+        assert!(
+            validate_receipts_against_local(
+                &migrations,
+                &applied,
+                &applied_receipts,
+                ReceiptValidationMode::Warn,
+                5000
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn receipt_validation_errors_on_missing_local_file() {
+        let migrations = vec![mig("001_add_users", "001_add_users.up.qail")];
+        let mut applied = HashMap::new();
+        applied.insert("999_missing.up.qail".to_string(), "abc".to_string());
+        let applied_receipts = HashMap::new();
+        let err = validate_receipts_against_local(
+            &migrations,
+            &applied,
+            &applied_receipts,
+            ReceiptValidationMode::Error,
+            5000,
+        )
+        .expect_err("missing local receipt must fail in error mode");
+        assert!(
+            err.to_string().contains("receipt drift"),
+            "error should mention receipt drift"
+        );
+    }
+
+    #[test]
+    fn receipt_validation_errors_on_checksum_mismatch() {
+        let root =
+            std::env::temp_dir().join(format!("qail_receipt_validation_{}", std::process::id()));
+        let _ = fs::create_dir_all(&root);
+        let path = root.join("001_add_users.up.qail");
+        fs::write(&path, "table users (id int)\n").expect("write migration");
+        let migrations = vec![MigrationFile {
+            group_key: "001_add_users".to_string(),
+            sort_key: "001_add_users.up.qail".to_string(),
+            display_name: "001_add_users.up.qail".to_string(),
+            path,
+            phase: MigrationPhase::Expand,
+        }];
+        let mut applied = HashMap::new();
+        applied.insert("001_add_users.up.qail".to_string(), "deadbeef".to_string());
+        let applied_receipts = HashMap::new();
+        let err = validate_receipts_against_local(
+            &migrations,
+            &applied,
+            &applied_receipts,
+            ReceiptValidationMode::Error,
+            5000,
+        )
+        .expect_err("checksum mismatch must fail");
+        assert!(
+            err.to_string().contains("checksum drift"),
+            "error should mention checksum drift"
+        );
+    }
+
+    #[test]
+    fn policy_expectations_follow_last_command_intent() {
+        let cmds = vec![
+            Qail {
+                action: Action::DropPolicy,
+                table: "tenant_contracts".to_string(),
+                payload: Some("tenant_contracts_policy".to_string()),
+                ..Default::default()
+            },
+            Qail {
+                action: Action::CreatePolicy,
+                policy_def: Some(Box::new(
+                    qail_core::migrate::policy::RlsPolicy::create(
+                        "tenant_contracts_policy",
+                        "tenant_contracts",
+                    )
+                    .for_all(),
+                )),
+                ..Default::default()
+            },
+        ];
+

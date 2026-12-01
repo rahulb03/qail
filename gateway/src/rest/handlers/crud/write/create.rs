@@ -1128,3 +1128,117 @@ mod tests {
             primary_key: Some("id".to_string()),
         };
 
+        let cmd = apply_create_probe_returning(qail_core::ast::Qail::add("orders"), &table);
+
+        assert!(matches!(
+            cmd.returning.as_deref(),
+            Some([Expr::Named(name)]) if name == "id"
+        ));
+    }
+
+    #[test]
+    fn explicit_on_conflict_columns_accept_valid_list() {
+        let cols = parse_explicit_on_conflict_columns("id, tenant_id").unwrap();
+        assert_eq!(cols, vec!["id".to_string(), "tenant_id".to_string()]);
+    }
+
+    #[test]
+    fn explicit_on_conflict_columns_reject_empty_segment() {
+        let err = parse_explicit_on_conflict_columns("id, ,tenant_id").unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("Invalid on_conflict parameter"));
+    }
+
+    #[test]
+    fn explicit_on_conflict_columns_reject_empty_list() {
+        let err = parse_explicit_on_conflict_columns("").unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("Invalid on_conflict parameter"));
+    }
+
+    #[test]
+    fn explicit_on_conflict_columns_reject_invalid_column() {
+        let err = parse_explicit_on_conflict_columns("id,tenant-id").unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("Invalid on_conflict parameter"));
+    }
+
+    #[test]
+    fn explicit_on_conflict_param_parses_before_connection_scope() {
+        assert!(parse_explicit_on_conflict_param(None).unwrap().is_none());
+
+        let cols = parse_explicit_on_conflict_param(Some("id, tenant_id"))
+            .unwrap()
+            .expect("columns");
+        assert_eq!(cols, vec!["id".to_string(), "tenant_id".to_string()]);
+
+        let err = parse_explicit_on_conflict_param(Some("id,tenant-id")).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("Invalid on_conflict parameter"));
+    }
+
+    #[test]
+    fn on_conflict_action_defaults_to_update() {
+        assert_eq!(
+            parse_on_conflict_action(None).unwrap(),
+            OnConflictActionParam::Update
+        );
+    }
+
+    #[test]
+    fn on_conflict_action_accepts_update_and_nothing_case_insensitive() {
+        assert_eq!(
+            parse_on_conflict_action(Some("update")).unwrap(),
+            OnConflictActionParam::Update
+        );
+        assert_eq!(
+            parse_on_conflict_action(Some("NoThInG")).unwrap(),
+            OnConflictActionParam::Nothing
+        );
+    }
+
+    #[test]
+    fn on_conflict_action_rejects_unknown_values() {
+        let err = parse_on_conflict_action(Some("merge")).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("Invalid on_conflict_action"));
+    }
+
+    #[test]
+    fn upsert_old_row_lookup_uses_conflict_and_tenant_filters() {
+        let mut obj = Map::new();
+        obj.insert("id".to_string(), json!("order-1"));
+        obj.insert("status".to_string(), json!("paid"));
+        let conflict_cols = vec!["id".to_string()];
+
+        let cmd = build_upsert_old_row_lookup(
+            "orders",
+            &conflict_cols,
+            &obj,
+            Some(("tenant_id", "tenant-a")),
+        )
+        .unwrap();
+
+        assert_eq!(cmd.table, "orders");
+        assert!(cmd.cages.len() >= 2);
+        assert!(cmd.cages.iter().any(|cage| {
+            cage.conditions
+                .iter()
+                .any(|condition| condition.left == qail_core::ast::Expr::Named("id".to_string()))
+        }));
+        assert!(cmd.cages.iter().any(|cage| cage.conditions.iter().any(
+            |condition| condition.left == qail_core::ast::Expr::Named("tenant_id".to_string())
+        )));
+    }
+
+    #[test]
+    fn upsert_old_row_lookup_requires_conflict_column_payload() {
+        let obj = Map::new();
+        let conflict_cols = vec!["id".to_string()];
+
+        let err = build_upsert_old_row_lookup("orders", &conflict_cols, &obj, None).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("requires conflict column 'id'"));
+    }
+}
