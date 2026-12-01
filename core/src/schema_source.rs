@@ -812,3 +812,120 @@ mod tests {
         assert!(err.contains("billing.qail"));
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn strict_manifest_default_from_malformed_ancestor_qail_toml_falls_back_to_non_strict() {
+        let _env = strict_env_guard();
+        let root = tmp_dir("strict_cfg_malformed");
+        let schema_dir = root.join("schema");
+        fs::create_dir_all(&schema_dir).expect("mkdir schema");
+        fs::write(
+            root.join("qail.toml"),
+            "[project\nschema_strict_manifest = true\n",
+        )
+        .expect("write malformed config");
+        fs::write(
+            schema_dir.join("users.qail"),
+            "table users {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write users");
+        fs::write(
+            schema_dir.join("billing.qail"),
+            "table invoices {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write billing");
+        fs::write(schema_dir.join(MODULE_ORDER_FILE), "users.qail\n").expect("write order");
+
+        let resolved = resolve_schema_source(root.join("schema")).expect("should resolve");
+        assert_eq!(resolved.files.len(), 2);
+        assert_eq!(
+            resolved.files[0].file_name().and_then(|n| n.to_str()),
+            Some("users.qail")
+        );
+        assert_eq!(
+            resolved.files[1].file_name().and_then(|n| n.to_str()),
+            Some("billing.qail")
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn strict_manifest_default_from_malformed_ancestor_qail_toml_can_fail_fast() {
+        let _env = strict_env_guard();
+        let root = tmp_dir("strict_cfg_malformed_fail_fast");
+        let schema_dir = root.join("schema");
+        fs::create_dir_all(&schema_dir).expect("mkdir schema");
+        fs::write(
+            root.join("qail.toml"),
+            "[project\nschema_strict_manifest = true\n",
+        )
+        .expect("write malformed config");
+        fs::write(
+            schema_dir.join("users.qail"),
+            "table users {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write users");
+        fs::write(schema_dir.join(MODULE_ORDER_FILE), "users.qail\n").expect("write order");
+
+        // SAFETY: test mutates process env, keep scoped and restore after test.
+        unsafe { std::env::set_var(STRICT_CONFIG_ERROR_ENV_VAR, "true") };
+        let err = resolve_schema_source(root.join("schema")).expect_err("should fail fast");
+        assert!(err.contains("Failed to load strict-manifest defaults"));
+        assert!(err.contains("qail.toml"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_ignores_symlinked_outside_modules() {
+        use std::os::unix::fs::symlink;
+
+        let root = tmp_dir("symlink_outside");
+        let schema_dir = root.join("schema");
+        let outside_dir = root.join("outside");
+        fs::create_dir_all(&schema_dir).expect("mkdir schema");
+        fs::create_dir_all(&outside_dir).expect("mkdir outside");
+        fs::write(
+            schema_dir.join("users.qail"),
+            "table users {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write users");
+        fs::write(
+            outside_dir.join("leak.qail"),
+            "table leaked {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write leak");
+        symlink(&outside_dir, schema_dir.join("ext")).expect("symlink outside");
+
+        let resolved = resolve_schema_source(root.join("schema")).expect("resolved");
+        assert_eq!(resolved.files.len(), 1);
+        assert!(resolved.files[0].ends_with("users.qail"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_ignores_symlink_directory_loops() {
+        use std::os::unix::fs::symlink;
+
+        let root = tmp_dir("symlink_loop");
+        let schema_dir = root.join("schema");
+        fs::create_dir_all(&schema_dir).expect("mkdir schema");
+        fs::write(
+            schema_dir.join("users.qail"),
+            "table users {\n  id uuid primary_key\n}\n",
+        )
+        .expect("write users");
+        symlink(&schema_dir, schema_dir.join("loop")).expect("symlink loop");
+
+        let resolved = resolve_schema_source(root.join("schema")).expect("resolved");
+        assert_eq!(resolved.files.len(), 1);
+        assert!(resolved.files[0].ends_with("users.qail"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+}

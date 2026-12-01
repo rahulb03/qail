@@ -1253,3 +1253,129 @@ async fn main() -> Result<()> {
                     qail::snapshot::snapshot_download(collection, &snapshot.name, out_path, url)
                         .await?;
                 }
+            }
+            VectorAction::Restore {
+                collection,
+                snapshot,
+                url,
+            } => {
+                qail::snapshot::snapshot_restore(collection, snapshot, url).await?;
+            }
+            VectorAction::Snapshots { collection, url } => {
+                let snapshots = qail::snapshot::snapshot_list(collection, url).await?;
+                if snapshots.is_empty() {
+                    println!("No snapshots found for '{}'", collection);
+                } else {
+                    println!("Snapshots for '{}':", collection);
+                    for s in snapshots {
+                        println!(
+                            "  {} ({} bytes, created: {})",
+                            s.name,
+                            s.size,
+                            s.creation_time.as_deref().unwrap_or("unknown")
+                        );
+                    }
+                }
+            }
+        },
+        Some(Commands::Sync { action }) => match action {
+            SyncAction::Generate => {
+                qail::sync::generate_sync_triggers()?;
+            }
+            SyncAction::List => {
+                qail::sync::list_sync_rules()?;
+            }
+        },
+        #[cfg(feature = "vector")]
+        Some(Commands::Worker { interval, batch }) => {
+            qail::worker::run_worker(*interval, *batch).await?;
+        }
+        Some(Commands::Exec {
+            query,
+            file,
+            url,
+            ssh,
+            tx,
+            dry_run,
+            json,
+        }) => {
+            qail::exec::run_exec(qail::exec::ExecConfig {
+                query: query.clone(),
+                file: file.clone(),
+                url: url.clone(),
+                ssh: ssh.clone(),
+                tx: *tx,
+                dry_run: *dry_run,
+                json: *json,
+            })
+            .await?;
+        }
+        Some(Commands::Seed {
+            file,
+            url,
+            ssh,
+            tx,
+            dry_run,
+        }) => {
+            println!("{}", format!("Seeding from: {}", file).cyan());
+            qail::exec::run_exec(qail::exec::ExecConfig {
+                query: None,
+                file: Some(file.clone()),
+                url: url.clone(),
+                ssh: ssh.clone(),
+                tx: *tx,
+                dry_run: *dry_run,
+                json: false,
+            })
+            .await?;
+        }
+        Some(Commands::Types { schema, output }) => {
+            qail::types::generate_types(schema, output.as_deref())?;
+        }
+        Some(Commands::Branch { action }) => {
+            // Resolve DB URL from --url flag or qail.toml
+            let get_url = |url: &Option<String>| -> Result<String> {
+                if let Some(u) = url {
+                    Ok(u.clone())
+                } else {
+                    // Try reading from qail.toml
+                    let config = std::fs::read_to_string("qail.toml").unwrap_or_default();
+                    for line in config.lines() {
+                        let line = line.trim();
+                        if line.starts_with("url") && line.contains('=') {
+                            let val = line
+                                .split_once('=')
+                                .map(|x| x.1)
+                                .unwrap_or("")
+                                .trim()
+                                .trim_matches('"');
+                            if val.starts_with("postgres") {
+                                return Ok(val.to_string());
+                            }
+                        }
+                    }
+                    anyhow::bail!("No database URL. Use --url or set postgres.url in qail.toml")
+                }
+            };
+            match action {
+                BranchAction::Create { name, parent, url } => {
+                    let db_url = get_url(url)?;
+                    qail::branch::branch_create(name, parent.as_deref(), &db_url).await?;
+                }
+                BranchAction::List { url } => {
+                    let db_url = get_url(url)?;
+                    qail::branch::branch_list(&db_url).await?;
+                }
+                BranchAction::Delete { name, url } => {
+                    let db_url = get_url(url)?;
+                    qail::branch::branch_delete(name, &db_url).await?;
+                }
+                BranchAction::Merge { name, url } => {
+                    let db_url = get_url(url)?;
+                    qail::branch::branch_merge(name, &db_url).await?;
+                }
+            }
+        }
+        Some(Commands::Schema { action }) => match action {
+            SchemaAction::Doctor { schema, strict } => {
+                doctor_schema(schema, *strict)?;

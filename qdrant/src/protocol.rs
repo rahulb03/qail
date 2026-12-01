@@ -1201,3 +1201,137 @@ mod tests {
             .expect_err("payload array should fail closed");
         assert!(err.to_string().contains("Invalid payload object"));
 
+        let oversized_integer = r#"{
+            "result": [
+                {"id": "abc", "score": 0.95, "payload": {"too_big": 18446744073709551615}}
+            ]
+        }"#;
+        let err = decode_search_response(oversized_integer.as_bytes())
+            .expect_err("payload integer overflow should fail closed");
+        assert!(err.to_string().contains("Payload integer out of range"));
+
+        let empty_payload_key = r#"{
+            "result": [
+                {"id": "abc", "score": 0.95, "payload": {"": "bad"}}
+            ]
+        }"#;
+        let err = decode_search_response(empty_payload_key.as_bytes())
+            .expect_err("empty payload key should fail closed");
+        assert!(err.to_string().contains("field name"));
+
+        let nested_empty_payload_key = r#"{
+            "result": [
+                {"id": "abc", "score": 0.95, "payload": {"meta": {" ": "bad"}}}
+            ]
+        }"#;
+        let err = decode_search_response(nested_empty_payload_key.as_bytes())
+            .expect_err("nested empty payload key should fail closed");
+        assert!(err.to_string().contains("field name"));
+    }
+
+    #[test]
+    fn test_encode_conditions_to_filter() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let conditions = vec![
+            Condition {
+                left: Expr::Named("category".to_string()),
+                op: Operator::Eq,
+                value: Value::String("electronics".to_string()),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("price".to_string()),
+                op: Operator::Lt,
+                value: Value::Int(1000),
+                is_array_unnest: false,
+            },
+        ];
+
+        let filter = encode_conditions_to_filter(&conditions, false);
+
+        // Should have "must" with 2 clauses
+        assert!(filter["must"].is_array());
+        let must = filter["must"].as_array().unwrap();
+        assert_eq!(must.len(), 2);
+
+        // First clause: category match
+        assert_eq!(must[0]["key"], "category");
+        assert_eq!(must[0]["match"]["value"], "electronics");
+
+        // Second clause: price range
+        assert_eq!(must[1]["key"], "price");
+        assert_eq!(must[1]["range"]["lt"], 1000);
+    }
+
+    #[test]
+    fn test_encode_conditions_to_filter_or() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let conditions = vec![Condition {
+            left: Expr::Named("status".to_string()),
+            op: Operator::Eq,
+            value: Value::String("active".to_string()),
+            is_array_unnest: false,
+        }];
+
+        let filter = encode_conditions_to_filter(&conditions, true);
+
+        // Should have "should" instead of "must"
+        assert!(filter["should"].is_array());
+        assert!(filter["must"].is_null());
+    }
+
+    #[test]
+    fn encode_conditions_to_filter_uses_has_id_for_point_id_json() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let conditions = vec![Condition {
+            left: Expr::Named("ID".to_string()),
+            op: Operator::Eq,
+            value: Value::Int(42),
+            is_array_unnest: false,
+        }];
+
+        let filter = encode_conditions_to_filter(&conditions, false);
+
+        assert_eq!(filter["must"][0]["has_id"][0], 42);
+        assert!(filter["must"][0]["key"].is_null());
+    }
+
+    #[test]
+    fn encode_conditions_to_filter_supports_native_in_json() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let owner_id = uuid::Uuid::parse_str("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa").unwrap();
+        let reviewer_id = uuid::Uuid::parse_str("bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb").unwrap();
+        let conditions = vec![
+            Condition {
+                left: Expr::Named("status".to_string()),
+                op: Operator::In,
+                value: Value::Array(vec![
+                    Value::String("open".to_string()),
+                    Value::String("closed".to_string()),
+                ]),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("priority".to_string()),
+                op: Operator::In,
+                value: Value::Array(vec![Value::Int(1), Value::Int(2)]),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("owner_id".to_string()),
+                op: Operator::Eq,
+                value: Value::Uuid(owner_id),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("reviewer_id".to_string()),
+                op: Operator::In,
+                value: Value::Array(vec![
+                    Value::Uuid(reviewer_id),
+                    Value::String("external-reviewer".to_string()),
+                ]),
+                is_array_unnest: false,

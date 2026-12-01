@@ -780,3 +780,115 @@ pub async fn snapshot_table_to_db(
     }
 
     Ok(saved)
+}
+
+/// Create database snapshots for all destructive operations (Phase 2)
+pub async fn create_db_snapshots(
+    driver: &mut PgDriver,
+    migration_version: &str,
+    impacts: &[MigrationImpact],
+) -> Result<u64> {
+    let mut total_saved = 0u64;
+
+    println!();
+    println!(
+        "{}",
+        "💾 Creating database snapshots (Phase 2)...".cyan().bold()
+    );
+
+    for impact in impacts {
+        if !impact.is_destructive {
+            continue;
+        }
+
+        let saved = if impact.operation == "DROP TABLE" {
+            let count = snapshot_table_to_db(driver, migration_version, &impact.table).await?;
+            println!(
+                "  {} {} → {} rows saved to _qail_data_snapshots",
+                "✓".green(),
+                impact.table.cyan(),
+                count.to_string().green()
+            );
+            count
+        } else if !columns_requiring_snapshot(impact).is_empty() {
+            let mut col_saved = 0u64;
+            let snapshot_type = if impact.dropped_columns.is_empty() {
+                SnapshotType::AlterColumn
+            } else {
+                SnapshotType::DropColumn
+            };
+            for col in columns_requiring_snapshot(impact) {
+                let count = snapshot_column_to_db_as(
+                    driver,
+                    migration_version,
+                    &impact.table,
+                    col,
+                    snapshot_type,
+                )
+                .await?;
+                println!(
+                    "  {} {}.{} → {} values saved",
+                    "✓".green(),
+                    impact.table.cyan(),
+                    col.yellow(),
+                    count.to_string().green()
+                );
+                col_saved += count;
+            }
+            col_saved
+        } else {
+            return Err(anyhow!(
+                "No database snapshot strategy for destructive operation '{}' on '{}'",
+                impact.operation,
+                impact.table
+            ));
+        };
+
+        total_saved += saved;
+    }
+
+    println!(
+        "  {} Total: {} records backed up to database",
+        "✓".green().bold(),
+        total_saved.to_string().cyan()
+    );
+    println!();
+
+    Ok(total_saved)
+}
+
+/// Restore column data from database snapshot
+pub async fn restore_column_from_db(
+    driver: &mut PgDriver,
+    migration_version: &str,
+    table: &str,
+    column: &str,
+) -> Result<u64> {
+    use qail_core::ast::Operator;
+
+    // Query snapshots for this migration/table/column
+    let query_cmd = Qail::get("_qail_data_snapshots")
+        .columns(["row_id", "value_json"])
+        .filter("migration_version", Operator::Eq, migration_version)
+        .filter("table_name", Operator::Eq, table)
+        .filter("column_name", Operator::Eq, column);
+
+    let rows = driver
+        .fetch_all(&query_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query snapshots: {}", e))?;
+
+    let mut restored = 0u64;
+
+    for row in rows {
+        let row_id = required_backup_row_string(&row, 0, "row_id")?;
+        let value_json = required_backup_row_string(&row, 1, "value_json")?;
+
+        let value = serde_json::from_str::<String>(&value_json)
+            .map_err(|e| anyhow!("Invalid backup snapshot value_json: {}", e))?;
+
+        // Update the row
+        let update_cmd = Qail::set(table)
+            .set_value(column, value)
+            .where_eq("id", row_id);
+
