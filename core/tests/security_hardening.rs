@@ -1523,3 +1523,142 @@ fn xss_script_tag_in_value() {
 #[test]
 fn xss_html_entities_in_identifier() {
     let cmd = select_from("users&amp;admin");
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("users&amp;admin") || sql.contains("\"users&amp;admin\""),
+        "HTML entities preserved: {}",
+        sql
+    );
+}
+
+#[test]
+fn xss_css_injection_in_value() {
+    let cmd = select_where(
+        "users",
+        "style",
+        Operator::Eq,
+        Value::String("background:url(javascript:alert(1))".into()),
+    );
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("background:url(javascript:alert(1))"),
+        "CSS injection stored: {}",
+        sql
+    );
+}
+
+// ============================================================================
+// 7. COMBINED / MULTI-VECTOR ATTACKS
+// ============================================================================
+
+#[test]
+fn combined_identifier_and_value_injection() {
+    let cmd = select_where(
+        "users\"; DROP TABLE x; --",
+        "name",
+        Operator::Eq,
+        Value::String("'; DELETE FROM users; --".into()),
+    );
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("\"users\"\"; DROP TABLE x; --\""),
+        "Table injection not escaped: {}",
+        sql
+    );
+    assert!(
+        sql.contains("''; DELETE FROM users; --"),
+        "Value injection not escaped: {}",
+        sql
+    );
+}
+
+#[test]
+fn combined_join_injection() {
+    let cmd = Qail {
+        action: Action::Get,
+        table: "orders".to_string(),
+        joins: vec![Join {
+            table: "users; DROP TABLE orders".to_string(),
+            kind: JoinKind::Inner,
+            on: Some(vec![cond(
+                "orders.user_id",
+                Operator::Eq,
+                Value::Column("users; DROP TABLE orders.id".to_string()),
+            )]),
+            on_true: false,
+        }],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(
+        sql.contains("\"users; DROP TABLE orders\""),
+        "JOIN table injection not quoted: {}",
+        sql
+    );
+}
+
+#[test]
+fn combined_update_payload_injection() {
+    let cmd = Qail {
+        action: Action::Set,
+        table: "users".to_string(),
+        cages: vec![
+            payload_cage(vec![cond(
+                "name",
+                Operator::Eq,
+                Value::String("admin'; UPDATE users SET role='superadmin' WHERE '1'='1".into()),
+            )]),
+            filter_cage(vec![cond("id", Operator::Eq, Value::Int(1))]),
+        ],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.starts_with("UPDATE"), "Must be UPDATE: {}", sql);
+    assert!(
+        sql.contains("admin''; UPDATE users SET role=''superadmin'' WHERE ''1''=''1"),
+        "UPDATE payload injection not escaped: {}",
+        sql
+    );
+}
+
+#[test]
+fn combined_delete_where_injection() {
+    let cmd = Qail {
+        action: Action::Del,
+        table: "orders".to_string(),
+        cages: vec![filter_cage(vec![cond(
+            "id",
+            Operator::Eq,
+            Value::String("1' OR '1'='1".into()),
+        )])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.starts_with("DELETE"), "Must be DELETE: {}", sql);
+    assert!(
+        sql.contains("1'' OR ''1''=''1"),
+        "DELETE WHERE injection not escaped: {}",
+        sql
+    );
+}
+
+#[test]
+fn combined_insert_values_injection() {
+    let cmd = Qail {
+        action: Action::Add,
+        table: "users".to_string(),
+        cages: vec![payload_cage(vec![cond(
+            "name",
+            Operator::Eq,
+            Value::String("alice'), ('evil_user".into()),
+        )])],
+        ..Default::default()
+    };
+    let sql = cmd.to_sql();
+    assert!(sql.contains("INSERT"), "Must be INSERT: {}", sql);
+    assert!(
+        sql.contains("alice''), (''evil_user"),
+        "INSERT values injection not escaped: {}",
+        sql
+    );
+}

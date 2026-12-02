@@ -1769,3 +1769,180 @@ fn migrate_schema_to_sql(schema: &qail_core::migrate::schema::Schema) -> String 
             idx.name,
             idx.table,
             idx.columns.join(", ")
+        ));
+    }
+
+    // Functions
+    for func in &schema.functions {
+        let args = func.args.join(", ");
+        parts.push(format!(
+            "CREATE OR REPLACE FUNCTION {}({}) RETURNS {} AS $$\n{}\n$$ LANGUAGE {};",
+            func.name, args, func.returns, func.body, func.language
+        ));
+    }
+
+    // Triggers
+    for trigger in &schema.triggers {
+        let events = trigger.events.join(" OR ");
+        let for_each = if trigger.for_each_row {
+            "FOR EACH ROW "
+        } else {
+            ""
+        };
+        // Drop + recreate for idempotency
+        parts.push(format!(
+            "DROP TRIGGER IF EXISTS {} ON {};\nCREATE TRIGGER {} {} {} ON {} {}EXECUTE FUNCTION {}({});",
+            trigger.name, trigger.table,
+            trigger.name, trigger.timing, events, trigger.table, for_each, trigger.execute_function,
+            trigger.execute_args_literal()
+        ));
+    }
+
+    // Grants
+    for grant in &schema.grants {
+        let privs: Vec<String> = grant.privileges.iter().map(|p| p.to_string()).collect();
+        let action = match grant.action {
+            GrantAction::Grant => "GRANT",
+            GrantAction::Revoke => "REVOKE",
+        };
+        let prep = match grant.action {
+            GrantAction::Grant => "TO",
+            GrantAction::Revoke => "FROM",
+        };
+        parts.push(format!(
+            "{} {} ON {} {} {};",
+            action,
+            privs.join(", "),
+            grant.on_object,
+            prep,
+            grant.to_role
+        ));
+    }
+
+    // Comments
+    for comment in &schema.comments {
+        use qail_core::migrate::schema::CommentTarget;
+        let target_sql = match &comment.target {
+            CommentTarget::Table(name) => format!("TABLE {}", name),
+            CommentTarget::Column { table, column } => format!("COLUMN {}.{}", table, column),
+            CommentTarget::Raw(raw) => raw.clone(),
+        };
+        parts.push(format!(
+            "COMMENT ON {} IS '{}';",
+            target_sql,
+            comment.text.replace('\'', "''")
+        ));
+    }
+
+    parts.join("\n\n")
+}
+
+/// Convert FkAction to SQL string
+#[cfg(test)]
+fn fk_action_sql(action: &FkAction) -> &'static str {
+    match action {
+        FkAction::NoAction => "NO ACTION",
+        FkAction::Cascade => "CASCADE",
+        FkAction::SetNull => "SET NULL",
+        FkAction::SetDefault => "SET DEFAULT",
+        FkAction::Restrict => "RESTRICT",
+    }
+}
+
+/// Parse function and trigger definitions from .qail format
+#[cfg(test)]
+fn parse_functions_and_triggers(content: &str) -> Result<String> {
+    let mut sql_parts = Vec::new();
+    let mut current_block = String::new();
+    let mut in_function = false;
+    let mut in_trigger = false;
+    let mut brace_depth = 0;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+
+        // Skip comments
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+
+        // Detect function start
+        if trimmed.starts_with("function ") {
+            in_function = true;
+            current_block = line.to_string();
+            if trimmed.contains('{') {
+                brace_depth = 1;
+            }
+            continue;
+        }
+
+        // Detect trigger start
+        if trimmed.starts_with("trigger ") {
+            in_trigger = true;
+            current_block = line.to_string();
+            continue;
+        }
+
+        // Detect table start (for index definitions)
+        if trimmed.starts_with("index ") {
+            sql_parts.push(parse_index_line(trimmed)?);
+            continue;
+        }
+
+        // Detect table block
+        if trimmed.starts_with("table ") {
+            in_function = false;
+            in_trigger = false;
+            // Re-parse as schema
+            let table_content = extract_table_block(content, trimmed)?;
+            if let Ok(schema) = Schema::parse(&table_content) {
+                for table in &schema.tables {
+                    sql_parts.push(table.to_ddl());
+                }
+            }
+            continue;
+        }
+
+        // Handle function body
+        if in_function {
+            current_block.push('\n');
+            current_block.push_str(line);
+
+            brace_depth += line.matches('{').count();
+            brace_depth -= line.matches('}').count();
+
+            if brace_depth == 0 && trimmed.ends_with('}') {
+                sql_parts.push(translate_function(&current_block)?);
+                in_function = false;
+                current_block.clear();
+            }
+            continue;
+        }
+
+        // Handle trigger line
+        if in_trigger {
+            current_block.push('\n');
+            current_block.push_str(line);
+
+            if trimmed.contains("execute ") {
+                sql_parts.push(translate_trigger(&current_block)?);
+                in_trigger = false;
+                current_block.clear();
+            }
+            continue;
+        }
+    }
+
+    if sql_parts.is_empty() {
+        anyhow::bail!("Could not parse any valid QAIL statements");
+    }
+
+    Ok(sql_parts.join("\n\n"))
+}
+
+/// Parse an index line: index idx_name on table (col1, col2)
+#[cfg(test)]
+fn parse_index_line(line: &str) -> Result<String> {
+    // index idx_qail_queue_poll on _qail_queue (status, id)
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() < 5 {

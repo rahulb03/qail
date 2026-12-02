@@ -1144,3 +1144,118 @@ mod tests {
     fn aggregate_filter_value_expression_injection_rejected() {
         use crate::ast::{AggregateFunc, Condition, Operator, Value};
 
+        let mut cmd = Qail::get("events");
+        cmd.columns.push(Expr::Aggregate {
+            col: "id".to_string(),
+            func: AggregateFunc::Count,
+            distinct: false,
+            filter: Some(vec![Condition {
+                left: Expr::Named("direction".to_string()),
+                op: Operator::Eq,
+                value: Value::Expr(Box::new(Expr::Named("bad;DROP".to_string()))),
+                is_array_unnest: false,
+            }]),
+            alias: None,
+            args: vec![],
+            order_by: vec![],
+            within_group: vec![],
+        });
+
+        let err = validate_ast(&cmd).unwrap_err();
+        assert_eq!(err.field, "columns[0].filter");
+    }
+
+    #[test]
+    fn window_filter_value_expression_injection_rejected() {
+        use crate::ast::{Condition, Operator, Value};
+
+        let mut cmd = Qail::get("events");
+        cmd.columns.push(Expr::Window {
+            name: "total".to_string(),
+            func: "sum".to_string(),
+            params: vec![Expr::Named("amount".to_string())],
+            filter: Some(vec![Condition {
+                left: Expr::Named("direction".to_string()),
+                op: Operator::Eq,
+                value: Value::Expr(Box::new(Expr::Named("bad;DROP".to_string()))),
+                is_array_unnest: false,
+            }]),
+            partition: vec![],
+            order: vec![],
+            frame: None,
+        });
+
+        let err = validate_ast(&cmd).unwrap_err();
+        assert_eq!(err.field, "columns[0].window_filter");
+    }
+
+    #[test]
+    fn count_star_aggregate_passes_sanitizer() {
+        use crate::ast::AggregateFunc;
+
+        let mut cmd = Qail::get("events");
+        cmd.columns.push(Expr::Aggregate {
+            col: "*".to_string(),
+            func: AggregateFunc::Count,
+            distinct: false,
+            filter: None,
+            alias: Some("total".to_string()),
+            args: vec![],
+            order_by: vec![],
+            within_group: vec![],
+        });
+
+        assert!(validate_ast(&cmd).is_ok());
+    }
+
+    #[test]
+    fn case_when_complex_condition_expression_passes_sanitizer() {
+        use crate::ast::{Condition, Operator, Value};
+
+        let mut cmd = Qail::get("users");
+        cmd.columns.push(Expr::Case {
+            when_clauses: vec![(
+                Condition {
+                    left: Expr::Cast {
+                        expr: Box::new(Expr::JsonAccess {
+                            column: "profile".to_string(),
+                            path_segments: vec![("active".into(), true)],
+                            alias: None,
+                        }),
+                        target_type: "integer".to_string(),
+                        alias: None,
+                    },
+                    op: Operator::Gt,
+                    value: Value::Int(0),
+                    is_array_unnest: false,
+                },
+                Box::new(Expr::Literal(Value::String("active".to_string()))),
+            )],
+            else_value: Some(Box::new(Expr::Literal(Value::String(
+                "inactive".to_string(),
+            )))),
+            alias: Some("status_label".to_string()),
+        });
+
+        assert!(validate_ast(&cmd).is_ok());
+    }
+
+    #[test]
+    fn empty_table_name_passes() {
+        // Some actions like TxnStart have empty table
+        let cmd = Qail {
+            action: Action::TxnStart,
+            table: String::new(),
+            ..Default::default()
+        };
+        assert!(validate_ast(&cmd).is_ok());
+    }
+
+    #[test]
+    fn oversized_identifier_rejected() {
+        let long_name = "a".repeat(64);
+        let cmd = Qail::get(&long_name);
+        let err = validate_ast(&cmd).unwrap_err();
+        assert!(err.reason.contains("63"));
+    }
+}

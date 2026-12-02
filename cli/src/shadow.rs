@@ -1870,3 +1870,237 @@ async fn introspect_unique_constraints(
     Vec<Index>,
     std::collections::HashSet<String>,
 )> {
+    use qail_core::ast::Operator;
+
+    let unique_cmd = Qail::get("information_schema.table_constraints")
+        .columns(["constraint_name", "table_name"])
+        .filter("table_schema", Operator::Eq, "public")
+        .filter("constraint_type", Operator::Eq, "UNIQUE");
+
+    let unique_rows = driver
+        .fetch_all(&unique_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query unique constraints: {}", e))?;
+
+    let kcu_cmd = Qail::get("information_schema.key_column_usage")
+        .columns([
+            "table_name",
+            "column_name",
+            "constraint_name",
+            "ordinal_position",
+        ])
+        .filter("table_schema", Operator::Eq, "public");
+
+    let kcu_rows = driver
+        .fetch_all(&kcu_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to query key columns: {}", e))?;
+
+    let mut constraint_columns: std::collections::HashMap<String, Vec<IntrospectedKeyColumn>> =
+        std::collections::HashMap::new();
+    for row in &kcu_rows {
+        let table = required_shadow_metadata_string(row, 0, "table_name")?;
+        let column = required_shadow_metadata_string(row, 1, "column_name")?;
+        let constraint = required_shadow_metadata_string(row, 2, "constraint_name")?;
+        let ordinal_position = required_shadow_metadata_i32(row, 3, "ordinal_position")?;
+        constraint_columns
+            .entry(constraint)
+            .or_default()
+            .push(IntrospectedKeyColumn::new(table, column, ordinal_position));
+    }
+    sort_introspected_key_columns(&mut constraint_columns);
+
+    let mut unique_columns = std::collections::HashSet::new();
+    let mut unique_indexes = Vec::new();
+    let mut unique_constraint_names = std::collections::HashSet::new();
+
+    for row in unique_rows {
+        let constraint_name = required_shadow_metadata_string(&row, 0, "constraint_name")?;
+        let table_name = required_shadow_metadata_string(&row, 1, "table_name")?;
+        if table_name.starts_with("_qail") || temporal_key_names.contains(&constraint_name) {
+            continue;
+        }
+        unique_constraint_names.insert(constraint_name.clone());
+
+        if let Some(cols) = constraint_columns.get(&constraint_name)
+            && let Some(unique) =
+                resolve_introspected_unique_constraint(&constraint_name, &table_name, cols)
+        {
+            let unique = unique_constraint_with_nulls_not_distinct(
+                &constraint_name,
+                unique,
+                nulls_not_distinct_indexes.contains(&constraint_name),
+            );
+            match unique {
+                IntrospectedUniqueConstraint::Single { table, column } => {
+                    unique_columns.insert((table, column));
+                }
+                IntrospectedUniqueConstraint::Multi(index) => unique_indexes.push(*index),
+            }
+        }
+    }
+
+    Ok((unique_columns, unique_indexes, unique_constraint_names))
+}
+
+/// Parse PostgreSQL data type metadata to ColumnType.
+fn parse_column_type(
+    data_type: &str,
+    udt_name: Option<&str>,
+    char_max_len: Option<&str>,
+    numeric_precision: Option<&str>,
+    numeric_scale: Option<&str>,
+    nextval_default: bool,
+) -> ColumnType {
+    if data_type.eq_ignore_ascii_case("array")
+        && let Some(array_inner) = udt_name.and_then(|name| name.strip_prefix('_'))
+    {
+        return ColumnType::Array(Box::new(parse_column_type(
+            array_inner,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )));
+    }
+
+    let raw_type = if data_type.eq_ignore_ascii_case("user-defined") {
+        udt_name.unwrap_or(data_type)
+    } else {
+        data_type
+    };
+
+    match raw_type.to_lowercase().as_str() {
+        "integer" | "int" | "int4" => {
+            if nextval_default {
+                ColumnType::Serial
+            } else {
+                ColumnType::Int
+            }
+        }
+        "bigint" | "int8" => {
+            if nextval_default {
+                ColumnType::BigSerial
+            } else {
+                ColumnType::BigInt
+            }
+        }
+        "smallint" | "int2" => ColumnType::Range("SMALLINT".to_string()),
+        "text" => ColumnType::Text,
+        "character varying" | "varchar" => {
+            let len = match char_max_len {
+                Some(raw) => match raw.trim().parse::<u16>() {
+                    Ok(len) => Some(len),
+                    Err(_) => return ColumnType::Range(format!("VARCHAR({})", raw.trim())),
+                },
+                None => None,
+            };
+            ColumnType::Varchar(len)
+        }
+        "boolean" | "bool" => ColumnType::Bool,
+        "timestamp without time zone" | "timestamp" => ColumnType::Timestamp,
+        "timestamp with time zone" | "timestamptz" => ColumnType::Timestamptz,
+        "date" => ColumnType::Date,
+        "time" => ColumnType::Time,
+        "uuid" => ColumnType::Uuid,
+        "jsonb" | "json" => ColumnType::Jsonb,
+        "real" | "float4" | "double precision" | "float8" => ColumnType::Float,
+        "numeric" | "decimal" => {
+            let p = match numeric_precision {
+                Some(raw) => match raw.trim().parse::<u8>() {
+                    Ok(value) => Some(value),
+                    Err(_) => {
+                        return ColumnType::Range(format!(
+                            "DECIMAL({},{})",
+                            raw.trim(),
+                            numeric_scale.map(str::trim).unwrap_or("0")
+                        ));
+                    }
+                },
+                None => None,
+            };
+            let s = match numeric_scale {
+                Some(raw) => match raw.trim().parse::<u8>() {
+                    Ok(value) => Some(value),
+                    Err(_) => {
+                        return ColumnType::Range(format!(
+                            "DECIMAL({},{})",
+                            numeric_precision.map(str::trim).unwrap_or("0"),
+                            raw.trim()
+                        ));
+                    }
+                },
+                None => None,
+            };
+            ColumnType::Decimal(match (p, s) {
+                (Some(p), Some(s)) => Some((p, s)),
+                _ => None,
+            })
+        }
+        "bytea" => ColumnType::Bytea,
+        "interval" => ColumnType::Interval,
+        "inet" => ColumnType::Inet,
+        "cidr" => ColumnType::Cidr,
+        "macaddr" => ColumnType::MacAddr,
+        _ => raw_type
+            .parse()
+            .unwrap_or_else(|_| ColumnType::Range(raw_type.to_uppercase())),
+    }
+}
+
+fn index_from_pg_indexdef(idx_name: String, table_name: String, indexdef: String) -> Index {
+    let (cols, include, where_clause, method) = parse_index_parts(&indexdef);
+    let is_unique = is_unique_index_definition(&indexdef);
+    let has_expressions = cols.iter().any(|c| !is_simple_index_column(c));
+
+    let mut index = if has_expressions {
+        Index::expression(idx_name, table_name, cols)
+    } else {
+        Index::new(idx_name, table_name, cols)
+    };
+    index.unique = is_unique;
+    index.include = include;
+    index.method = method;
+    if let Some(predicate) = where_clause {
+        index.where_clause = Some(CheckExpr::Sql(predicate));
+    }
+
+    index
+}
+
+fn check_constraint_anchor_column(
+    table_name: &str,
+    source_attnums: &[i32],
+    attnum_columns: &std::collections::HashMap<(String, i32), String>,
+    expr: &CheckExpr,
+) -> Option<String> {
+    if source_attnums.is_empty() {
+        return None;
+    }
+
+    let participating = source_attnums
+        .iter()
+        .filter_map(|attnum| {
+            attnum_columns
+                .get(&(table_name.to_string(), *attnum))
+                .cloned()
+        })
+        .collect::<Vec<_>>();
+
+    if participating.is_empty() {
+        return None;
+    }
+
+    if let Some(anchor) = check_expr_anchor_column(expr)
+        && participating.iter().any(|column| column == anchor)
+    {
+        return Some(anchor.to_string());
+    }
+
+    participating.first().cloned()
+}
+
+#[cfg(test)]
+fn apply_shadow_column_check(
+    schema: &mut Schema,

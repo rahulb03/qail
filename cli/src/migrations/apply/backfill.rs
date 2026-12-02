@@ -1027,3 +1027,118 @@ pub(super) fn enforce_contract_safety(
 
     let code_path = Path::new(codebase_path);
     if !code_path.exists() {
+        bail!(
+            "Contract migration '{}' blocked: codebase path not found: {}",
+            migration_name,
+            codebase_path
+        );
+    }
+
+    let scanner = CodebaseScanner::new();
+    let refs = scanner.scan(code_path);
+
+    let drop_table_set = drop_tables
+        .into_iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect::<std::collections::HashSet<_>>();
+    let drop_col_set = drop_columns
+        .into_iter()
+        .map(|(t, c)| (t.to_ascii_lowercase(), c.to_ascii_lowercase()))
+        .collect::<std::collections::HashSet<_>>();
+
+    let mut hits = Vec::<String>::new();
+    for r in refs {
+        let table = r.table.to_ascii_lowercase();
+        if dropped_table_matches(&drop_table_set, &table) {
+            let kind = if matches!(r.query_type, QueryType::RawSql) {
+                "RAW SQL"
+            } else {
+                "QAIL"
+            };
+            hits.push(format!(
+                "{}:{} [{}] references dropped table '{}': {}",
+                r.file.display(),
+                r.line,
+                kind,
+                table,
+                r.snippet
+            ));
+            continue;
+        }
+        for col in &r.columns {
+            let normalized_col = col.trim_matches('"').to_ascii_lowercase();
+            if dropped_column_matches(&drop_col_set, &table, &normalized_col)
+                || (col == "*" && dropped_table_has_any_column(&drop_col_set, &table))
+            {
+                let kind = if matches!(r.query_type, QueryType::RawSql) {
+                    "RAW SQL"
+                } else {
+                    "QAIL"
+                };
+                hits.push(format!(
+                    "{}:{} [{}] references dropped column '{}.{}': {}",
+                    r.file.display(),
+                    r.line,
+                    kind,
+                    table,
+                    normalized_col,
+                    r.snippet
+                ));
+            }
+        }
+    }
+
+    if hits.is_empty() {
+        return Ok(());
+    }
+
+    if allow_contract_with_references {
+        println!(
+            "{}",
+            format!(
+                "⚠️  Contract reference guard bypassed for '{}' with {} hit(s) due to --allow-contract-with-references",
+                migration_name,
+                hits.len()
+            )
+            .yellow()
+        );
+        return Ok(());
+    }
+
+    let sample = hits.into_iter().take(8).collect::<Vec<_>>().join("\n  - ");
+    bail!(
+        "Contract migration '{}' blocked: detected live references to dropped fields/tables.\n  - {}",
+        migration_name,
+        sample
+    );
+}
+
+fn dropped_table_matches(drop_table_set: &std::collections::HashSet<String>, table: &str) -> bool {
+    drop_table_set.contains(table)
+        || table
+            .rsplit_once('.')
+            .is_some_and(|(_, bare)| drop_table_set.contains(bare))
+}
+
+fn dropped_column_matches(
+    drop_col_set: &std::collections::HashSet<(String, String)>,
+    table: &str,
+    column: &str,
+) -> bool {
+    drop_col_set.contains(&(table.to_string(), column.to_string()))
+        || table
+            .rsplit_once('.')
+            .is_some_and(|(_, bare)| drop_col_set.contains(&(bare.to_string(), column.to_string())))
+}
+
+fn dropped_table_has_any_column(
+    drop_col_set: &std::collections::HashSet<(String, String)>,
+    table: &str,
+) -> bool {
+    drop_col_set.iter().any(|(dropped_table, _)| {
+        dropped_table == table
+            || table
+                .rsplit_once('.')
+                .is_some_and(|(_, bare)| dropped_table == bare)
+    })
+}
