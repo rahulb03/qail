@@ -1458,3 +1458,136 @@ mod tests {
                 let Some(body) = block.split("```").next() else {
                     continue;
                 };
+                let body = body.trim();
+                // Only schema blocks go through the schema parser; query blocks
+                // are covered by the parser's own test suite.
+                if !body.contains("table ") {
+                    continue;
+                }
+                assert!(
+                    parse_qail(body).is_ok(),
+                    "{name} block {} does not parse: {:?}\n{body}",
+                    index + 1,
+                    parse_qail(body).err()
+                );
+                // The paren dialect is `table NAME (`. Index declarations
+                // legitimately use parens (`index x on t (col)`), so the check
+                // is anchored to table declarations specifically.
+                let paren_table = body
+                    .lines()
+                    .map(str::trim)
+                    .any(|line| line.starts_with("table ") && line.ends_with('('));
+                assert!(
+                    !paren_table,
+                    "{name} block {} uses the legacy paren dialect",
+                    index + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn schema_guide_example_actually_parses() {
+        // The guide is what agents copy. If its example stops parsing, the
+        // server is teaching invalid schemas — fail the build instead.
+        let block = SCHEMA_GUIDE
+            .split("```qail")
+            .nth(1)
+            .and_then(|rest| rest.split("```").next())
+            .expect("SCHEMA_GUIDE must contain a ```qail example");
+
+        let schema = parse_qail(block)
+            .unwrap_or_else(|err| panic!("SCHEMA_GUIDE example does not parse: {err}"));
+        assert!(schema.tables.contains_key("users"));
+        assert!(schema.tables.contains_key("posts"));
+    }
+
+    fn err_code(response: &Value) -> i64 {
+        response["error"]["code"].as_i64().unwrap_or(0)
+    }
+
+    #[test]
+    fn rejects_wrong_jsonrpc_version() {
+        let response =
+            handle_message(json!({"jsonrpc": "1.0", "id": 1, "method": "ping"})).expect("responds");
+        assert_eq!(err_code(&response), -32600, "{response}");
+    }
+
+    #[test]
+    fn rejects_missing_jsonrpc_version() {
+        let response = handle_message(json!({"id": 1, "method": "ping"})).expect("responds");
+        assert_eq!(err_code(&response), -32600, "{response}");
+    }
+
+    #[test]
+    fn rejects_non_scalar_id() {
+        for id in [json!({"a": 1}), json!([1]), json!(true)] {
+            let response = handle_message(json!({"jsonrpc": "2.0", "id": id, "method": "ping"}))
+                .expect("responds");
+            assert_eq!(err_code(&response), -32600, "id {id} should be rejected");
+        }
+    }
+
+    #[test]
+    fn rejects_incomplete_initialize() {
+        // No params at all.
+        let bare = handle_message(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+            .expect("responds");
+        assert_eq!(err_code(&bare), -32602, "{bare}");
+
+        // Missing clientInfo.
+        let partial = handle_message(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "initialize",
+            "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}
+        }))
+        .expect("responds");
+        assert_eq!(err_code(&partial), -32602, "{partial}");
+    }
+
+    #[test]
+    fn rejects_unknown_and_mistyped_tool_arguments() {
+        // Unknown field, against additionalProperties: false.
+        let unknown = handle_message(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "qail_parse_query", "arguments": {"query": "get users", "bogus": true}}
+        }))
+        .expect("responds");
+        assert_eq!(err_code(&unknown), -32602, "{unknown}");
+
+        // Right name, wrong type: the schema says boolean.
+        let mistyped = handle_message(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "qail_parse_query", "arguments": {"query": "get users", "parameterized": "false"}}
+        }))
+        .expect("responds");
+        assert_eq!(err_code(&mistyped), -32602, "{mistyped}");
+
+        // Value outside the declared enum.
+        let bad_enum = handle_message(json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "qail_parse_query", "arguments": {"query": "get users", "dialect": "oracle"}}
+        }))
+        .expect("responds");
+        assert_eq!(err_code(&bad_enum), -32602, "{bad_enum}");
+
+        // A well-formed call must still succeed.
+        let good = handle_message(json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "qail_parse_query", "arguments": {"query": "get users", "dialect": "postgres", "parameterized": false}}
+        }))
+        .expect("responds");
+        assert_eq!(good["result"]["isError"], false, "{good}");
+    }
+
+    #[test]
+    fn handle_rpc_returns_none_for_notifications() {
+        // Notifications carry no id and have no response. Over HTTP this is 202.
+        assert!(handle_rpc(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+    }
+
+    #[test]
+    fn handle_rpc_reports_parse_errors() {
+        let response = handle_rpc("{not json").expect("parse error must respond");
+        assert!(response.contains("-32700"), "got: {response}");
+    }
+}
