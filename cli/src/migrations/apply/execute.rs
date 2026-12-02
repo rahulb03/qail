@@ -3433,3 +3433,346 @@ mod tests {
             },
         ];
 
+        let expected = collect_policy_final_expectations(&cmds);
+        assert_eq!(
+            expected.get(&(
+                "tenant_contracts".to_string(),
+                "tenant_contracts_policy".to_string()
+            )),
+            Some(&true)
+        );
+    }
+
+    #[test]
+    fn policy_expectations_handle_create_then_drop() {
+        let cmds = vec![
+            Qail {
+                action: Action::CreatePolicy,
+                policy_def: Some(Box::new(
+                    qail_core::migrate::policy::RlsPolicy::create(
+                        "tenant_isolation",
+                        "reseller_pricing_overrides",
+                    )
+                    .for_all(),
+                )),
+                ..Default::default()
+            },
+            Qail {
+                action: Action::DropPolicy,
+                table: "reseller_pricing_overrides".to_string(),
+                payload: Some("tenant_isolation".to_string()),
+                ..Default::default()
+            },
+        ];
+
+        let expected = collect_policy_final_expectations(&cmds);
+        assert_eq!(
+            expected.get(&(
+                "reseller_pricing_overrides".to_string(),
+                "tenant_isolation".to_string()
+            )),
+            Some(&false)
+        );
+    }
+
+    #[test]
+    fn constraint_expectations_follow_last_command_intent() {
+        let cmds = vec![
+            Qail {
+                action: Action::AlterDropConstraint,
+                table: "odyssey_legs".to_string(),
+                channel: Some("odyssey_legs_arrival_day_offset_check".to_string()),
+                ..Default::default()
+            },
+            Qail {
+                action: Action::AlterAddConstraint,
+                table: "odyssey_legs".to_string(),
+                channel: Some("odyssey_legs_arrival_day_offset_check".to_string()),
+                payload: Some(
+                    "arrival_day_offset >= 0 AND arrival_day_offset <= 7 AND arrival_day_offset >= departure_day_offset"
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+        ];
+
+        let expected = collect_constraint_final_expectations(&cmds);
+        assert_eq!(
+            expected.get(&(
+                "odyssey_legs".to_string(),
+                "odyssey_legs_arrival_day_offset_check".to_string()
+            )),
+            Some(&true)
+        );
+    }
+
+    #[test]
+    fn constraint_expectations_handle_create_then_drop() {
+        let cmds = vec![
+            Qail {
+                action: Action::AlterAddConstraint,
+                table: "odyssey_legs".to_string(),
+                channel: Some("odyssey_legs_check".to_string()),
+                payload: Some("arrival_day_offset >= departure_day_offset".to_string()),
+                ..Default::default()
+            },
+            Qail {
+                action: Action::AlterDropConstraint,
+                table: "odyssey_legs".to_string(),
+                channel: Some("odyssey_legs_check".to_string()),
+                ..Default::default()
+            },
+        ];
+
+        let expected = collect_constraint_final_expectations(&cmds);
+        assert_eq!(
+            expected.get(&("odyssey_legs".to_string(), "odyssey_legs_check".to_string())),
+            Some(&false)
+        );
+    }
+
+    async fn version_exists(pg: &mut qail_pg::PgDriver, version: &str) -> bool {
+        let cmd = Qail::get("_qail_migrations")
+            .column("version")
+            .where_eq("version", version)
+            .limit(1);
+        match pg.query_ast(&cmd).await {
+            Ok(result) => !result.rows.is_empty(),
+            Err(_) => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_failpoint_before_receipt_rolls_back_commands_in_real_db() {
+        let Some(url) = std::env::var("QAIL_TEST_DB_URL").ok() else {
+            eprintln!("Skipping apply failpoint DB test (set QAIL_TEST_DB_URL)");
+            return;
+        };
+
+        let mut pg = qail_pg::PgDriver::connect_url(&url)
+            .await
+            .expect("connect QAIL_TEST_DB_URL");
+        crate::migrations::ensure_migration_table(&mut pg)
+            .await
+            .expect("bootstrap _qail_migrations");
+
+        let suffix = format!(
+            "{}_{}",
+            std::process::id(),
+            crate::time::timestamp_version()
+        );
+        let marker_version = format!("fp_marker_{}", suffix);
+        let migration_name = format!("fp_receipt_{}.up.qail", suffix);
+
+        let cleanup_marker =
+            Qail::del("_qail_migrations").where_eq("version", marker_version.as_str());
+        let cleanup_receipt =
+            Qail::del("_qail_migrations").where_eq("version", migration_name.as_str());
+        let _ = pg.execute(&cleanup_marker).await;
+        let _ = pg.execute(&cleanup_receipt).await;
+
+        let marker_cmd = Qail::add("_qail_migrations")
+            .set_value("version", marker_version.as_str())
+            .set_value("name", "fp_marker")
+            .set_value("checksum", "fp_marker_checksum")
+            .set_value("sql_up", "-- fp marker");
+
+        let err = apply_commands_and_record_receipt_atomic(
+            &mut pg,
+            &[marker_cmd],
+            false,
+            ApplyReceiptContext {
+                migration_name: &migration_name,
+                started_ms: crate::migrations::now_epoch_ms(),
+                executed_sql_for_receipt: "-- fp marker".to_string(),
+                checksum: crate::time::md5_hex("-- fp marker"),
+                risk_summary: "source=apply.failpoint.test".to_string(),
+                affected_rows_est: None,
+                failpoint_override: Some("apply.before_receipt"),
+            },
+        )
+        .await
+        .expect_err("failpoint should abort apply transaction");
+
+        assert!(
+            err.to_string()
+                .contains("Injected failpoint triggered: apply.before_receipt"),
+            "unexpected failpoint error: {err}"
+        );
+        assert!(
+            !version_exists(&mut pg, marker_version.as_str()).await,
+            "marker command row should have been rolled back"
+        );
+        assert!(
+            !version_exists(&mut pg, migration_name.as_str()).await,
+            "migration receipt should not be written when failpoint triggers"
+        );
+    }
+
+    #[tokio::test]
+    async fn adopt_existing_rejects_partial_existing_table_in_real_db() {
+        let Some(url) = std::env::var("QAIL_TEST_DB_URL").ok() else {
+            eprintln!("Skipping adopt-existing shape DB test (set QAIL_TEST_DB_URL)");
+            return;
+        };
+
+        let mut pg = qail_pg::PgDriver::connect_url(&url)
+            .await
+            .expect("connect QAIL_TEST_DB_URL");
+        crate::migrations::ensure_migration_table(&mut pg)
+            .await
+            .expect("bootstrap _qail_migrations");
+
+        let suffix = format!(
+            "{}_{}",
+            std::process::id(),
+            crate::time::timestamp_version()
+        );
+        let table = format!("adopt_existing_shape_{}", suffix);
+        let migration_name = format!("adopt_existing_shape_{}.up.qail", suffix);
+
+        let existing_cmd = Qail {
+            action: Action::Make,
+            table: table.clone(),
+            columns: vec![Expr::Def {
+                name: "id".to_string(),
+                data_type: "uuid".to_string(),
+                constraints: vec![Constraint::PrimaryKey],
+            }],
+            ..Default::default()
+        };
+        pg.execute(&existing_cmd)
+            .await
+            .expect("create partial existing table");
+
+        let planned_cmd = Qail {
+            action: Action::Make,
+            table: table.clone(),
+            columns: vec![
+                Expr::Def {
+                    name: "id".to_string(),
+                    data_type: "uuid".to_string(),
+                    constraints: vec![Constraint::PrimaryKey],
+                },
+                Expr::Def {
+                    name: "email".to_string(),
+                    data_type: "text".to_string(),
+                    constraints: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let err = apply_commands_and_record_receipt_atomic(
+            &mut pg,
+            &[planned_cmd],
+            true,
+            ApplyReceiptContext {
+                migration_name: &migration_name,
+                started_ms: crate::migrations::now_epoch_ms(),
+                executed_sql_for_receipt: "-- adopt existing shape".to_string(),
+                checksum: crate::time::md5_hex("-- adopt existing shape"),
+                risk_summary: "source=apply.adopt_existing.shape.test".to_string(),
+                affected_rows_est: None,
+                failpoint_override: None,
+            },
+        )
+        .await
+        .expect_err("partial existing table must not be adopted");
+
+        assert!(
+            err.to_string().contains("expected column")
+                && err.to_string().contains("email")
+                && err.to_string().contains("adopted table"),
+            "unexpected adopt-existing error: {err}"
+        );
+        assert!(
+            !version_exists(&mut pg, migration_name.as_str()).await,
+            "failed adoption must not write a migration receipt"
+        );
+
+        let _ = pg
+            .execute(&Qail {
+                action: Action::Drop,
+                table,
+                ..Default::default()
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn adopt_existing_rejects_column_type_modifier_drift_in_real_db() {
+        let Some(url) = std::env::var("QAIL_TEST_DB_URL").ok() else {
+            eprintln!("Skipping adopt-existing type modifier DB test (set QAIL_TEST_DB_URL)");
+            return;
+        };
+
+        let mut pg = qail_pg::PgDriver::connect_url(&url)
+            .await
+            .expect("connect QAIL_TEST_DB_URL");
+        crate::migrations::ensure_migration_table(&mut pg)
+            .await
+            .expect("bootstrap _qail_migrations");
+
+        let suffix = format!(
+            "{}_{}",
+            std::process::id(),
+            crate::time::timestamp_version()
+        );
+        let table = format!("adopt_existing_type_{}", suffix);
+        let migration_name = format!("adopt_existing_type_{}.up.qail", suffix);
+
+        let existing_cmd = Qail {
+            action: Action::Make,
+            table: table.clone(),
+            columns: vec![
+                Expr::Def {
+                    name: "id".to_string(),
+                    data_type: "uuid".to_string(),
+                    constraints: vec![Constraint::PrimaryKey],
+                },
+                Expr::Def {
+                    name: "email".to_string(),
+                    data_type: "varchar(32)".to_string(),
+                    constraints: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+        pg.execute(&existing_cmd)
+            .await
+            .expect("create type-drift existing table");
+
+        let planned_cmd = Qail {
+            action: Action::Make,
+            table: table.clone(),
+            columns: vec![
+                Expr::Def {
+                    name: "id".to_string(),
+                    data_type: "uuid".to_string(),
+                    constraints: vec![Constraint::PrimaryKey],
+                },
+                Expr::Def {
+                    name: "email".to_string(),
+                    data_type: "varchar(255)".to_string(),
+                    constraints: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let err = apply_commands_and_record_receipt_atomic(
+            &mut pg,
+            &[planned_cmd],
+            true,
+            ApplyReceiptContext {
+                migration_name: &migration_name,
+                started_ms: crate::migrations::now_epoch_ms(),
+                executed_sql_for_receipt: "-- adopt existing type modifier".to_string(),
+                checksum: crate::time::md5_hex("-- adopt existing type modifier"),
+                risk_summary: "source=apply.adopt_existing.type_modifier.test".to_string(),
+                affected_rows_est: None,
+                failpoint_override: None,
+            },
+        )
+        .await

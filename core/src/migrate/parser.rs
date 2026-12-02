@@ -4268,3 +4268,613 @@ fn extract_dollar_body<'a, I: Iterator<Item = &'a str>>(
 ) -> Result<String, String> {
     // Strip leading $$
     let after_open = first_part
+        .strip_prefix("$$")
+        .ok_or("expected $$ to start expression")?
+        .trim_start();
+
+    if let Some(pos) = after_open.find("$$") {
+        // Single-line: $$ body $$
+        Ok(after_open[..pos].trim().to_string())
+    } else {
+        // Multi-line: collect until closing $$
+        let mut body = after_open.to_string();
+        for line in lines.by_ref() {
+            if let Some(pos) = line.find("$$") {
+                let before = &line[..pos];
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(before);
+                break;
+            }
+            body.push('\n');
+            body.push_str(line);
+        }
+        Ok(body.trim().to_string())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::super::schema::GrantAction;
+    use super::*;
+
+    #[test]
+    fn test_parse_simple_table() {
+        let input = r#"
+table users {
+  id serial primary_key
+  name text not_null
+  email text nullable unique
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        assert!(schema.tables.contains_key("users"));
+        let table = &schema.tables["users"];
+        assert_eq!(table.columns.len(), 3);
+        assert!(table.columns[0].primary_key);
+        assert!(!table.columns[1].nullable);
+        assert!(table.columns[2].unique);
+    }
+
+    #[test]
+    fn test_parse_table_rejects_malformed_braces() {
+        let cases = [
+            ("table users\n  id serial primary_key\n}", "opening"),
+            (
+                "table users {\n  id serial primary_key",
+                "Unclosed table definition 'users'",
+            ),
+            (
+                "table users { id serial primary_key }",
+                "trailing content after table opening brace",
+            ),
+            (
+                "table users {\n  id serial primary_key\n} trailing",
+                "trailing content after table closing brace",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let err = parse_qail(input).expect_err("malformed table braces should fail");
+            assert!(err.contains(expected), "expected '{expected}' in '{err}'");
+        }
+    }
+
+    #[test]
+    fn test_parse_table_rejects_duplicate_columns() {
+        let input = r#"
+table users {
+  id serial primary_key
+  id uuid
+}
+"#;
+        let err = parse_qail(input).expect_err("duplicate columns should fail");
+        assert!(err.contains("duplicate column 'id' in table 'users'"));
+    }
+
+    #[test]
+    fn test_parse_table_skips_sql_style_comments_inside_block() {
+        let input = r#"
+table users {
+  -- external auth identifier
+  id UUID primary_key
+  # display field
+  name TEXT
+}
+"#;
+        let schema = parse_qail(input).expect("comments inside table blocks should parse");
+        let table = &schema.tables["users"];
+        assert_eq!(table.columns.len(), 2);
+        assert!(table.columns.iter().any(|col| col.name == "id"));
+        assert!(table.columns.iter().any(|col| col.name == "name"));
+    }
+
+    #[test]
+    fn test_parse_schema_blocks_skip_full_line_comments() {
+        let input = r#"
+enum order_status {
+  -- active order lifecycle states
+  pending,
+  # terminal success state
+  paid
+}
+
+sequence order_seq {
+  -- production starts above legacy rows
+  start 100
+  # allocate in small chunks
+  increment 5
+}
+
+bucket avatars {
+  -- storage backend
+  provider s3
+  # primary deployment region
+  region "ap-southeast-1"
+}
+
+table docs {
+  id UUID primary_key
+}
+
+policy docs_all on docs for all
+  -- tenant filter is deliberately delegated to SQL
+  using $$ true $$
+"#;
+
+        let schema = parse_qail(input).expect("comments inside schema blocks should parse");
+        assert_eq!(
+            schema.enums[0].values,
+            vec!["pending".to_string(), "paid".to_string()]
+        );
+        assert_eq!(schema.sequences[0].start, Some(100));
+        assert_eq!(schema.sequences[0].increment, Some(5));
+        assert_eq!(schema.resources[0].provider.as_deref(), Some("s3"));
+        assert_eq!(
+            schema.resources[0]
+                .properties
+                .get("region")
+                .map(String::as_str),
+            Some("ap-southeast-1")
+        );
+        assert_eq!(schema.policies.len(), 1);
+        assert!(schema.policies[0].using.is_some());
+    }
+
+    #[test]
+    fn test_parse_qail_rejects_duplicate_tables() {
+        let input = r#"
+table users {
+  id serial primary_key
+}
+
+table users {
+  email text
+}
+"#;
+        let err = parse_qail(input).expect_err("duplicate tables should fail");
+        assert!(err.contains("duplicate table declaration 'users'"));
+    }
+
+    #[test]
+    fn test_parse_index() {
+        let input = "unique index idx_users_email on users (email)";
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.indexes.len(), 1);
+        assert!(schema.indexes[0].unique);
+        assert_eq!(schema.indexes[0].name, "idx_users_email");
+    }
+
+    #[test]
+    fn test_parse_index_rejects_missing_shape_parts() {
+        for (input, expected) in [
+            ("index  on users (email)", "index name is required"),
+            (
+                "index idx_users_email on  (email)",
+                "index table is required",
+            ),
+            (
+                "index idx_users_email on users ()",
+                "index columns are required",
+            ),
+            (
+                "index idx_users_email on users (email,)",
+                "empty index column or expression",
+            ),
+            (
+                "index idx_users_email on users (,email)",
+                "empty index column or expression",
+            ),
+            (
+                "index idx_users_email on users (email,,name)",
+                "empty index column or expression",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("invalid index should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_index_rejects_invalid_identifiers() {
+        for (input, expected) in [
+            (
+                "index bad-name on users (email)",
+                "invalid index name 'bad-name'",
+            ),
+            (
+                "index idx_users_email on bad-table (email)",
+                "invalid index table 'bad-table'",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("invalid index identifier should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+
+        parse_qail("index reporting.idx_users_email on app.users (email)")
+            .expect("schema-qualified index refs should parse");
+    }
+
+    #[test]
+    fn test_parse_index_rejects_trailing_content() {
+        let input = "index idx_users_email on users (email) garbage";
+        let err = parse_qail(input).expect_err("trailing index content should fail");
+        assert!(err.contains("trailing content after index definition"));
+    }
+
+    #[test]
+    fn test_parse_vector_index_methods() {
+        let input = r#"
+index idx_docs_embedding_hnsw on documents using hnsw (embedding vector_l2_ops)
+index idx_docs_embedding_ivfflat on documents using ivfflat (embedding vector_cosine_ops)
+"#;
+        let schema = parse_qail(input).unwrap();
+
+        assert_eq!(schema.indexes.len(), 2);
+        assert_eq!(schema.indexes[0].method, IndexMethod::Hnsw);
+        assert_eq!(
+            schema.indexes[0].columns,
+            vec!["embedding vector_l2_ops".to_string()]
+        );
+        assert_eq!(schema.indexes[1].method, IndexMethod::IvfFlat);
+        assert_eq!(
+            schema.indexes[1].columns,
+            vec!["embedding vector_cosine_ops".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_parse_covering_concurrent_partial_index() {
+        let input = "unique index concurrently idx_users_email_cover on users using btree (email) include (name, created_at) where deleted_at IS NULL";
+        let schema = parse_qail(input).unwrap();
+
+        assert_eq!(schema.indexes.len(), 1);
+        let idx = &schema.indexes[0];
+        assert!(idx.unique);
+        assert!(idx.concurrently);
+        assert_eq!(idx.method, IndexMethod::BTree);
+        assert_eq!(idx.columns, vec!["email".to_string()]);
+        assert_eq!(
+            idx.include,
+            vec!["name".to_string(), "created_at".to_string()]
+        );
+        assert!(matches!(
+            idx.where_clause.as_ref(),
+            Some(CheckExpr::Sql(sql)) if sql == "deleted_at IS NULL"
+        ));
+    }
+
+    #[test]
+    fn test_parse_index_rejects_unknown_method() {
+        let input = "index idx_users_email on users using btre (email)";
+        let err = parse_qail(input).expect_err("unknown index method should fail");
+        assert!(err.contains("unknown index method: btre"));
+    }
+
+    #[test]
+    fn test_parse_index_rejects_duplicate_names() {
+        let input = r#"
+index idx_users_email on users (email)
+unique index idx_users_email on users (tenant_id, email)
+"#;
+        let err = parse_qail(input).expect_err("duplicate indexes should fail");
+        assert!(err.contains("duplicate index declaration 'idx_users_email'"));
+    }
+
+    #[test]
+    fn test_parse_rename() {
+        let input = "rename users.username -> users.name";
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.migrations.len(), 1);
+        assert!(matches!(
+            &schema.migrations[0],
+            MigrationHint::Rename { from, to } if from == "users.username" && to == "users.name"
+        ));
+    }
+
+    #[test]
+    fn test_parse_rename_rejects_empty_paths() {
+        for input in ["rename users.username -> ", "rename  -> users.name"] {
+            let err = parse_qail(input).expect_err("empty rename paths should fail");
+            assert!(err.contains("rename requires non-empty source and target"));
+        }
+    }
+
+    #[test]
+    fn test_parse_transform_rejects_empty_parts() {
+        for input in ["transform age * 12 -> ", "transform  -> age_months"] {
+            let err = parse_qail(input).expect_err("empty transform parts should fail");
+            assert!(err.contains("transform requires non-empty expression and target"));
+        }
+    }
+
+    #[test]
+    fn test_parse_drop_rejects_empty_target() {
+        let err = parse_qail("drop  confirm").expect_err("empty drop target should fail");
+        assert!(err.contains("drop requires a target"));
+    }
+
+    #[test]
+    fn test_parse_full_schema() {
+        let input = r#"
+# User table
+table users {
+  id serial primary_key
+  name text not_null
+  email text unique
+  created_at timestamptz default now()
+}
+
+unique index idx_users_email on users (email)
+
+rename users.username -> users.name
+"#;
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.tables.len(), 1);
+        assert_eq!(schema.indexes.len(), 1);
+        assert_eq!(schema.migrations.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_extension() {
+        let input = r#"extension "uuid-ossp""#;
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.extensions.len(), 1);
+        assert_eq!(schema.extensions[0].name, "uuid-ossp");
+    }
+
+    #[test]
+    fn test_parse_extension_with_options() {
+        let input = r#"extension "uuid-ossp" schema public version "1.1""#;
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.extensions[0].name, "uuid-ossp");
+        assert_eq!(schema.extensions[0].schema.as_deref(), Some("public"));
+        assert_eq!(schema.extensions[0].version.as_deref(), Some("1.1"));
+    }
+
+    #[test]
+    fn test_parse_extension_round_trips_quoted_tokens() {
+        let input = r#"extension "uuid""ossp" schema "tenant schema" version "1.""1""#;
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.extensions[0].name, r#"uuid"ossp"#);
+        assert_eq!(
+            schema.extensions[0].schema.as_deref(),
+            Some("tenant schema")
+        );
+        assert_eq!(schema.extensions[0].version.as_deref(), Some(r#"1."1"#));
+
+        let rendered = super::super::schema::to_qail_string(&schema);
+        assert!(
+            rendered.contains(r#"extension "uuid""ossp" schema "tenant schema" version "1.""1""#)
+        );
+
+        let reparsed = parse_qail(&rendered).unwrap();
+        assert_eq!(reparsed.extensions, schema.extensions);
+    }
+
+    #[test]
+    fn test_parse_extension_unquoted() {
+        let input = "extension pgcrypto";
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.extensions[0].name, "pgcrypto");
+    }
+
+    #[test]
+    fn test_parse_extension_rejects_unterminated_quote() {
+        let input = r#"extension "uuid-ossp"#;
+        let err = parse_qail(input).expect_err("unterminated extension quote should fail");
+        assert!(err.contains("unterminated quoted extension token"));
+    }
+
+    #[test]
+    fn test_parse_extension_rejects_duplicate_options() {
+        for (input, expected) in [
+            (
+                "extension pgcrypto schema public schema auth",
+                "duplicate extension option: schema",
+            ),
+            (
+                r#"extension "uuid-ossp" version "1.0" version "1.1""#,
+                "duplicate extension option: version",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("duplicate extension option should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_comment_on_table() {
+        let input = r#"comment on users "User accounts table""#;
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.comments.len(), 1);
+        assert_eq!(schema.comments[0].text, "User accounts table");
+    }
+
+    #[test]
+    fn test_parse_comment_on_column() {
+        let input = r#"comment on users.email "Primary contact email""#;
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.comments.len(), 1);
+        assert_eq!(schema.comments[0].text, "Primary contact email");
+    }
+
+    #[test]
+    fn test_parse_comment_rejects_missing_target() {
+        let input = r#"comment on "orphaned comment""#;
+        let err = parse_qail(input).expect_err("missing comment target should fail");
+        assert!(err.contains("comment target is required"));
+    }
+
+    #[test]
+    fn test_parse_comment_rejects_empty_column_target_segments() {
+        for input in [
+            r#"comment on users. "missing column""#,
+            r#"comment on .email "missing table""#,
+        ] {
+            let err = parse_qail(input).expect_err("empty comment target segment should fail");
+            assert!(err.contains("invalid comment target"));
+        }
+    }
+
+    #[test]
+    fn test_parse_comment_rejects_invalid_targets() {
+        for input in [
+            r#"comment on bad-table "bad table""#,
+            r#"comment on users.bad-column "bad column""#,
+        ] {
+            let err = parse_qail(input).expect_err("invalid comment target should fail");
+            assert!(err.contains("invalid comment target"), "{err}");
+        }
+
+        parse_qail(r#"comment on app.users.email "email""#)
+            .expect("schema-qualified comment target should parse");
+    }
+
+    #[test]
+    fn test_parse_comment_round_trips_doubled_quotes() {
+        let input = r#"comment on users "He said ""hello""""#;
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.comments[0].text, r#"He said "hello""#);
+
+        let rendered = super::super::schema::to_qail_string(&schema);
+        assert!(rendered.contains(r#"comment on users "He said ""hello""""#));
+
+        let reparsed = parse_qail(&rendered).unwrap();
+        assert_eq!(reparsed.comments[0].text, schema.comments[0].text);
+    }
+
+    #[test]
+    fn test_parse_comment_accepts_pulled_inner_quotes() {
+        let input =
+            r##"comment on pickup_zones.ribbon_color "Hex color (e.g., "#f97316" for orange)""##;
+        let schema = parse_qail(input).expect("pulled comments with inner quotes should parse");
+        assert_eq!(
+            schema.comments[0].text,
+            r##"Hex color (e.g., "#f97316" for orange)"##
+        );
+    }
+
+    #[test]
+    fn test_parse_sequence_simple() {
+        let input = "sequence order_number_seq";
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.sequences.len(), 1);
+        assert_eq!(schema.sequences[0].name, "order_number_seq");
+    }
+
+    #[test]
+    fn test_parse_sequence_with_options() {
+        let input = "sequence order_seq { start 1000 increment 1 cache 10 cycle }";
+        let schema = parse_qail(input).unwrap();
+        let seq = &schema.sequences[0];
+        assert_eq!(seq.name, "order_seq");
+        assert_eq!(seq.start, Some(1000));
+        assert_eq!(seq.increment, Some(1));
+        assert_eq!(seq.cache, Some(10));
+        assert!(seq.cycle);
+    }
+
+    #[test]
+    fn test_parse_rejects_unclosed_sequence_block() {
+        let input = r#"
+sequence order_seq {
+  start 1000
+  increment 1
+"#;
+
+        let err = parse_qail(input).expect_err("unclosed sequence block should be rejected");
+        assert!(err.contains("Unclosed sequence block"));
+    }
+
+    #[test]
+    fn test_parse_sequence_rejects_missing_name() {
+        let input = "sequence { start 1 }";
+        let err = parse_qail(input).expect_err("missing sequence name should fail");
+        assert!(err.contains("sequence name is missing before '{'"));
+    }
+
+    #[test]
+    fn test_parse_sequence_rejects_invalid_name() {
+        for (input, expected) in [
+            ("sequence bad-name", "invalid sequence name 'bad-name'"),
+            (
+                "sequence bad name { start 1 }",
+                "invalid sequence name 'bad name'",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("invalid sequence name should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+
+        parse_qail("sequence billing.order_ids { start 1 }")
+            .expect("schema-qualified sequence names should parse");
+    }
+
+    #[test]
+    fn test_parse_sequence_rejects_duplicate_names() {
+        let input = r#"
+sequence order_ids
+sequence order_ids { start 100 }
+"#;
+        let err = parse_qail(input).expect_err("duplicate sequences should fail");
+        assert!(err.contains("duplicate sequence declaration 'order_ids'"));
+    }
+
+    #[test]
+    fn test_parse_sequence_rejects_trailing_content_after_block() {
+        let input = "sequence order_seq { start 1 } }";
+        let err = parse_qail(input).expect_err("extra sequence content should fail");
+        assert!(err.contains("trailing content after sequence block"));
+    }
+
+    #[test]
+    fn test_parse_sequence_rejects_duplicate_options() {
+        for (input, expected) in [
+            (
+                "sequence order_seq { start 1 start 2 }",
+                "duplicate sequence option: start",
+            ),
+            (
+                "sequence order_seq { cycle cycle }",
+                "duplicate sequence option: cycle",
+            ),
+            (
+                "sequence order_seq { owned_by users.id owned_by orders.id }",
+                "duplicate sequence option: owned_by",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("duplicate sequence option should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_sequence_rejects_invalid_option_values() {
+        for (input, expected) in [
+            (
+                "sequence order_seq { owned_by bad-table.id }",
+                "invalid sequence owned_by reference 'bad-table.id'",
+            ),
+            (
+                "sequence order_seq { owned_by users }",
+                "invalid sequence owned_by reference 'users'",
+            ),
+            (
+                "sequence order_seq { as big-int }",
+                "invalid sequence data type 'big-int'",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("invalid sequence option value should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+
+        parse_qail("sequence billing.order_ids { owned_by app.orders.id as bigint }")
+            .expect("schema-qualified owned_by refs should parse");
+    }
+
+    #[test]
+    fn test_parse_full_schema_with_extensions() {
+        let input = r#"
+extension "uuid-ossp"
+extension pgcrypto

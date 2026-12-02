@@ -1946,3 +1946,181 @@ fn parse_index_line(line: &str) -> Result<String> {
     // index idx_qail_queue_poll on _qail_queue (status, id)
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() < 5 {
+        anyhow::bail!("Invalid index syntax: {}", line);
+    }
+
+    let idx_name = parts[1];
+    let table_name = parts[3];
+
+    // Extract columns between ( and )
+    if let (Some(start), Some(end)) = (line.find('('), line.find(')')) {
+        let columns = &line[start..=end];
+        return Ok(format!(
+            "CREATE INDEX IF NOT EXISTS {} ON {}{};",
+            idx_name, table_name, columns
+        ));
+    }
+
+    anyhow::bail!("Invalid index syntax: {}", line)
+}
+
+/// Extract a complete table block from content
+#[cfg(test)]
+fn extract_table_block(content: &str, start_line: &str) -> Result<String> {
+    let mut result = String::new();
+    let mut found = false;
+    let mut brace_depth = 0;
+
+    for line in content.lines() {
+        if line.trim() == start_line || (found && brace_depth > 0) {
+            found = true;
+            result.push_str(line);
+            result.push('\n');
+
+            brace_depth += line.matches('{').count();
+            brace_depth -= line.matches('}').count();
+
+            if brace_depth == 0 && found {
+                break;
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+/// Translate a QAIL function block to PL/pgSQL
+#[cfg(test)]
+fn translate_function(block: &str) -> Result<String> {
+    // function _qail_products_notify() returns trigger { ... }
+    let mut sql = String::new();
+
+    // Extract function name and return type
+    let first_line = block.lines().next().unwrap_or("");
+    let func_match = first_line
+        .trim()
+        .strip_prefix("function ")
+        .ok_or_else(|| anyhow::anyhow!("Invalid function definition"))?;
+
+    // Parse: name() returns type
+    if let Some(returns_idx) = func_match.find(" returns ") {
+        let name_part = &func_match[..returns_idx];
+        let returns_part = func_match[returns_idx + 9..].trim();
+        let return_type = returns_part.split_whitespace().next().unwrap_or("void");
+
+        sql.push_str(&format!(
+            "CREATE OR REPLACE FUNCTION {} RETURNS {} AS $$\n",
+            name_part.trim(),
+            return_type
+        ));
+        sql.push_str("BEGIN\n");
+
+        // Extract body (between { and })
+        if let (Some(body_start), Some(body_end)) = (block.find('{'), block.rfind('}')) {
+            let body = &block[body_start + 1..body_end];
+            sql.push_str(&translate_function_body(body));
+        }
+
+        sql.push_str("END;\n");
+        sql.push_str("$$ LANGUAGE plpgsql;");
+
+        return Ok(sql);
+    }
+
+    anyhow::bail!("Invalid function syntax: {}", first_line)
+}
+
+/// Translate QAIL function body to PL/pgSQL
+#[cfg(test)]
+fn translate_function_body(body: &str) -> String {
+    let mut sql = String::new();
+
+    for line in body.lines() {
+        let trimmed = line.trim();
+
+        // Skip comments
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+
+        // Translate if statements
+        if trimmed.starts_with("if ") {
+            let condition = trimmed.strip_prefix("if ").unwrap_or("");
+            let condition = condition.trim_end_matches('{').trim();
+            // Replace 'and' with 'AND' for SQL
+            let condition = condition.replace(" and ", " AND ");
+            sql.push_str(&format!("  IF {} THEN\n", condition));
+            continue;
+        }
+
+        // Handle closing brace
+        if trimmed == "}" {
+            sql.push_str("  END IF;\n");
+            continue;
+        }
+
+        // Regular statements - indent and add
+        if !trimmed.is_empty() {
+            sql.push_str(&format!("    {};\n", trimmed.trim_end_matches(';')));
+        }
+    }
+
+    // Add RETURN statement for trigger functions
+    sql.push_str("  RETURN COALESCE(NEW, OLD);\n");
+
+    sql
+}
+
+/// Translate a QAIL trigger definition to SQL
+#[cfg(test)]
+fn translate_trigger(block: &str) -> Result<String> {
+    // trigger qail_sync_products
+    //   after insert or update or delete on products
+    //   for each row execute _qail_products_notify()
+
+    let lines: Vec<&str> = block.lines().collect();
+    if lines.is_empty() {
+        anyhow::bail!("Empty trigger definition");
+    }
+
+    let first_line = lines[0].trim();
+    let trigger_name = first_line
+        .strip_prefix("trigger ")
+        .ok_or_else(|| anyhow::anyhow!("Invalid trigger definition"))?
+        .trim();
+
+    // Find timing and events line
+    let mut timing = "";
+    let mut table = "";
+    let mut function = "";
+
+    for line in &lines[1..] {
+        let trimmed = line.trim();
+
+        if trimmed.starts_with("after ") || trimmed.starts_with("before ") {
+            let parts: Vec<&str> = trimmed.split(" on ").collect();
+            if parts.len() >= 2 {
+                timing = parts[0];
+                table = parts[1].trim();
+            }
+        }
+
+        if trimmed.contains("execute ")
+            && let Some(func_start) = trimmed.find("execute ")
+        {
+            function = &trimmed[func_start + 8..];
+        }
+    }
+
+    // Build SQL with DROP IF EXISTS for idempotency
+    let mut sql = format!("DROP TRIGGER IF EXISTS {} ON {};\n", trigger_name, table);
+    sql.push_str(&format!(
+        "CREATE TRIGGER {}\n  {} ON {}\n  FOR EACH ROW EXECUTE FUNCTION {};",
+        trigger_name,
+        timing.to_uppercase(),
+        table,
+        function.trim()
+    ));
+
+    Ok(sql)
+}
