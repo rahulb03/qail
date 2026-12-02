@@ -920,3 +920,135 @@ fn validate_expr_limits(
         Expr::JsonAccess {
             column,
             path_segments,
+            alias,
+        } => {
+            ensure_str("expr.json_access.column", column)?;
+            ensure_len(
+                "expr.json_access.path_segments",
+                path_segments.len(),
+                MAX_AST_COLLECTION_LEN,
+            )?;
+            for (segment, _) in path_segments {
+                if let Some(key) = segment.as_key() {
+                    ensure_str("expr.json_access.segment", key)?;
+                }
+            }
+            if let Some(alias) = alias {
+                ensure_str("expr.json_access.alias", alias)?;
+            }
+        }
+        Expr::FunctionCall { name, args, alias } => {
+            ensure_str("expr.function_call.name", name)?;
+            ensure_len(
+                "expr.function_call.args",
+                args.len(),
+                MAX_AST_COLLECTION_LEN,
+            )?;
+            for arg in args {
+                validate_expr_limits(arg, depth + 1, state)?;
+            }
+            if let Some(alias) = alias {
+                ensure_str("expr.function_call.alias", alias)?;
+            }
+        }
+        Expr::SpecialFunction { name, args, alias } => {
+            ensure_str("expr.special_function.name", name)?;
+            ensure_len(
+                "expr.special_function.args",
+                args.len(),
+                MAX_AST_COLLECTION_LEN,
+            )?;
+            for (keyword, arg) in args {
+                if let Some(keyword) = keyword {
+                    ensure_str("expr.special_function.keyword", keyword)?;
+                }
+                validate_expr_limits(arg, depth + 1, state)?;
+            }
+            if let Some(alias) = alias {
+                ensure_str("expr.special_function.alias", alias)?;
+            }
+        }
+        Expr::Binary {
+            left, right, alias, ..
+        } => {
+            validate_expr_limits(left, depth + 1, state)?;
+            validate_expr_limits(right, depth + 1, state)?;
+            if let Some(alias) = alias {
+                ensure_str("expr.binary.alias", alias)?;
+            }
+        }
+        Expr::Literal(v) => validate_value_limits(v, depth + 1, state)?,
+        Expr::ArrayConstructor { elements, alias } | Expr::RowConstructor { elements, alias } => {
+            ensure_len("expr.elements", elements.len(), MAX_AST_COLLECTION_LEN)?;
+            for el in elements {
+                validate_expr_limits(el, depth + 1, state)?;
+            }
+            if let Some(alias) = alias {
+                ensure_str("expr.elements.alias", alias)?;
+            }
+        }
+        Expr::Subscript { expr, index, alias } => {
+            validate_expr_limits(expr, depth + 1, state)?;
+            validate_expr_limits(index, depth + 1, state)?;
+            if let Some(alias) = alias {
+                ensure_str("expr.subscript.alias", alias)?;
+            }
+        }
+        Expr::ArraySlice {
+            expr,
+            lower,
+            upper,
+            alias,
+        } => {
+            validate_expr_limits(expr, depth + 1, state)?;
+            for bound in [lower, upper].into_iter().flatten() {
+                validate_expr_limits(bound, depth + 1, state)?;
+            }
+            if let Some(alias) = alias {
+                ensure_str("expr.slice.alias", alias)?;
+            }
+        }
+        Expr::FunctionArg { name, value, .. } => {
+            if let Some(name) = name {
+                ensure_str("expr.function_arg.name", name)?;
+            }
+            validate_expr_limits(value, depth + 1, state)?;
+        }
+        Expr::Collate {
+            expr,
+            collation,
+            alias,
+        } => {
+            validate_expr_limits(expr, depth + 1, state)?;
+            ensure_str("expr.collate.collation", collation)?;
+            if let Some(alias) = alias {
+                ensure_str("expr.collate.alias", alias)?;
+            }
+        }
+        Expr::FieldAccess { expr, field, alias } => {
+            validate_expr_limits(expr, depth + 1, state)?;
+            ensure_str("expr.field_access.field", field)?;
+            if let Some(alias) = alias {
+                ensure_str("expr.field_access.alias", alias)?;
+            }
+        }
+        Expr::Subquery { query, alias } => {
+            validate_qail_limits(query, depth + 1, state)?;
+            if let Some(alias) = alias {
+                ensure_str("expr.subquery.alias", alias)?;
+            }
+        }
+        Expr::Exists { query, alias, .. } => {
+            validate_qail_limits(query, depth + 1, state)?;
+            if let Some(alias) = alias {
+                ensure_str("expr.exists.alias", alias)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_value_limits(
+    value: &crate::ast::Value,
+    depth: usize,

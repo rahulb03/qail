@@ -1379,3 +1379,129 @@ async fn main() -> Result<()> {
         Some(Commands::Schema { action }) => match action {
             SchemaAction::Doctor { schema, strict } => {
                 doctor_schema(schema, *strict)?;
+            }
+            SchemaAction::Split { input, out, force } => {
+                split_schema(input, out, *force)?;
+            }
+            SchemaAction::Merge { input, output } => {
+                merge_schema(input, output)?;
+            }
+        },
+        None => {
+            if let Some(query) = &cli.query {
+                transpile_query(query, &cli)?;
+            } else {
+                println!(
+                    "{}",
+                    "🪝 QAIL — The Horizontal Query Language".cyan().bold()
+                );
+                println!();
+                println!("Usage: qail <QUERY> [OPTIONS]");
+                println!();
+                println!("Try: qail --help");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn transpile_query(query: &str, cli: &Cli) -> Result<()> {
+    if cli.verbose {
+        println!("{} {}", "Input:".dimmed(), query.yellow());
+        println!();
+    }
+
+    let cmd = qail_core::parse(query).map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
+    let dialect: Dialect = cli.dialect.clone().into();
+
+    match cli.format {
+        OutputFormat::Sql => println!("{}", cmd.to_sql_with_dialect(dialect)),
+        OutputFormat::Json => {
+            let payload = serde_json::json!({
+                "wire": qail_core::wire::encode_cmd_text(&cmd),
+                "sql": cmd.to_sql_with_dialect(dialect),
+                "action": format!("{}", cmd.action),
+                "table": cmd.table,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        }
+        OutputFormat::Pretty => {
+            println!("{}", "Generated SQL:".green().bold());
+            println!("{}", cmd.to_sql_with_dialect(dialect).white());
+        }
+    }
+
+    Ok(())
+}
+
+fn format_input(input: &str) -> Result<()> {
+    let path = std::path::Path::new(input);
+    if path.exists() {
+        return format_schema_source(input);
+    }
+
+    let cmd = qail_core::parse(input).map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
+    let formatter = Formatter::new();
+    let formatted = formatter
+        .format(&cmd)
+        .map_err(|e| anyhow::anyhow!("Format error: {}", e))?;
+    println!("{}", formatted);
+    Ok(())
+}
+
+fn generate_migration(query: &str, name_override: Option<String>) -> Result<()> {
+    let cmd = qail_core::parse(query).map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
+
+    if !matches!(cmd.action, Action::Make | Action::Mod) {
+        anyhow::bail!(
+            "Only 'make' and 'mod' actions are supported for migrations. Got: {}",
+            cmd.action
+        );
+    }
+
+    let up_sql = cmd.to_sql();
+    let down_sql = qail::sql_gen::generate_down_sql(&cmd);
+
+    let name = name_override.unwrap_or_else(|| format!("{}_{}", cmd.action, cmd.table));
+    let timestamp = qail::time::timestamp_version();
+
+    println!("{}", "Generated Migration:".green().bold());
+    println!();
+    println!("-- Name: {}_{}", timestamp, name);
+    println!("-- UP:");
+    println!("{};", up_sql);
+    println!();
+    println!("-- DOWN:");
+    println!("{};", down_sql);
+
+    Ok(())
+}
+
+fn explain_query(query: &str) {
+    println!("{}", "🔍 Query Analysis".cyan().bold());
+    println!();
+    println!("  {} {}", "Query:".dimmed(), query.yellow());
+    println!();
+
+    match qail_core::parse(query) {
+        Ok(cmd) => {
+            println!(
+                "  {} {}",
+                "Action:".dimmed(),
+                format!("{}", cmd.action).green()
+            );
+            println!("  {} {}", "Table:".dimmed(), cmd.table.white());
+
+            if !cmd.columns.is_empty() {
+                println!("  {} {}", "Columns:".dimmed(), cmd.columns.len());
+            }
+
+            println!();
+            println!("  {} {}", "SQL:".cyan(), cmd.to_sql().white().bold());
+        }
+        Err(e) => {
+            eprintln!("{} {}", "Parse Error:".red().bold(), e);
+        }
+    }
+}
