@@ -3776,3 +3776,347 @@ mod tests {
             },
         )
         .await
+        .expect_err("narrower existing column type modifier must not be adopted");
+
+        assert!(
+            err.to_string().contains("expected column")
+                && err.to_string().contains("email")
+                && err.to_string().contains("varchar(255)")
+                && err.to_string().contains("character varying"),
+            "unexpected adopt-existing type modifier error: {err}"
+        );
+        assert!(
+            !version_exists(&mut pg, migration_name.as_str()).await,
+            "failed type-modifier adoption must not write a migration receipt"
+        );
+
+        let _ = pg
+            .execute(&Qail {
+                action: Action::Drop,
+                table,
+                ..Default::default()
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn apply_verifies_array_columns_in_real_db() {
+        let Some(url) = std::env::var("QAIL_TEST_DB_URL").ok() else {
+            eprintln!("Skipping array column verification DB test (set QAIL_TEST_DB_URL)");
+            return;
+        };
+
+        let mut pg = qail_pg::PgDriver::connect_url(&url)
+            .await
+            .expect("connect QAIL_TEST_DB_URL");
+        crate::migrations::ensure_migration_table(&mut pg)
+            .await
+            .expect("bootstrap _qail_migrations");
+
+        let suffix = format!(
+            "{}_{}",
+            std::process::id(),
+            crate::time::timestamp_version()
+        );
+        let table = format!("apply_array_type_{}", suffix);
+        let migration_name = format!("apply_array_type_{}.up.qail", suffix);
+        let make_cmd = |tags_type: &str| Qail {
+            action: Action::Make,
+            table: table.clone(),
+            columns: vec![
+                Expr::Def {
+                    name: "id".to_string(),
+                    data_type: "uuid".to_string(),
+                    constraints: vec![Constraint::PrimaryKey],
+                },
+                Expr::Def {
+                    name: "involved_tenant_ids".to_string(),
+                    data_type: "UUID[]".to_string(),
+                    constraints: vec![Constraint::Default("'{}'::uuid[]".to_string())],
+                },
+                Expr::Def {
+                    name: "tags".to_string(),
+                    data_type: tags_type.to_string(),
+                    constraints: vec![Constraint::Nullable],
+                },
+                Expr::Def {
+                    name: "counts".to_string(),
+                    data_type: "INT[]".to_string(),
+                    constraints: vec![Constraint::Nullable],
+                },
+            ],
+            ..Default::default()
+        };
+        let context = |name: &'static str| (name, crate::time::md5_hex(name));
+
+        let (sql, checksum) = context("-- apply array type");
+        apply_commands_and_record_receipt_atomic(
+            &mut pg,
+            &[make_cmd("TEXT[]")],
+            false,
+            ApplyReceiptContext {
+                migration_name: &migration_name,
+                started_ms: crate::migrations::now_epoch_ms(),
+                executed_sql_for_receipt: sql.to_string(),
+                checksum,
+                risk_summary: "source=apply.array_type.test".to_string(),
+                affected_rows_est: None,
+                failpoint_override: None,
+            },
+        )
+        .await
+        .expect("array columns must pass post-apply verification");
+        assert!(version_exists(&mut pg, migration_name.as_str()).await);
+
+        let drifted_name = format!("apply_array_type_drift_{}.up.qail", suffix);
+        let (sql, checksum) = context("-- adopt array type drift");
+        let err = apply_commands_and_record_receipt_atomic(
+            &mut pg,
+            &[make_cmd("UUID[]")],
+            true,
+            ApplyReceiptContext {
+                migration_name: &drifted_name,
+                started_ms: crate::migrations::now_epoch_ms(),
+                executed_sql_for_receipt: sql.to_string(),
+                checksum,
+                risk_summary: "source=apply.array_type.test".to_string(),
+                affected_rows_est: None,
+                failpoint_override: None,
+            },
+        )
+        .await
+        .expect_err("a text[] column must not be adopted as UUID[]");
+        assert!(
+            err.to_string().contains("tags")
+                && err.to_string().contains("UUID[]")
+                && err.to_string().contains("text[]"),
+            "unexpected array drift error: {err}"
+        );
+        assert!(!version_exists(&mut pg, drifted_name.as_str()).await);
+
+        let _ = pg
+            .execute(&Qail {
+                action: Action::Drop,
+                table,
+                ..Default::default()
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn verify_applied_effects_detects_missing_composite_fk_in_real_db() {
+        let Some(url) = std::env::var("QAIL_TEST_DB_URL").ok() else {
+            eprintln!("Skipping composite FK verification DB test (set QAIL_TEST_DB_URL)");
+            return;
+        };
+
+        let mut pg = qail_pg::PgDriver::connect_url(&url)
+            .await
+            .expect("connect QAIL_TEST_DB_URL");
+        let suffix = format!(
+            "{}_{}",
+            std::process::id(),
+            crate::time::timestamp_version()
+        );
+        let parent = format!("verify_fk_parent_{}", suffix);
+        let child = format!("verify_fk_child_{}", suffix);
+
+        let create_parent = Qail {
+            action: Action::Make,
+            table: parent.clone(),
+            columns: vec![
+                Expr::Def {
+                    name: "route_id".to_string(),
+                    data_type: "text".to_string(),
+                    constraints: vec![],
+                },
+                Expr::Def {
+                    name: "schedule_id".to_string(),
+                    data_type: "text".to_string(),
+                    constraints: vec![],
+                },
+            ],
+            table_constraints: vec![TableConstraint::Unique(vec![
+                "route_id".to_string(),
+                "schedule_id".to_string(),
+            ])],
+            ..Default::default()
+        };
+        let create_child = Qail {
+            action: Action::Make,
+            table: child.clone(),
+            columns: vec![
+                Expr::Def {
+                    name: "route_id".to_string(),
+                    data_type: "text".to_string(),
+                    constraints: vec![],
+                },
+                Expr::Def {
+                    name: "schedule_id".to_string(),
+                    data_type: "text".to_string(),
+                    constraints: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+        pg.execute(&create_parent)
+            .await
+            .expect("create parent table");
+        pg.execute(&create_child).await.expect("create child table");
+
+        let add_fk = Qail {
+            action: Action::Alter,
+            table: child.clone(),
+            table_constraints: vec![TableConstraint::ForeignKey {
+                name: Some(format!("fk_{}_schedule", child)),
+                columns: vec!["route_id".to_string(), "schedule_id".to_string()],
+                ref_table: parent.clone(),
+                ref_columns: vec!["route_id".to_string(), "schedule_id".to_string()],
+                period: false,
+                on_delete: Some("CASCADE".to_string()),
+                on_update: Some("RESTRICT".to_string()),
+                deferrable: Some("DEFERRABLE INITIALLY DEFERRED".to_string()),
+                options: Default::default(),
+            }],
+            ..Default::default()
+        };
+
+        let err = verify_applied_commands_effects(
+            &mut pg,
+            "missing_composite_fk.up.qail",
+            std::slice::from_ref(&add_fk),
+        )
+        .await
+        .expect_err("missing composite FK must fail verification before receipt write");
+        assert!(
+            err.to_string().contains("FOREIGN KEY")
+                && err.to_string().contains(&child)
+                && err.to_string().contains(&parent),
+            "unexpected verification error: {err}"
+        );
+
+        pg.execute(&add_fk)
+            .await
+            .expect("add composite foreign key");
+        verify_applied_commands_effects(&mut pg, "existing_composite_fk.up.qail", &[add_fk])
+            .await
+            .expect("existing composite FK should verify");
+
+        let _ = pg
+            .execute(&Qail {
+                action: Action::Drop,
+                table: child,
+                ..Default::default()
+            })
+            .await;
+        let _ = pg
+            .execute(&Qail {
+                action: Action::Drop,
+                table: parent,
+                ..Default::default()
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn apply_down_reconciles_up_history_in_real_db() {
+        let Some(url) = std::env::var("QAIL_TEST_DB_URL").ok() else {
+            eprintln!("Skipping apply-down history reconciliation DB test (set QAIL_TEST_DB_URL)");
+            return;
+        };
+
+        let mut pg = qail_pg::PgDriver::connect_url(&url)
+            .await
+            .expect("connect QAIL_TEST_DB_URL");
+        crate::migrations::ensure_migration_table(&mut pg)
+            .await
+            .expect("bootstrap _qail_migrations");
+
+        let suffix = format!(
+            "{}_{}",
+            std::process::id(),
+            crate::time::timestamp_version()
+        );
+        let table = format!("apply_down_hist_{}", suffix);
+        let up_v1 = format!("{}_001.up.qail", suffix);
+        let up_v2 = format!("{}_002.up.qail", suffix);
+        let down_name = format!("{}_group/down.qail", suffix);
+
+        // Create a table that down command will drop.
+        let create_cmd = Qail {
+            action: Action::Make,
+            table: table.clone(),
+            columns: vec![Expr::Def {
+                name: "id".to_string(),
+                data_type: "uuid".to_string(),
+                constraints: vec![Constraint::PrimaryKey],
+            }],
+            ..Default::default()
+        };
+        pg.execute(&create_cmd).await.expect("create test table");
+
+        // Seed synthetic "applied up" history rows.
+        for version in [&up_v1, &up_v2] {
+            let seed = Qail::add("_qail_migrations")
+                .set_value("version", version.as_str())
+                .set_value("name", version.as_str())
+                .set_value("checksum", "seed_checksum")
+                .set_value("sql_up", "-- seed up");
+            pg.execute(&seed).await.expect("seed migration history");
+        }
+
+        let down_cmds = vec![Qail {
+            action: Action::Drop,
+            table: table.clone(),
+            ..Default::default()
+        }];
+
+        apply_down_commands_and_reconcile_history_atomic(
+            &mut pg,
+            &down_cmds,
+            ApplyDownContext {
+                migration_name: &down_name,
+                started_ms: crate::migrations::now_epoch_ms(),
+                executed_sql_for_receipt: format!("drop {};", table),
+                checksum: crate::time::md5_hex(&format!("drop {};", table)),
+                risk_summary: "source=apply.down.reconcile.test".to_string(),
+                versions_to_delete: &[up_v1.clone(), up_v2.clone()],
+                failpoint_override: None,
+            },
+        )
+        .await
+        .expect("apply down with history reconciliation");
+
+        assert!(
+            !version_exists(&mut pg, up_v1.as_str()).await,
+            "first up version should be deleted from _qail_migrations"
+        );
+        assert!(
+            !version_exists(&mut pg, up_v2.as_str()).await,
+            "second up version should be deleted from _qail_migrations"
+        );
+        assert!(
+            !super::table_exists(&mut pg, table.as_str())
+                .await
+                .expect("table existence check"),
+            "down command should drop table"
+        );
+
+        let versions = pg
+            .query_ast(&Qail::get("_qail_migrations").column("version"))
+            .await
+            .expect("query migration versions")
+            .rows
+            .iter()
+            .filter_map(|row| row.first().and_then(|v| v.as_ref()).cloned())
+            .collect::<Vec<_>>();
+        assert!(
+            versions.iter().all(|v| !v.ends_with(".down.qail")),
+            "down-direction apply must not persist .down.qail versions"
+        );
+        assert!(
+            versions.iter().any(|v| v.starts_with("apply_down_")),
+            "down-direction apply should record a non-.qail audit receipt"
+        );
+    }
+}

@@ -1475,3 +1475,167 @@ mod tests {
 
     #[test]
     fn test_decode_named_vector_entry_rejects_conflicting_value_fields() {
+        let first = current_dense_vectors_output(&[0.25]);
+        let second = current_dense_vectors_output(&[0.75]);
+
+        let mut entry = Vec::new();
+        push_len_field(&mut entry, 0x0A, b"image");
+        push_len_field(&mut entry, 0x12, &first[2..]);
+        push_len_field(&mut entry, 0x12, &second[2..]);
+
+        let err = decode_named_vector_output_entry(&entry).unwrap_err();
+
+        assert!(err.to_string().contains("Conflicting vector outputs"));
+    }
+
+    #[test]
+    fn test_decode_scored_point_rejects_conflicting_vector_fields() {
+        let mut data = vec![
+            0x0A, 0x02, 0x08, 0x01, // id = PointId { num = 1 }
+        ];
+        push_len_field(&mut data, 0x32, &current_dense_vectors_output(&[0.25]));
+        push_len_field(&mut data, 0x32, &current_dense_vectors_output(&[0.75]));
+
+        let err = decode_scored_point(&data).unwrap_err();
+
+        assert!(err.to_string().contains("Conflicting vector outputs"));
+    }
+
+    #[test]
+    fn test_decode_vector_output_rejects_conflicting_deprecated_and_dense_vectors() {
+        let deprecated = deprecated_dense_vectors_output(&[0.25]);
+        let dense = current_dense_vectors_output(&[0.75]);
+
+        let mut vector_output = deprecated[2..].to_vec();
+        vector_output.extend_from_slice(&dense[2..]);
+
+        let err = decode_vector_output(&vector_output).unwrap_err();
+
+        assert!(err.to_string().contains("Conflicting vector outputs"));
+    }
+
+    #[test]
+    fn test_decode_scored_point_rejects_duplicate_score_fields() {
+        let first_score = 0.5f32.to_le_bytes();
+        let second_score = 0.75f32.to_le_bytes();
+        let data = &[
+            0x0A,
+            0x02,
+            0x08,
+            0x01, // id = PointId { num = 1 }
+            0x1D,
+            first_score[0],
+            first_score[1],
+            first_score[2],
+            first_score[3],
+            0x1D,
+            second_score[0],
+            second_score[1],
+            second_score[2],
+            second_score[3],
+        ];
+
+        let err = decode_scored_point(data).unwrap_err();
+
+        assert!(err.to_string().contains("Duplicate scored point score"));
+    }
+
+    #[test]
+    fn test_decode_scored_point_rejects_duplicate_id_fields() {
+        let data = &[
+            0x0A, 0x02, 0x08, 0x01, // id = PointId { num = 1 }
+            0x0A, 0x02, 0x08, 0x02, // second id = PointId { num = 2 }
+        ];
+
+        let err = decode_scored_point(data).unwrap_err();
+
+        assert!(err.to_string().contains("Duplicate scored point id"));
+    }
+
+    #[test]
+    fn test_decode_scored_point_rejects_duplicate_payload_keys() {
+        let mut data = vec![
+            0x0A, 0x02, 0x08, 0x01, // id = PointId { num = 1 }
+        ];
+        push_len_field(&mut data, 0x12, &payload_string_entry("tenant_id", "first"));
+        push_len_field(
+            &mut data,
+            0x12,
+            &payload_string_entry("tenant_id", "second"),
+        );
+
+        let err = decode_scored_point(&data).unwrap_err();
+
+        assert!(err.to_string().contains("Duplicate payload key"));
+    }
+
+    #[test]
+    fn test_decode_scored_point_rejects_malformed_vector() {
+        let data = &[
+            0x0A, 0x02, 0x08, 0x01, // id = PointId { num = 1 }
+            0x32, 0x07, // vectors message length
+            0x0A, 0x05, // vector message length
+            0x0A, 0x03, // packed float data length is not divisible by 4
+            0x00, 0x00, 0x00,
+        ];
+
+        let err = decode_scored_point(data).unwrap_err();
+        assert!(err.to_string().contains("Invalid vector data length"));
+    }
+
+    #[test]
+    fn test_decode_scored_point_rejects_non_finite_score() {
+        let nan = f32::NAN.to_le_bytes();
+        let data = &[
+            0x0A, 0x02, 0x08, 0x01, // id = PointId { num = 1 }
+            0x1D, nan[0], nan[1], nan[2], nan[3],
+        ];
+
+        let err = decode_scored_point(data).unwrap_err();
+        assert!(err.to_string().contains("non-finite score"));
+    }
+
+    #[test]
+    fn test_decode_scored_point_rejects_non_finite_vector() {
+        let nan = f32::NAN.to_le_bytes();
+        let data = &[
+            0x0A, 0x02, 0x08, 0x01, // id = PointId { num = 1 }
+            0x32, 0x08, // vectors message length
+            0x0A, 0x06, // vector message length
+            0x0A, 0x04, // packed float data length
+            nan[0], nan[1], nan[2], nan[3],
+        ];
+
+        let err = decode_scored_point(data).unwrap_err();
+        assert!(err.to_string().contains("non-finite vector value"));
+    }
+
+    #[test]
+    fn test_decode_scored_point_rejects_empty_vector_data() {
+        let data = &[
+            0x0A, 0x02, 0x08, 0x01, // id = PointId { num = 1 }
+            0x32, 0x04, // vectors message length
+            0x0A, 0x02, // vector message length
+            0x0A, 0x00, // packed float data length = 0
+        ];
+
+        let err = decode_scored_point(data).unwrap_err();
+        assert!(err.to_string().contains("Empty vector data"));
+    }
+
+    #[test]
+    fn test_decode_search_response_rejects_point_without_id() {
+        let score_bytes = 1.0f32.to_le_bytes();
+        let data = &[
+            0x0A,
+            0x05,
+            0x1D,
+            score_bytes[0],
+            score_bytes[1],
+            score_bytes[2],
+            score_bytes[3],
+        ];
+
+        let err = decode_search_response(data).unwrap_err();
+        assert!(err.to_string().contains("Missing point id"));
+    }

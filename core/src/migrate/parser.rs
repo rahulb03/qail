@@ -4878,3 +4878,613 @@ sequence order_ids { start 100 }
         let input = r#"
 extension "uuid-ossp"
 extension pgcrypto
+
+table users {
+  id uuid primary_key
+  name text not_null
+}
+
+sequence order_seq { start 1000 increment 1 }
+
+comment on users "User accounts"
+comment on users.name "Full name"
+"#;
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.extensions.len(), 2);
+        assert_eq!(schema.tables.len(), 1);
+        assert_eq!(schema.sequences.len(), 1);
+        assert_eq!(schema.comments.len(), 2);
+    }
+
+    // ======================== Phase 2 Tests ========================
+
+    #[test]
+    fn test_parse_enum_inline() {
+        let input = "enum status { active, inactive, pending }";
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.enums.len(), 1);
+        assert_eq!(schema.enums[0].name, "status");
+        assert_eq!(
+            schema.enums[0].values,
+            vec!["active", "inactive", "pending"]
+        );
+    }
+
+    #[test]
+    fn test_parse_enum_quoted_values_with_commas_and_quotes() {
+        let input =
+            r#"enum status { "needs review", "card,bank", "quote "" ok", 'single '' ok', "" }"#;
+        let schema = parse_qail(input).unwrap();
+
+        assert_eq!(
+            schema.enums[0].values,
+            vec![
+                "needs review".to_string(),
+                "card,bank".to_string(),
+                "quote \" ok".to_string(),
+                "single ' ok".to_string(),
+                String::new(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_enum_rejects_trailing_content_after_block() {
+        let input = "enum status { active } garbage";
+        let err = parse_qail(input).expect_err("trailing enum content should fail");
+        assert!(err.contains("trailing content after enum block"));
+    }
+
+    #[test]
+    fn test_parse_enum_rejects_missing_name() {
+        let input = "enum { active }";
+        let err = parse_qail(input).expect_err("missing enum name should fail");
+        assert!(err.contains("enum name is missing before '{'"));
+    }
+
+    #[test]
+    fn test_parse_enum_rejects_duplicate_values() {
+        let input = "enum order_status { pending, paid, pending }";
+        let err = parse_qail(input).expect_err("duplicate enum values should fail");
+        assert!(err.contains("duplicate enum value 'pending'"));
+    }
+
+    #[test]
+    fn test_parse_enum_rejects_duplicate_names() {
+        let input = r#"
+enum status { pending, approved }
+enum status { draft, archived }
+"#;
+        let err = parse_qail(input).expect_err("duplicate enum declarations should fail");
+        assert!(err.contains("duplicate enum declaration 'status'"));
+    }
+
+    #[test]
+    fn test_parse_enum_rejects_empty_unquoted_values() {
+        for input in [
+            "enum order_status { pending,, paid }",
+            "enum order_status { pending, }",
+        ] {
+            let err = parse_qail(input).expect_err("empty enum values should fail");
+            assert!(err.contains("enum value is empty"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_enum_to_qail_string_round_trips_quoted_values() {
+        let input = r#"enum status { "needs review", "card,bank", "quote "" ok", plain }"#;
+        let schema = parse_qail(input).unwrap();
+        let output = super::super::schema::to_qail_string(&schema);
+        let reparsed = parse_qail(&output).unwrap();
+
+        assert_eq!(reparsed.enums[0].values, schema.enums[0].values);
+        assert!(
+            output.contains(r#"enum status { "needs review", "card,bank", "quote "" ok", plain }"#)
+        );
+    }
+
+    #[test]
+    fn test_parse_enum_multiline() {
+        let input = r#"
+enum booking_status {
+  draft,
+  confirmed,
+  cancelled,
+  completed
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.enums[0].name, "booking_status");
+        assert_eq!(schema.enums[0].values.len(), 4);
+        assert_eq!(schema.enums[0].values[0], "draft");
+        assert_eq!(schema.enums[0].values[3], "completed");
+    }
+
+    #[test]
+    fn test_parse_expression_index() {
+        let input = "index idx_users_email_lower on users ((lower(email)))";
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.indexes.len(), 1);
+        let idx = &schema.indexes[0];
+        assert_eq!(idx.name, "idx_users_email_lower");
+        assert!(!idx.expressions.is_empty());
+        assert_eq!(idx.expressions[0], "(lower(email))");
+    }
+
+    #[test]
+    fn test_parse_expression_index_ignores_commas_and_parens_inside_literals() {
+        let input = r#"
+index idx_docs_meta on docs (metadata->>'a,b', lower(title))
+index idx_docs_regex on docs (regexp_replace(title, ')', '', 'g'))
+"#;
+        let schema = parse_qail(input).unwrap();
+
+        assert_eq!(schema.indexes[0].expressions[0], "metadata->>'a,b'");
+        assert_eq!(schema.indexes[0].expressions[1], "lower(title)");
+        assert_eq!(
+            schema.indexes[1].expressions[0],
+            "regexp_replace(title, ')', '', 'g')"
+        );
+    }
+
+    #[test]
+    fn test_parse_multi_column_fk() {
+        let input = r#"
+table bookings {
+  id serial primary_key
+  route_id integer not_null
+  schedule_id integer not_null
+  foreign_key (route_id, schedule_id) references schedules(route_id, schedule_id)
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        let table = &schema.tables["bookings"];
+        assert_eq!(table.multi_column_fks.len(), 1);
+        let fk = &table.multi_column_fks[0];
+        assert_eq!(fk.columns, vec!["route_id", "schedule_id"]);
+        assert_eq!(fk.ref_table, "schedules");
+        assert_eq!(fk.ref_columns, vec!["route_id", "schedule_id"]);
+    }
+
+    #[test]
+    fn test_parse_multi_column_fk_options_roundtrip() {
+        let input = r#"
+table bookings {
+  id serial primary_key
+  route_id integer not_null
+  schedule_id integer not_null
+  foreign_key (route_id, schedule_id) references schedules(route_id, schedule_id) constraint fk_bookings_schedule on_delete cascade on_update restrict initially_deferred
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        let table = &schema.tables["bookings"];
+        assert_eq!(table.multi_column_fks.len(), 1);
+        let fk = &table.multi_column_fks[0];
+        assert_eq!(fk.name.as_deref(), Some("fk_bookings_schedule"));
+        assert!(matches!(fk.on_delete, FkAction::Cascade));
+        assert!(matches!(fk.on_update, FkAction::Restrict));
+        assert!(matches!(fk.deferrable, Deferrable::InitiallyDeferred));
+
+        let rendered = super::super::schema::to_qail_string(&schema);
+        assert!(rendered.contains("constraint fk_bookings_schedule"));
+        assert!(rendered.contains("on_delete cascade"));
+        assert!(rendered.contains("on_update restrict"));
+        assert!(rendered.contains("initially_deferred"));
+
+        let reparsed = parse_qail(&rendered).unwrap();
+        let reparsed_fk = &reparsed.tables["bookings"].multi_column_fks[0];
+        assert_eq!(reparsed_fk.name, fk.name);
+        assert_eq!(reparsed_fk.on_delete, fk.on_delete);
+        assert_eq!(reparsed_fk.on_update, fk.on_update);
+        assert_eq!(reparsed_fk.deferrable, fk.deferrable);
+    }
+
+    #[test]
+    fn test_parse_single_column_fk_deferrable_roundtrip() {
+        let input = r#"
+table bookings {
+  id serial primary_key
+  user_id uuid references users(id) on_delete cascade initially_immediate
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        let fk = schema.tables["bookings"].columns[1]
+            .foreign_key
+            .as_ref()
+            .expect("foreign key should parse");
+        assert!(matches!(fk.on_delete, FkAction::Cascade));
+        assert!(matches!(fk.deferrable, Deferrable::InitiallyImmediate));
+
+        let rendered = super::super::schema::to_qail_string(&schema);
+        assert!(rendered.contains("on_delete cascade initially_immediate"));
+
+        let reparsed = parse_qail(&rendered).unwrap();
+        let reparsed_fk = reparsed.tables["bookings"].columns[1]
+            .foreign_key
+            .as_ref()
+            .expect("foreign key should reparse");
+        assert_eq!(reparsed_fk.on_delete, fk.on_delete);
+        assert_eq!(reparsed_fk.deferrable, fk.deferrable);
+    }
+
+    #[test]
+    fn test_parse_column_name_starting_with_foreign_key() {
+        let input = r#"
+table audits {
+  foreign_key_id uuid
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        let table = &schema.tables["audits"];
+        assert_eq!(table.columns.len(), 1);
+        assert_eq!(table.columns[0].name, "foreign_key_id");
+        assert!(table.multi_column_fks.is_empty());
+    }
+
+    #[test]
+    fn test_parse_multi_column_fk_rejects_invalid_shapes() {
+        for (input, expected) in [
+            (
+                "table bookings {\n  foreign_key () references schedules(id)\n}",
+                "foreign_key local columns are required",
+            ),
+            (
+                "table bookings {\n  foreign_key (route_id) references (id)\n}",
+                "foreign_key referenced table is required",
+            ),
+            (
+                "table bookings {\n  foreign_key (route_id,) references schedules(id)\n}",
+                "foreign_key local columns are required",
+            ),
+            (
+                "table bookings {\n  foreign_key (route-id) references schedules(id)\n}",
+                "invalid foreign_key local column 'route-id'",
+            ),
+            (
+                "table bookings {\n  foreign_key (route_id) references bad-table(id)\n}",
+                "invalid foreign_key referenced table 'bad-table'",
+            ),
+            (
+                "table bookings {\n  foreign_key (route_id) references schedules(bad-id)\n}",
+                "invalid foreign_key referenced column 'bad-id'",
+            ),
+            (
+                "table bookings {\n  foreign_key (route_id, route_id) references schedules(id, schedule_id)\n}",
+                "duplicate foreign_key local column 'route_id'",
+            ),
+            (
+                "table bookings {\n  foreign_key (route_id, schedule_id) references schedules(id, id)\n}",
+                "duplicate foreign_key referenced column 'id'",
+            ),
+            (
+                "table bookings {\n  foreign_key (route_id, schedule_id) references schedules(id)\n}",
+                "foreign_key local/ref column counts must match",
+            ),
+            (
+                "table bookings {\n  foreign_key (route_id) references schedules(id) bananas cascade\n}",
+                "unknown foreign_key option 'bananas' after references",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("invalid multi-column fk should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_full_schema_phase2() {
+        let input = r#"
+enum status { active, inactive }
+
+table users {
+  id serial primary_key
+  name text not_null
+  status text not_null
+}
+
+index idx_name_lower on users ((lower(name)))
+"#;
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.enums.len(), 1);
+        assert_eq!(schema.tables.len(), 1);
+        assert_eq!(schema.indexes.len(), 1);
+        assert!(!schema.indexes[0].expressions.is_empty());
+    }
+
+    // ======================== Phase 3 Tests ========================
+
+    #[test]
+    fn test_parse_view() {
+        let input = "view active_users $$ SELECT * FROM users WHERE active = true $$";
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.views.len(), 1);
+        assert_eq!(schema.views[0].name, "active_users");
+        assert!(schema.views[0].query.contains("SELECT * FROM users"));
+        assert!(!schema.views[0].materialized);
+        // Owner-rights is still the parse default — it is Postgres's default,
+        // and silently flipping it would change the meaning of every existing
+        // schema on the next apply.
+        assert!(!schema.views[0].security_invoker);
+    }
+
+    #[test]
+    fn test_parse_view_security_invoker() {
+        let input = "view tenant_rows security_invoker $$ SELECT * FROM orders $$";
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.views.len(), 1);
+        assert_eq!(schema.views[0].name, "tenant_rows");
+        assert!(schema.views[0].security_invoker);
+        assert!(schema.views[0].query.contains("SELECT * FROM orders"));
+    }
+
+    #[test]
+    fn test_view_security_invoker_round_trips_through_qail_text() {
+        // pull → schema.qail → apply must preserve the flag; dropping it on a
+        // round-trip would silently re-open the RLS bypass it exists to close.
+        let input = "view tenant_rows security_invoker $$ SELECT * FROM orders $$";
+        let schema = parse_qail(input).unwrap();
+        let rendered = crate::migrate::schema::to_qail_string(&schema);
+        assert!(
+            rendered.contains("view tenant_rows security_invoker"),
+            "security_invoker lost when rendering back to qail: {rendered}"
+        );
+        let reparsed = parse_qail(&rendered).unwrap();
+        assert!(reparsed.views[0].security_invoker);
+    }
+
+    #[test]
+    fn test_parse_view_name_ending_in_security_invoker_is_not_a_modifier() {
+        // A view legitimately NAMED `..._security_invoker` must not have its
+        // name eaten by the modifier check.
+        let input = "view audit_security_invoker $$ SELECT 1 $$";
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.views[0].name, "audit_security_invoker");
+        assert!(!schema.views[0].security_invoker);
+    }
+
+    #[test]
+    fn test_parse_materialized_view() {
+        let input = r#"
+materialized view booking_stats $$
+  SELECT route_id, count(*) as total
+  FROM bookings
+  GROUP BY route_id
+$$
+"#;
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.views[0].name, "booking_stats");
+        assert!(schema.views[0].materialized);
+        assert!(schema.views[0].query.contains("GROUP BY"));
+    }
+
+    #[test]
+    fn test_parse_view_with_tagged_dollar_delimiter() {
+        let input = r#"
+view debug_sql $qail$
+  SELECT '$$literal$$' AS sample
+$qail$
+"#;
+        let schema = parse_qail(input).unwrap();
+        let rendered = super::super::schema::to_qail_string(&schema);
+        let reparsed = parse_qail(&rendered).unwrap();
+
+        assert_eq!(schema.views[0].name, "debug_sql");
+        assert!(schema.views[0].query.contains("$$literal$$"));
+        assert_eq!(reparsed.views[0].query, schema.views[0].query);
+    }
+
+    #[test]
+    fn test_parse_view_rejects_missing_name() {
+        let input = "view $$ SELECT 1 $$";
+        let err = parse_qail(input).expect_err("missing view name should fail");
+        assert!(err.contains("view name is required"));
+    }
+
+    #[test]
+    fn test_parse_view_rejects_invalid_name() {
+        let input = "materialized view bad-name $$ SELECT 1 $$";
+        let err = parse_qail(input).expect_err("invalid view name should fail");
+        assert!(err.contains("invalid view name 'bad-name'"));
+
+        parse_qail("view reporting.active_users $$ SELECT 1 $$")
+            .expect("schema-qualified view names should parse");
+    }
+
+    #[test]
+    fn test_parse_view_rejects_duplicate_names() {
+        let input = r#"
+view active_users $$ SELECT 1 $$
+materialized view active_users $$ SELECT 2 $$
+"#;
+        let err = parse_qail(input).expect_err("duplicate views should fail");
+        assert!(err.contains("duplicate view declaration 'active_users'"));
+    }
+
+    #[test]
+    fn test_parse_function() {
+        let input = "function set_updated_at() returns trigger language plpgsql $$ BEGIN NEW.updated_at = now(); RETURN NEW; END; $$";
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.functions.len(), 1);
+        assert_eq!(schema.functions[0].name, "set_updated_at");
+        assert_eq!(schema.functions[0].returns, "trigger");
+        assert_eq!(schema.functions[0].language, "plpgsql");
+        assert!(schema.functions[0].body.contains("RETURN NEW"));
+    }
+
+    #[test]
+    fn test_parse_function_with_volatility() {
+        let input = "function is_super_admin() returns boolean language plpgsql stable $$ BEGIN RETURN true; END; $$";
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.functions.len(), 1);
+        assert_eq!(schema.functions[0].name, "is_super_admin");
+        assert_eq!(schema.functions[0].volatility.as_deref(), Some("stable"));
+    }
+
+    #[test]
+    fn test_parse_function_rejects_missing_name() {
+        let input = "function () returns int language sql $$ SELECT 1 $$";
+        let err = parse_qail(input).expect_err("missing function name should fail");
+        assert!(err.contains("function name is required"));
+    }
+
+    #[test]
+    fn test_parse_function_rejects_invalid_name() {
+        let input = "function bad-name() returns int language sql $$ SELECT 1 $$";
+        let err = parse_qail(input).expect_err("invalid function name should fail");
+        assert!(err.contains("invalid function name 'bad-name'"));
+
+        parse_qail("function util.normalize_email(email text) returns text language sql $$ SELECT lower(email) $$")
+            .expect("schema-qualified function names should parse");
+    }
+
+    #[test]
+    fn test_parse_function_rejects_missing_header_fields() {
+        for (input, expected) in [
+            (
+                "function f() language sql $$ SELECT 1 $$",
+                "function missing returns clause",
+            ),
+            (
+                "function f() returns language sql $$ SELECT 1 $$",
+                "function returns clause requires a type",
+            ),
+            (
+                "function f() returns int $$ SELECT 1 $$",
+                "function missing language clause",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("missing function header field should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_function_rejects_duplicate_header_fields() {
+        for (input, expected) in [
+            (
+                "function f() returns int returns text language sql $$ SELECT 1 $$",
+                "function has duplicate returns clauses",
+            ),
+            (
+                "function f() returns int language sql language plpgsql $$ SELECT 1 $$",
+                "function has duplicate language clauses",
+            ),
+            (
+                "function f() returns int language sql stable immutable $$ SELECT 1 $$",
+                "function has duplicate volatility clauses",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("duplicate function header field should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_function_rejects_unknown_header_tokens() {
+        let input = "function f() returns int language sql security definer $$ SELECT 1 $$";
+        let err = parse_qail(input).expect_err("unknown function header token should fail");
+        assert!(
+            err.contains("unknown function header token 'security'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_parse_function_rejects_invalid_language() {
+        let input = "function f() returns int language bad-lang $$ SELECT 1 $$";
+        let err = parse_qail(input).expect_err("invalid function language should fail");
+        assert!(err.contains("invalid function language 'bad-lang'"));
+    }
+
+    #[test]
+    fn test_parse_function_args_with_nested_type_parentheses() {
+        let input = r#"
+function normalize_amount(amount numeric(10,2), labels text[]) returns numeric language sql $$
+  SELECT amount
+$$
+"#;
+        let schema = parse_qail(input).unwrap();
+        let func = &schema.functions[0];
+
+        assert_eq!(
+            func.args,
+            vec![
+                "amount numeric(10,2)".to_string(),
+                "labels text[]".to_string()
+            ]
+        );
+        assert_eq!(func.returns, "numeric");
+        assert_eq!(func.language, "sql");
+    }
+
+    #[test]
+    fn test_parse_function_rejects_empty_args() {
+        for input in [
+            "function f(a int,) returns int language sql $$ SELECT a $$",
+            "function f(,a int) returns int language sql $$ SELECT a $$",
+            "function f(a int,,b int) returns int language sql $$ SELECT a $$",
+        ] {
+            let err = parse_qail(input).expect_err("empty function arg should fail");
+            assert!(err.contains("empty function argument"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_function_rejects_duplicate_arg_names() {
+        for input in [
+            "function f(email text, email text) returns text language sql $$ SELECT email $$",
+            "function f(IN email text, email text) returns text language sql $$ SELECT email $$",
+        ] {
+            let err = parse_qail(input).expect_err("duplicate function arg should fail");
+            assert!(err.contains("duplicate function argument 'email'"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_function_rejects_invalid_arg_names() {
+        for input in [
+            "function f(bad-name text) returns text language sql $$ SELECT bad_name $$",
+            "function f(IN bad-name text) returns text language sql $$ SELECT bad_name $$",
+        ] {
+            let err = parse_qail(input).expect_err("invalid function arg should fail");
+            assert!(
+                err.contains("invalid function argument name 'bad-name'"),
+                "{err}"
+            );
+        }
+
+        let err = parse_qail("function f(IN) returns text language sql $$ SELECT 1 $$")
+            .expect_err("mode-only function arg should fail");
+        assert!(
+            err.contains("function argument mode 'IN' requires a name"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_parse_function_returns_table_with_nested_type_parentheses() {
+        let input = r#"
+function report_amounts() returns table(id uuid, amount numeric(10,2), language text) language sql stable $$
+  SELECT id, amount, language FROM reports
+$$
+"#;
+        let schema = parse_qail(input).unwrap();
+        let func = &schema.functions[0];
+
+        assert_eq!(
+            func.returns,
+            "table(id uuid, amount numeric(10,2), language text)"
+        );
+        assert_eq!(func.language, "sql");
+        assert_eq!(func.volatility.as_deref(), Some("stable"));
+    }
+
+    #[test]
+    fn test_function_to_qail_string_round_trips_body_with_dollar_delimiter() {
+        let input = r#"
+function debug_notice() returns void language plpgsql $qail$
+BEGIN
+  RAISE NOTICE $$hello$$;
+END;
+$qail$
+"#;
+        let schema = parse_qail(input).unwrap();
