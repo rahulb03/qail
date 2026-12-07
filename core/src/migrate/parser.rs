@@ -5488,3 +5488,613 @@ END;
 $qail$
 "#;
         let schema = parse_qail(input).unwrap();
+        let rendered = super::super::schema::to_qail_string(&schema);
+        let reparsed = parse_qail(&rendered).unwrap();
+
+        assert!(rendered.contains("$qail$"));
+        assert_eq!(reparsed.functions[0].body, schema.functions[0].body);
+    }
+
+    #[test]
+    fn test_parse_function_rejects_duplicate_signatures() {
+        let input = r#"
+function normalize_email(email text) returns text language sql $$ SELECT lower(email) $$
+function normalize_email(email text) returns text language sql $$ SELECT trim(email) $$
+"#;
+        let err = parse_qail(input).expect_err("duplicate function signatures should fail");
+        assert!(err.contains("duplicate function declaration 'normalize_email(email text)'"));
+    }
+
+    #[test]
+    fn test_parse_function_allows_overloads() {
+        let input = r#"
+function normalize_email(email text) returns text language sql $$ SELECT lower(email) $$
+function normalize_email(email text, fallback text) returns text language sql $$ SELECT lower(email) $$
+"#;
+        let schema = parse_qail(input).expect("function overloads should parse");
+        assert_eq!(schema.functions.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_trigger() {
+        let input = "trigger trg_updated_at on users before update execute set_updated_at";
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.triggers.len(), 1);
+        assert_eq!(schema.triggers[0].name, "trg_updated_at");
+        assert_eq!(schema.triggers[0].table, "users");
+        assert_eq!(schema.triggers[0].timing, "BEFORE");
+        assert_eq!(schema.triggers[0].events, vec!["UPDATE"]);
+        assert_eq!(schema.triggers[0].execute_function, "set_updated_at");
+    }
+
+    #[test]
+    fn test_parse_trigger_rejects_missing_event() {
+        let input = "trigger trg_updated_at on users before execute set_updated_at";
+        let err = parse_qail(input).expect_err("missing trigger event should fail");
+        assert!(err.contains("trigger requires at least one event"));
+    }
+
+    #[test]
+    fn test_parse_trigger_rejects_invalid_timing() {
+        let input = "trigger trg_updated_at on users during update execute set_updated_at";
+        let err = parse_qail(input).expect_err("invalid trigger timing should fail");
+        assert!(err.contains("unsupported trigger timing: DURING"));
+    }
+
+    #[test]
+    fn test_parse_trigger_rejects_invalid_event() {
+        let input = "trigger trg_updated_at on users before banana execute set_updated_at";
+        let err = parse_qail(input).expect_err("invalid trigger event should fail");
+        assert!(err.contains("unsupported trigger event: BANANA"));
+    }
+
+    #[test]
+    fn test_parse_trigger_rejects_invalid_identifiers() {
+        for (input, expected) in [
+            (
+                "trigger bad-name on users before update execute set_updated_at",
+                "invalid trigger name 'bad-name'",
+            ),
+            (
+                "trigger trg_updated_at on bad-table before update execute set_updated_at",
+                "invalid trigger table 'bad-table'",
+            ),
+            (
+                "trigger trg_updated_at on users before update execute bad-func",
+                "invalid trigger function 'bad-func'",
+            ),
+            (
+                "trigger trg_updated_at on users before update of bad-name execute set_updated_at",
+                "invalid trigger update column 'bad-name'",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("invalid trigger identifier should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+
+        parse_qail("trigger trg_updated_at on app.users before update execute util.touch")
+            .expect("schema-qualified trigger refs should parse");
+    }
+
+    #[test]
+    fn test_parse_trigger_rejects_trailing_content() {
+        let input = "trigger trg_updated_at on users before update execute set_updated_at garbage";
+        let err = parse_qail(input).expect_err("trailing trigger content should fail");
+        assert!(err.contains("trailing content after trigger function"));
+    }
+
+    /// The lines `qail pull` wrote for engine schema.qail (engine 4a29985b)
+    /// that stopped the engine at startup on 2026-10-04.
+    const PULLED_TRIGGERS_WITH_ARGS: &str = "\
+trigger inventory_changes_closure on rotation_segment_inventory after update of closure_id execute inventory_changes_capture_inventory('closure')
+trigger inventory_changes_odyssey_active on odysseys after update of is_active execute inventory_changes_capture_odyssey('odyssey_active')
+trigger inventory_changes_availability_source on odysseys after update of availability_source execute inventory_changes_capture_odyssey('availability_source')
+trigger inventory_changes_manual_capacity on rotation_segment_inventory after update of manual_capacity execute inventory_changes_capture_inventory('manual_capacity')
+trigger inventory_changes_manual_capacity_insert on rotation_segment_inventory after insert execute inventory_changes_capture_inventory('manual_capacity')
+";
+
+    #[test]
+    fn test_parse_trigger_pulled_function_args() {
+        let schema = parse_qail(PULLED_TRIGGERS_WITH_ARGS).expect("pulled trigger lines parse");
+        let got: Vec<String> = schema
+            .triggers
+            .iter()
+            .map(|t| {
+                format!(
+                    "{} {:?} of {:?} -> {}{:?}",
+                    t.name, t.events, t.update_columns, t.execute_function, t.execute_args
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                r#"inventory_changes_closure ["UPDATE"] of ["closure_id"] -> inventory_changes_capture_inventory["closure"]"#,
+                r#"inventory_changes_odyssey_active ["UPDATE"] of ["is_active"] -> inventory_changes_capture_odyssey["odyssey_active"]"#,
+                r#"inventory_changes_availability_source ["UPDATE"] of ["availability_source"] -> inventory_changes_capture_odyssey["availability_source"]"#,
+                r#"inventory_changes_manual_capacity ["UPDATE"] of ["manual_capacity"] -> inventory_changes_capture_inventory["manual_capacity"]"#,
+                r#"inventory_changes_manual_capacity_insert ["INSERT"] of [] -> inventory_changes_capture_inventory["manual_capacity"]"#,
+            ]
+        );
+        assert!(schema.triggers.iter().all(|t| t.timing == "AFTER"));
+    }
+
+    #[test]
+    fn test_pulled_trigger_lines_round_trip_byte_identical() {
+        let schema = parse_qail(PULLED_TRIGGERS_WITH_ARGS).expect("pulled trigger lines parse");
+        let rendered = crate::migrate::to_qail_string(&schema);
+        for line in PULLED_TRIGGERS_WITH_ARGS.lines() {
+            assert!(
+                rendered.contains(line),
+                "lost line {line:?} in:\n{rendered}"
+            );
+        }
+        let reparsed = parse_qail(&rendered).expect("rendered schema reparses");
+        assert_eq!(reparsed.triggers, schema.triggers);
+    }
+
+    /// Function arguments and the clauses gap-pull-types keeps (statement
+    /// level, transition tables, WHEN) on one line, as pull writes them.
+    #[test]
+    fn test_trigger_args_with_clauses_round_trip_byte_identical() {
+        let input = "\
+table seats {
+  id INT primary_key
+  status TEXT
+}
+
+trigger seats_audit on seats after update for_each_statement old_table old_rows new_table new_rows execute capture_changes('closure', '42')
+trigger seats_status on seats before update execute guard_status('it''s', '7') when (old.status IS DISTINCT FROM new.status)
+";
+        let schema = parse_qail(input).expect("trigger lines with args and clauses parse");
+        let audit = &schema.triggers[0];
+        assert_eq!(audit.execute_args, ["closure", "42"]);
+        assert!(!audit.for_each_row);
+        assert_eq!(audit.old_table.as_deref(), Some("old_rows"));
+        assert_eq!(audit.new_table.as_deref(), Some("new_rows"));
+        let status = &schema.triggers[1];
+        assert_eq!(status.execute_args, ["it's", "7"]);
+        assert_eq!(
+            status.condition.as_deref(),
+            Some("old.status IS DISTINCT FROM new.status")
+        );
+
+        let rendered = crate::migrate::to_qail_string(&schema);
+        for line in input.lines().filter(|line| line.starts_with("trigger ")) {
+            assert!(
+                rendered.contains(line),
+                "lost line {line:?} in:\n{rendered}"
+            );
+        }
+        assert_eq!(
+            parse_qail(&rendered).expect("reparses").triggers,
+            schema.triggers
+        );
+
+        for bad in [
+            "trigger t on seats before update execute f('a') when",
+            "trigger t on seats before update execute f('a') when old.x = 1",
+            "trigger t on seats before update execute f('a') unless (true)",
+        ] {
+            assert!(parse_trigger(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn test_parse_trigger_function_call_forms() {
+        for (call, name, args) in [
+            ("touch", "touch", vec![]),
+            ("touch()", "touch", vec![]),
+            ("touch ( )", "touch", vec![]),
+            ("util.touch('a')", "util.touch", vec!["a"]),
+            ("f('a', 'b c')", "f", vec!["a", "b c"]),
+            ("f('it''s', '')", "f", vec!["it's", ""]),
+            ("f('a,b)', ')')", "f", vec!["a,b)", ")"]),
+            ("f('execute x')", "f", vec!["execute x"]),
+            ("f(42, 007, 1.50, .5)", "f", vec!["42", "7", "1.50", ".5"]),
+            ("f(99999999999)", "f", vec!["99999999999"]),
+            ("f( 'a' ,1 )", "f", vec!["a", "1"]),
+        ] {
+            let (got_name, got_args) =
+                parse_trigger_function_call(call).unwrap_or_else(|e| panic!("{call}: {e}"));
+            assert_eq!(got_name, name, "{call}");
+            assert_eq!(got_args, args, "{call}");
+        }
+    }
+
+    #[test]
+    fn test_parse_trigger_function_call_rejects_malformed() {
+        for (call, expected) in [
+            ("f('a)", "unterminated string argument"),
+            ("f('a'", "must be separated by ',' and closed by ')'"),
+            ("f('a' 'b')", "must be separated by ',' and closed by ')'"),
+            ("f('a',)", "unsupported argument ''"),
+            ("f(,'a')", "unsupported argument ''"),
+            ("f(closure)", "unsupported argument 'closure'"),
+            ("f(-1)", "unsupported argument '-1'"),
+            ("f(1.)", "unsupported argument '1.'"),
+            ("f('a') x", "trailing content after trigger function"),
+            ("f x", "trailing content after trigger function"),
+            ("bad-func('a')", "invalid trigger function 'bad-func'"),
+            ("('a')", "invalid trigger function ''"),
+        ] {
+            let err = parse_trigger_function_call(call).expect_err(call);
+            assert!(err.contains(expected), "{call}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_trigger_args_writer_parser_round_trip() {
+        // Every value the writer can quote must come back unchanged.
+        let mut schema = Schema::new();
+        schema.add_trigger(
+            SchemaTriggerDef::new("t_args", "users", "util.capture")
+                .timing("AFTER")
+                .events(vec!["UPDATE".to_string(), "DELETE".to_string()])
+                .execute_args(vec![
+                    "plain".to_string(),
+                    "it's".to_string(),
+                    "".to_string(),
+                    "a, b) execute c".to_string(),
+                    "42".to_string(),
+                    "back\\slash".to_string(),
+                ]),
+        );
+        schema.add_trigger(SchemaTriggerDef::new("t_none", "users", "touch"));
+        let rendered = crate::migrate::to_qail_string(&schema);
+        assert!(
+            rendered.contains(
+                "execute util.capture('plain', 'it''s', '', 'a, b) execute c', '42', 'back\\slash')\n"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("before insert execute touch\n"),
+            "{rendered}"
+        );
+        let reparsed = parse_qail(&rendered).expect("rendered triggers reparse");
+        assert_eq!(reparsed.triggers, schema.triggers);
+    }
+
+    #[test]
+    fn test_parse_trigger_rejects_empty_update_of_columns() {
+        for (input, expected) in [
+            (
+                "trigger trg_updated_at on users before update of , execute set_updated_at",
+                "trigger update of contains an empty column",
+            ),
+            (
+                "trigger trg_updated_at on users before update of name, execute set_updated_at",
+                "trigger update of contains an empty column",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("empty update-of columns should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_trigger_rejects_duplicate_update_of_columns() {
+        let input =
+            "trigger trg_updated_at on users before update of name,name execute set_updated_at";
+        let err = parse_qail(input).expect_err("duplicate update-of columns should fail");
+        assert!(err.contains("duplicate trigger update column 'name'"));
+    }
+
+    #[test]
+    fn test_parse_trigger_rejects_duplicate_events() {
+        for input in [
+            "trigger trg_updated_at on users before update or update execute set_updated_at",
+            "trigger trg_updated_at on users before update of name or update execute set_updated_at",
+        ] {
+            let err = parse_qail(input).expect_err("duplicate trigger events should fail");
+            assert!(err.contains("duplicate trigger event: UPDATE"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_trigger_rejects_duplicate_table_scoped_names() {
+        let input = r#"
+trigger trg_updated_at on users before update execute touch_users
+trigger trg_updated_at on users after insert execute touch_users
+"#;
+        let err = parse_qail(input).expect_err("duplicate trigger should fail");
+        assert!(err.contains("duplicate trigger declaration 'trg_updated_at on users'"));
+    }
+
+    #[test]
+    fn test_parse_trigger_allows_same_name_on_different_tables() {
+        let input = r#"
+trigger audit_change on users after update execute audit_user
+trigger audit_change on posts after update execute audit_post
+"#;
+        let schema = parse_qail(input).expect("same trigger name on different tables should parse");
+        assert_eq!(schema.triggers.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_grant() {
+        let input = "grant select, insert on users to app_role";
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.grants.len(), 1);
+        assert_eq!(schema.grants[0].privileges.len(), 2);
+        assert_eq!(schema.grants[0].on_object, "users");
+        assert_eq!(schema.grants[0].to_role, "app_role");
+        assert!(matches!(schema.grants[0].action, GrantAction::Grant));
+    }
+
+    #[test]
+    fn test_parse_revoke() {
+        let input = "revoke all on users from public";
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.grants.len(), 1);
+        assert!(matches!(schema.grants[0].action, GrantAction::Revoke));
+        assert_eq!(schema.grants[0].on_object, "users");
+        assert_eq!(schema.grants[0].to_role, "public");
+    }
+
+    #[test]
+    fn test_parse_grant_rejects_unknown_privilege() {
+        let input = "grant selcet on users to app_role";
+        let err = parse_qail(input).expect_err("unknown grant privilege should fail");
+        assert!(err.contains("unknown grant/revoke privilege: SELCET"));
+    }
+
+    #[test]
+    fn test_parse_grant_rejects_duplicate_privileges() {
+        let input = "grant select, SELECT on users to app_role";
+        let err = parse_qail(input).expect_err("duplicate grant privilege should fail");
+        assert!(err.contains("duplicate grant/revoke privilege: SELECT"));
+    }
+
+    #[test]
+    fn test_parse_grant_rejects_all_with_specific_privileges() {
+        for input in [
+            "grant all, select on users to app_role",
+            "revoke select, all on users from app_role",
+        ] {
+            let err = parse_qail(input).expect_err("mixed ALL grant privileges should fail");
+            assert!(err.contains("ALL privilege cannot be combined with specific privileges"));
+        }
+    }
+
+    #[test]
+    fn test_parse_grant_rejects_missing_object_or_role() {
+        let missing_object = "grant select on  to app_role";
+        let err = parse_qail(missing_object).expect_err("missing grant object should fail");
+        assert!(err.contains("grant/revoke object is required"));
+
+        let missing_role = "revoke select on users from ";
+        let err = parse_qail(missing_role).expect_err("missing revoke role should fail");
+        assert!(err.contains("grant/revoke role is required"));
+    }
+
+    #[test]
+    fn test_parse_full_phase3_schema() {
+        let input = r#"
+extension pgcrypto
+
+enum status { active, inactive }
+
+table users {
+  id uuid primary_key
+  name text not_null
+  status text not_null
+}
+
+view active_users $$ SELECT * FROM users WHERE status = 'active' $$
+
+function set_updated_at() returns trigger language plpgsql $$ BEGIN NEW.updated_at = now(); RETURN NEW; END; $$
+
+trigger trg_updated on users before insert or update execute set_updated_at
+
+grant select on users to readonly_role
+"#;
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.extensions.len(), 1);
+        assert_eq!(schema.enums.len(), 1);
+        assert_eq!(schema.tables.len(), 1);
+        assert_eq!(schema.views.len(), 1);
+        assert_eq!(schema.functions.len(), 1);
+        assert_eq!(schema.triggers.len(), 1);
+        assert_eq!(schema.grants.len(), 1);
+    }
+
+    // ======================== Phase 4 Tests — New Parser Features ========================
+
+    #[test]
+    fn test_parse_fk_actions() {
+        let input = r#"
+table orders {
+  id uuid primary_key
+  user_id uuid references users(id) on_delete cascade on_update restrict
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        let col = &schema.tables["orders"].columns[1];
+        assert_eq!(col.name, "user_id");
+        let fk = col.foreign_key.as_ref().unwrap();
+        assert_eq!(fk.table, "users");
+        assert_eq!(fk.column, "id");
+        assert!(matches!(fk.on_delete, FkAction::Cascade));
+        assert!(matches!(fk.on_update, FkAction::Restrict));
+    }
+
+    #[test]
+    fn test_parse_fk_references_dot_form() {
+        let input = r#"
+table orders {
+  id uuid primary_key
+  user_id uuid references(users.id) on_delete cascade on_update restrict
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        let fk = schema.tables["orders"].columns[1]
+            .foreign_key
+            .as_ref()
+            .unwrap();
+        assert_eq!(fk.table, "users");
+        assert_eq!(fk.column, "id");
+        assert!(matches!(fk.on_delete, FkAction::Cascade));
+        assert!(matches!(fk.on_update, FkAction::Restrict));
+    }
+
+    #[test]
+    fn test_parse_fk_rejects_unknown_action() {
+        let input = r#"
+table orders {
+  id uuid primary_key
+  user_id uuid references users(id) on_delete cascad
+}
+"#;
+        let err = parse_qail(input).expect_err("unknown foreign key action should fail");
+        assert!(err.contains("unknown foreign key action: cascad"));
+    }
+
+    #[test]
+    fn test_parse_fk_rejects_missing_action() {
+        let input = r#"
+table orders {
+  id uuid primary_key
+  user_id uuid references users(id) on_delete
+}
+"#;
+        let err = parse_qail(input).expect_err("missing foreign key action should fail");
+        assert!(err.contains("on_delete requires a foreign key action"));
+    }
+
+    #[test]
+    fn test_parse_fk_rejects_duplicate_actions() {
+        for (input, expected) in [
+            (
+                r#"
+table orders {
+  id uuid primary_key
+  user_id uuid references users(id) on_delete cascade on_delete restrict
+}
+"#,
+                "duplicate on_delete action",
+            ),
+            (
+                r#"
+table orders {
+  id uuid primary_key
+  user_id uuid references users(id) on_update cascade on_update restrict
+}
+"#,
+                "duplicate on_update action",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("duplicate foreign key action should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_fk_rejects_invalid_reference_target() {
+        for (input, expected) in [
+            (
+                r#"
+table orders {
+  id uuid primary_key
+  user_id uuid references
+}
+"#,
+                "foreign key reference target is required",
+            ),
+            (
+                r#"
+table orders {
+  id uuid primary_key
+  user_id uuid referencesusers(id)
+}
+"#,
+                "unknown column option 'referencesusers(id)' for column 'user_id'",
+            ),
+            (
+                r#"
+table orders {
+  id uuid primary_key
+  user_id uuid references users
+}
+"#,
+                "invalid foreign key reference target: users",
+            ),
+            (
+                r#"
+table orders {
+  id uuid primary_key
+  user_id uuid references users()
+}
+"#,
+                "invalid foreign key reference target: users()",
+            ),
+            (
+                r#"
+table orders {
+  id uuid primary_key
+  user_id uuid references users(i-d)
+}
+"#,
+                "invalid foreign key reference target: users(i-d)",
+            ),
+            (
+                r#"
+table orders {
+  id uuid primary_key
+  user_id uuid references bad-table(id)
+}
+"#,
+                "invalid foreign key reference target: bad-table(id)",
+            ),
+            (
+                r#"
+table orders {
+  id uuid primary_key
+  user_id uuid references(users.i-d)
+}
+"#,
+                "invalid foreign key reference target: references(users.i-d)",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("invalid foreign key target should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_fk_on_delete_only() {
+        let input = r#"
+table orders {
+  id uuid primary_key
+  operator_id uuid references operators(id) on_delete set_null
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        let col = &schema.tables["orders"].columns[1];
+        let fk = col.foreign_key.as_ref().unwrap();
+        assert!(matches!(fk.on_delete, FkAction::SetNull));
+        assert!(matches!(fk.on_update, FkAction::NoAction));
+    }
+
+    #[test]
+    fn test_parse_check_between() {
+        let input = r#"
+table products {
+  id uuid primary_key
+  age int check(age between 0 200)
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        let col = &schema.tables["products"].columns[1];
+        assert!(col.check.is_some());
+        let expr = &col.check.as_ref().unwrap().expr;
+        let CheckExpr::Between { column, low, high } = expr else {
+            panic!("Expected Between, got {expr:?}");
+        };
+        assert_eq!(column, "age");
+        assert_eq!(*low, 0);
+        assert_eq!(*high, 200);
+    }
+
+    #[test]

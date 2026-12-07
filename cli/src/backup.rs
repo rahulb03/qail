@@ -892,3 +892,115 @@ pub async fn restore_column_from_db(
             .set_value(column, value)
             .where_eq("id", row_id);
 
+        if driver.execute(&update_cmd).await.is_ok() {
+            restored += 1;
+        }
+    }
+
+    Ok(restored)
+}
+
+/// List available snapshots for a migration version
+pub async fn list_snapshots(
+    driver: &mut PgDriver,
+    migration_version: Option<&str>,
+) -> Result<Vec<(String, String, String, u64)>> {
+    let cmd = list_snapshots_cmd(migration_version);
+
+    let rows = driver
+        .fetch_all(&cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to list snapshots: {}", e))?;
+
+    let mut results = Vec::new();
+
+    for row in rows {
+        let version = required_backup_row_string(&row, 0, "migration_version")?;
+        let table = required_backup_row_string(&row, 1, "table_name")?;
+        let column = snapshot_column_label(&row, 2);
+        let count = parse_count_text(row.get_string(3), "snapshot")?;
+
+        results.push((version, table, column, count));
+    }
+
+    Ok(results)
+}
+
+fn list_snapshots_cmd(migration_version: Option<&str>) -> Qail {
+    let mut cmd = Qail::get("_qail_data_snapshots").columns_expr([
+        Expr::Named("migration_version".to_string()),
+        Expr::Named("table_name".to_string()),
+        Expr::Named("column_name".to_string()),
+        Expr::Aggregate {
+            col: "*".to_string(),
+            func: AggregateFunc::Count,
+            distinct: false,
+            filter: None,
+            alias: None,
+            args: vec![],
+            order_by: vec![],
+            within_group: vec![],
+        },
+    ]);
+
+    if let Some(version) = migration_version {
+        cmd = cmd.filter("migration_version", Operator::Eq, version);
+    }
+
+    cmd.group_by(["migration_version", "table_name", "column_name"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MigrationImpact, backup_row_tsv, columns_requiring_snapshot, count_column_values_cmd,
+        count_table_rows_cmd, escape_tsv_field, is_narrowing_type_change, list_snapshots_cmd,
+        normalize_type_for_cast, parse_count_text, required_backup_row_string,
+        snapshot_column_label, snapshot_filename_component, snapshot_json_string, snapshot_label,
+        snapshot_row_json,
+    };
+    use qail_pg::protocol::AstEncoder;
+
+    #[test]
+    fn normalize_type_for_cast_maps_information_schema_names() {
+        assert_eq!(normalize_type_for_cast("character varying"), "VARCHAR");
+        assert_eq!(
+            normalize_type_for_cast("timestamp with time zone"),
+            "TIMESTAMPTZ"
+        );
+        assert_eq!(normalize_type_for_cast("integer"), "INT");
+        assert_eq!(normalize_type_for_cast("text"), "TEXT");
+    }
+
+    #[test]
+    fn narrowing_type_change_detection_uses_cast_safety() {
+        assert!(is_narrowing_type_change("TEXT", "INT"));
+        assert!(!is_narrowing_type_change("INT", "BIGINT"));
+        assert!(!is_narrowing_type_change("INT", "TEXT"));
+    }
+
+    #[test]
+    fn destructive_alter_column_impacts_require_column_snapshots() {
+        let impact = MigrationImpact {
+            table: "users".to_string(),
+            operation: "ALTER SET NOT NULL".to_string(),
+            rows_affected: 7,
+            affected_columns: vec!["email".to_string()],
+            is_destructive: true,
+            ..Default::default()
+        };
+
+        assert_eq!(columns_requiring_snapshot(&impact), &["email".to_string()]);
+        assert_eq!(
+            snapshot_label(&impact, columns_requiring_snapshot(&impact)),
+            "users.email"
+        );
+    }
+
+    #[test]
+    fn count_parsing_fails_closed_on_missing_or_malformed_values() {
+        assert_eq!(
+            parse_count_text(Some("42".to_string()), "table row").unwrap(),
+            42
+        );
+        assert!(parse_count_text(None, "table row").is_err());
