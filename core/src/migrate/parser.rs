@@ -6098,3 +6098,613 @@ table products {
     }
 
     #[test]
+    fn test_parse_check_comparison() {
+        let input = r#"
+table products {
+  id uuid primary_key
+  score int check(score >= 0)
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        let col = &schema.tables["products"].columns[1];
+        let expr = &col.check.as_ref().unwrap().expr;
+        let CheckExpr::GreaterOrEqual { column, value } = expr else {
+            panic!("Expected GreaterOrEqual, got {expr:?}");
+        };
+        assert_eq!(column, "score");
+        assert_eq!(*value, 0);
+    }
+
+    #[test]
+    fn test_parse_postgres_casted_check_comparison() {
+        let input = r#"
+table partners {
+  id uuid primary_key
+  credit_balance decimal(15,2) not_null default 0 check(credit_balance >= (0)::numeric) check_name chk_credit_balance
+  discount_percent decimal(5,2) not_null default 0 check((discount_percent >= (0)::numeric) AND (discount_percent <= (100)::numeric)) check_name chk_discount_percent
+  sender_type text not_null check(sender_type = ANY (ARRAY['user'::text, 'bot'::text, 'agent'::text])) check_name app_chat_messages_sender_type_check
+  client_type varchar(30) not_null default 'hotel'::character varying check((client_type)::text = ANY (ARRAY[('hotel'::character varying)::text, ('travel_agent'::character varying)::text])) check_name chk_client_type
+  duration_hours int not_null check(duration_hours = ANY (ARRAY[8, 10, 12])) check_name duration_hours_check
+  order_prefix text check((order_prefix)::text ~ '^[A-Z][A-Z0-9]{1,11}$'::text) check_name order_prefix_check
+  origin_harbor_id uuid check(origin_harbor_id <> destination_harbor_id) check_name origin_destination_check
+  end_date date check(end_date >= start_date) check_name end_after_start_check
+  start_time time check((start_time)::time without time zone < (end_time)::time without time zone) check_name start_before_end_check
+  start_date date check(start_date <= COALESCE(end_date, '2099-12-31'::date)) check_name open_ended_date_check
+  module text check(module <> 'charter'::text) check_name module_not_charter_check
+  slug text check((slug)::text = lower(btrim((slug)::text))) check_name slug_normalized_check
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        let credit = &schema.tables["partners"].columns[1];
+        assert!(matches!(
+            credit.check.as_ref().map(|check| &check.expr),
+            Some(CheckExpr::GreaterOrEqual { column, value })
+                if column == "credit_balance" && *value == 0
+        ));
+
+        let discount = &schema.tables["partners"].columns[2];
+        let CheckExpr::And(left, right) = &discount.check.as_ref().unwrap().expr else {
+            panic!("Expected And, got {:?}", discount.check);
+        };
+        assert!(matches!(
+            left.as_ref(),
+            CheckExpr::GreaterOrEqual { column, value }
+                if column == "discount_percent" && *value == 0
+        ));
+        assert!(matches!(
+            right.as_ref(),
+            CheckExpr::LessOrEqual { column, value }
+                if column == "discount_percent" && *value == 100
+        ));
+
+        let sender_type = &schema.tables["partners"].columns[3];
+        assert!(matches!(
+            sender_type.check.as_ref().map(|check| &check.expr),
+            Some(CheckExpr::In { column, values })
+                if column == "sender_type"
+                    && values == &["user".to_string(), "bot".to_string(), "agent".to_string()]
+        ));
+
+        let client_type = &schema.tables["partners"].columns[4];
+        assert!(matches!(
+            client_type.check.as_ref().map(|check| &check.expr),
+            Some(CheckExpr::In { column, values })
+                if column == "client_type"
+                    && values == &["hotel".to_string(), "travel_agent".to_string()]
+        ));
+
+        let duration_hours = &schema.tables["partners"].columns[5];
+        assert!(matches!(
+            duration_hours.check.as_ref().map(|check| &check.expr),
+            Some(CheckExpr::InIntegers { column, values })
+                if column == "duration_hours" && values == &[8, 10, 12]
+        ));
+
+        let order_prefix = &schema.tables["partners"].columns[6];
+        assert!(matches!(
+            order_prefix.check.as_ref().map(|check| &check.expr),
+            Some(CheckExpr::Regex { column, pattern })
+                if column == "order_prefix" && pattern == "^[A-Z][A-Z0-9]{1,11}$"
+        ));
+
+        let origin_harbor_id = &schema.tables["partners"].columns[7];
+        assert!(matches!(
+            origin_harbor_id.check.as_ref().map(|check| &check.expr),
+            Some(CheckExpr::CompareColumns { left_column, op, right_column })
+                if left_column == "origin_harbor_id"
+                    && *op == CheckComparisonOp::NotEqual
+                    && right_column == "destination_harbor_id"
+        ));
+
+        let end_date = &schema.tables["partners"].columns[8];
+        assert!(matches!(
+            end_date.check.as_ref().map(|check| &check.expr),
+            Some(CheckExpr::CompareColumns { left_column, op, right_column })
+                if left_column == "end_date"
+                    && *op == CheckComparisonOp::GreaterOrEqual
+                    && right_column == "start_date"
+        ));
+
+        let start_time = &schema.tables["partners"].columns[9];
+        assert!(matches!(
+            start_time.check.as_ref().map(|check| &check.expr),
+            Some(CheckExpr::CompareColumns { left_column, op, right_column })
+                if left_column == "start_time"
+                    && *op == CheckComparisonOp::LessThan
+                    && right_column == "end_time"
+        ));
+
+        let start_date = &schema.tables["partners"].columns[10];
+        assert!(matches!(
+            start_date.check.as_ref().map(|check| &check.expr),
+            Some(CheckExpr::CompareColumnToCoalesce {
+                left_column,
+                op,
+                coalesce_column,
+                fallback,
+                fallback_cast,
+            })
+                if left_column == "start_date"
+                    && *op == CheckComparisonOp::LessOrEqual
+                    && coalesce_column == "end_date"
+                    && fallback == "2099-12-31"
+                    && fallback_cast.as_deref() == Some("date")
+        ));
+
+        let module = &schema.tables["partners"].columns[11];
+        assert!(matches!(
+            module.check.as_ref().map(|check| &check.expr),
+            Some(CheckExpr::TextCompare { column, op, value })
+                if column == "module"
+                    && *op == CheckComparisonOp::NotEqual
+                    && value == "charter"
+        ));
+
+        let slug = &schema.tables["partners"].columns[12];
+        assert!(matches!(
+            slug.check.as_ref().map(|check| &check.expr),
+            Some(CheckExpr::LowerTrimEquals { column }) if column == "slug"
+        ));
+
+        let rendered = super::super::schema::to_qail_string(&schema);
+        assert!(rendered.contains("check(duration_hours = ANY (ARRAY[8, 10, 12]))"));
+        assert!(rendered.contains("check(origin_harbor_id <> destination_harbor_id)"));
+        assert!(rendered.contains("check(end_date >= start_date)"));
+        assert!(rendered.contains("check(start_date <= COALESCE(end_date, '2099-12-31'::date))"));
+        assert!(rendered.contains("check(module <> 'charter')"));
+        assert!(rendered.contains("check(slug = lower(btrim(slug)))"));
+    }
+
+    #[test]
+    fn test_parse_check_in_round_trips_quoted_values() {
+        let input = r#"
+table tickets {
+  status text check(status in [draft, "needs review", "card,bank", "quote "" ok", ""])
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        let col = &schema.tables["tickets"].columns[0];
+        let CheckExpr::In { column, values } = &col.check.as_ref().unwrap().expr else {
+            panic!("Expected In, got {:?}", col.check);
+        };
+
+        assert_eq!(column, "status");
+        assert_eq!(
+            values,
+            &[
+                "draft".to_string(),
+                "needs review".to_string(),
+                "card,bank".to_string(),
+                "quote \" ok".to_string(),
+                String::new(),
+            ]
+        );
+
+        let rendered = super::super::schema::to_qail_string(&schema);
+        let reparsed = parse_qail(&rendered).unwrap();
+        let CheckExpr::In {
+            column: reparsed_column,
+            values: reparsed_values,
+        } = &reparsed.tables["tickets"].columns[0]
+            .check
+            .as_ref()
+            .unwrap()
+            .expr
+        else {
+            panic!("Expected reparsed In");
+        };
+        assert_eq!(reparsed_column, column);
+        assert_eq!(reparsed_values, values);
+        assert!(
+            rendered
+                .contains(r#"status in [draft, "needs review", "card,bank", "quote "" ok", ""]"#)
+        );
+    }
+
+    #[test]
+    fn test_parse_check_logical_operators_ignore_quoted_values() {
+        let input = r#"
+table tickets {
+  status text check(status in ["needs and review", ready] and score >= 0)
+  title text check(title ~ 'rock and roll')
+  bad_regex text check(bad_regex ~ "not a sql text literal")
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        let status_check = &schema.tables["tickets"].columns[0]
+            .check
+            .as_ref()
+            .unwrap()
+            .expr;
+        let CheckExpr::And(left, right) = status_check else {
+            panic!("Expected And, got {status_check:?}");
+        };
+        assert!(matches!(
+            left.as_ref(),
+            CheckExpr::In { values, .. } if values == &["needs and review".to_string(), "ready".to_string()]
+        ));
+        assert!(matches!(
+            right.as_ref(),
+            CheckExpr::GreaterOrEqual { column, value } if column == "score" && *value == 0
+        ));
+
+        let title_check = &schema.tables["tickets"].columns[1]
+            .check
+            .as_ref()
+            .unwrap()
+            .expr;
+        assert!(matches!(
+            title_check,
+            CheckExpr::Regex { column, pattern } if column == "title" && pattern == "rock and roll"
+        ));
+
+        let bad_regex_check = &schema.tables["tickets"].columns[2]
+            .check
+            .as_ref()
+            .unwrap()
+            .expr;
+        assert!(matches!(
+            bad_regex_check,
+            CheckExpr::Sql(sql) if sql == "bad_regex ~ \"not a sql text literal\""
+        ));
+    }
+
+    fn only_check(input: &str) -> CheckExpr {
+        let schema = parse_qail(input).unwrap();
+        let table = schema.tables.values().next().expect("one table");
+        table.columns[0]
+            .check
+            .as_ref()
+            .expect("a check")
+            .expr
+            .clone()
+    }
+
+    fn is_gt(expr: &CheckExpr, col: &str) -> bool {
+        matches!(expr, CheckExpr::GreaterThan { column, value } if column == col && *value == 0)
+    }
+
+    #[test]
+    fn test_parse_check_and_binds_tighter_than_or() {
+        // SQL precedence: `a and b or c` is `(a and b) or c`.
+        let expr = only_check("table t {\n  a int check(a > 0 and b > 0 or c > 0)\n}\n");
+        let CheckExpr::Or(left, right) = &expr else {
+            panic!("Expected Or at the top, got {expr:?}");
+        };
+        let CheckExpr::And(a, b) = left.as_ref() else {
+            panic!("Expected And on the left, got {left:?}");
+        };
+        assert!(
+            is_gt(a, "a") && is_gt(b, "b") && is_gt(right, "c"),
+            "{expr:?}"
+        );
+
+        // `a or b and c` is `a or (b and c)`.
+        let expr = only_check("table t {\n  a int check(a > 0 or b > 0 and c > 0)\n}\n");
+        let CheckExpr::Or(left, right) = &expr else {
+            panic!("Expected Or at the top, got {expr:?}");
+        };
+        let CheckExpr::And(b, c) = right.as_ref() else {
+            panic!("Expected And on the right, got {right:?}");
+        };
+        assert!(
+            is_gt(left, "a") && is_gt(b, "b") && is_gt(c, "c"),
+            "{expr:?}"
+        );
+    }
+
+    #[test]
+    fn test_parse_check_keeps_or_inside_and_group() {
+        let expr = only_check("table t {\n  a int check(a > 0 and (b > 0 or c > 0))\n}\n");
+        let CheckExpr::And(left, right) = &expr else {
+            panic!("Expected And at the top, got {expr:?}");
+        };
+        let CheckExpr::Or(b, c) = right.as_ref() else {
+            panic!("Expected Or on the right, got {right:?}");
+        };
+        assert!(
+            is_gt(left, "a") && is_gt(b, "b") && is_gt(c, "c"),
+            "{expr:?}"
+        );
+    }
+
+    #[test]
+    fn test_parse_check_text_literal_cast_keeps_or_arm() {
+        // Delta 202611100010 wrote this and the lab got `CHECK (pricing_type <> 'per_unit')`:
+        // the literal's cast was read as a type named "text or unit_capacity IS NOT NULL".
+        for (input, op) in [
+            (
+                "table t {\n  pricing_type text check(pricing_type <> 'per_unit'::text or unit_capacity IS NOT NULL)\n}\n",
+                CheckComparisonOp::NotEqual,
+            ),
+            (
+                "table t {\n  pricing_type text check(pricing_type = 'per_unit'::text or unit_capacity IS NOT NULL)\n}\n",
+                CheckComparisonOp::Equal,
+            ),
+        ] {
+            let expr = only_check(input);
+            let CheckExpr::Or(left, right) = &expr else {
+                panic!("Expected Or, got {expr:?}");
+            };
+            assert!(
+                matches!(
+                    left.as_ref(),
+                    CheckExpr::TextCompare { column, op: got, value }
+                        if column == "pricing_type" && *got == op && value == "per_unit"
+                ),
+                "{expr:?}"
+            );
+            assert!(
+                matches!(right.as_ref(), CheckExpr::Sql(sql) if sql == "unit_capacity IS NOT NULL"),
+                "{expr:?}"
+            );
+        }
+
+        let expr = only_check(
+            "table t {\n  code text check(code ~ '^[A-Z]+$'::text or code IS NULL)\n}\n",
+        );
+        let CheckExpr::Or(left, right) = &expr else {
+            panic!("Expected Or, got {expr:?}");
+        };
+        assert!(
+            matches!(left.as_ref(), CheckExpr::Regex { column, pattern } if column == "code" && pattern == "^[A-Z]+$"),
+            "{expr:?}"
+        );
+        assert!(
+            matches!(right.as_ref(), CheckExpr::Sql(sql) if sql == "code IS NULL"),
+            "{expr:?}"
+        );
+    }
+
+    #[test]
+    fn test_parse_check_cast_name_is_a_type_not_trailing_sql() {
+        let expr =
+            only_check("table t {\n  status text check(status = 'x'::text IS NOT TRUE)\n}\n");
+        assert!(
+            matches!(&expr, CheckExpr::Sql(sql) if sql == "status = 'x'::text IS NOT TRUE"),
+            "{expr:?}"
+        );
+
+        let expr =
+            only_check("table t {\n  code varchar(8) check(code <> 'x'::character varying)\n}\n");
+        assert!(
+            matches!(&expr, CheckExpr::TextCompare { column, value, .. } if column == "code" && value == "x"),
+            "{expr:?}"
+        );
+    }
+
+    #[test]
+    fn test_parse_check_between_and_is_not_a_conjunction() {
+        let expr = only_check("table t {\n  x int check(x BETWEEN 1 AND 5 and y > 0)\n}\n");
+        let CheckExpr::And(left, right) = &expr else {
+            panic!("Expected And, got {expr:?}");
+        };
+        assert!(
+            matches!(left.as_ref(), CheckExpr::Sql(sql) if sql == "x BETWEEN 1 AND 5"),
+            "{expr:?}"
+        );
+        assert!(is_gt(right, "y"), "{expr:?}");
+    }
+
+    #[test]
+    fn test_qail_302_check_parse_reproduces_the_old_reading() {
+        let input = "table t {
+  basis text check(basis IS NULL or basis in [a, b])
+  a int check(a > 0 and b > 0 or c > 0)
+  p text check(p <> 'x'::text or q IS NOT NULL)
+}
+";
+        let sql = |schema: &Schema| -> Vec<String> {
+            schema.tables["t"]
+                .columns
+                .iter()
+                .map(|col| {
+                    super::super::schema::check_expr_to_sql(&col.check.as_ref().unwrap().expr)
+                })
+                .collect()
+        };
+        let as_302 = with_qail_302_check_parse(|| parse_qail(input).unwrap());
+        assert_eq!(
+            sql(&as_302),
+            [
+                "basis IS NULL or basis IN ('a', 'b')",
+                "(a > 0) AND ((b > 0) OR (c > 0))",
+                "p <> 'x'",
+            ]
+        );
+        // The switch is scoped: the next parse reads SQL precedence again.
+        assert_eq!(
+            sql(&parse_qail(input).unwrap()),
+            [
+                "(basis IS NULL) OR (basis IN ('a', 'b'))",
+                "((a > 0) AND (b > 0)) OR (c > 0)",
+                "(p <> 'x') OR (q IS NOT NULL)",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_check_not_wraps_its_group() {
+        let expr = only_check("table t {\n  a int check(not (a > 0 and b > 0))\n}\n");
+        let CheckExpr::Not(inner) = &expr else {
+            panic!("Expected Not, got {expr:?}");
+        };
+        let CheckExpr::And(a, b) = inner.as_ref() else {
+            panic!("Expected And inside Not, got {inner:?}");
+        };
+        assert!(is_gt(a, "a") && is_gt(b, "b"), "{expr:?}");
+    }
+
+    #[test]
+    fn test_parse_default_expression_with_spaces_and_cast() {
+        let input = r#"
+table idempotency_keys {
+  expires_at timestamptz default (now() + '24:00:00'::interval)
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        let col = &schema.tables["idempotency_keys"].columns[0];
+        assert_eq!(
+            col.default.as_deref(),
+            Some("(now() + '24:00:00'::interval)")
+        );
+    }
+
+    #[test]
+    fn test_parse_default_rejects_missing_value() {
+        let input = r#"
+table idempotency_keys {
+  expires_at timestamptz default
+}
+"#;
+        let err = parse_qail(input).expect_err("missing default value should fail");
+        assert!(err.contains("default requires a value for column 'expires_at'"));
+    }
+
+    #[test]
+    fn test_parse_check_expression_falls_back_to_raw() {
+        let input = r#"
+table vendors {
+  name text check(char_length(btrim(name::text)) > 0)
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        schema
+            .validate()
+            .expect("raw expression checks should not invent column refs");
+        let col = &schema.tables["vendors"].columns[0];
+        let expr = &col.check.as_ref().unwrap().expr;
+        match expr {
+            CheckExpr::Sql(raw) => assert_eq!(raw, "char_length(btrim(name::text)) > 0"),
+            other => panic!("Expected raw check expression, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_check_expression_keeps_function_coalesce_as_raw() {
+        let input = r#"
+table schedule_patterns {
+  count int check(COALESCE(count, 1) > 0)
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        schema
+            .validate()
+            .expect("function expression checks should not invent column refs");
+        let col = &schema.tables["schedule_patterns"].columns[0];
+        let expr = &col.check.as_ref().unwrap().expr;
+        match expr {
+            CheckExpr::Sql(raw) => assert_eq!(raw, "COALESCE(count, 1) > 0"),
+            other => panic!("Expected raw check expression, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_check_expression_ignores_parentheses_inside_literals() {
+        let input = r#"
+table vendors {
+  code text check(code <> '(')
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        let col = &schema.tables["vendors"].columns[0];
+        let expr = &col.check.as_ref().unwrap().expr;
+        match expr {
+            CheckExpr::TextCompare { column, op, value } => {
+                assert_eq!(column, "code");
+                assert!(matches!(op, CheckComparisonOp::NotEqual));
+                assert_eq!(value, "(");
+            }
+            other => panic!("Expected text comparison check expression, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_check_rejects_invalid_expression_shape() {
+        for (input, expected) in [
+            (
+                r#"
+table tickets {
+  id uuid primary_key
+  score int check(score >= 0
+}
+"#,
+                "unclosed check expression",
+            ),
+            (
+                r#"
+table tickets {
+  id uuid primary_key
+  score int check()
+}
+"#,
+                "check expression is empty",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("invalid check expression should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_check_name_rejects_invalid_shape() {
+        for (input, expected) in [
+            (
+                r#"
+table tickets {
+  id uuid primary_key
+  score int check_name positive_score
+}
+"#,
+                "check_name requires a preceding check expression",
+            ),
+            (
+                r#"
+table tickets {
+  id uuid primary_key
+  score int check(score >= 0) check_name
+}
+"#,
+                "check_name requires a name",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("invalid check name shape should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_multiple_checks_on_one_column() {
+        let input = r#"
+table products {
+  score int check(score >= 0) check_name score_min check(score <= 100) check_name score_max
+}
+"#;
+
+        let schema = parse_qail(input).expect("multiple checks should parse");
+        let table = schema.tables.get("products").expect("products table");
+        let score = table
+            .columns
+            .iter()
+            .find(|column| column.name == "score")
+            .expect("score column");
+
+        assert_eq!(
+            score.check.as_ref().and_then(|check| check.name.as_deref()),
+            Some("score_min")
+        );
+        assert_eq!(score.extra_checks.len(), 1);
+        assert_eq!(score.extra_checks[0].name.as_deref(), Some("score_max"));
+    }
+
+    #[test]
+    fn test_parse_check_rejects_duplicate_name_for_same_check() {
+        let input = r#"
+table products {
+  score int check(score >= 0) check_name score_min check_name score_min_again
+}
+"#;
+
+        let err = parse_qail(input).expect_err("duplicate check metadata should fail");
+        assert!(
+            err.contains("duplicate check_name for column 'score'"),

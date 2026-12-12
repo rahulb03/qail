@@ -2136,3 +2136,217 @@ mod tests {
     fn branch_read_constraints_rejects_truncated_replay_window() {
         let mut rows = vec![json!({"id": 2})];
 
+        let err = apply_branch_read_constraints(
+            &mut rows,
+            BranchReadConstraintInput {
+                limit: 2,
+                base_has_more: true,
+                materialization_cap: 2,
+                ..branch_constraint_input()
+            },
+        )
+        .expect_err("short branch replay with more base rows must fail closed");
+
+        assert_eq!(err.code, "BRANCH_REPLAY_WINDOW_TOO_LARGE");
+    }
+
+    #[test]
+    fn branch_base_fetch_limit_rejects_windows_past_materialization_cap() {
+        let err = branch_base_fetch_limit(9_990, 50, 10_000)
+            .expect_err("branch cannot materialize this requested page exactly");
+
+        assert_eq!(err.code, "BRANCH_PAGE_WINDOW_TOO_LARGE");
+    }
+
+    #[test]
+    fn branch_policy_filter_fails_closed_on_unsupported_operator() {
+        let row = json!({"id": 1, "region": "west"});
+        let cages = vec![policy_cage("id", Operator::Gt, QailValue::Int(0))];
+
+        let err = row_matches_policy_filter_cages(&row, &cages).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn branch_policy_filter_requires_each_or_cage_to_match() {
+        let row = json!({"id": 1, "region": "west", "tier": "silver"});
+        let cages = vec![
+            Cage {
+                kind: CageKind::Filter,
+                conditions: vec![
+                    Condition {
+                        left: Expr::Named("region".to_string()),
+                        op: Operator::Eq,
+                        value: QailValue::String("west".to_string()),
+                        is_array_unnest: false,
+                    },
+                    Condition {
+                        left: Expr::Named("region".to_string()),
+                        op: Operator::Eq,
+                        value: QailValue::String("east".to_string()),
+                        is_array_unnest: false,
+                    },
+                ],
+                logical_op: LogicalOp::Or,
+            },
+            Cage {
+                kind: CageKind::Filter,
+                conditions: vec![
+                    Condition {
+                        left: Expr::Named("tier".to_string()),
+                        op: Operator::Eq,
+                        value: QailValue::String("gold".to_string()),
+                        is_array_unnest: false,
+                    },
+                    Condition {
+                        left: Expr::Named("tier".to_string()),
+                        op: Operator::Eq,
+                        value: QailValue::String("platinum".to_string()),
+                        is_array_unnest: false,
+                    },
+                ],
+                logical_op: LogicalOp::Or,
+            },
+        ];
+
+        assert!(
+            !row_matches_policy_filter_cages(&row, &cages).unwrap(),
+            "matching one OR cage must not bypass another OR cage"
+        );
+    }
+
+    #[test]
+    fn branch_policy_filter_matches_json_objects() {
+        let row = json!({
+            "id": 1,
+            "metadata": {
+                "source": "web",
+                "score": 3
+            }
+        });
+        let cages = vec![policy_cage(
+            "metadata",
+            Operator::Eq,
+            QailValue::Json(r#"{"source":"web","score":3}"#.to_string()),
+        )];
+
+        assert!(row_matches_policy_filter_cages(&row, &cages).unwrap());
+    }
+
+    #[test]
+    fn branch_projection_uses_post_policy_columns() {
+        let mut engine = PolicyEngine::new();
+        engine.add_policy(PolicyDef {
+            name: "hide_secret".to_string(),
+            table: "orders".to_string(),
+            filter: None,
+            role: None,
+            operations: vec![OperationType::Read],
+            allowed_columns: vec![],
+            denied_columns: vec!["secret".to_string()],
+        });
+        let auth = AuthContext {
+            user_id: "user-1".to_string(),
+            role: "user".to_string(),
+            tenant_id: Some("tenant-a".to_string()),
+            claims: std::collections::HashMap::new(),
+        };
+        let mut cmd =
+            qail_core::ast::Qail::get("orders").columns(["id", "total", "secret", "tenant_id"]);
+
+        engine.apply_policies(&auth, &mut cmd).unwrap();
+        let selected = branch_projection_columns_from_cmd(&cmd).unwrap().unwrap();
+
+        assert_eq!(
+            selected,
+            vec![
+                "id".to_string(),
+                "total".to_string(),
+                "tenant_id".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn branch_projection_projected_rows_do_not_leak_denied_columns() {
+        let mut rows = vec![json!({
+            "id": 1,
+            "total": 42,
+            "secret": "hidden",
+            "tenant_id": "tenant-a"
+        })];
+        let cmd = qail_core::ast::Qail::get("orders").columns(["id", "total", "tenant_id"]);
+        let selected = branch_projection_columns_from_cmd(&cmd).unwrap().unwrap();
+
+        project_rows_to_selected_columns(&mut rows, &selected);
+
+        assert_eq!(
+            rows,
+            vec![json!({"id": 1, "total": 42, "tenant_id": "tenant-a"})]
+        );
+    }
+
+    #[test]
+    fn branch_policy_filter_columns_are_projected_after_public_projection_snapshot() {
+        let cages = vec![policy_cage(
+            "region",
+            Operator::Eq,
+            QailValue::String("west".to_string()),
+        )];
+        let mut cmd = qail_core::ast::Qail::get("orders").columns(["id", "total"]);
+        let public_projection = branch_projection_columns_from_cmd(&cmd).unwrap().unwrap();
+
+        super::ensure_branch_policy_filter_columns_projected(&mut cmd, &cages).unwrap();
+
+        assert_eq!(
+            public_projection,
+            vec!["id".to_string(), "total".to_string()]
+        );
+        assert_eq!(
+            cmd.columns,
+            vec![
+                Expr::Named("id".to_string()),
+                Expr::Named("total".to_string()),
+                Expr::Named("region".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn branch_replay_projection_adds_internal_constraint_columns_after_public_snapshot() {
+        let filters = vec![(
+            "status".to_string(),
+            Operator::Eq,
+            QailValue::String("open".to_string()),
+        )];
+        let distinct_columns = vec!["region".to_string()];
+        let mut cmd = qail_core::ast::Qail::get("orders").columns(["name"]);
+        let public_projection = branch_projection_columns_from_cmd(&cmd).unwrap().unwrap();
+
+        ensure_branch_replay_columns_projected(
+            &mut cmd,
+            BranchReplayProjectionInput {
+                filters: &filters,
+                policy_filter_cages: &[],
+                search: Some("needle"),
+                search_columns: Some("description"),
+                sort: Some("-priority"),
+                default_sort_column: "id",
+                distinct_columns: &distinct_columns,
+                pk_column: "id",
+                table_name: "orders",
+                has_joins: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(public_projection, vec!["name".to_string()]);
+        assert_eq!(
+            cmd.columns,
+            vec![
+                Expr::Named("name".to_string()),
+                Expr::Named("id".to_string()),
+                Expr::Named("status".to_string()),
+                Expr::Named("description".to_string()),
+                Expr::Named("priority".to_string()),

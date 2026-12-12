@@ -1335,3 +1335,137 @@ mod tests {
                     Value::String("external-reviewer".to_string()),
                 ]),
                 is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("ID".to_string()),
+                op: Operator::In,
+                value: Value::Array(vec![
+                    Value::Int(42),
+                    Value::String("uuid-like-id".to_string()),
+                ]),
+                is_array_unnest: false,
+            },
+        ];
+
+        let filter = encode_conditions_to_filter(&conditions, false);
+
+        assert_eq!(filter["must"][0]["match"]["any"], json!(["open", "closed"]));
+        assert_eq!(filter["must"][1]["match"]["any"], json!([1, 2]));
+        assert_eq!(filter["must"][2]["match"]["value"], owner_id.to_string());
+        assert_eq!(
+            filter["must"][3]["match"]["any"],
+            json!([reviewer_id.to_string(), "external-reviewer"])
+        );
+        assert_eq!(filter["must"][4]["has_id"], json!([42, "uuid-like-id"]));
+    }
+
+    #[test]
+    fn encode_conditions_to_filter_supports_native_negative_filters_json() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let conditions = vec![
+            Condition {
+                left: Expr::Named("status".to_string()),
+                op: Operator::Ne,
+                value: Value::String("deleted".to_string()),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("priority".to_string()),
+                op: Operator::NotIn,
+                value: Value::Array(vec![Value::Int(1), Value::Int(2)]),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("deleted_at".to_string()),
+                op: Operator::IsNotNull,
+                value: Value::Null,
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("summary".to_string()),
+                op: Operator::NotLike,
+                value: Value::String("refund".to_string()),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Named("id".to_string()),
+                op: Operator::NotIn,
+                value: Value::Array(vec![Value::Int(42), Value::String("uuid-like-id".into())]),
+                is_array_unnest: false,
+            },
+        ];
+
+        let filter = encode_conditions_to_filter(&conditions, false);
+
+        assert_eq!(filter["must"], json!([]));
+        assert_eq!(filter["must_not"][0]["match"]["value"], "deleted");
+        assert_eq!(filter["must_not"][1]["match"]["any"], json!([1, 2]));
+        assert_eq!(filter["must_not"][2]["is_null"]["key"], "deleted_at");
+        assert_eq!(filter["must_not"][3]["match"]["text"], "refund");
+        assert_eq!(filter["must_not"][4]["has_id"], json!([42, "uuid-like-id"]));
+
+        let filter = encode_conditions_to_filter(&conditions[..1], true);
+
+        assert_eq!(
+            filter["should"][0]["must_not"][0]["match"]["value"],
+            "deleted"
+        );
+    }
+
+    #[test]
+    fn encode_conditions_to_filter_supports_null_uuid_as_is_null_json() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let conditions = vec![Condition {
+            left: Expr::Named("deleted_at".to_string()),
+            op: Operator::IsNull,
+            value: Value::NullUuid,
+            is_array_unnest: false,
+        }];
+
+        let filter = encode_conditions_to_filter(&conditions, false);
+
+        assert_eq!(filter["must"][0]["is_null"]["key"], "deleted_at");
+    }
+
+    #[test]
+    fn encode_conditions_to_filter_fails_closed_on_unsupported_operator_json() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let conditions = vec![Condition {
+            left: Expr::Named("status".to_string()),
+            op: Operator::NotILike,
+            value: Value::String("deleted".to_string()),
+            is_array_unnest: false,
+        }];
+
+        let filter = encode_conditions_to_filter(&conditions, false);
+
+        assert_eq!(filter["must"][0]["key"], "__qail_unrepresentable_filter__");
+    }
+
+    #[test]
+    fn encode_conditions_to_filter_fails_closed_on_is_not_null_json() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let conditions = vec![Condition {
+            left: Expr::Named("deleted_at".to_string()),
+            op: Operator::IsNotNull,
+            value: Value::String("not-null".to_string()),
+            is_array_unnest: false,
+        }];
+
+        let filter = encode_conditions_to_filter(&conditions, false);
+
+        assert_eq!(filter["must"][0]["key"], "__qail_unrepresentable_filter__");
+    }
+
+    #[test]
+    fn encode_conditions_to_filter_fails_closed_on_unrepresentable_condition() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let conditions = vec![
+            Condition {
+                left: Expr::Named("tenant_id".to_string()),
+                op: Operator::Eq,

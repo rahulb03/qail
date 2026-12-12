@@ -1052,3 +1052,135 @@ fn validate_expr_limits(
 fn validate_value_limits(
     value: &crate::ast::Value,
     depth: usize,
+    state: &mut AstLimitState,
+) -> Result<(), String> {
+    use crate::ast::Value;
+
+    ensure_depth(depth, "Value")?;
+    state.bump("Value")?;
+
+    match value {
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Param(_) => {}
+        Value::String(v)
+        | Value::NamedParam(v)
+        | Value::Function(v)
+        | Value::Column(v)
+        | Value::Timestamp(v)
+        | Value::Json(v) => ensure_str("value.string", v)?,
+        Value::Array(values) => {
+            ensure_len("value.array", values.len(), MAX_AST_COLLECTION_LEN)?;
+            for v in values {
+                validate_value_limits(v, depth + 1, state)?;
+            }
+        }
+        Value::Subquery(q) => validate_qail_limits(q, depth + 1, state)?,
+        Value::Uuid(_) | Value::NullUuid | Value::Interval { .. } => {}
+        Value::Bytes(bytes) => ensure_len("value.bytes", bytes.len(), MAX_AST_BINARY_VALUE_LEN)?,
+        Value::Expr(expr) => validate_expr_limits(expr, depth + 1, state)?,
+        Value::Vector(values) => ensure_len("value.vector", values.len(), MAX_AST_VECTOR_LEN)?,
+    }
+
+    Ok(())
+}
+
+fn validate_index_def_limits(index_def: &crate::ast::IndexDef) -> Result<(), String> {
+    ensure_str("index_def.name", &index_def.name)?;
+    ensure_str("index_def.table", &index_def.table)?;
+    ensure_len(
+        "index_def.columns",
+        index_def.columns.len(),
+        MAX_AST_COLLECTION_LEN,
+    )?;
+    for col in &index_def.columns {
+        ensure_str("index_def.column", col)?;
+    }
+    if let Some(index_type) = &index_def.index_type {
+        ensure_str("index_def.index_type", index_type)?;
+    }
+    if let Some(where_clause) = &index_def.where_clause {
+        ensure_str("index_def.where_clause", where_clause)?;
+    }
+    ensure_len(
+        "index_def.storage_params",
+        index_def.storage_params.len(),
+        MAX_AST_COLLECTION_LEN,
+    )?;
+    for param in &index_def.storage_params {
+        ensure_str("index_def.storage_param", param)?;
+    }
+    Ok(())
+}
+
+fn validate_function_def_limits(function_def: &crate::ast::FunctionDef) -> Result<(), String> {
+    ensure_str("function_def.name", &function_def.name)?;
+    ensure_len(
+        "function_def.args",
+        function_def.args.len(),
+        MAX_AST_COLLECTION_LEN,
+    )?;
+    for arg in &function_def.args {
+        ensure_str("function_def.arg", arg)?;
+    }
+    ensure_str("function_def.returns", &function_def.returns)?;
+    ensure_str("function_def.body", &function_def.body)?;
+    if let Some(language) = &function_def.language {
+        ensure_str("function_def.language", language)?;
+    }
+    if let Some(volatility) = &function_def.volatility {
+        ensure_str("function_def.volatility", volatility)?;
+    }
+    let options = &function_def.options;
+    for (label, value) in [
+        ("function_def.options.parallel", &options.parallel),
+        ("function_def.options.cost", &options.cost),
+        ("function_def.options.rows", &options.rows),
+    ] {
+        if let Some(value) = value {
+            ensure_str(label, value)?;
+        }
+    }
+    ensure_len(
+        "function_def.options.config",
+        options.config.len(),
+        MAX_AST_COLLECTION_LEN,
+    )?;
+    for setting in &options.config {
+        ensure_str("function_def.options.config", setting)?;
+    }
+    Ok(())
+}
+
+fn validate_trigger_def_limits(trigger_def: &crate::ast::TriggerDef) -> Result<(), String> {
+    ensure_str("trigger_def.name", &trigger_def.name)?;
+    ensure_str("trigger_def.table", &trigger_def.table)?;
+    ensure_len(
+        "trigger_def.events",
+        trigger_def.events.len(),
+        MAX_AST_COLLECTION_LEN,
+    )?;
+    ensure_len(
+        "trigger_def.update_columns",
+        trigger_def.update_columns.len(),
+        MAX_AST_COLLECTION_LEN,
+    )?;
+    for col in &trigger_def.update_columns {
+        ensure_str("trigger_def.update_column", col)?;
+    }
+    ensure_str(
+        "trigger_def.execute_function",
+        &trigger_def.execute_function,
+    )?;
+    for (label, value) in [
+        ("trigger_def.condition", &trigger_def.condition),
+        ("trigger_def.old_table", &trigger_def.old_table),
+        ("trigger_def.new_table", &trigger_def.new_table),
+    ] {
+        if let Some(value) = value {
+            ensure_str(label, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_policy_def_limits(
+    policy_def: &crate::migrate::policy::RlsPolicy,
