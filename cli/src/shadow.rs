@@ -2104,3 +2104,237 @@ fn check_constraint_anchor_column(
 #[cfg(test)]
 fn apply_shadow_column_check(
     schema: &mut Schema,
+    table_name: &str,
+    column_name: &str,
+    constraint_name: &str,
+    check_clause: &str,
+) {
+    if is_trivial_not_null_check(check_clause) {
+        return;
+    }
+
+    let Some(expr) = parse_check_expr(check_clause, column_name) else {
+        return;
+    };
+
+    apply_shadow_column_check_expr(schema, table_name, column_name, constraint_name, expr);
+}
+
+fn apply_shadow_column_check_expr(
+    schema: &mut Schema,
+    table_name: &str,
+    column_name: &str,
+    constraint_name: &str,
+    expr: CheckExpr,
+) {
+    let Some(table) = schema.tables.get_mut(table_name) else {
+        return;
+    };
+    let Some(column) = table.columns.iter_mut().find(|col| col.name == column_name) else {
+        return;
+    };
+
+    push_shadow_column_check(
+        column,
+        CheckConstraint::new(expr, Some(constraint_name.to_string())),
+    );
+}
+
+fn push_shadow_column_check(column: &mut Column, check: CheckConstraint) {
+    if let Some(name) = check.name.as_deref()
+        && column
+            .checks()
+            .any(|existing| existing.name.as_deref() == Some(name))
+    {
+        return;
+    }
+
+    if column.check.is_none() {
+        column.check = Some(check);
+    } else {
+        column.extra_checks.push(check);
+    }
+}
+
+fn check_expr_anchor_column(expr: &CheckExpr) -> Option<&str> {
+    match expr {
+        CheckExpr::GreaterThan { column, .. }
+        | CheckExpr::GreaterOrEqual { column, .. }
+        | CheckExpr::LessThan { column, .. }
+        | CheckExpr::LessOrEqual { column, .. }
+        | CheckExpr::Between { column, .. }
+        | CheckExpr::In { column, .. }
+        | CheckExpr::InIntegers { column, .. }
+        | CheckExpr::TextCompare { column, .. }
+        | CheckExpr::LowerTrimEquals { column }
+        | CheckExpr::Regex { column, .. }
+        | CheckExpr::MaxLength { column, .. }
+        | CheckExpr::MinLength { column, .. }
+        | CheckExpr::NotNull { column } => Some(column),
+        CheckExpr::CompareColumns { left_column, .. }
+        | CheckExpr::CompareColumnToCoalesce { left_column, .. } => Some(left_column),
+        CheckExpr::And(left, _) | CheckExpr::Or(left, _) => check_expr_anchor_column(left),
+        CheckExpr::Not(inner) => check_expr_anchor_column(inner),
+        CheckExpr::Sql(_) => None,
+    }
+}
+
+/// Create a shadow database for blue-green migration
+pub async fn create_shadow_database(primary_url: &str) -> Result<ShadowState> {
+    println!();
+    println!("{}", "🔄 Shadow Migration Mode".cyan().bold());
+    println!("{}", "━".repeat(40).dimmed());
+
+    let state = ShadowState::new(primary_url)?;
+
+    println!(
+        "  {} Creating shadow database: {}",
+        "[1/4]".cyan(),
+        state.shadow_name.yellow()
+    );
+
+    // Connect to postgres database (not the target) to create new database
+    let (host, port, user, password, _database) = parse_pg_url(primary_url)?;
+
+    let mut admin_driver = if let Some(pwd) = password.clone() {
+        PgDriver::connect_with_password(&host, port, &user, "postgres", &pwd)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to postgres: {}", e))?
+    } else {
+        PgDriver::connect(&host, port, &user, "postgres")
+            .await
+            .map_err(|e| anyhow!("Failed to connect to postgres: {}", e))?
+    };
+
+    let check_cmd = Qail::get("pg_database")
+        .column("datname")
+        .where_eq("datname", state.shadow_name.clone());
+
+    let existing = admin_driver
+        .fetch_all(&check_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to check existing database: {}", e))?;
+
+    if !existing.is_empty() {
+        println!("    {} Shadow database already exists", "⚠".yellow());
+    } else {
+        // Note: CREATE DATABASE cannot be in a transaction.
+        let create_db = Qail::create_database(state.shadow_name.clone());
+        admin_driver
+            .execute(&create_db)
+            .await
+            .map_err(|e| anyhow!("Failed to create shadow database: {}", e))?;
+
+        println!("    {} Created", "✓".green());
+    }
+
+    Ok(state)
+}
+
+/// Apply migrations to shadow database
+pub async fn apply_migrations_to_shadow(
+    primary_url: &str,
+    state: &mut ShadowState,
+    cmds: &[Qail],
+) -> Result<()> {
+    println!("  {} Applying migration to shadow...", "[2/4]".cyan());
+
+    let (host, port, user, password, _) = parse_pg_url(primary_url)?;
+
+    let mut shadow_driver = if let Some(pwd) = password {
+        PgDriver::connect_with_password(&host, port, &user, &state.shadow_name, &pwd)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to shadow: {}", e))?
+    } else {
+        PgDriver::connect(&host, port, &user, &state.shadow_name)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to shadow: {}", e))?
+    };
+
+    for (i, cmd) in cmds.iter().enumerate() {
+        shadow_driver
+            .execute(cmd)
+            .await
+            .map_err(|e| anyhow!("Migration {} failed on shadow: {}", i + 1, e))?;
+    }
+
+    println!("    {} {} migrations applied", "✓".green(), cmds.len());
+
+    Ok(())
+}
+
+/// Sync data from primary to shadow using COPY streaming (zero-dependency).
+/// Uses COPY TO STDOUT → raw bytes → COPY FROM STDIN for maximum performance.
+pub async fn sync_data_to_shadow(primary_url: &str, state: &mut ShadowState) -> Result<()> {
+    println!(
+        "  {} Syncing data from primary to shadow...",
+        "[3/4]".cyan()
+    );
+
+    let (host, port, user, password, database) = parse_pg_url(primary_url)?;
+
+    // Connect to primary
+    let mut primary_driver = if let Some(pwd) = password.clone() {
+        PgDriver::connect_with_password(&host, port, &user, &database, &pwd)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to primary: {}", e))?
+    } else {
+        PgDriver::connect(&host, port, &user, &database)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to primary: {}", e))?
+    };
+
+    // Connect to shadow
+    let mut shadow_driver = if let Some(pwd) = password {
+        PgDriver::connect_with_password(&host, port, &user, &state.shadow_name, &pwd)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to shadow: {}", e))?
+    } else {
+        PgDriver::connect(&host, port, &user, &state.shadow_name)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to shadow: {}", e))?
+    };
+
+    // Get list of tables in SHADOW (not primary, since shadow may have different schema)
+    use qail_core::ast::Operator;
+    let tables_cmd = Qail::get("information_schema.tables")
+        .column("table_name")
+        .filter("table_schema", Operator::Eq, "public")
+        .filter("table_type", Operator::Eq, "BASE TABLE");
+
+    let table_rows = shadow_driver
+        .fetch_all(&tables_cmd)
+        .await
+        .map_err(|e| anyhow!("Failed to list shadow tables: {}", e))?;
+
+    let tables: Vec<String> = table_rows
+        .iter()
+        .filter_map(|r| r.get_string(0))
+        .filter(|t| !t.starts_with("_qail")) // Skip internal tables
+        .collect();
+
+    state.tables_synced = tables.len() as u64;
+
+    for table in &tables {
+        // Get column names for this table in shadow
+        let cols_cmd = Qail::get("information_schema.columns")
+            .column("column_name")
+            .filter("table_schema", Operator::Eq, "public")
+            .filter("table_name", Operator::Eq, table.clone());
+
+        let col_rows = shadow_driver
+            .fetch_all(&cols_cmd)
+            .await
+            .map_err(|e| anyhow!("Failed to get columns for {}: {}", table, e))?;
+
+        let shadow_columns: Vec<String> = col_rows.iter().filter_map(|r| r.get_string(0)).collect();
+
+        if shadow_columns.is_empty() {
+            continue;
+        }
+
+        // Check if table exists in primary (it might not after migration diff)
+        let check_cmd = Qail::get("information_schema.tables")
+            .column("table_name")
+            .filter("table_schema", Operator::Eq, "public")
+            .filter("table_name", Operator::Eq, table.clone());

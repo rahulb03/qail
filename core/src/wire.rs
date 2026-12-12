@@ -1184,3 +1184,135 @@ fn validate_trigger_def_limits(trigger_def: &crate::ast::TriggerDef) -> Result<(
 
 fn validate_policy_def_limits(
     policy_def: &crate::migrate::policy::RlsPolicy,
+    depth: usize,
+    state: &mut AstLimitState,
+) -> Result<(), String> {
+    ensure_str("policy_def.name", &policy_def.name)?;
+    ensure_str("policy_def.table", &policy_def.table)?;
+    if let Some(using_expr) = &policy_def.using {
+        validate_expr_limits(using_expr, depth + 1, state)?;
+    }
+    if let Some(with_check_expr) = &policy_def.with_check {
+        validate_expr_limits(with_check_expr, depth + 1, state)?;
+    }
+    if let Some(role) = &policy_def.role {
+        ensure_str("policy_def.role", role)?;
+    }
+    ensure_len(
+        "policy_def.additional_roles",
+        policy_def.additional_roles.len(),
+        MAX_AST_COLLECTION_LEN,
+    )?;
+    for role in &policy_def.additional_roles {
+        ensure_str("policy_def.role", role)?;
+    }
+    Ok(())
+}
+
+fn read_line<'a>(bytes: &'a [u8], idx: &mut usize) -> Result<&'a str, String> {
+    if *idx >= bytes.len() {
+        return Err("unexpected EOF".to_string());
+    }
+
+    let start = *idx;
+    while *idx < bytes.len() && bytes[*idx] != b'\n' {
+        *idx += 1;
+    }
+
+    if *idx >= bytes.len() {
+        return Err("unterminated header line".to_string());
+    }
+
+    let line =
+        std::str::from_utf8(&bytes[start..*idx]).map_err(|_| "header is not UTF-8".to_string())?;
+    *idx += 1; // consume '\n'
+    Ok(line)
+}
+
+fn parse_usize(field: &str, line: &str) -> Result<usize, String> {
+    line.parse::<usize>()
+        .map_err(|_| format!("invalid {field}: {line}"))
+}
+
+fn read_exact_utf8<'a>(bytes: &'a [u8], idx: &mut usize, len: usize) -> Result<&'a str, String> {
+    let end = (*idx)
+        .checked_add(len)
+        .ok_or_else(|| "payload length overflow".to_string())?;
+    if end > bytes.len() {
+        return Err("payload truncated".to_string());
+    }
+    let start = *idx;
+    *idx = end;
+    std::str::from_utf8(&bytes[start..end]).map_err(|_| "payload is not UTF-8".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn encode_cmd_binary_unchecked_for_test(cmd: &Qail) -> Vec<u8> {
+        let payload = serde_json::to_vec(cmd).expect("test binary AST encode");
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&CMD_BIN_MAGIC);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[test]
+    fn conflict_update_scope_obeys_wire_limits() {
+        let mut cmd = Qail::add("scope_probe");
+        cmd.conflict_update_scope = vec![
+            crate::ast::builders::eq("scope_probe.tenant_id", "t-1");
+            MAX_AST_COLLECTION_LEN + 1
+        ];
+        assert!(encode_cmd_binary(&cmd).is_err());
+        assert!(decode_cmd_binary(&encode_cmd_binary_unchecked_for_test(&cmd)).is_err());
+    }
+
+    #[test]
+    fn pending_conflict_scope_is_sanitized_on_encode_and_decode() {
+        let mut cmd = Qail::add("scope_probe").set_value("id", 1);
+        cmd.conflict_update_scope
+            .push(crate::ast::builders::eq("bad;identifier", "t-1"));
+        assert!(encode_cmd_binary(&cmd).is_err());
+        assert!(decode_cmd_binary(&encode_cmd_binary_unchecked_for_test(&cmd)).is_err());
+    }
+
+    #[test]
+    fn window_filter_survives_both_codecs_and_stays_optional_in_json() {
+        let cmd = crate::parser::parse(
+            "get orders fields sum(amount) filter (where active = true) over (partition by region) as paid",
+        )
+        .expect("parse");
+
+        let via_text = decode_cmd_text(&encode_cmd_text(&cmd)).expect("text decode");
+        assert_eq!(via_text, cmd);
+        let via_binary =
+            decode_cmd_binary(&encode_cmd_binary(&cmd).expect("binary encode")).expect("decode");
+        assert_eq!(via_binary, cmd);
+
+        // Payloads written before Window carried a filter must still decode.
+        let unfiltered =
+            crate::parser::parse("get orders fields sum(amount) over () as total").expect("parse");
+        let json = serde_json::to_string(&unfiltered).expect("json");
+        assert!(!json.contains("\"filter\""), "{json}");
+        let decoded: Qail = serde_json::from_str(&json).expect("decode without filter key");
+        assert_eq!(decoded, unfiltered);
+    }
+
+    #[test]
+    fn cmd_text_roundtrip() {
+        let cmd = crate::ast::Qail::get("users")
+            .columns(["id", "email"])
+            .where_eq("active", true)
+            .limit(10);
+
+        let encoded = encode_cmd_text(&cmd);
+        let decoded = decode_cmd_text(&encoded).unwrap();
+        assert_eq!(decoded.to_string(), cmd.to_string());
+    }
+
+    #[test]
+    fn cmd_binary_roundtrip() {
