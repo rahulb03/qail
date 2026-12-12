@@ -1448,3 +1448,135 @@ mod tests {
         let err = decode_cmd_binary(&encoded).unwrap_err();
 
         assert!(err.contains("AST validation failed"));
+        assert!(err.contains("raw function values"));
+    }
+
+    #[test]
+    fn cmd_binary_encode_rejects_unsafe_raw_function_values() {
+        let cmd = crate::ast::Qail::get("users").filter(
+            "updated_at",
+            crate::ast::Operator::Lt,
+            crate::ast::Value::Function("NOW(); DROP TABLE users; --".to_string()),
+        );
+
+        let err = encode_cmd_binary(&cmd).unwrap_err();
+
+        assert!(err.contains("AST validation failed"));
+        assert!(err.contains("raw function values"));
+    }
+
+    #[test]
+    fn cmd_binary_encode_rejects_unsafe_check_constraint_payload() {
+        let cmd = crate::ast::Qail {
+            action: crate::ast::Action::AlterAddConstraint,
+            table: "users".to_string(),
+            channel: Some("users_active_check".to_string()),
+            payload: Some("active); DROP TABLE users; --".to_string()),
+            ..Default::default()
+        };
+
+        let err = encode_cmd_binary(&cmd).unwrap_err();
+
+        assert!(err.contains("AST validation failed"));
+        assert!(err.contains("SQL expression fragments"));
+    }
+
+    #[test]
+    fn cmd_binary_decode_enforces_depth_limits() {
+        let mut nested = crate::ast::Qail::get("users").limit(1);
+        for _ in 0..(MAX_AST_DEPTH + 2) {
+            nested = crate::ast::Qail {
+                action: crate::ast::Action::Get,
+                table: "users".to_string(),
+                columns: vec![crate::ast::Expr::Subquery {
+                    query: Box::new(nested),
+                    alias: None,
+                }],
+                ..crate::ast::Qail::default()
+            };
+        }
+
+        let encoded = encode_cmd_binary_unchecked_for_test(&nested);
+        let err = decode_cmd_binary(&encoded).unwrap_err();
+        assert!(
+            err.contains("AST depth limit exceeded")
+                || err.contains("binary AST decode failed")
+                || err.contains("recursion limit exceeded")
+        );
+    }
+
+    #[test]
+    fn cmd_binary_decode_bitflip_corpus_no_panic() {
+        let seeds = vec![
+            encode_cmd_binary(&crate::ast::Qail::get("users").limit(1)).expect("binary encode"),
+            encode_cmd_binary(&crate::ast::Qail::set("users").set_value("active", true))
+                .expect("binary encode"),
+            vec![],
+            b"QWB2garbage".to_vec(),
+            vec![0u8; 32],
+        ];
+
+        for seed in seeds {
+            for i in 0..seed.len().min(128) {
+                for bit in 0..8u8 {
+                    let mut mutated = seed.clone();
+                    mutated[i] ^= 1 << bit;
+                    let _ = decode_cmd_binary(&mutated);
+                }
+            }
+            let _ = decode_cmd_binary(&seed);
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn cmd_binary_decode_fuzz_never_panics(data in proptest::collection::vec(any::<u8>(), 0..4096)) {
+            let _ = decode_cmd_binary(&data);
+        }
+    }
+
+    #[test]
+    fn cmds_text_roundtrip() {
+        let cmds = vec![
+            crate::ast::Qail::get("users").columns(["id", "email"]),
+            crate::ast::Qail::get("users").limit(1),
+            crate::ast::Qail::del("users").where_eq("id", 99),
+        ];
+
+        let encoded = encode_cmds_text(&cmds);
+        let decoded = decode_cmds_text(&encoded).unwrap();
+        assert_eq!(decoded.len(), cmds.len());
+        for (lhs, rhs) in decoded.iter().zip(cmds.iter()) {
+            assert_eq!(lhs.to_string(), rhs.to_string());
+        }
+    }
+
+    #[test]
+    fn decode_cmd_text_falls_back_to_raw_qail() {
+        let decoded = decode_cmd_text("get users limit 1").unwrap();
+        assert_eq!(decoded.action, crate::ast::Action::Get);
+        assert_eq!(decoded.table, "users");
+        assert!(
+            decoded
+                .cages
+                .iter()
+                .any(|c| matches!(c.kind, crate::ast::CageKind::Limit(1)))
+        );
+    }
+
+    #[test]
+    fn cmd_text_rejects_overflowing_payload_length_without_panic() {
+        let input = format!("{CMD_TEXT_MAGIC}\n{}\n", usize::MAX);
+
+        let err = decode_cmd_text(&input).expect_err("oversized length should fail closed");
+        assert!(err.contains("payload length overflow") || err.contains("payload truncated"));
+    }
+
+    #[test]
+    fn cmds_text_rejects_oversized_command_count_without_allocation() {
+        let input = format!("{CMDS_TEXT_MAGIC}\n{}\n", MAX_CMD_TEXT_BATCH_COMMANDS + 1);
+
+        let err = decode_cmds_text(&input).expect_err("oversized command count should fail closed");
+        assert!(err.contains("command count exceeds limit"));
+    }
+}

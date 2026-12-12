@@ -1803,3 +1803,168 @@ mod tests {
             0x22, 0x02, b'o', b'k', // string_value = "ok"
         ];
 
+        let err = decode_value(data).unwrap_err();
+
+        assert!(err.to_string().contains("Duplicate payload value kind"));
+    }
+
+    #[test]
+    fn test_decode_value_rejects_duplicate_same_value_kind() {
+        let data = &[
+            0x22, 0x05, b'f', b'i', b'r', b's', b't', // string_value = "first"
+            0x22, 0x06, b's', b'e', b'c', b'o', b'n', b'd', // string_value = "second"
+        ];
+
+        let err = decode_value(data).unwrap_err();
+
+        assert!(err.to_string().contains("Duplicate payload value kind"));
+    }
+
+    #[test]
+    fn test_decode_map_entry_rejects_duplicate_key_fields() {
+        let mut entry = Vec::new();
+        push_len_field(&mut entry, 0x0A, b"first");
+        push_len_field(&mut entry, 0x0A, b"second");
+        push_len_field(&mut entry, 0x12, &{
+            let mut value = Vec::new();
+            push_len_field(&mut value, 0x22, b"ok");
+            value
+        });
+
+        let err = decode_map_entry(&entry, 0).unwrap_err();
+
+        assert!(err.to_string().contains("Duplicate payload map key"));
+    }
+
+    #[test]
+    fn test_decode_map_entry_rejects_duplicate_value_fields() {
+        let mut entry = Vec::new();
+        push_len_field(&mut entry, 0x0A, b"key");
+        push_len_field(&mut entry, 0x12, &{
+            let mut value = Vec::new();
+            push_len_field(&mut value, 0x22, b"first");
+            value
+        });
+        push_len_field(&mut entry, 0x12, &{
+            let mut value = Vec::new();
+            push_len_field(&mut value, 0x22, b"second");
+            value
+        });
+
+        let err = decode_map_entry(&entry, 0).unwrap_err();
+
+        assert!(err.to_string().contains("Duplicate payload map value"));
+    }
+
+    #[test]
+    fn test_decode_scored_point_rejects_invalid_payload_key_utf8() {
+        let data = &[
+            0x0A, 0x02, 0x08, 0x01, // id = PointId { num = 1 }
+            0x12, 0x09, // payload map entry length
+            0x0A, 0x01, 0xFF, // key = invalid UTF-8
+            0x12, 0x04, // value message length
+            0x22, 0x02, b'o', b'k', // string_value = "ok"
+        ];
+
+        let err = decode_scored_point(data).unwrap_err();
+        assert!(err.to_string().contains("Invalid UTF-8 payload map key"));
+    }
+
+    #[test]
+    fn test_decode_scored_point_rejects_empty_payload_key() {
+        let data = &[
+            0x0A, 0x02, 0x08, 0x01, // id = PointId { num = 1 }
+            0x12, 0x08, // payload map entry length
+            0x0A, 0x00, // key = ""
+            0x12, 0x04, // value message length
+            0x22, 0x02, b'o', b'k', // string_value = "ok"
+        ];
+
+        let err = decode_scored_point(data).unwrap_err();
+        assert!(err.to_string().contains("Payload map key"));
+    }
+
+    #[test]
+    fn test_decode_scored_point_rejects_payload_entry_without_value() {
+        let data = &[
+            0x0A, 0x02, 0x08, 0x01, // id = PointId { num = 1 }
+            0x12, 0x05, // payload map entry length
+            0x0A, 0x03, b'b', b'a', b'd', // key = "bad", missing value
+        ];
+
+        let err = decode_scored_point(data).unwrap_err();
+        assert!(err.to_string().contains("Missing payload map value"));
+    }
+
+    #[test]
+    fn test_decode_value_rejects_non_finite_payload_float() {
+        let nan = f64::NAN.to_le_bytes();
+        let mut data = vec![0x11];
+        data.extend_from_slice(&nan);
+
+        let err = decode_value(&data).unwrap_err();
+        assert!(err.to_string().contains("non-finite payload float"));
+    }
+
+    #[test]
+    fn test_decode_value_rejects_malformed_nested_object_entry() {
+        let data = &[
+            0x32, 0x07, // struct_value length
+            0x0A, 0x05, // Struct.fields map entry length
+            0x0A, 0x03, b'b', b'a', b'd', // key = "bad", missing value
+        ];
+
+        let err = decode_value(data).unwrap_err();
+        assert!(err.to_string().contains("Missing payload map value"));
+    }
+
+    #[test]
+    fn test_decode_value_rejects_empty_nested_object_key() {
+        let data = &[
+            0x32, 0x0A, // struct_value length
+            0x0A, 0x08, // Struct.fields map entry length
+            0x0A, 0x00, // key = ""
+            0x12, 0x04, // value message length
+            0x22, 0x02, b'o', b'k', // string_value = "ok"
+        ];
+
+        let err = decode_value(data).unwrap_err();
+        assert!(err.to_string().contains("Payload map key"));
+    }
+
+    #[test]
+    fn test_decode_value_rejects_duplicate_nested_object_key() {
+        let first = payload_string_entry("tenant_id", "first");
+        let second = payload_string_entry("tenant_id", "second");
+
+        let mut struct_value = Vec::new();
+        push_len_field(&mut struct_value, 0x0A, &first);
+        push_len_field(&mut struct_value, 0x0A, &second);
+
+        let mut data = Vec::new();
+        push_len_field(&mut data, 0x32, &struct_value);
+
+        let err = decode_value(&data).unwrap_err();
+
+        assert!(err.to_string().contains("Duplicate payload key"));
+    }
+
+    #[test]
+    fn test_decode_value_rejects_malformed_nested_list_item() {
+        let data = &[
+            0x3A, 0x02, // list_value length
+            0x0A, 0x00, // ListValue.values has an empty Value message
+        ];
+
+        let err = decode_value(data).unwrap_err();
+        assert!(err.to_string().contains("Missing payload value kind"));
+    }
+
+    #[test]
+    fn test_decode_scroll_result_empty() {
+        let data: &[u8] = &[];
+        let result = decode_scroll_response(data).unwrap();
+        assert!(result.points.is_empty());
+        assert!(result.next_offset.is_none());
+    }
+}

@@ -2572,3 +2572,237 @@ pub async fn abort_shadow(primary_url: &str) -> Result<()> {
 
     println!();
     println!("{}", "🛑 Aborting Shadow Migration".red().bold());
+    println!("{}", "━".repeat(40).dimmed());
+
+    let (host, port, user, password, database) = parse_pg_url(primary_url)?;
+
+    // Connect to postgres for admin operations
+    let mut admin_driver = if let Some(pwd) = password.clone() {
+        PgDriver::connect_with_password(&host, port, &user, "postgres", &pwd)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to postgres: {}", e))?
+    } else {
+        PgDriver::connect(&host, port, &user, "postgres")
+            .await
+            .map_err(|e| anyhow!("Failed to connect to postgres: {}", e))?
+    };
+
+    println!("  Dropping shadow database: {}", state.shadow_name.yellow());
+
+    let drop_db = Qail::drop_database(state.shadow_name.clone());
+    admin_driver
+        .execute(&drop_db)
+        .await
+        .map_err(|e| anyhow!("Failed to drop shadow: {}", e))?;
+
+    // Update state: aborted
+    let mut primary_driver = if let Some(pwd) = password {
+        PgDriver::connect_with_password(&host, port, &user, &database, &pwd)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to primary: {}", e))?
+    } else {
+        PgDriver::connect(&host, port, &user, &database)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to primary: {}", e))?
+    };
+
+    let _ = update_shadow_state_status(&mut primary_driver, "aborted").await;
+
+    println!(
+        "{}",
+        "✓ Shadow database dropped. Primary unchanged.".green()
+    );
+
+    Ok(())
+}
+
+pub async fn run_shadow_migration(
+    primary_url: &str,
+    old_cmds: &[Qail],
+    diff_cmds: &[Qail],
+    old_path: &str,
+    new_path: &str,
+) -> Result<ShadowState> {
+    let mut state = create_shadow_database(primary_url).await?;
+
+    // Step 1: Apply OLD schema to create base tables
+    apply_base_schema_to_shadow(primary_url, &mut state, old_cmds).await?;
+
+    // Step 2: Apply DIFF commands (migrations)
+    apply_migrations_to_shadow(primary_url, &mut state, diff_cmds).await?;
+
+    sync_data_to_shadow(primary_url, &mut state).await?;
+
+    // Step 3: Save state for promote/abort (Enterprise feature)
+    let (host, port, user, password, database) = parse_pg_url(primary_url)?;
+    let mut primary_driver = if let Some(pwd) = password {
+        PgDriver::connect_with_password(&host, port, &user, &database, &pwd)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to primary: {}", e))?
+    } else {
+        PgDriver::connect(&host, port, &user, &database)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to primary: {}", e))?
+    };
+
+    save_shadow_state(&mut primary_driver, &state, diff_cmds, old_path, new_path).await?;
+
+    state.is_ready = true;
+
+    display_shadow_status(&state);
+
+    Ok(state)
+}
+
+/// Run shadow migration with LIVE introspection (catches drift!)
+/// Instead of using old.qail file, introspects the live primary database.
+/// This fixes the "False Confidence" trap where file schema differs from production.
+pub async fn run_shadow_migration_live(
+    primary_url: &str,
+    new_schema_path: &str,
+) -> Result<ShadowState> {
+    use qail_core::migrate::{diff_schemas_checked, parse_qail_file, schema_to_commands};
+
+    println!();
+    println!(
+        "{}",
+        "🔄 Shadow Migration Mode (Live Introspection)"
+            .cyan()
+            .bold()
+    );
+    println!("{}", "━".repeat(40).dimmed());
+
+    // Step 0: Connect to primary and introspect live schema
+    println!("  {} Introspecting live database schema...", "[0/4]".cyan());
+
+    let (host, port, user, password, database) = parse_pg_url(primary_url)?;
+    let mut primary_driver = if let Some(pwd) = password.clone() {
+        PgDriver::connect_with_password(&host, port, &user, &database, &pwd)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to primary: {}", e))?
+    } else {
+        PgDriver::connect(&host, port, &user, &database)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to primary: {}", e))?
+    };
+
+    let live_schema = introspect_schema(&mut primary_driver).await?;
+    println!(
+        "    {} {} tables, {} indexes introspected",
+        "✓".green(),
+        live_schema.tables.len(),
+        live_schema.indexes.len()
+    );
+
+    // Step 1: Parse new schema from file
+    let new_schema = parse_qail_file(new_schema_path)
+        .map_err(|e| anyhow!("Failed to parse new schema: {}", e))?;
+
+    // Step 2: Generate diff between LIVE schema and new schema. Live state
+    // diff is intentionally scoped to tables/indexes; strict migrations cover
+    // richer object families such as policies, comments, functions, and views.
+    let (live_schema, new_schema, skipped_families) =
+        prepare_live_shadow_diff_schemas(live_schema, new_schema);
+    if !skipped_families.is_empty() {
+        println!(
+            "    {} live shadow diff scoped to tables/indexes; strict migrations cover other object families",
+            "↷".yellow()
+        );
+    }
+
+    let old_cmds = schema_to_commands(&live_schema);
+    let diff_cmds = diff_schemas_checked(&live_schema, &new_schema).map_err(|e| {
+        anyhow!(
+            "State-based diff unsupported for live shadow migration '{}': {}",
+            new_schema_path,
+            e
+        )
+    })?;
+
+    println!(
+        "    {} {} migration commands generated",
+        "✓".green(),
+        diff_cmds.len()
+    );
+
+    // Step 3: Create shadow database
+    let mut state = create_shadow_database(primary_url).await?;
+
+    // Step 4: Apply LIVE schema to shadow (not file schema!)
+    apply_base_schema_to_shadow(primary_url, &mut state, &old_cmds).await?;
+
+    // Step 5: Apply DIFF commands (migrations)
+    apply_migrations_to_shadow(primary_url, &mut state, &diff_cmds).await?;
+
+    // Step 6: Sync data
+    sync_data_to_shadow(primary_url, &mut state).await?;
+
+    // Step 7: Save state
+    let mut primary_reconnect = if let Some(pwd) = password {
+        PgDriver::connect_with_password(&host, port, &user, &database, &pwd)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to primary: {}", e))?
+    } else {
+        PgDriver::connect(&host, port, &user, &database)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to primary: {}", e))?
+    };
+
+    save_shadow_state(
+        &mut primary_reconnect,
+        &state,
+        &diff_cmds,
+        "[introspected]",
+        new_schema_path,
+    )
+    .await?;
+
+    state.is_ready = true;
+    display_shadow_status(&state);
+
+    Ok(state)
+}
+
+fn prepare_live_shadow_diff_schemas(
+    live_schema: Schema,
+    new_schema: Schema,
+) -> (Schema, Schema, std::collections::BTreeSet<&'static str>) {
+    let mut skipped_families = std::collections::BTreeSet::new();
+    let live_schema =
+        crate::schema::schema_for_live_table_index_diff(live_schema, &mut skipped_families);
+    let new_schema =
+        crate::schema::schema_for_live_table_index_diff(new_schema, &mut skipped_families);
+    (live_schema, new_schema, skipped_families)
+}
+
+/// Apply base schema to shadow (CREATE TABLEs from old.qail)
+async fn apply_base_schema_to_shadow(
+    primary_url: &str,
+    state: &mut ShadowState,
+    cmds: &[Qail],
+) -> Result<()> {
+    println!("  {} Applying base schema to shadow...", "[1.5/4]".cyan());
+
+    let (host, port, user, password, _) = parse_pg_url(primary_url)?;
+
+    let mut shadow_driver = if let Some(pwd) = password {
+        PgDriver::connect_with_password(&host, port, &user, &state.shadow_name, &pwd)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to shadow: {}", e))?
+    } else {
+        PgDriver::connect(&host, port, &user, &state.shadow_name)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to shadow: {}", e))?
+    };
+
+    for (i, cmd) in cmds.iter().enumerate() {
+        shadow_driver
+            .execute(cmd)
+            .await
+            .map_err(|e| anyhow!("Base schema {} failed on shadow: {}", i + 1, e))?;
+    }
+
+    println!("    {} {} tables/indexes created", "✓".green(), cmds.len());
+
+    Ok(())
+}
