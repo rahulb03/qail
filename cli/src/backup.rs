@@ -1004,3 +1004,115 @@ mod tests {
             42
         );
         assert!(parse_count_text(None, "table row").is_err());
+        assert!(parse_count_text(Some("not-a-count".to_string()), "table row").is_err());
+        assert!(parse_count_text(Some("-1".to_string()), "table row").is_err());
+    }
+
+    #[test]
+    fn count_queries_use_structured_aggregate_ast() {
+        let (sql, params) = AstEncoder::encode_cmd_sql(&count_table_rows_cmd("users")).unwrap();
+        assert_eq!(sql, "SELECT COUNT(*) FROM users");
+        assert!(params.is_empty());
+
+        let (sql, params) =
+            AstEncoder::encode_cmd_sql(&count_column_values_cmd("users", "email")).unwrap();
+        assert_eq!(sql, "SELECT COUNT(email) FROM users");
+        assert!(params.is_empty());
+
+        let err =
+            AstEncoder::encode_cmd_sql(&count_column_values_cmd("users", "email) FROM secrets --"))
+                .expect_err("unsafe aggregate column must fail closed");
+        assert!(err.to_string().contains("unsafe identifier"));
+    }
+
+    #[test]
+    fn list_snapshots_query_uses_structured_count_projection() {
+        let (sql, params) =
+            AstEncoder::encode_cmd_sql(&list_snapshots_cmd(Some("20260525120000"))).unwrap();
+
+        assert!(sql.contains("SELECT migration_version, table_name, column_name, COUNT(*)"));
+        assert!(sql.contains("FROM _qail_data_snapshots"));
+        assert!(sql.contains("GROUP BY migration_version, table_name, column_name"));
+        assert_eq!(params, vec![Some(b"20260525120000".to_vec())]);
+    }
+
+    #[test]
+    fn backup_snapshot_metadata_fails_closed() {
+        let missing = qail_pg::PgRow {
+            columns: vec![None],
+            column_info: None,
+        };
+        assert!(required_backup_row_string(&missing, 0, "row_id").is_err());
+
+        let empty = qail_pg::PgRow {
+            columns: vec![Some(b"".to_vec())],
+            column_info: None,
+        };
+        assert!(required_backup_row_string(&empty, 0, "row_id").is_err());
+    }
+
+    #[test]
+    fn file_snapshot_names_sanitize_path_components() {
+        assert_eq!(snapshot_filename_component("users"), "users");
+        assert_eq!(snapshot_filename_component("public.users"), "public.users");
+        assert_eq!(
+            snapshot_filename_component("../../tenant/users\nemail"),
+            "tenant_users_email"
+        );
+        assert_eq!(snapshot_filename_component("..."), "unnamed");
+    }
+
+    #[test]
+    fn table_snapshot_column_label_defaults_to_star() {
+        let row = qail_pg::PgRow {
+            columns: vec![None],
+            column_info: None,
+        };
+
+        assert_eq!(snapshot_column_label(&row, 0), "*");
+    }
+
+    #[test]
+    fn backup_snapshot_json_escapes_full_string_content() {
+        let raw = "quote \" slash \\ newline \n tab \t";
+        let encoded = snapshot_json_string(raw).unwrap();
+        let decoded: String = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn file_backup_tsv_preserves_width_and_escapes_control_chars() {
+        let row = qail_pg::PgRow {
+            columns: vec![
+                Some(b"id-1".to_vec()),
+                None,
+                Some(b"tab\tnewline\nslash\\".to_vec()),
+                Some(b"tail".to_vec()),
+            ],
+            column_info: None,
+        };
+
+        assert_eq!(
+            backup_row_tsv(&row, 4),
+            "id-1\t\ttab\\tnewline\\nslash\\\\\ttail"
+        );
+        assert_eq!(escape_tsv_field("a\rb"), "a\\rb");
+    }
+
+    #[test]
+    fn backup_table_snapshot_serializes_all_columns_as_json() {
+        let columns = (0..25)
+            .map(|idx| Some(format!("v{}\\", idx).into_bytes()))
+            .collect();
+        let row = qail_pg::PgRow {
+            columns,
+            column_info: None,
+        };
+
+        let encoded = snapshot_row_json(&row).unwrap();
+        let decoded: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+
+        assert_eq!(decoded["col_0"], "v0\\");
+        assert_eq!(decoded["col_24"], "v24\\");
+    }
+}

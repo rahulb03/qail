@@ -2338,3 +2338,237 @@ pub async fn sync_data_to_shadow(primary_url: &str, state: &mut ShadowState) -> 
             .column("table_name")
             .filter("table_schema", Operator::Eq, "public")
             .filter("table_name", Operator::Eq, table.clone());
+
+        let exists = primary_driver
+            .fetch_all(&check_cmd)
+            .await
+            .map_err(|e| anyhow!("Failed to check table {} in primary: {}", table, e))?;
+
+        if exists.is_empty() {
+            // Table doesn't exist in primary (new table in migration)
+            println!("    {} {} (new table, no data)", "⊕".blue(), table.cyan());
+            continue;
+        }
+
+        // Get columns that exist in PRIMARY to find intersection
+        let primary_cols_cmd = Qail::get("information_schema.columns")
+            .column("column_name")
+            .filter("table_schema", Operator::Eq, "public")
+            .filter("table_name", Operator::Eq, table.clone());
+
+        let primary_col_rows = primary_driver
+            .fetch_all(&primary_cols_cmd)
+            .await
+            .map_err(|e| anyhow!("Failed to get primary columns for {}: {}", table, e))?;
+
+        let primary_columns: std::collections::HashSet<String> = primary_col_rows
+            .iter()
+            .filter_map(|r| r.get_string(0))
+            .collect();
+
+        // Use intersection: columns that exist in BOTH shadow AND primary
+        let columns: Vec<String> = shadow_columns
+            .into_iter()
+            .filter(|c| primary_columns.contains(c))
+            .collect();
+
+        if columns.is_empty() {
+            println!("    {} {} (no common columns)", "⊕".blue(), table.cyan());
+            continue;
+        }
+
+        // Use COPY streaming: export from primary, import to shadow
+        let copy_data = primary_driver
+            .copy_export_table(table, &columns)
+            .await
+            .map_err(|e| anyhow!("Failed to export {}: {}", table, e))?;
+
+        let row_count = copy_data.iter().filter(|&&b| b == b'\n').count();
+
+        if !copy_data.is_empty() {
+            // Build Qail::Add for copy_bulk_bytes
+            let mut add_cmd = Qail::add(table);
+            for col in &columns {
+                add_cmd = add_cmd.column(col);
+            }
+
+            shadow_driver
+                .copy_bulk_bytes(&add_cmd, &copy_data)
+                .await
+                .map_err(|e| anyhow!("Failed to import {}: {}", table, e))?;
+        }
+
+        state.rows_synced += row_count as u64;
+        println!("    {} {} ({} rows)", "✓".green(), table.cyan(), row_count);
+    }
+
+    println!(
+        "    {} Synced {} tables, {} rows",
+        "✓".green().bold(),
+        state.tables_synced,
+        state.rows_synced
+    );
+
+    Ok(())
+}
+
+/// Display shadow status and available commands
+pub fn display_shadow_status(state: &ShadowState) {
+    println!("  {} Shadow ready for validation", "[4/4]".cyan());
+    println!();
+    println!("{}", "━".repeat(40).dimmed());
+    println!("  Shadow URL: {}", redact_url(&state.shadow_url).yellow());
+    println!(
+        "  Tables: {}, Rows: {}",
+        state.tables_synced.to_string().cyan(),
+        state.rows_synced.to_string().cyan()
+    );
+    println!();
+    println!("  {}", "Available Commands:".bold());
+    println!(
+        "    {} → Run tests against shadow",
+        "qail shadow test".green()
+    );
+    println!(
+        "    {} → Switch traffic to shadow",
+        "qail shadow promote".green().bold()
+    );
+    println!(
+        "    {} → Drop shadow, keep primary",
+        "qail shadow abort".red()
+    );
+    println!();
+}
+
+/// Promote shadow to primary (Option B: apply migration to primary, then cleanup)
+///
+/// Workflow:
+/// 1. Load diff commands from _qail_shadow_state table
+/// 2. Apply migration to PRIMARY database (not swap!)
+/// 3. Drop shadow database
+/// 4. Update state: status = 'promoted'
+pub async fn promote_shadow(primary_url: &str) -> Result<()> {
+    let state = ShadowState::new(primary_url)?;
+
+    println!();
+    println!("{}", "🚀 Promoting Shadow to Primary".green().bold());
+    println!("{}", "━".repeat(40).dimmed());
+
+    let (host, port, user, password, database) = parse_pg_url(primary_url)?;
+
+    // Connect to primary to load state
+    let mut primary_driver = if let Some(pwd) = password.clone() {
+        PgDriver::connect_with_password(&host, port, &user, &database, &pwd)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to primary: {}", e))?
+    } else {
+        PgDriver::connect(&host, port, &user, &database)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to primary: {}", e))?
+    };
+
+    // Load stored state (diff commands)
+    println!("  [1/4] Loading migration state...");
+    let state_option = load_shadow_state(&mut primary_driver).await?;
+
+    let (_, diff_cmds) = state_option.ok_or_else(|| {
+        anyhow!("No pending shadow migration found. Run 'qail migrate shadow' first.")
+    })?;
+
+    println!(
+        "    {} {} migration commands loaded",
+        "✓".green(),
+        diff_cmds.len()
+    );
+
+    // Data Drift Warning (documented edge case)
+    println!();
+    println!(
+        "    {} Changes on primary since shadow sync may cause failure.",
+        "⚠️".yellow()
+    );
+    println!();
+
+    // Apply migration to PRIMARY (wrapped in transaction for atomic rollback)
+    println!("  [2/4] Applying migration to primary...");
+
+    // BEGIN transaction for atomic rollback
+    primary_driver
+        .begin()
+        .await
+        .map_err(|e| anyhow!("Failed to begin transaction: {}", e))?;
+
+    let mut migration_failed = false;
+    let mut failure_reason = String::new();
+
+    for (i, cmd) in diff_cmds.iter().enumerate() {
+        if let Err(e) = primary_driver.execute(cmd).await {
+            migration_failed = true;
+            failure_reason = format!("Migration {} failed: {} (cmd: {:?})", i + 1, e, cmd.action);
+            break;
+        }
+    }
+
+    if migration_failed {
+        // ROLLBACK on failure - atomic rollback!
+        primary_driver
+            .rollback()
+            .await
+            .map_err(|e| anyhow!("Failed to rollback: {}", e))?;
+        println!(
+            "    {} Transaction rolled back - primary unchanged!",
+            "↩️".yellow()
+        );
+        return Err(anyhow!(failure_reason));
+    }
+
+    // COMMIT on success
+    primary_driver
+        .commit()
+        .await
+        .map_err(|e| anyhow!("Failed to commit: {}", e))?;
+
+    println!(
+        "    {} {} migrations applied to primary",
+        "✓".green(),
+        diff_cmds.len()
+    );
+
+    // Drop shadow database
+    println!("  [3/4] Dropping shadow database...");
+    let mut admin_driver = if let Some(pwd) = password {
+        PgDriver::connect_with_password(&host, port, &user, "postgres", &pwd)
+            .await
+            .map_err(|e| anyhow!("Failed to connect to postgres: {}", e))?
+    } else {
+        PgDriver::connect(&host, port, &user, "postgres")
+            .await
+            .map_err(|e| anyhow!("Failed to connect to postgres: {}", e))?
+    };
+
+    let drop_db = Qail::drop_database(state.shadow_name.clone());
+    admin_driver
+        .execute(&drop_db)
+        .await
+        .map_err(|e| anyhow!("Failed to drop shadow: {}", e))?;
+    println!("    {} Shadow database dropped", "✓".green());
+
+    // Update state: promoted
+    println!("  [4/4] Updating migration status...");
+    update_shadow_state_status(&mut primary_driver, "promoted").await?;
+    println!("    {} Status: promoted", "✓".green());
+
+    println!();
+    println!("{}", "✓ Shadow promoted successfully!".green().bold());
+    println!("  Migration applied to: {}", database.cyan());
+    println!("  Shadow {} dropped", state.shadow_name.dimmed());
+
+    Ok(())
+}
+
+/// Abort shadow migration (drop shadow database)
+pub async fn abort_shadow(primary_url: &str) -> Result<()> {
+    let state = ShadowState::new(primary_url)?;
+
+    println!();
+    println!("{}", "🛑 Aborting Shadow Migration".red().bold());

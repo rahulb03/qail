@@ -1316,3 +1316,135 @@ mod tests {
 
     #[test]
     fn cmd_binary_roundtrip() {
+        let cmd = crate::ast::Qail::set("users")
+            .set_value("active", true)
+            .where_eq("id", 7);
+
+        let encoded = encode_cmd_binary(&cmd).expect("binary encode");
+        let decoded = decode_cmd_binary(&encoded).unwrap();
+        assert_eq!(decoded.to_string(), cmd.to_string());
+    }
+
+    #[test]
+    fn cmd_binary_roundtrip_preserves_merge_ast() {
+        let cmd = crate::ast::Qail::merge_into("users")
+            .target_alias("u")
+            .using_table_as("staging_users", "s")
+            .merge_on_column("u.id", crate::ast::Operator::Eq, "s.id")
+            .when_matched_update(&[("name", crate::ast::Expr::Named("s.name".to_string()))])
+            .when_not_matched_insert(
+                &["id", "name"],
+                &[
+                    crate::ast::Expr::Named("s.id".to_string()),
+                    crate::ast::Expr::Named("s.name".to_string()),
+                ],
+            );
+
+        let encoded = encode_cmd_binary(&cmd).expect("binary encode");
+        let decoded = decode_cmd_binary(&encoded).unwrap();
+        assert_eq!(decoded, cmd);
+    }
+
+    #[test]
+    fn cmd_binary_payload_rejects_oversized_header() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&CMD_BIN_MAGIC);
+        payload.extend_from_slice(&((MAX_CMD_BINARY_PAYLOAD_BYTES + 1) as u32).to_be_bytes());
+        payload.extend_from_slice(&[]);
+
+        let err = decode_cmd_binary_payload(&payload).unwrap_err();
+        assert!(err.contains("binary AST payload too large"));
+    }
+
+    #[test]
+    fn cmd_binary_payload_roundtrip() {
+        let cmd = crate::ast::Qail::get("users").limit(3);
+        let encoded = encode_cmd_binary(&cmd).expect("binary encode");
+        let payload = decode_cmd_binary_payload(&encoded).unwrap();
+        let mut deserializer = serde_json::Deserializer::from_slice(payload);
+        let decoded: crate::ast::Qail = serde::Deserialize::deserialize(&mut deserializer).unwrap();
+        deserializer.end().unwrap();
+        assert_eq!(decoded.to_string(), cmd.to_string());
+    }
+
+    #[test]
+    fn cmd_binary_payload_rejects_legacy_qwb1() {
+        let legacy_text = b"get users limit 1";
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&CMD_BIN_LEGACY_MAGIC);
+        payload.extend_from_slice(&(legacy_text.len() as u32).to_be_bytes());
+        payload.extend_from_slice(legacy_text);
+
+        let err = decode_cmd_binary_payload(&payload).unwrap_err();
+        assert!(err.contains("legacy QWB1"));
+    }
+
+    #[test]
+    fn cmd_binary_decode_rejects_raw_text_without_qwb2_header() {
+        let err = decode_cmd_binary(b"get users limit 1").unwrap_err();
+        assert!(err.contains("invalid wire header"));
+    }
+
+    #[test]
+    fn cmd_binary_decode_rejects_trailing_bytes() {
+        let cmd = crate::ast::Qail::get("users").limit(1);
+        let mut encoded = encode_cmd_binary(&cmd).expect("binary encode");
+        encoded.extend_from_slice(&[0xAA, 0xBB]);
+        let err = decode_cmd_binary(&encoded).unwrap_err();
+        assert!(err.contains("invalid payload length"));
+    }
+
+    #[test]
+    fn cmd_binary_decode_rejects_unsafe_identifiers() {
+        let cmd = crate::ast::Qail::get("users; DROP TABLE users; --").limit(1);
+        let encoded = encode_cmd_binary_unchecked_for_test(&cmd);
+
+        let err = decode_cmd_binary(&encoded).unwrap_err();
+
+        assert!(err.contains("AST validation failed"));
+        assert!(err.contains("table"));
+    }
+
+    #[test]
+    fn cmd_binary_encode_rejects_unsafe_identifiers() {
+        let cmd = crate::ast::Qail::get("users; DROP TABLE users; --").limit(1);
+
+        let err = encode_cmd_binary(&cmd).unwrap_err();
+
+        assert!(err.contains("AST validation failed"));
+        assert!(err.contains("table"));
+    }
+
+    #[test]
+    fn cmd_binary_decode_rejects_procedural_actions() {
+        let cmd = crate::ast::Qail::call("refresh_materialized_views()");
+        let encoded = encode_cmd_binary_unchecked_for_test(&cmd);
+
+        let err = decode_cmd_binary(&encoded).unwrap_err();
+
+        assert!(err.contains("AST validation failed"));
+        assert!(err.contains("procedural/session actions"));
+    }
+
+    #[test]
+    fn cmd_binary_encode_rejects_procedural_actions() {
+        let cmd = crate::ast::Qail::call("refresh_materialized_views()");
+
+        let err = encode_cmd_binary(&cmd).unwrap_err();
+
+        assert!(err.contains("AST validation failed"));
+        assert!(err.contains("procedural/session actions"));
+    }
+
+    #[test]
+    fn cmd_binary_decode_rejects_unsafe_raw_function_values() {
+        let cmd = crate::ast::Qail::get("users").filter(
+            "updated_at",
+            crate::ast::Operator::Lt,
+            crate::ast::Value::Function("NOW(); DROP TABLE users; --".to_string()),
+        );
+        let encoded = encode_cmd_binary_unchecked_for_test(&cmd);
+
+        let err = decode_cmd_binary(&encoded).unwrap_err();
+
+        assert!(err.contains("AST validation failed"));

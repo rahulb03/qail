@@ -6708,3 +6708,614 @@ table products {
         let err = parse_qail(input).expect_err("duplicate check metadata should fail");
         assert!(
             err.contains("duplicate check_name for column 'score'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_parse_column_rejects_unknown_option() {
+        let input = r#"
+table users {
+  id uuid primary_key
+  email text uniq
+}
+"#;
+        let err = parse_qail(input).expect_err("unknown column option should fail");
+        assert!(err.contains("unknown column option 'uniq' for column 'email'"));
+    }
+
+    #[test]
+    fn test_parse_column_accepts_multi_word_type() {
+        let input = r#"
+table docks {
+  latitude DOUBLE PRECISION
+  created_at TIMESTAMP WITH TIME ZONE
+}
+"#;
+        let schema = parse_qail(input).expect("multi-word types should parse");
+        let table = schema
+            .tables
+            .get("docks")
+            .expect("docks table should parse");
+        assert_eq!(table.columns[0].data_type, ColumnType::Float);
+        assert_eq!(table.columns[1].data_type, ColumnType::Timestamptz);
+    }
+
+    #[test]
+    fn test_parse_column_rejects_conflicting_nullability() {
+        for (input, expected) in [
+            (
+                r#"
+table users {
+  email text not_null nullable
+}
+"#,
+                "conflicting nullability options 'not_null' and 'nullable' for column 'email'",
+            ),
+            (
+                r#"
+table users {
+  email text nullable not_null
+}
+"#,
+                "conflicting nullability options 'nullable' and 'not_null' for column 'email'",
+            ),
+            (
+                r#"
+table users {
+  id uuid primary_key nullable
+}
+"#,
+                "nullable conflicts with primary_key for column 'id'",
+            ),
+            (
+                r#"
+table users {
+  id uuid nullable primary_key
+}
+"#,
+                "primary_key conflicts with nullable for column 'id'",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("conflicting nullability should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_column_rejects_duplicate_default() {
+        let input = r#"
+table users {
+  status text default 'draft' default 'active'
+}
+"#;
+        let err = parse_qail(input).expect_err("duplicate default should fail");
+        assert!(err.contains("duplicate default option for column 'status'"));
+    }
+
+    #[test]
+    fn test_parse_column_rejects_duplicate_key_options() {
+        for (input, expected) in [
+            (
+                r#"
+table users {
+  id uuid primary_key primary_key
+}
+"#,
+                "duplicate primary_key option for column 'id'",
+            ),
+            (
+                r#"
+table users {
+  email text unique unique
+}
+"#,
+                "duplicate unique option for column 'email'",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("duplicate key option should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_column_rejects_duplicate_generated_options() {
+        let input = r#"
+table users {
+  id bigint generated_identity generated_by_default_identity
+}
+"#;
+        let err = parse_qail(input).expect_err("duplicate generated option should fail");
+        assert!(err.contains("duplicate generated option for column 'id'"));
+    }
+
+    #[test]
+    fn test_parse_enum_column_type() {
+        let input = r#"
+enum ticket_status { draft, active, cancelled }
+
+table tickets {
+  id uuid primary_key
+  status ticket_status default 'draft'
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.enums.len(), 1);
+        let col = &schema.tables["tickets"].columns[1];
+        assert_eq!(col.name, "status");
+        let ColumnType::Enum { name, values } = &col.data_type else {
+            panic!("Expected Enum type, got {:?}", col.data_type);
+        };
+        assert_eq!(name, "ticket_status");
+        assert_eq!(values, &["draft", "active", "cancelled"]);
+        assert_eq!(col.default.as_deref(), Some("'draft'"));
+    }
+
+    #[test]
+    fn test_generated_columns_roundtrip_and_emit_sql() {
+        use crate::transpiler::{Dialect, ToSql};
+
+        let input = r#"
+table people {
+  first_name text
+  last_name text
+  full_name text generated_stored(first_name || ' ' || last_name)
+  row_seq bigint generated_by_default_identity
+}
+"#;
+        let schema = parse_qail(input).expect("generated columns should parse");
+        let table = &schema.tables["people"];
+
+        assert!(matches!(
+            table.columns[2].generated.as_ref(),
+            Some(Generated::AlwaysStored(expr)) if expr == "first_name || ' ' || last_name"
+        ));
+        assert!(matches!(
+            table.columns[3].generated.as_ref(),
+            Some(Generated::ByDefaultIdentity)
+        ));
+
+        let rendered = super::super::schema::to_qail_string(&schema);
+        assert!(rendered.contains("generated_stored(first_name || ' ' || last_name)"));
+        assert!(rendered.contains("generated_by_default_identity"));
+
+        let reparsed = parse_qail(&rendered).expect("rendered generated columns should parse");
+        assert!(matches!(
+            reparsed.tables["people"].columns[2].generated.as_ref(),
+            Some(Generated::AlwaysStored(expr)) if expr == "first_name || ' ' || last_name"
+        ));
+        assert!(matches!(
+            reparsed.tables["people"].columns[3].generated.as_ref(),
+            Some(Generated::ByDefaultIdentity)
+        ));
+
+        let sql = super::super::schema::schema_to_commands(&reparsed)
+            .into_iter()
+            .map(|cmd| cmd.to_sql_with_dialect(Dialect::Postgres))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sql.contains("GENERATED ALWAYS AS (first_name || ' ' || last_name) STORED"));
+        assert!(sql.contains("GENERATED BY DEFAULT AS IDENTITY"));
+    }
+
+    #[test]
+    fn test_parse_generated_stored_ignores_parentheses_inside_literals() {
+        let input = r#"
+table labels {
+  raw text
+  decorated text generated_stored(raw || '(')
+}
+"#;
+        let schema = parse_qail(input).expect("generated expression should parse");
+        let table = &schema.tables["labels"];
+
+        assert!(matches!(
+            table.columns[1].generated.as_ref(),
+            Some(Generated::AlwaysStored(expr)) if expr == "raw || '('"
+        ));
+    }
+
+    #[test]
+    fn test_parse_generated_stored_rejects_invalid_expression() {
+        for (input, expected) in [
+            (
+                r#"
+table invoices {
+  id uuid primary_key
+  total numeric generated_stored(subtotal + tax
+}
+"#,
+                "unclosed generated_stored expression",
+            ),
+            (
+                r#"
+table invoices {
+  id uuid primary_key
+  total numeric generated_stored()
+}
+"#,
+                "generated_stored expression is empty",
+            ),
+        ] {
+            let err = parse_qail(input).expect_err("invalid generated expression should fail");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_roundtrip_all_features() {
+        let input = r#"
+extension pgcrypto
+
+enum payment_method { card, va, qris, cash }
+
+sequence invoice_counter { start 1000 increment 1 }
+
+table orders {
+  id uuid primary_key default gen_random_uuid()
+  method payment_method not_null default 'card'
+  user_id uuid references users(id) on_delete cascade
+  score int check(score >= 0)
+  age int check(age between 0 200)
+  enable_rls
+  force_rls
+}
+"#;
+        let schema = parse_qail(input).unwrap();
+        assert_eq!(schema.extensions.len(), 1);
+        assert_eq!(schema.enums.len(), 1);
+        assert_eq!(schema.sequences.len(), 1);
+        assert_eq!(schema.tables.len(), 1);
+
+        let table = &schema.tables["orders"];
+        assert!(table.enable_rls);
+        assert!(table.force_rls);
+
+        // Enum column
+        let method = &table.columns[1];
+        assert!(
+            matches!(&method.data_type, ColumnType::Enum { name, .. } if name == "payment_method")
+        );
+        assert_eq!(method.default.as_deref(), Some("'card'"));
+
+        // FK with cascade
+        let user_id = &table.columns[2];
+        let fk = user_id.foreign_key.as_ref().unwrap();
+        assert!(matches!(fk.on_delete, FkAction::Cascade));
+
+        // CHECK >= 0
+        let score = &table.columns[3];
+        assert!(matches!(
+            &score.check.as_ref().unwrap().expr,
+            CheckExpr::GreaterOrEqual { .. }
+        ));
+
+        // CHECK between
+        let age = &table.columns[4];
+        assert!(matches!(
+            &age.check.as_ref().unwrap().expr,
+            CheckExpr::Between { .. }
+        ));
+    }
+
+    #[test]
+    fn test_parse_booking_migration() {
+        let input = r#"
+table booking_orders {
+  id                    uuid primary_key default gen_random_uuid()
+  hold_id               uuid nullable
+  connection_id         uuid nullable
+  voyage_id             uuid nullable
+  operator_id           uuid not_null
+  status                text not_null default 'Draft'
+  total_fare            bigint not_null
+  currency              text not_null default 'IDR'
+  nationality           text not_null default 'indo'
+  pax_breakdown         jsonb not_null default '{}'
+  contact_info          jsonb not_null default '{}'
+  pricing_breakdown     jsonb nullable
+  passenger_details     jsonb nullable default '[]'
+  connection_snapshot   jsonb nullable
+  invoice_number        text nullable unique
+  booking_number        text nullable
+  metadata              jsonb nullable
+  user_id               uuid nullable
+  agent_id              uuid nullable
+  created_at            timestamptz not_null default now()
+  updated_at            timestamptz not_null default now()
+
+  enable_rls
+  force_rls
+}
+
+index idx_booking_orders_operator on booking_orders (operator_id)
+index idx_booking_orders_status on booking_orders (status)
+index idx_booking_orders_user on booking_orders (user_id)
+"#;
+        let schema = parse_qail(input).expect("parse_qail should succeed for booking migration");
+        assert_eq!(schema.tables.len(), 1);
+        let table = &schema.tables["booking_orders"];
+        assert!(table.enable_rls);
+        assert!(table.force_rls);
+        assert_eq!(table.columns.len(), 21);
+        assert_eq!(schema.indexes.len(), 3);
+    }
+
+    #[test]
+    fn parse_text_array_column_does_not_absorb_default_into_type() {
+        let input = r#"
+table agents {
+  id uuid primary_key
+  verticals TEXT[] not_null default '{}'::text[]
+}
+"#;
+        let schema = parse_qail(input).expect("array column with default should parse");
+        let table = &schema.tables["agents"];
+        let verticals = table
+            .columns
+            .iter()
+            .find(|col| col.name == "verticals")
+            .expect("verticals column should exist");
+
+        assert_eq!(
+            verticals.data_type,
+            ColumnType::Array(Box::new(ColumnType::Text))
+        );
+        assert!(!verticals.nullable);
+        assert_eq!(verticals.default.as_deref(), Some("'{}'::text[]"));
+    }
+
+    #[test]
+    fn test_parse_rejects_invalid_primary_key_type() {
+        let input = r#"
+table bad_pk {
+  id jsonb primary_key
+}
+"#;
+        let err = parse_qail(input).expect_err("JSONB primary key should be rejected");
+        assert!(err.contains("cannot be a primary key"));
+    }
+
+    #[test]
+    fn test_parse_accepts_date_primary_key_type() {
+        let input = r#"
+table daily_stats {
+  date date primary_key
+}
+"#;
+        let schema = parse_qail(input).expect("DATE primary key should be accepted");
+        let table = &schema.tables["daily_stats"];
+        assert_eq!(table.columns.len(), 1);
+        assert!(table.columns[0].primary_key);
+    }
+
+    #[test]
+    fn test_parse_policy_fallback_keeps_unsupported_expression() {
+        let input = r#"
+table seo_comparisons {
+  id uuid primary_key
+}
+
+policy seo_comparisons_admin on seo_comparisons for all
+  using $$ status = 'cancelled'::text $$
+"#;
+
+        let schema = parse_qail(input).expect("policy parser should fall back to raw expr");
+        let policy = schema
+            .policies
+            .iter()
+            .find(|p| p.name == "seo_comparisons_admin")
+            .expect("policy missing");
+
+        match policy.using.as_ref() {
+            Some(Expr::Named(expr)) => {
+                assert!(expr.contains("status = 'cancelled'::text"));
+            }
+            other => panic!("expected fallback Expr::Named, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_parse_policy_preserves_role_and_restrictive_from_roundtrip_header() {
+        let input = r#"
+table docs {
+  id uuid primary_key
+}
+
+policy docs_select on docs for select to app_user restrictive
+  using $$ owner_id = current_setting('app.current_user_id')::uuid $$
+"#;
+
+        let schema = parse_qail(input).expect("policy should parse");
+        let policy = schema.policies.first().expect("policy missing");
+
+        assert_eq!(policy.target, PolicyTarget::Select);
+        assert_eq!(policy.role.as_deref(), Some("app_user"));
+        assert_eq!(policy.permissiveness, PolicyPermissiveness::Restrictive);
+
+        let sql = crate::transpiler::policy::create_policy_sql(policy);
+        assert!(sql.contains("AS RESTRICTIVE"));
+        assert!(sql.contains("FOR SELECT"));
+        assert!(sql.contains("TO app_user"));
+
+        let rendered = super::super::schema::to_qail_string(&schema);
+        assert!(rendered.contains("policy docs_select on docs for select to app_user restrictive"));
+
+        let reparsed = parse_qail(&rendered).expect("rendered policy should parse");
+        let reparsed_policy = reparsed.policies.first().expect("reparsed policy missing");
+        assert_eq!(reparsed_policy.target, PolicyTarget::Select);
+        assert_eq!(reparsed_policy.role.as_deref(), Some("app_user"));
+        assert_eq!(
+            reparsed_policy.permissiveness,
+            PolicyPermissiveness::Restrictive
+        );
+    }
+
+    #[test]
+    fn test_parse_policy_preserves_split_line_role_and_permissiveness_clauses() {
+        let input = r#"
+table docs {
+  id uuid primary_key
+}
+
+policy docs_select on docs
+  for select
+  restrictive
+  to app_user
+  using $$ owner_id = current_setting('app.current_user_id')::uuid $$
+"#;
+
+        let schema = parse_qail(input).expect("policy should parse");
+        let policy = schema.policies.first().expect("policy missing");
+
+        assert_eq!(policy.target, PolicyTarget::Select);
+        assert_eq!(policy.role.as_deref(), Some("app_user"));
+        assert_eq!(policy.permissiveness, PolicyPermissiveness::Restrictive);
+    }
+
+    #[test]
+    fn test_parse_policy_rejects_unknown_continuation_lines() {
+        let input = r#"
+policy docs_select on docs
+  usng $$ true $$
+"#;
+        let err = parse_qail(input).expect_err("unknown policy continuation should fail");
+        assert!(err.contains("Unknown policy continuation line: usng $$ true $$"));
+    }
+
+    #[test]
+    fn test_parse_policy_rejects_duplicate_table_scoped_names() {
+        let input = r#"
+policy tenant_isolation on docs for select
+policy tenant_isolation on docs for update
+"#;
+        let err = parse_qail(input).expect_err("duplicate policy should fail");
+        assert!(err.contains("duplicate policy declaration 'tenant_isolation on docs'"));
+    }
+
+    #[test]
+    fn test_parse_policy_allows_same_name_on_different_tables() {
+        let input = r#"
+policy tenant_isolation on docs for select
+policy tenant_isolation on folders for select
+"#;
+        let schema = parse_qail(input).expect("same policy name on different tables should parse");
+        assert_eq!(schema.policies.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_rejects_unclosed_resource_block() {
+        let input = r#"
+bucket avatars {
+  provider s3
+  region "ap-southeast-1"
+"#;
+
+        let err = parse_qail(input).expect_err("unclosed resource block should be rejected");
+        assert!(err.contains("Unclosed bucket resource block"));
+    }
+
+    #[test]
+    fn test_parse_resource_rejects_trailing_content_without_block() {
+        let err = parse_qail("bucket avatars provider s3")
+            .expect_err("resource trailing content should fail");
+        assert!(err.contains("Trailing content after bucket resource name"));
+    }
+
+    #[test]
+    fn test_parse_resource_rejects_property_without_value() {
+        let input = r#"
+bucket avatars {
+  provider
+}
+"#;
+        let err = parse_qail(input).expect_err("resource property without value should fail");
+        assert!(err.contains("Resource property 'provider' in 'avatars' requires a value"));
+    }
+
+    #[test]
+    fn test_parse_resource_rejects_duplicate_properties() {
+        let input = r#"
+bucket avatars {
+  provider s3
+  provider gcs
+}
+"#;
+        let err = parse_qail(input).expect_err("duplicate resource properties should fail");
+        assert!(err.contains("Duplicate resource property 'provider' in 'avatars'"));
+    }
+
+    #[test]
+    fn test_parse_resource_rejects_duplicate_names() {
+        let input = r#"
+bucket notifications { provider s3 }
+queue notifications { provider sqs }
+"#;
+        let err = parse_qail(input).expect_err("duplicate resources should fail");
+        assert!(err.contains("duplicate resource declaration 'notifications'"));
+    }
+
+    #[test]
+    fn test_parse_resource_preserves_quoted_property_values() {
+        let input = r#"
+bucket avatars {
+  provider s3
+  display_name "Profile Images"
+  region 'ap southeast 1'
+}
+"#;
+
+        let schema = parse_qail(input).expect("resource should parse");
+        let resource = schema.resources.first().expect("resource missing");
+
+        assert_eq!(resource.provider.as_deref(), Some("s3"));
+        assert_eq!(
+            resource.properties.get("display_name").map(String::as_str),
+            Some("Profile Images")
+        );
+        assert_eq!(
+            resource.properties.get("region").map(String::as_str),
+            Some("ap southeast 1")
+        );
+    }
+
+    #[test]
+    fn test_parse_resource_ignores_braces_inside_quoted_values() {
+        let input = r#"
+bucket avatars {
+  provider s3
+  label "Profile } Images"
+}
+"#;
+
+        let schema = parse_qail(input).expect("resource should parse");
+        let resource = schema.resources.first().expect("resource missing");
+
+        assert_eq!(
+            resource.properties.get("label").map(String::as_str),
+            Some("Profile } Images")
+        );
+    }
+
+    #[test]
+    fn test_parse_rejects_invalid_unique_type() {
+        let input = r#"
+table bad_unique {
+  payload jsonb unique
+}
+"#;
+        let err = parse_qail(input).expect_err("JSONB unique should be rejected");
+        assert!(err.contains("cannot have UNIQUE"));
+    }
+
+    #[test]
+    fn test_parse_rejects_unknown_column_type() {
+        let input = r#"
+table bad_type {
+  data mysterytype
+}
+"#;
+        let err = parse_qail(input).expect_err("unknown type should be rejected");
+        assert!(err.contains("Unknown column type"));
+    }
+}

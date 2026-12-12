@@ -1469,3 +1469,137 @@ mod tests {
             Condition {
                 left: Expr::Named("tenant_id".to_string()),
                 op: Operator::Eq,
+                value: Value::String("tenant-a".to_string()),
+                is_array_unnest: false,
+            },
+            Condition {
+                left: Expr::Literal(Value::String("not-a-field".to_string())),
+                op: Operator::Eq,
+                value: Value::String("tenant-b".to_string()),
+                is_array_unnest: false,
+            },
+        ];
+
+        let filter = encode_conditions_to_filter(&conditions, false);
+
+        assert_eq!(filter["must"][0]["key"], "__qail_unrepresentable_filter__");
+        assert_eq!(filter["must"][0]["range"]["gt"], 1);
+        assert_eq!(filter["must"][0]["range"]["lt"], 0);
+    }
+
+    #[test]
+    fn encode_conditions_to_filter_fails_closed_on_bad_in_value() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let conditions = vec![Condition {
+            left: Expr::Named("category".to_string()),
+            op: Operator::In,
+            value: Value::Array(vec![
+                Value::String("a".to_string()),
+                Value::Vector(vec![1.0, 2.0]),
+            ]),
+            is_array_unnest: false,
+        }];
+
+        let filter = encode_conditions_to_filter(&conditions, false);
+
+        assert_eq!(filter["must"][0]["key"], "__qail_unrepresentable_filter__");
+        assert!(filter.to_string().contains("\"gt\":1"));
+
+        let conditions = vec![Condition {
+            left: Expr::Named("category".to_string()),
+            op: Operator::In,
+            value: Value::Array(vec![]),
+            is_array_unnest: false,
+        }];
+        let filter = encode_conditions_to_filter(&conditions, false);
+        assert_eq!(filter["must"][0]["key"], "__qail_unrepresentable_filter__");
+
+        let conditions = vec![Condition {
+            left: Expr::Named("category".to_string()),
+            op: Operator::In,
+            value: Value::Array(vec![Value::Null]),
+            is_array_unnest: false,
+        }];
+        let filter = encode_conditions_to_filter(&conditions, false);
+        assert_eq!(filter["must"][0]["key"], "__qail_unrepresentable_filter__");
+
+        let conditions = vec![Condition {
+            left: Expr::Named("category".to_string()),
+            op: Operator::In,
+            value: Value::Array(vec![Value::String("a".to_string()), Value::Int(1)]),
+            is_array_unnest: false,
+        }];
+        let filter = encode_conditions_to_filter(&conditions, false);
+        assert_eq!(filter["must"][0]["key"], "__qail_unrepresentable_filter__");
+
+        let conditions = vec![Condition {
+            left: Expr::Named("category".to_string()),
+            op: Operator::In,
+            value: Value::Array(vec![Value::Bool(true)]),
+            is_array_unnest: false,
+        }];
+        let filter = encode_conditions_to_filter(&conditions, false);
+        assert_eq!(filter["must"][0]["key"], "__qail_unrepresentable_filter__");
+    }
+
+    #[test]
+    fn encode_conditions_to_filter_fails_closed_on_non_finite_float() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let conditions = vec![Condition {
+            left: Expr::Named("score".to_string()),
+            op: Operator::Gt,
+            value: Value::Float(f64::NAN),
+            is_array_unnest: false,
+        }];
+
+        let filter = encode_conditions_to_filter(&conditions, false);
+
+        assert_eq!(filter["must"][0]["key"], "__qail_unrepresentable_filter__");
+        assert!(!filter.to_string().contains("null"));
+
+        let conditions = vec![Condition {
+            left: Expr::Named("score".to_string()),
+            op: Operator::Eq,
+            value: Value::Float(1.5),
+            is_array_unnest: false,
+        }];
+
+        let filter = encode_conditions_to_filter(&conditions, false);
+
+        assert_eq!(filter["must"][0]["key"], "__qail_unrepresentable_filter__");
+    }
+
+    #[test]
+    fn encode_conditions_to_filter_rejects_empty_id_text_and_quoted_fields() {
+        use qail_core::ast::{Condition, Expr, Operator, Value};
+
+        let conditions = vec![Condition {
+            left: Expr::Named("id".to_string()),
+            op: Operator::Eq,
+            value: Value::String(" ".to_string()),
+            is_array_unnest: false,
+        }];
+        let filter = encode_conditions_to_filter(&conditions, false);
+        assert_eq!(filter["must"][0]["key"], "__qail_unrepresentable_filter__");
+
+        let conditions = vec![Condition {
+            left: Expr::Named("\"   \"".to_string()),
+            op: Operator::Eq,
+            value: Value::String("active".to_string()),
+            is_array_unnest: false,
+        }];
+        let filter = encode_conditions_to_filter(&conditions, false);
+        assert_eq!(filter["must"][0]["key"], "__qail_unrepresentable_filter__");
+
+        let conditions = vec![Condition {
+            left: Expr::Named("description".to_string()),
+            op: Operator::Contains,
+            value: Value::String("  ".to_string()),
+            is_array_unnest: false,
+        }];
+        let filter = encode_conditions_to_filter(&conditions, false);
+        assert_eq!(filter["must"][0]["key"], "__qail_unrepresentable_filter__");
+    }
+}

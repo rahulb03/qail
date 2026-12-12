@@ -1639,3 +1639,167 @@ mod tests {
         let err = decode_search_response(data).unwrap_err();
         assert!(err.to_string().contains("Missing point id"));
     }
+
+    #[test]
+    fn test_decode_get_response_rejects_point_without_id() {
+        let data = &[0x0A, 0x00];
+
+        let err = decode_get_response(data).unwrap_err();
+        assert!(err.to_string().contains("Missing point id"));
+    }
+
+    #[test]
+    fn test_decode_get_response_rejects_duplicate_retrieved_id_fields() {
+        let retrieved_point = &[
+            0x0A, 0x02, 0x08, 0x01, // id = PointId { num = 1 }
+            0x0A, 0x02, 0x08, 0x02, // second id = PointId { num = 2 }
+        ];
+        let mut data = Vec::new();
+        push_len_field(&mut data, 0x0A, retrieved_point);
+
+        let err = decode_get_response(&data).unwrap_err();
+
+        assert!(err.to_string().contains("Duplicate retrieved point id"));
+    }
+
+    #[test]
+    fn test_decode_get_response_rejects_duplicate_retrieved_payload_keys() {
+        let mut retrieved_point = vec![
+            0x0A, 0x02, 0x08, 0x01, // id = PointId { num = 1 }
+        ];
+        push_len_field(
+            &mut retrieved_point,
+            0x12,
+            &payload_string_entry("tenant_id", "first"),
+        );
+        push_len_field(
+            &mut retrieved_point,
+            0x12,
+            &payload_string_entry("tenant_id", "second"),
+        );
+
+        let mut data = Vec::new();
+        push_len_field(&mut data, 0x0A, &retrieved_point);
+
+        let err = decode_get_response(&data).unwrap_err();
+
+        assert!(err.to_string().contains("Duplicate payload key"));
+    }
+
+    #[test]
+    fn test_decode_scroll_response_rejects_point_without_id() {
+        let data = &[0x12, 0x00];
+
+        let err = match decode_scroll_response(data) {
+            Ok(_) => panic!("scroll response without point id must fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("Missing point id"));
+    }
+
+    #[test]
+    fn test_decode_scroll_response_rejects_empty_next_offset() {
+        let data = &[0x0A, 0x00];
+
+        let err = match decode_scroll_response(data) {
+            Ok(_) => panic!("scroll response with empty next offset must fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("Missing point id"));
+    }
+
+    #[test]
+    fn test_decode_scroll_response_rejects_duplicate_next_offset() {
+        let data = &[
+            0x0A, 0x02, 0x08, 0x01, // next_page_offset = 1
+            0x0A, 0x02, 0x08, 0x02, // next_page_offset = 2
+        ];
+
+        let err = match decode_scroll_response(data) {
+            Ok(_) => panic!("scroll response with duplicate next offset must fail"),
+            Err(err) => err,
+        };
+
+        assert!(err.to_string().contains("Duplicate scroll next offset"));
+    }
+
+    #[test]
+    fn test_decode_search_response_empty() {
+        let data: &[u8] = &[];
+        let results = decode_search_response(data).unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn test_decode_value_string() {
+        // Value { string_value = "hello" }
+        // field 4 (string_value), wire LEN: tag 0x22, len 5, "hello"
+        let data = &[0x22, 0x05, b'h', b'e', b'l', b'l', b'o'];
+        let val = decode_value(data).unwrap();
+        assert_eq!(val, PayloadValue::String("hello".to_string()));
+    }
+
+    #[test]
+    fn test_decode_value_integer() {
+        // Value { integer_value = 42 }
+        // field 3 (integer_value), wire VARINT: tag 0x18, value 42
+        let data = &[0x18, 0x2A];
+        let val = decode_value(data).unwrap();
+        assert_eq!(val, PayloadValue::Integer(42));
+    }
+
+    #[test]
+    fn test_decode_value_bool() {
+        // Value { bool_value = true }
+        // field 5, wire VARINT: tag 0x28, value 1
+        let data = &[0x28, 0x01];
+        let val = decode_value(data).unwrap();
+        assert_eq!(val, PayloadValue::Bool(true));
+    }
+
+    #[test]
+    fn test_decode_value_rejects_malformed_bool_varint() {
+        let data = &[0x28, 0x02];
+
+        let err = decode_value(data).unwrap_err();
+        assert!(err.to_string().contains("Invalid payload bool value"));
+    }
+
+    #[test]
+    fn test_decode_value_double() {
+        // Value { double_value = 3.14 }
+        // field 2, wire FIXED64: tag 0x11
+        let f_bytes = std::f64::consts::PI.to_le_bytes();
+        let mut data = vec![0x11];
+        data.extend_from_slice(&f_bytes);
+        let val = decode_value(&data).unwrap();
+        match val {
+            PayloadValue::Float(f) => assert!((f - std::f64::consts::PI).abs() < 0.001),
+            _ => panic!("Expected Float"),
+        }
+    }
+
+    #[test]
+    fn test_decode_value_null() {
+        // Value { null_value = 0 }
+        // field 1, wire VARINT: tag 0x08, value 0
+        let data = &[0x08, 0x00];
+        let val = decode_value(data).unwrap();
+        assert_eq!(val, PayloadValue::Null);
+    }
+
+    #[test]
+    fn test_decode_value_rejects_malformed_null_enum() {
+        let data = &[0x08, 0x01];
+
+        let err = decode_value(data).unwrap_err();
+        assert!(err.to_string().contains("Invalid payload null enum value"));
+    }
+
+    #[test]
+    fn test_decode_value_rejects_duplicate_value_kinds() {
+        let data = &[
+            0x18, 0x2A, // integer_value = 42
+            0x22, 0x02, b'o', b'k', // string_value = "ok"
+        ];
+

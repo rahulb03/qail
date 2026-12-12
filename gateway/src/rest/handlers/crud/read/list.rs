@@ -2350,3 +2350,217 @@ mod tests {
                 Expr::Named("status".to_string()),
                 Expr::Named("description".to_string()),
                 Expr::Named("priority".to_string()),
+                Expr::Named("region".to_string()),
+            ]
+        );
+
+        let mut rows = vec![json!({
+            "name": "base",
+            "id": "order-1",
+            "status": "open",
+            "description": "needle",
+            "priority": 10,
+            "region": "west"
+        })];
+        apply_branch_read_constraints(
+            &mut rows,
+            BranchReadConstraintInput {
+                filters: &filters,
+                search: Some("needle"),
+                search_columns: Some("description"),
+                sort: Some("-priority"),
+                distinct_columns: &distinct_columns,
+                ..branch_constraint_input()
+            },
+        )
+        .unwrap();
+        project_rows_to_selected_columns(&mut rows, &public_projection);
+
+        assert_eq!(rows, vec![json!({"name": "base"})]);
+    }
+
+    #[test]
+    fn branch_replay_projection_qualifies_internal_columns_for_joins() {
+        let filters = vec![(
+            "status".to_string(),
+            Operator::Eq,
+            QailValue::String("open".to_string()),
+        )];
+        let policy_cages = vec![policy_cage(
+            "orders.tenant_id",
+            Operator::Eq,
+            QailValue::String("tenant-a".to_string()),
+        )];
+        let mut cmd = qail_core::ast::Qail::get("orders").columns(["orders.name"]);
+
+        ensure_branch_replay_columns_projected(
+            &mut cmd,
+            BranchReplayProjectionInput {
+                filters: &filters,
+                policy_filter_cages: &policy_cages,
+                search: None,
+                search_columns: None,
+                sort: None,
+                default_sort_column: "id",
+                distinct_columns: &[],
+                pk_column: "id",
+                table_name: "orders",
+                has_joins: true,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            cmd.columns,
+            vec![
+                Expr::Named("orders.name".to_string()),
+                Expr::Named("orders.id".to_string()),
+                Expr::Named("orders.status".to_string()),
+                Expr::Named("orders.tenant_id".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn branch_replay_projection_rejects_related_table_replay_columns() {
+        let filters = vec![(
+            "users.region".to_string(),
+            Operator::Eq,
+            QailValue::String("west".to_string()),
+        )];
+        let mut cmd = qail_core::ast::Qail::get("orders").columns(["orders.name"]);
+
+        let err = ensure_branch_replay_columns_projected(
+            &mut cmd,
+            BranchReplayProjectionInput {
+                filters: &filters,
+                policy_filter_cages: &[],
+                search: None,
+                search_columns: None,
+                sort: None,
+                default_sort_column: "id",
+                distinct_columns: &[],
+                pk_column: "id",
+                table_name: "orders",
+                has_joins: true,
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    fn nested_projection_schema() -> SchemaRegistry {
+        let mut schema = SchemaRegistry::new();
+        schema
+            .load_from_qail_str(
+                r#"
+table users {
+    id uuid primary_key
+    name text
+}
+
+table posts {
+    id uuid primary_key
+    user_id uuid references users(id)
+    title text
+}
+"#,
+            )
+            .expect("schema should parse");
+        schema
+    }
+
+    #[test]
+    fn nested_projection_adds_forward_fk_key_without_leaking_it() {
+        let schema = nested_projection_schema();
+        let mut cmd = qail_core::ast::Qail::get("posts").columns(["title"]);
+
+        let strip =
+            ensure_nested_parent_key_columns_projected(&mut cmd, &schema, "posts", &["users"])
+                .unwrap();
+
+        assert_eq!(strip, vec!["user_id".to_string()]);
+        assert_eq!(
+            cmd.columns,
+            vec![
+                Expr::Named("title".to_string()),
+                Expr::Named("user_id".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_projection_adds_reverse_parent_key_without_leaking_it() {
+        let schema = nested_projection_schema();
+        let mut cmd = qail_core::ast::Qail::get("users").columns(["name"]);
+
+        let strip =
+            ensure_nested_parent_key_columns_projected(&mut cmd, &schema, "users", &["posts"])
+                .unwrap();
+
+        assert_eq!(strip, vec!["id".to_string()]);
+        assert_eq!(
+            cmd.columns,
+            vec![
+                Expr::Named("name".to_string()),
+                Expr::Named("id".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_projection_does_not_strip_user_selected_or_wildcard_keys() {
+        let schema = nested_projection_schema();
+        let mut selected_key = qail_core::ast::Qail::get("posts").columns(["title", "user_id"]);
+        let mut wildcard = qail_core::ast::Qail::get("posts").columns(["*"]);
+
+        let strip_selected = ensure_nested_parent_key_columns_projected(
+            &mut selected_key,
+            &schema,
+            "posts",
+            &["users"],
+        )
+        .unwrap();
+        let strip_wildcard =
+            ensure_nested_parent_key_columns_projected(&mut wildcard, &schema, "posts", &["users"])
+                .unwrap();
+
+        assert!(strip_selected.is_empty());
+        assert!(strip_wildcard.is_empty());
+        assert_eq!(
+            selected_key.columns,
+            vec![
+                Expr::Named("title".to_string()),
+                Expr::Named("user_id".to_string())
+            ]
+        );
+        assert_eq!(wildcard.columns, vec![Expr::Named("*".to_string())]);
+    }
+
+    #[test]
+    fn split_expand_relations_counts_nested_relations_against_limit() {
+        let err = split_expand_relations("nested:items,nested:payments", 1).unwrap_err();
+
+        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn split_expand_relations_deduplicates_flat_and_nested_relations() {
+        let (flat, nested) =
+            split_expand_relations("users, nested:items,users,nested:items,nested:payments", 3)
+                .unwrap();
+
+        assert_eq!(flat, vec!["users"]);
+        assert_eq!(nested, vec!["items", "payments"]);
+    }
+
+    #[test]
+    fn split_expand_relations_rejects_fail_open_inputs() {
+        assert!(split_expand_relations("", 3).is_err());
+        assert!(split_expand_relations("users,", 3).is_err());
+        assert!(split_expand_relations("nested:", 3).is_err());
+        assert!(split_expand_relations("users,bad-rel", 3).is_err());
+        assert!(split_expand_relations("nested:bad-rel", 3).is_err());
+    }
+}
