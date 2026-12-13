@@ -46,7 +46,7 @@ ryu = "1"
 tokio-rustls = "0.26"
 rustls-native-certs = "0.8"
 tracing = "0.1"
-metrics = "0.24"
+metrics = "0.25"
 
 # Optional: Ergonomic row extraction
 chrono = { version = "0.4", optional = true }
